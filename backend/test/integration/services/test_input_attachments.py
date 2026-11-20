@@ -1,12 +1,13 @@
 """真实 PG、MinIO 和文件验证附件接收与准备恢复。"""
 
 import asyncio
+import shutil
 import uuid
 from datetime import timedelta
 from io import BytesIO
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from test.integration.services.agent_input_fixtures import SCOPE
 from test.integration.services.agent_input_fixtures import send_input as _send
@@ -24,7 +25,7 @@ from yuxi.modules.agents.services import attachments, inputs, runs, scheduler, t
 from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.models import Project
-from yuxi.modules.workspace.paths import create_managed_workdir, user_workspace_dir
+from yuxi.modules.workspace.paths import create_managed_workdir, ensure_user_workspace, user_workspace_dir
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
 from yuxi.modules.workspace.workdir import Workdir
 from yuxi.shared.datetime import utc_now
@@ -447,6 +448,173 @@ async def test_deleted_workdir_preserves_received_source_until_restore_or_explic
             assert record.status == "ready" and record.error is None and record.object_name is None
             assert (await db.get(AgentInput, receipt["input_id"])).status == "pending"
         assert workdir.read_file(f"/uploads/{file['id']}_source.txt", 1024) == b"original"
+
+
+async def test_accept_rejects_attachments_when_linked_workdir_missing(files_env):
+    """linked 项目目录不存在时接收即拒绝：不生成 Input/Receipt，附件保持原草稿。"""
+    factory, upload, submit, workdir = files_env
+    file = await upload()
+    shutil.rmtree(user_workspace_dir(SCOPE.uid) / workdir.relative_path)
+    async with factory() as db:
+        project = await db.get(Project, "input-project")
+        project.directory_mode = "linked"
+        await db.commit()
+    with pytest.raises(DomainError) as error:
+        await submit(file, "linked-missing")
+    assert isinstance(error.value, StateConflictError)
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(AgentInput)) == 0
+        assert await db.scalar(select(func.count()).select_from(AgentInputReceipt)) == 0
+        attachment = await db.get(AgentAttachment, file["id"])
+        assert attachment.status == "draft" and attachment.input_id is None
+
+
+async def test_managed_transient_workdir_failure_keeps_source_for_retry(files_env, monkeypatch):
+    """managed 目录写入阶段的权限异常属宿主卷瞬态故障：保留 preparing 来源重试，不走终止分支。"""
+    factory, upload, submit, _ = files_env
+    file = await upload()
+
+    async def deny_write(workdir, path: str, content: bytes) -> None:
+        raise PermissionError("host volume remount transient failure")
+
+    monkeypatch.setattr(attachments, "_write_workdir_file", deny_write)
+    receipt = await submit(file, "managed-transient")
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    async with factory() as db:
+        item = await db.get(AgentInput, receipt["input_id"])
+        assert item.status == "pending"
+        attachment = await db.get(AgentAttachment, file["id"])
+        assert attachment.status == "preparing"
+        assert "附件准备失败" in str(attachment.error)
+
+
+async def test_missing_linked_workdir_terminates_stuck_preparation(files_env, monkeypatch):
+    """接收后目录才消失的竞态：Input 取消并写明原因，附件保留归属；恢复目录后后续消息照常领取。"""
+    factory, upload, submit, workdir = files_env
+    file = await upload()
+    write = attachments._write_workdir_file
+
+    async def fail(*args, **kwargs):
+        raise OSError("transient write failure keeps preparing")
+
+    monkeypatch.setattr(attachments, "_write_workdir_file", fail)
+    receipt = await submit(file, "linked-lost")
+    monkeypatch.setattr(attachments, "_write_workdir_file", write)
+    async with factory() as db:
+        project = await db.get(Project, "input-project")
+        project.directory_mode = "linked"
+        assert (await db.get(AgentInput, receipt["input_id"])).status == "pending"
+        await db.commit()
+    shutil.rmtree(user_workspace_dir(SCOPE.uid) / workdir.relative_path)
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    async with factory() as db:
+        item = await db.get(AgentInput, receipt["input_id"])
+        assert item.status == "cancelled"
+        attachment = await db.get(AgentAttachment, file["id"])
+        # 归属保留：附件仍属于原 Input，文件不会被第二条提交重新绑定，也不被草稿 TTL 回收。
+        assert attachment.status == "preparing" and attachment.input_id == item.id
+        assert attachment.object_name is not None and "项目目录不存在" in str(attachment.error)
+        assert await db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        # 终止原因随 Input 快照返回，附件状态明确为准备失败而非永挂 preparing。
+        snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=receipt["input_id"])
+        assert snapshot["error"] == "项目目录不存在，已终止附件准备"
+        assert snapshot["attachment_status"] == "failed"
+        assert [attachment["file_id"] for attachment in snapshot["attachments"]] == [file["id"]]
+
+    # 用户恢复目录后，排在失败输入后面的下一条消息实际被领取；对已终止输入的再轮扫描零写入收敛。
+    (user_workspace_dir(SCOPE.uid) / workdir.relative_path).mkdir(parents=True)
+    await _send(factory, "linked-lost-next", "follow_up")
+    async with factory() as db:
+        (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused = False
+        await db.commit()
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    await scheduler.recover_pending_dispatches()
+    async with factory() as db:
+        next_input = await db.scalar(select(AgentInput).where(AgentInput.status == "consumed"))
+        assert next_input is not None and next_input.consumed_run_id
+        assert await db.get(AgentRun, next_input.consumed_run_id) is not None
+        attachment = await db.get(AgentAttachment, file["id"])
+        assert attachment.status == "preparing" and attachment.input_id is not None
+
+
+async def test_permission_denial_retries_within_budget_then_terminates(files_env, monkeypatch):
+    """linked 目录可读取属性但写入被拒：预算内保留来源重试；超预算终止并写明原因。"""
+    factory, upload, submit, _ = files_env
+    file = await upload()
+    async with factory() as db:
+        project = await db.get(Project, "input-project")
+        project.directory_mode = "linked"
+        await db.commit()
+
+    async def deny_write(workdir, path: str, content: bytes) -> None:
+        raise PermissionError("host volume remount transient failure")
+
+    monkeypatch.setattr(attachments, "_write_workdir_file", deny_write)
+    receipt = await submit(file, "perm-denied")
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    async with factory() as db:
+        item = await db.get(AgentInput, receipt["input_id"])
+        assert item.status == "pending"  # 预算内：保留来源等待下一轮
+        assert (await db.get(AgentAttachment, file["id"])).status == "preparing"
+
+    async with factory() as db:
+        await db.execute(
+            text("UPDATE agent_inputs SET created_at = now() - interval '2 hours' WHERE id = :id"),
+            {"id": receipt["input_id"]},
+        )
+        await db.commit()
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    async with factory() as db:
+        item = await db.get(AgentInput, receipt["input_id"])
+        assert item.status == "cancelled"
+        attachment = await db.get(AgentAttachment, file["id"])
+        assert attachment.status == "preparing" and attachment.input_id == item.id
+        snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=receipt["input_id"])
+        assert "长时间不可访问" in snapshot["error"]
+        assert snapshot["attachment_status"] == "failed"
+    # 超预算后扫描幂等收敛：下一轮恢复不再改写附件与 Input。
+    await scheduler.recover_pending_dispatches()
+    async with factory() as db:
+        assert (await db.get(AgentAttachment, file["id"])).status == "preparing"
+
+
+async def test_workdir_deleted_during_download_is_not_recreated_as_ready(files_env, monkeypatch):
+    """打开成功后、下载期间目录被删：写入不得重建用户已删除的根，也不得标记 ready。"""
+    factory, upload, submit, workdir = files_env
+    file = await upload()
+    write = attachments._write_workdir_file
+
+    async def fail(*args, **kwargs):
+        raise OSError("transient write failure keeps preparing")
+
+    monkeypatch.setattr(attachments, "_write_workdir_file", fail)
+    receipt = await submit(file, "deleted-midwrite")
+    monkeypatch.setattr(attachments, "_write_workdir_file", write)
+    async with factory() as db:
+        project = await db.get(Project, "input-project")
+        project.directory_mode = "linked"
+        await db.commit()
+
+    download = type(get_minio_client()).adownload_file
+    root = user_workspace_dir(SCOPE.uid) / workdir.relative_path
+
+    async def delete_then_download(client_self, bucket, object_name, **kwargs):
+        """真实下载完成前删除 linked 根目录，复现窗口。"""
+        shutil.rmtree(root)
+        return await download(client_self, bucket, object_name, **kwargs)
+
+    monkeypatch.setattr(get_minio_client().__class__, "adownload_file", delete_then_download)
+    assert await scheduler.dispatch_next_input(uid=SCOPE.uid, agent_slug="main", thread_id="input-thread") is True
+    monkeypatch.setattr(get_minio_client().__class__, "adownload_file", download)
+    async with factory() as db:
+        item = await db.get(AgentInput, receipt["input_id"])
+        attachment = await db.get(AgentAttachment, file["id"])
+        # 终止分类：目录确认缺失，Input 取消并保留归属；根目录未被重建。
+        assert item.status == "cancelled"
+        assert attachment.status == "preparing" and attachment.input_id == item.id
+        assert not root.exists()
+        snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=receipt["input_id"])
+        assert snapshot["attachment_status"] == "failed"
 
 
 async def test_crash_after_file_write_replays_the_same_input_and_path(files_env, monkeypatch):

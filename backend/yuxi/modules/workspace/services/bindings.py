@@ -18,6 +18,7 @@ class WorkdirBinding:
 
     uid: str
     workdir_path: str
+    materialize_managed: bool = False
 
     def open_existing(self) -> Workdir:
         """打开当前绑定的真实目录，缺失或被替换时拒绝执行。"""
@@ -57,6 +58,7 @@ def workdir_binding_from_project(*, agent_session: Session, uid: str, project: P
     return WorkdirBinding(
         uid=str(uid),
         workdir_path=workdir_path,
+        materialize_managed=directory_mode == "managed",
     )
 
 

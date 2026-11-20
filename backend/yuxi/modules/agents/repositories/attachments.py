@@ -65,13 +65,24 @@ class AttachmentRepository:
         return bool(await self.db.scalar(select(exists().where(AgentAttachment.input_id == input_id, AgentAttachment.status != "ready"))))
 
     async def statuses_for_inputs(self, input_ids) -> dict[str, dict]:
-        """一次读取 Input 的准备结果，空附件集合天然就绪。"""
+        """一次读取 Input 的准备结果，空附件集合天然就绪。
+
+        Workdir 终止性失败会取消 Input 并保留附件归属（preparing+input_id）：这类
+        行不再处于"等待恢复重试"，聚合明确报告为 failed，避免快照把从未就绪的附件
+        显示成 preparing/ready。
+        """
         result = {input_id: {"attachment_status": "ready", "attachment_error": None} for input_id in input_ids}
         rows = await self.db.execute(
-            select(AgentAttachment.input_id, AgentAttachment.status, AgentAttachment.error).where(AgentAttachment.input_id.in_(input_ids))
+            select(AgentAttachment.input_id, AgentAttachment.status, AgentAttachment.error, AgentInput.status)
+            .join(AgentInput, AgentInput.id == AgentAttachment.input_id)
+            .where(AgentAttachment.input_id.in_(input_ids))
         )
-        for input_id, status, error in rows:
-            if status != "ready":
+        for input_id, status, error, input_status in rows:
+            if status == "ready":
+                continue
+            if input_status == "cancelled":
+                result[input_id] = {"attachment_status": "failed", "attachment_error": error}
+            elif result[input_id]["attachment_status"] != "failed":
                 result[input_id] = {"attachment_status": "preparing", "attachment_error": error}
         return result
 

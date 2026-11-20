@@ -317,6 +317,7 @@ async def get_input_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: 
         "attachment_file_ids": input_item.attachment_file_ids,
         "attachments": [serialize_attachment(item, thread_id=thread_id) for item in input_attachments],
         "received_at": input_item.created_at,
+        "error": (input_item.origin_metadata or {}).get("terminal_error"),
         "items": [
             item
             for message in messages

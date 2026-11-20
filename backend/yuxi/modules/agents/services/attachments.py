@@ -191,8 +191,64 @@ async def stage_input_attachments(*, db, scope: ActorScope, input_item, file_ids
     await db.flush()
 
 
+WORKDIR_ACCESS_RETRY_BUDGET_SECONDS = 3600
+
+
+class _WorkdirTermination(Exception):
+    """prepare 内部标记：目标 Workdir 写入失败已判定为终止性，Nested 回滚后统一收尾。"""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+
+def _linked_workdir_termination_reason(binding, input_item, error: BaseException | None) -> str | None:
+    """把 linked Workdir 失败分类为终止原因；None 表示按瞬时失败保留来源重试。
+
+    managed 目录由系统创建，其缺失/权限异常多源于宿主卷或物化竞态，可恢复，保持
+    既有泛化重试；linked 目录归用户所有——确认不存在（含被替换成非目录）不存在会
+    成功的后续轮次，立即终止；PermissionError 可能是 remount/修复中的瞬态，按 Input
+    创建时间给有界预算，超预算才终止。
+    """
+    if binding.materialize_managed:
+        return None
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, ValueError)):
+        return "项目目录不存在，已终止附件准备"
+    if isinstance(error, PermissionError):
+        created = input_item.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - created).total_seconds() < WORKDIR_ACCESS_RETRY_BUDGET_SECONDS:
+            return None
+        return "项目目录长时间不可访问，已超出重试预算"
+    return None
+
+
+async def _terminate_workdir_loss(db, preparing, input_item, reason: str) -> None:
+    """linked Workdir 终止性失败的统一收尾：保留附件归属、取消 Input、原因进快照。
+
+    附件保持 preparing 且不解除 input_id：归属不释放，同一文件不会被第二条 Input
+    重新绑定，也不会被草稿 TTL 回收悄悄清掉；快照聚合把已取消 Input 下仍未就绪的
+    附件明确报告为 failed（statuses_for_inputs），调用方经 GET Input 同时读到取消
+    原因 terminal_error。prepare 入口对"已取消且带 terminal_error"的输入直接短路，
+    恢复扫描自此只读收敛。异常消息可能含宿主路径，日志只记原因。
+    """
+    for attachment in preparing:
+        await db.refresh(attachment)
+        attachment.error = reason
+    if input_item.status == "pending":
+        await AgentInputRepository(db).cancel(input_item)
+    metadata = dict(input_item.origin_metadata or {})
+    metadata["terminal_error"] = reason
+    input_item.origin_metadata = metadata
+    await db.flush()
+    logger.warning("附件 Workdir 失败终止: input={} reason={}", input_item.id, reason)
+
+
 async def prepare_input_attachments(*, db, input_item, binding) -> None:
-    """唯一准备函数从绑定行写入正式目录，准备失败保留来源。"""
+    """唯一准备函数从绑定行写入正式目录；瞬时失败保留来源待重试，linked 确认缺失终止收敛。"""
+    if input_item.status == "cancelled" and (input_item.origin_metadata or {}).get("terminal_error"):
+        # 已终止的输入不再重试：扫描命中时静默短路，风暴收敛为零写入。
+        return
     attachments = await AttachmentRepository(db).list_for_input(input_item.id, lock=True)
     preparing = [attachment for attachment in attachments if attachment.status == "preparing"]
     if not preparing:
@@ -200,15 +256,20 @@ async def prepare_input_attachments(*, db, input_item, binding) -> None:
     try:
         workdir = binding.open_existing()
     except StateConflictError as exc:
-        # 缺失目录可恢复。保留接收来源，并区分目录缺失与存储准备失败。
-        for attachment in preparing:
-            attachment.error = exc.message
-        await db.flush()
+        reason = _linked_workdir_termination_reason(binding, input_item, exc.__cause__)
+        if reason is None:
+            # 缺失目录可恢复。保留接收来源，并区分目录缺失与存储准备失败。
+            for attachment in preparing:
+                attachment.error = exc.message
+            await db.flush()
+            return
+        await _terminate_workdir_loss(db, preparing, input_item, reason)
         return
     try:
         async with db.begin_nested():
             client = get_minio_client()
             for attachment in preparing:
+                # MinIO 读取失败保持既有瞬时重试语义，不进入 Workdir 终止分类。
                 content = await client.adownload_file(
                     client.KB_BUCKETS["documents"],
                     attachment.object_name,
@@ -217,13 +278,20 @@ async def prepare_input_attachments(*, db, input_item, binding) -> None:
                 if len(content) != attachment.size_bytes:
                     raise ValueError("附件来源字节数与上传记录不符")
                 parsed_source = Workdir(str(Path(attachment.parsed_source).parent), workdir.workspace) if attachment.parsed_source else None
-                record = await _store_attachment(
-                    workdir=workdir,
-                    file_id=attachment.id,
-                    file_name=attachment.filename,
-                    file_content=content,
-                    parsed_source=parsed_source,
-                )
+                try:
+                    record = await _store_attachment(
+                        workdir=workdir,
+                        file_id=attachment.id,
+                        file_name=attachment.filename,
+                        file_content=content,
+                        parsed_source=parsed_source,
+                    )
+                except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+                    # 打开成功后目录才被删除或不可写：在实际写入处按同一分类收敛。
+                    reason = _linked_workdir_termination_reason(binding, input_item, exc)
+                    if reason is not None:
+                        raise _WorkdirTermination(reason) from exc
+                    raise
                 attachment.path = record["path"]
                 attachment.original_path = record["original_path"]
                 attachment.status = "ready"
@@ -233,6 +301,10 @@ async def prepare_input_attachments(*, db, input_item, binding) -> None:
                 require_attachment_files, binding.uid, (path for item in preparing for path in (item.path, item.original_path))
             )
             await db.flush()
+    except _WorkdirTermination as exc:
+        # Nested 事务已回滚，终止收尾在干净状态上落库。
+        await _terminate_workdir_loss(db, preparing, input_item, exc.reason)
+        return
     except Exception as exc:
         error = exc.message if isinstance(exc, StateConflictError) else "附件准备失败，等待恢复重试"
         for attachment in preparing:
