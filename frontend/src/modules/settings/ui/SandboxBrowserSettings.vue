@@ -1,7 +1,7 @@
 <template>
-  <div class="sandbox-browser" aria-label="沙盒浏览器">
-    <div>
-      <h4 class="settings-form-label">沙盒浏览器</h4>
+  <div class="sandbox-browser" role="group" aria-label="沙盒浏览器">
+    <div class="sandbox-browser-summary">
+      <h3 class="settings-form-label">沙盒浏览器</h3>
       <span class="settings-section-description" role="status">{{ stateLabel }}</span>
       <p v-if="environmentUsable && error" class="sandbox-browser-error" role="alert">{{ error }}</p>
     </div>
@@ -96,19 +96,29 @@ onUnmounted(() => controller.abort())
 <style scoped>
 .sandbox-browser {
   display: flex;
-  align-items: start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
   flex-wrap: wrap;
-  margin-top: 16px;
 }
 
-.sandbox-browser h4 {
-  margin: 0 0 2px;
+.sandbox-browser-summary {
+  flex: 1;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.sandbox-browser-summary h3,
+.sandbox-browser-summary .settings-section-description {
+  margin: 0;
 }
 
 .sandbox-browser-error {
-  margin: 4px 0 0;
+  flex-basis: 100%;
+  margin: 0;
   color: var(--color-error-text);
 }
 </style>

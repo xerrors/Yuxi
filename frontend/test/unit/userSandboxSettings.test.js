@@ -22,15 +22,11 @@ async function renderSettings(component, api) {
           if (id === '../model/sandboxTiming')
             return new URL('../../src/modules/settings/model/sandboxTiming.js', import.meta.url)
               .pathname
-          if (id.endsWith('/AgentEnvEditor.vue')) return '\0virtual:env-editor'
-          if (id.endsWith('UserSandboxSettingsCard.vue')) return '\0virtual:sandbox-child'
           if (id.endsWith('SandboxBrowserSettings.vue')) return '\0virtual:sandbox-browser'
           if (
             [
               'virtual:sandbox-settings',
               'virtual:sandbox-ant',
-              'virtual:env-editor',
-              'virtual:sandbox-child',
               'virtual:action-dropdown',
               '@/apis/sandbox_api',
               '@/apis/agent_env_api',
@@ -55,10 +51,6 @@ async function renderSettings(component, api) {
               connectSandboxBrowser: () => globalThis.__sandboxSettingsTest.connectSandboxBrowser()
             }`
           }
-          if (id === '\0virtual:env-editor')
-            return `import { h } from 'vue'; export default { setup: (_, { attrs, slots }) => () => h('env-editor', attrs, slots.actions?.()) }`
-          if (id === '\0virtual:sandbox-child')
-            return 'export default { setup: (_, { expose }) => { expose({ refresh: async () => {} }); return () => null } }'
           if (id === '\0virtual:action-dropdown')
             return `import { h } from 'vue'; export default { setup: (_, { slots }) => () => h('dropdown', [slots.trigger?.(), slots.default?.()]) }`
           if (!['\0virtual:sandbox-settings', '\0virtual:sandbox-browser'].includes(id)) return
@@ -113,7 +105,7 @@ async function renderSettings(component, api) {
   try {
     const { default: Settings } = await server.ssrLoadModule('virtual:sandbox-settings')
     app = renderer.createApp(Settings)
-    for (const name of ['a-button', 'a-tag', 'a-alert', 'a-spin', 'a-tooltip', 'RouterLink']) {
+    for (const name of ['a-button', 'a-input', 'a-tag', 'a-alert', 'a-spin', 'a-tooltip', 'RouterLink']) {
       app.component(name, {
         setup:
           (_, { attrs, slots }) =>
@@ -234,17 +226,17 @@ test('环境变量验证显示匹配结果，编辑或其他页面更新后不�
       (element) =>
         element.type === 'button' && element.children.some((child) => child.text?.trim() === text)
     )
-  const editor = () => view.find((element) => element.type === 'env-editor')
+  const valueInput = () => view.find(node => node.props['aria-label'] === 'LAB_ENV的值')
+  const result = () => view.find(node => node.props.role === 'img' && node.props['aria-label'])
   try {
     assert.equal(button('验证配置').props.disabled, false)
     await button('验证配置').props.onClick()
     await view.settle()
-    assert.equal(editor().props['key-verification'].get('LAB_ENV'), false)
-    editor().props['onUpdate:modelValue']({ LAB_ENV: 'new-secret' })
+    assert.equal(result().props['aria-label'], '配置不一致')
+    valueInput().props['onUpdate:value']('new-secret')
     await view.settle()
-    assert.equal(editor().props['key-verification'].size, 0)
-    assert.equal(button('验证配置').props.disabled, true)
-    assert.equal(editor().props['key-verification'].size, 0)
+    assert.equal(result(), undefined)
+    assert.equal(button('验证配置'), undefined)
     await button('保存更改').props.onClick()
     await view.settle()
     let complete
@@ -253,7 +245,7 @@ test('环境变量验证显示匹配结果，编辑或其他页面更新后不�
         complete = resolve
       })
     const pending = button('验证配置').props.onClick()
-    editor().props['onUpdate:modelValue']({ LAB_ENV: 'another-change' })
+    valueInput().props['onUpdate:value']('another-change')
     complete({
       updated_at: 'version-2',
       verified_at: '2026-10-14T14:00:00Z',
@@ -261,8 +253,8 @@ test('环境变量验证显示匹配结果，编辑或其他页面更新后不�
     })
     await pending
     await view.settle()
-    assert.equal(editor().props['key-verification'].size, 0)
-    assert.equal(button('验证配置').props.disabled, true)
+    assert.equal(result(), undefined)
+    assert.equal(button('验证配置'), undefined)
     await button('保存更改').props.onClick()
     verify = async () => ({ updated_at: 'other-page-version', variables: [] })
     await button('验证配置').props.onClick()
@@ -296,8 +288,8 @@ test('环境变量验证显示匹配结果，编辑或其他页面更新后不�
     finishRefresh({ env: { LAB_ENV: 'another-page-value' }, updated_at: 'version-3' })
     await refreshing
     await view.settle()
-    assert.equal(editor().props['key-verification'].size, 0)
-    assert.equal(editor().props.modelValue.LAB_ENV, 'another-page-value')
+    assert.equal(result(), undefined)
+    assert.equal(valueInput().props.value, 'another-page-value')
   } finally {
     await view.close()
   }

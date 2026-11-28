@@ -127,7 +127,7 @@ test('mention 的智能体与对话各显示前五个匹配项，对话排在智
     deviceRequests[2].resolve(Response.json({ state: 'login_required', devices: [] }))
     await setImmediate()
     assert.deepEqual(state.matchingDevices.value, [])
-    assert.match(state.deviceListHint.value, /设备管理.*授权/)
+    assert.match(state.deviceListHint.value, /个人空间.*设备与运行环境.*授权/)
   } finally {
     app?.unmount()
     await server.close()

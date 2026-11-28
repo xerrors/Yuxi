@@ -11,6 +11,13 @@
       <button :aria-current="atPersonalRoot ? 'page' : null" @click="$emit('select-personal')">
         <FolderClosed :size="16" />全部文件
       </button>
+      <button
+        type="button"
+        :aria-current="activeKey === 'devices' ? 'page' : null"
+        @click="$emit('select-devices')"
+      >
+        <MonitorCog :size="16" aria-hidden="true" />设备与运行环境
+      </button>
       <section>
         <h2>资源</h2>
         <button
@@ -48,7 +55,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { Bookmark, createLucideIcon, FolderClosed, LayersPlus, LayoutGrid } from '@lucide/vue'
+import { Bookmark, createLucideIcon, FolderClosed, LayersPlus, LayoutGrid, MonitorCog } from '@lucide/vue'
 import WorkspaceUsage from './WorkspaceUsage.vue'
 
 const props = defineProps({
@@ -61,6 +68,7 @@ const props = defineProps({
 defineEmits([
   'select-overview',
   'select-personal',
+  'select-devices',
   'select-path',
   'select-knowledge-base',
   'reload-knowledge-bases'

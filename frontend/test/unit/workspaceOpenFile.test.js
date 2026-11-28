@@ -5,7 +5,8 @@ import { mountWorkspaceView } from '../helpers/workspaceView.js'
 test('工作区消费文件打开参数，保留其他参数且后续可再次请求同一文件', async (t) => {
   const path = '/agents/MEMORY.md'
   const { state, route, replacements } = await mountWorkspaceView(t, { path })
-  route.query = { open: path, other: 'retained' }
+  route.query = { tab: 'devices', open: path, other: 'retained' }
+  assert.equal(state.devicesActive.value, false, '显式文件打开请求优先于设备页')
   await state.openFileByPath(path)
   assert.equal(state.selectedPreviewPath.value, path)
   assert.deepEqual(route.query, { other: 'retained' })

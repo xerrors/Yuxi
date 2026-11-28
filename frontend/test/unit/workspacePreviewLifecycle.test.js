@@ -111,9 +111,11 @@ test('从其他模块通过全局搜索进入已缓存的个人空间，只加�
   boundary.getWorkspaceTree = folder => { requests.push(['tree', folder]); return directory.promise }
   boundary.openWorkspaceFile = async path => { requests.push(['open', path]); return {} }
   route.path = '/agent'
+  route.name = 'AgentComp'
   await nextTick()
   route.query = { open: path, other: 'keep' }
   route.path = '/workspace'
+  route.name = 'WorkspaceComp'
   await nextTick()
   const activated = Promise.all(instance.a.map(hook => hook()))
   assert.deepEqual(requests, [['tree', '/agents']])

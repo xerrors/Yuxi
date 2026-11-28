@@ -26,7 +26,7 @@ Owner：frontend/src/pages/SystemManageView.vue
 
 ## 后果
 
-设置弹窗保留账户、设备、运行环境和其余系统设置。现有数据继续由各业务 API 管理，前端升级无需执行数据库迁移。
+设置弹窗保留账户和其余系统设置。设备和运行环境的入口见[个人空间设备与运行环境决定](./2026-11-29-workspace-devices-environment.md)。现有数据继续由各业务 API 管理，前端升级无需执行数据库迁移。
 
 ## 验证
 

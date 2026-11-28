@@ -15,12 +15,12 @@ async page => {
   const pending = new Map()
   const labels = {
     account: '账户设置', base: '基本设置', ocr: 'OCR 配置',
-    webSearch: '网络搜索', agentEnv: '运行环境'
+    webSearch: '网络搜索'
   }
   const selectors = {
     menu: '.user-info-component', account: '.account-settings', apiKeys: '.apikey-management', base: '.basic-settings-section',
     ocr: '.ocr-settings-section', webSearch: '.web-settings', user: '.user-management',
-    department: '.department-management', agentEnv: '.agent-env-settings',
+    department: '.department-management',
     schedules: '.inline-editor', skill: '.skill-detail', providers: '.model-provider-manage-panel', debug: '.debug-modal'
   }
   const longName = '用于验证设置列表长名称与操作边界的知识平台研发部门'

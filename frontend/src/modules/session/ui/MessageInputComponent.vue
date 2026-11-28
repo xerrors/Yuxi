@@ -1279,7 +1279,7 @@ watch(mentionPopupVisible, async (open, _previous, onCleanup) => {
       description: id,
       insertValue: name ? `${id} ${name}` : id
     }))
-    deviceListHint.value = result.state === 'login_required' ? '请从设备管理进入 aBridge 并完成授权' : ''
+    deviceListHint.value = result.state === 'login_required' ? '请前往个人空间的「设备与运行环境」，进入 aBridge 完成授权' : ''
     const index = mentionSelectableItems.value.indexOf(selected)
     if (index >= 0) mentionSelectedIndex.value = index
   } catch {

@@ -19,7 +19,7 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
       }
     }
   })
-  const route = reactive({ path: '/workspace', query: {} })
+  const route = reactive({ path: '/workspace', name: 'WorkspaceComp', query: {} })
   const replacements = []
   const boundary = {
     route,

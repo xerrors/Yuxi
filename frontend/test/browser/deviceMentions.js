@@ -161,7 +161,7 @@ async originalPage => {
 
     deviceMode = 'login_required'
     await editor.fill('@')
-    await group.getByText('请从设备管理进入 aBridge 并完成授权', { exact: true }).waitFor()
+    await group.getByText('请前往个人空间的「设备与运行环境」，进入 aBridge 完成授权', { exact: true }).waitFor()
     check(await rows.count() === 0, '需要授权时显示了设备候选')
     await editor.press('Escape')
 

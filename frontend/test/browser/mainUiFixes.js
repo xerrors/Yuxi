@@ -57,9 +57,7 @@ async (page) => {
     }), '超级管理员使用中性文本色')
     await settings.locator('.identity-panel').screenshot({ path: `/tmp/yuxi-main-role-${mode}.png` })
   }
-  await settings.locator('.settings-sider').getByText('运行环境', { exact: true }).click()
-  await settings.getByRole('heading', { name: '运行环境', exact: true }).waitFor()
-  check(!await settings.getByText('Agent 环境', { exact: true }).count(), '设置标题和导航使用运行环境')
+  check(!await settings.getByRole('button', { name: '运行环境', exact: true }).count(), '运行环境入口已迁往个人空间')
   await settings.getByRole('button', { name: '关闭设置', exact: true }).click()
 
   await page.locator('.nav').getByRole('link', { name: '系统管理', exact: true }).click()

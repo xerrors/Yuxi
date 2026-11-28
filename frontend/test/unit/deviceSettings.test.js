@@ -55,7 +55,16 @@ async function render(api) {
       }
     ]
   })
-  const node = (type) => ({ type, children: [], props: {}, parent: null })
+  let focusedNode
+  const node = (type) => ({
+    type,
+    children: [],
+    props: {},
+    parent: null,
+    focus() {
+      focusedNode = this
+    }
+  })
   const renderer = createRenderer({
     createElement: node,
     createText: (text) => ({ ...node('text'), text }),
@@ -113,6 +122,7 @@ async function render(api) {
       predicate(node) ? node : node.children.map((child) => find(child, predicate)).find(Boolean)
     const view = {
       find: (predicate, root = host) => find(root, predicate),
+      getFocusedNode: () => focusedNode,
       settle,
       close: async () => {
         app.unmount()
@@ -123,7 +133,8 @@ async function render(api) {
     view.button = (text) =>
       view.find(
         (node) =>
-          node.type === 'a-button' && node.children.some((child) => child.text?.trim() === text)
+          ['a-button', 'button'].includes(node.type) &&
+          (node.props['aria-label'] === text || node.children.some((child) => child.text?.trim() === text))
       )
     return view
   } catch (error) {
@@ -170,8 +181,8 @@ test('设备图标依据平台和设备类型，未知平台不从名称猜测',
     for (const [index, [kind, platform, icon, label]] of cases.entries()) {
       const row = rows[index]
       assert.ok(
-        view.find((node) => node.text === label, row),
-        `${kind}/${platform}: 平台文字不正确`
+        view.find((node) => node.props.title === label, row),
+        `${kind}/${platform}: 平台提示不正确`
       )
       const image = view.find((node) => node.type === 'img', row)
       if (icon) {
@@ -183,10 +194,10 @@ test('设备图标依据平台和设备类型，未知平台不从名称猜测',
         } else {
           assert.equal(src, `/src/assets/icons/devices/${icon}`)
         }
-        assert.equal(image.props.alt, '')
+        assert.equal(image.props.alt, label)
       } else {
         assert.equal(image, undefined)
-        assert.ok(view.find((node) => node.type === 'svg' && node.props['aria-hidden'] === 'true', row))
+        assert.ok(view.find((node) => node.type === 'svg' && node.props['aria-label'] === label, row))
       }
     }
   } finally {
@@ -208,10 +219,9 @@ test('普通用户仅查本人设备，失败清除旧列表并允许重试，�
   })
   try {
     assert.ok(view.find((node) => node.text === '我的电脑'))
-    assert.ok(view.find((node) => node.text?.includes('默认授权本人全部设备与能力')))
-    assert.ok(view.find((node) => node.text?.includes('在 aBridge 中调整范围')))
     assert.equal(view.button('查看全局概况'), undefined)
     assert.equal(view.button('进入 aBridge').props.rel, 'noopener noreferrer')
+    assert.match(view.button('进入 aBridge').props['aria-description'], /默认授权本人全部设备与能力/)
     list = async () => {
       throw new Error('设备服务不可用')
     }
@@ -225,7 +235,7 @@ test('普通用户仅查本人设备，失败清除旧列表并允许重试，�
     list = async () => ({ ...ready, devices: [] })
     await view.button('重试').props.onClick()
     await view.settle()
-    assert.ok(view.find((node) => node.text?.includes('暂无授权给 Yuxi 的设备')))
+    assert.ok(view.find((node) => node.text?.includes('暂无授权设备')))
   } finally {
     await view.close()
   }
@@ -322,17 +332,18 @@ test('管理员编辑地址、取消丢弃草稿，留空恢复环境配置', as
   })
   try {
     assert.equal(view.button('查看全局概况'), undefined)
-    assert.equal(view.find((node) => node.props['aria-label'] === '服务 URL').props.disabled, '')
-    assert.ok(view.find((node) => node.text?.includes('不带账号、路径、查询和片段')))
-    await view.button('编辑').props.onClick()
+    assert.equal(view.find((node) => node.props['aria-label'] === '服务 URL'), undefined)
+    await view.button('实例配置').props.onClick()
     await view.settle()
+    assert.match(view.find((node) => node.props['aria-label'] === '服务 URL').props.title, /不带账号、路径、查询和片段/)
     view
       .find((node) => node.props['aria-label'] === '服务 URL')
       .props['onUpdate:value']('https://new.example')
     await view.button('取消').props.onClick()
     await view.settle()
+    assert.equal(view.getFocusedNode()?.props['aria-controls'], 'device-config-fields')
     assert.deepEqual(saves, [])
-    await view.button('编辑').props.onClick()
+    await view.button('实例配置').props.onClick()
     await view.settle()
     assert.equal(view.find((node) => node.props['aria-label'] === '服务 URL').props.value, '')
     view
@@ -341,7 +352,7 @@ test('管理员编辑地址、取消丢弃草稿，留空恢复环境配置', as
     await view.button('保存').props.onClick()
     await view.settle()
     assert.deepEqual(saves, [['abridge_options', { url: 'https://new.example' }]])
-    await view.button('编辑').props.onClick()
+    await view.button('实例配置').props.onClick()
     await view.settle()
     assert.equal(view.find((node) => node.type === 'a-checkbox'), undefined)
     view.find((node) => node.props['aria-label'] === '服务 URL').props['onUpdate:value']('  ')
@@ -372,7 +383,7 @@ test('配置更新后的设备回读不会被更早的请求覆盖', async () =>
       })
     const old = view.button('刷新设备').props.onClick()
     list = async () => ({ ...ready, devices: [] })
-    await view.button('编辑').props.onClick()
+    await view.button('实例配置').props.onClick()
     await view.settle()
     await view.button('保存').props.onClick()
     await view.settle()
@@ -383,7 +394,7 @@ test('配置更新后的设备回读不会被更早的请求覆盖', async () =>
       view.find((node) => node.text === '我的电脑'),
       undefined
     )
-    assert.ok(view.find((node) => node.text?.includes('暂无授权给 Yuxi 的设备')))
+    assert.ok(view.find((node) => node.text?.includes('暂无授权设备')))
   } finally {
     await view.close()
   }

@@ -28,66 +28,72 @@
 
     <div class="workspace-shell">
       <WorkspaceSidebar
-        :active-key="activeSourceKey"
+        :active-key="devicesActive ? 'devices' : activeSourceKey"
         :current-path="currentPath"
         :knowledge-bases="knowledgeBases"
         :knowledge-list-status="knowledgeListStatus"
         :current-uid="userStore.uid"
-        @select-overview="selectOverview"
-        @select-personal="selectWorkspacePath('/')"
-        @select-knowledge-base="selectKnowledgeBase"
+        @select-overview="returnToFiles(selectOverview)"
+        @select-personal="returnToFiles(selectWorkspacePath, '/')"
+        @select-devices="router.push({ path: route.path, query: { tab: 'devices' } })"
+        @select-knowledge-base="returnToFiles(selectKnowledgeBase, $event)"
         @reload-knowledge-bases="loadKnowledgeBases"
-        @select-path="selectWorkspacePath"
+        @select-path="returnToFiles(selectWorkspacePath, $event)"
       />
       <main class="workspace-main">
-        <a-alert
-          v-if="uploadError && !isKnowledgeSource" class="upload-error" type="error"
-          :message="uploadError" show-icon closable @close="uploadError = ''"
+        <WorkspaceDevices
+          v-if="devicesVisited" v-show="devicesActive" :active="devicesActive"
         />
-        <WorkspaceOverview
-          v-if="activeSourceKey === 'overview'" v-show="!previewFile" ref="overviewRef"
-          @open-file="loadWorkspacePreview" @open-artifact="loadArtifactPreview" @open-directory="selectWorkspacePath"
-        >
-          <template #actions>
-            <WorkspaceActions :uploading="uploadingFile" writable v-on="toolbarEvents" />
-          </template>
-        </WorkspaceOverview>
-        <WorkspaceFileList
-          v-else v-show="!previewFile"
-          :entries="entries"
-          :current-path="currentPath"
-          :selected-path="selectedEntry?.path || ''"
-          :selected-paths="selectedPaths"
-          :deleting-paths="deletingPaths"
-          :selection-mode="selectionMode"
-          :loading="loadingTree"
-          :readonly="isKnowledgeSource"
-          :root-label="selectedKnowledgeBase?.name || '全部文件'"
-          :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : workspaceBreadcrumbItems"
-          :pagination="isKnowledgeSource ? knowledgePagination : null"
-          :uploadable="personalUploadEnabled"
-          @select-entry="handleSelectEntry"
-          @breadcrumb-click="handleListBreadcrumbClick"
-          @update:selected-paths="selectedPaths = $event"
-          @update:selection-mode="handleSelectionModeChange"
-          @delete-selected="confirmDeleteEntries(selectedEntries)"
-          @delete-entry="(entry) => confirmDeleteEntries([entry])"
-          @download-entry="downloadEntry"
-          @page-change="handleKnowledgePageChange"
-          @upload-drop="handleDropUpload"
-        >
-          <template #actions>
-            <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="openAgentsGuideModal">
-              <CircleHelp :size="16" />
-            </a-button>
-            <WorkspaceActions :uploading="uploadingFile" :writable="personalUploadEnabled" v-on="toolbarEvents" />
-          </template>
-        </WorkspaceFileList>
-        <WorkspacePreviewPane
-          v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
-          :editable="previewEditable" :saving="savingPreviewFile"
-          @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
-        />
+        <div v-if="filesVisited" v-show="!devicesActive" class="workspace-files">
+          <a-alert
+            v-if="uploadError && !isKnowledgeSource" class="upload-error" type="error"
+            :message="uploadError" show-icon closable @close="uploadError = ''"
+          />
+          <WorkspaceOverview
+            v-if="activeSourceKey === 'overview'" v-show="!previewFile" ref="overviewRef"
+            @open-file="loadWorkspacePreview" @open-artifact="loadArtifactPreview" @open-directory="selectWorkspacePath"
+          >
+            <template #actions>
+              <WorkspaceActions :uploading="uploadingFile" writable v-on="toolbarEvents" />
+            </template>
+          </WorkspaceOverview>
+          <WorkspaceFileList
+            v-else v-show="!previewFile"
+            :entries="entries"
+            :current-path="currentPath"
+            :selected-path="selectedEntry?.path || ''"
+            :selected-paths="selectedPaths"
+            :deleting-paths="deletingPaths"
+            :selection-mode="selectionMode"
+            :loading="loadingTree"
+            :readonly="isKnowledgeSource"
+            :root-label="selectedKnowledgeBase?.name || '全部文件'"
+            :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : workspaceBreadcrumbItems"
+            :pagination="isKnowledgeSource ? knowledgePagination : null"
+            :uploadable="personalUploadEnabled"
+            @select-entry="handleSelectEntry"
+            @breadcrumb-click="handleListBreadcrumbClick"
+            @update:selected-paths="selectedPaths = $event"
+            @update:selection-mode="handleSelectionModeChange"
+            @delete-selected="confirmDeleteEntries(selectedEntries)"
+            @delete-entry="(entry) => confirmDeleteEntries([entry])"
+            @download-entry="downloadEntry"
+            @page-change="handleKnowledgePageChange"
+            @upload-drop="handleDropUpload"
+          >
+            <template #actions>
+              <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="openAgentsGuideModal">
+                <CircleHelp :size="16" />
+              </a-button>
+              <WorkspaceActions :uploading="uploadingFile" :writable="personalUploadEnabled" v-on="toolbarEvents" />
+            </template>
+          </WorkspaceFileList>
+          <WorkspacePreviewPane
+            v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
+            :editable="previewEditable" :saving="savingPreviewFile"
+            @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
+          />
+        </div>
       </main>
     </div>
 
@@ -179,10 +185,38 @@ import {
 import GlobalSearchModal from '@/modules/session/ui/GlobalSearchModal.vue'
 import { normalizePreviewResponse } from '@/shared/lib/file_preview'
 import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { createAsyncPanel } from '@/shared/lib/asyncPanel'
+
+const WorkspaceDevices = createAsyncPanel(() => import('@/modules/workspace/ui/WorkspaceDevices.vue'))
 
 const userStore = useUserStore()
 const route = useRoute()
 const router = useRouter()
+
+const inWorkspace = computed(() => route.name === 'WorkspaceComp')
+const devicesActive = computed(
+  () => inWorkspace.value && route.query.tab === 'devices' && !route.query.open
+)
+const devicesVisited = ref(devicesActive.value)
+const filesVisited = ref(!devicesActive.value)
+
+// 首次访问时按需加载，切换后保留两侧尚未保存的草稿。
+watch([inWorkspace, devicesActive], ([current, active]) => {
+  if (!current) return
+  if (active) devicesVisited.value = true
+  else filesVisited.value = true
+})
+
+/** 返回文件区并保留本次选择，让浏览器返回键可以回到设备页。 */
+const returnToFiles = async (select, ...args) => {
+  if (devicesActive.value) {
+    const query = { ...route.query }
+    delete query.tab
+    await router.push({ path: route.path, query })
+    if (devicesActive.value) return
+  }
+  await select(...args)
+}
 
 const activeSourceKey = ref('overview')
 const overviewRef = ref(null)
@@ -211,9 +245,10 @@ const openFileByPath = async (path) => {
   if (!matched) return
   await loadWorkspacePreview(matched)
   // 消费本次打开请求，同一路径在预览收起后也可以再次打开。
-  if (route.path === '/workspace' && route.query.open === path) {
+  if (inWorkspace.value && route.query.open === path) {
     const query = { ...route.query }
     delete query.open
+    if (query.tab === 'devices') delete query.tab
     await router.replace({ query })
   }
 }
@@ -944,7 +979,7 @@ onActivated(async () => {
   if (!workspaceMounted) return
   void loadKnowledgeBases()
   // 路由携带打开请求时，目录加载和预览由下方的 watcher 独占。
-  if (route.query.open) return
+  if (route.query.open || devicesActive.value) return
   const entry = selectedEntry.value
   if (activeSourceKey.value === 'overview') {
     if (!entry) await overviewRef.value?.refresh()
@@ -962,7 +997,7 @@ onActivated(async () => {
   }
 })
 
-watch(() => route.path === '/workspace' && route.query.open, (path) => {
+watch(() => inWorkspace.value && route.query.open, (path) => {
   if (path) openFileByPath(path)
 }, { immediate: true })
 
@@ -1008,9 +1043,11 @@ onUnmounted(closePreview)
   min-height: 0;
   overflow: hidden;
 }
-.workspace-main > :deep(.workspace-list-shell),
-.workspace-main > :deep(.workspace-overview),
-.workspace-main > :deep(.workspace-preview-pane) { flex: 1; min-height: 0; }
+.workspace-files { display: contents; }
+
+.workspace-files > :deep(.workspace-list-shell),
+.workspace-files > :deep(.workspace-overview),
+.workspace-files > :deep(.workspace-preview-pane) { flex: 1; min-height: 0; }
 
 .workspace-main :deep(.workspace-overview .page-header),
 .workspace-main :deep(.workspace-file-list .file-browser-header) {

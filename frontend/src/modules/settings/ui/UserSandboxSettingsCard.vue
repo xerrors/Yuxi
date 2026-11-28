@@ -1,8 +1,21 @@
 <template>
-  <section class="sandbox-settings settings-section-block" aria-label="运行环境">
+  <section class="sandbox-settings" aria-label="运行环境">
     <div class="settings-header sandbox-header">
-      <div class="settings-header-copy">
-        <h3 class="settings-section-title">运行环境</h3>
+      <div class="settings-header-copy sandbox-state-row">
+        <h2 class="settings-section-title">运行环境</h2>
+        <span
+          class="sandbox-state-value"
+          :class="`is-${statePresentation.tone}`"
+          :title="stateTitle"
+          aria-live="polite"
+        >
+          <component :is="statePresentation.icon" :size="14" aria-hidden="true" />
+          <span>{{ statePresentation.label }}</span>
+        </span>
+        <span v-if="ephemeral" class="sandbox-scope" title="每个任务独立临时环境，任务结束后销毁"
+          >任务独立</span
+        >
+        <span v-if="timingText" class="sandbox-timing">{{ timingText }}</span>
       </div>
       <div class="settings-header-actions">
         <a-button
@@ -15,7 +28,12 @@
         >
           <template #icon><RefreshCw :size="16" /></template>
         </a-button>
-        <ActionDropdown v-if="!ephemeral" v-model:open="menuOpen" :width="144" align="end">
+        <ActionDropdown
+          v-if="status && !ephemeral"
+          v-model:open="menuOpen"
+          :width="144"
+          align="end"
+        >
           <template #trigger
             ><a-button
               class="sandbox-icon-button lucide-icon-btn"
@@ -44,51 +62,28 @@
       </div>
     </div>
 
-    <div class="sandbox-surface settings-surface-card">
+    <div class="sandbox-surface">
       <div class="sandbox-overview">
+        <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
+        <SandboxBrowserSettings
+          v-if="status?.backend === 'cube'"
+          :key="status.generation || 1"
+          :environment="status"
+          @environment-changed="refresh"
+        />
         <div
-          class="sandbox-state-row"
-          aria-label="环境状态"
-          :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
-        >
-          <div class="sandbox-state-icon">
-            <component :is="statePresentation.icon" :size="14" aria-hidden="true" />
-          </div>
-          <div class="sandbox-state-content" :title="stateTitle">
-            <span
-              class="sandbox-state-value"
-              :class="`is-${statePresentation.tone}`"
-              aria-live="polite"
-              >{{ statePresentation.label }}</span
-            >
-            <div class="sandbox-state-meta">
-              <span v-if="timingText" class="sandbox-timing">{{ timingText }}</span>
-
-              <span
-                v-if="ephemeral"
-                class="sandbox-scope"
-                :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
-                >{{ ephemeral ? '任务独立' : '所有对话共享' }}</span
-              >
-            </div>
-          </div>
-        </div>
-        <div
-          v-if="!ephemeral"
+          v-if="status && !ephemeral"
           class="sandbox-disk"
-          :class="{ 'is-unqueried': !diskUsage }"
           title="系统和主目录所在磁盘，不含共享工作区"
         >
           <div class="sandbox-disk-heading">
-            <span class="sandbox-label">磁盘</span>
-            <div v-if="diskUsage" class="sandbox-disk-content">
-              <span v-if="diskUsage" title="上次手动查询的结果"
-                >已用 {{ formatFileSize(diskUsage.used_bytes) }} · 可用
-                {{ formatFileSize(diskUsage.available_bytes) }}</span
-              >
-            </div>
+            <span class="settings-form-label">磁盘</span>
+            <span v-if="diskUsage" class="sandbox-disk-content" title="上次手动查询的结果"
+              >已用 {{ formatFileSize(diskUsage.used_bytes) }} · 可用
+              {{ formatFileSize(diskUsage.available_bytes) }}</span
+            >
             <a-button
-              v-if="!diskUsage"
+              v-else
               class="sandbox-disk-action"
               type="link"
               :loading="diskLoading"
@@ -97,7 +92,7 @@
               :title="diskActionLabel"
               @click="readDiskUsage"
             >
-              查看用量
+              {{ diskActionLabel }}
             </a-button>
           </div>
           <div
@@ -121,13 +116,6 @@
         :message="error || '运行环境异常'"
         :description="failedGeneration ? '可在「环境操作」菜单中重建环境。' : undefined"
         show-icon
-      />
-      <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
-      <SandboxBrowserSettings
-        v-if="status?.backend === 'cube'"
-        :key="status.generation || 1"
-        :environment="status"
-        @environment-changed="refresh"
       />
       <ul v-if="status?.active_runs?.length" class="sandbox-runs">
         <li v-for="run in status.active_runs" :key="run.id">
@@ -281,26 +269,40 @@ async function readDiskUsage() {
   }
 }
 
+let rebuildConfirmation
+
 async function confirmRebuild() {
   const displayedFailure = failedGeneration.value
   menuOpen.value = false
-  await refresh()
-  if (!props.active || loading.value || !status.value || status.value.busy) return
+  const request = refresh()
+  const version = refreshVersion
+  await request
+  if (
+    !props.active ||
+    version !== refreshVersion ||
+    loading.value ||
+    !status.value ||
+    status.value.busy
+  )
+    return
   const generation = failedGeneration.value
   if (displayedFailure !== undefined && displayedFailure !== generation) return
-  Modal.confirm({
+  rebuildConfirmation = Modal.confirm({
     title: '确认重建运行环境',
     content: '重建将清除已安装软件及用户主目录中的文件与配置。工作区文件与技能将保留。',
     okText: '确认重建',
     cancelText: '取消',
     okButtonProps: { danger: true },
     async onOk() {
+      if (!props.active) return
       rebuilding.value = true
       try {
         const value = await sandboxApi.rebuild(generation)
-        refreshVersion++
-        loading.value = false
-        updateStatus(value)
+        if (props.active) {
+          refreshVersion++
+          loading.value = false
+          updateStatus(value)
+        }
         message.success('运行环境重建完成')
       } catch (failure) {
         message.error(failure.message || '环境重建失败，请刷新状态后重试')
@@ -317,13 +319,18 @@ watch(
   (active, _, onCleanup) => {
     if (!active) return
     refresh()
-    const clockTimer = setInterval(() => { clock.value = Date.now() }, 1000)
+    const clockTimer = setInterval(() => {
+      clock.value = Date.now()
+    }, 1000)
     const refreshTimer = setInterval(() => {
       if (!loading.value && !rebuilding.value) refresh()
     }, 15000)
     onCleanup(() => {
       clearInterval(clockTimer)
       clearInterval(refreshTimer)
+      menuOpen.value = false
+      rebuildConfirmation?.destroy()
+      rebuildConfirmation = undefined
       // 切走后丢弃在途状态，避免其触发隐藏页的浏览器查询。
       refreshVersion++
       loading.value = false
@@ -344,6 +351,8 @@ defineExpose({ refresh })
 .sandbox-settings .sandbox-header {
   flex-direction: row;
   align-items: center;
+  min-height: 32px;
+  margin-bottom: 0;
 }
 .sandbox-header .settings-section-title {
   margin: 0;
@@ -354,31 +363,26 @@ defineExpose({ refresh })
   flex-wrap: nowrap;
 }
 .sandbox-overview {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 24px;
+  display: grid;
+  gap: 12px;
+}
+.sandbox-overview:not(:empty) {
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border-surface);
 }
 .sandbox-state-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.sandbox-state-icon {
-  display: inline-flex;
-  color: var(--color-text-secondary);
-  flex-shrink: 0;
-}
-.sandbox-state-content {
-  display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 0 12px;
+  align-items: center;
+  gap: 4px 10px;
   min-width: 0;
   line-height: 22px;
 }
 .sandbox-state-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--color-text-secondary);
   font-size: 13px;
   font-weight: 500;
@@ -392,31 +396,20 @@ defineExpose({ refresh })
 .sandbox-state-value.is-error {
   color: var(--color-error-700);
 }
-.sandbox-state-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 6px;
+.sandbox-timing,
+.sandbox-scope {
   color: var(--color-text-secondary);
   font-size: 12px;
   line-height: 20px;
 }
-.sandbox-disk {
-  flex: 0 0 280px;
-  min-width: 0;
-}
-.sandbox-disk.is-unqueried {
-  flex-basis: auto;
+.sandbox-timing {
+  flex-basis: 100%;
 }
 .sandbox-disk-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.sandbox-label,
-.sandbox-muted {
-  color: var(--color-text-secondary);
-  font-size: 12px;
 }
 .sandbox-disk-meter {
   height: 4px;
@@ -469,14 +462,5 @@ defineExpose({ refresh })
   justify-content: space-between;
   gap: 12px;
   padding: 6px 0;
-}
-@container sandbox-overview (max-width: 600px) {
-  .sandbox-overview {
-    flex-wrap: wrap;
-  }
-  .sandbox-disk {
-    flex: 0 1 280px;
-    margin-left: auto;
-  }
 }
 </style>
