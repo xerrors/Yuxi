@@ -13,7 +13,7 @@ import {
 } from '@/modules/agents/ui/scheduledAgentAutosave'
 import PageShoulder from '@/shared/ui/PageShoulder.vue'
 import { useAgentStore } from '@/modules/agents/model/agent'
-import { describeSchedule, parseCronExpression } from '@/modules/agents/model/scheduleFrequency'
+import { describeScheduledJob, scheduleStatus } from '@/modules/agents/model/scheduleFrequency'
 
 const router = useRouter()
 const agentStore = useAgentStore()
@@ -30,6 +30,7 @@ const activeActionId = ref('')
 const searchQuery = ref('')
 const statusFilter = ref('all')
 const runNowRequests = createRetriableRequestIds()
+const statusLabels = { active: '已开启', paused: '已暂停', ended: '已结束' }
 const ACCEPTED_RUN_NOW_STATUSES = new Set([
   'dispatching',
   'submitted',
@@ -42,18 +43,16 @@ const ACCEPTED_RUN_NOW_STATUSES = new Set([
 const availableAgents = computed(() => (agentStore.agents || []).filter((agent) => agent.can_run))
 const selectedJob = computed(() => jobs.value.find((job) => job.id === selectedJobId.value) || null)
 const detailOpen = computed(() => creatingDraft.value || Boolean(selectedJob.value))
-const detailStatusLabel = computed(() => {
-  if (creatingDraft.value) return '新任务'
-  return selectedJob.value?.enabled ? '已开启' : '已暂停'
-})
+const selectedStatus = computed(() =>
+  selectedJob.value ? scheduleStatus(selectedJob.value) : null
+)
 
 const filteredJobs = computed(() => {
   const query = searchQuery.value.trim().toLocaleLowerCase()
   return jobs.value.filter((job) => {
-    if (statusFilter.value === 'enabled' && !job.enabled) return false
-    if (statusFilter.value === 'paused' && job.enabled) return false
+    if (statusFilter.value !== 'all' && statusFilter.value !== scheduleStatus(job)) return false
     if (!query) return true
-    return [job.name, job.prompt, agentLabel(job), scheduleLabel(job)]
+    return [job.name, job.prompt, agentLabel(job), describeScheduledJob(job)]
       .filter(Boolean)
       .some((value) => String(value).toLocaleLowerCase().includes(query))
   })
@@ -61,8 +60,11 @@ const filteredJobs = computed(() => {
 
 const filterOptions = computed(() => [
   { value: 'all', label: '全部', count: jobs.value.length },
-  { value: 'enabled', label: '已开启', count: jobs.value.filter((job) => job.enabled).length },
-  { value: 'paused', label: '已暂停', count: jobs.value.filter((job) => !job.enabled).length }
+  ...Object.entries(statusLabels).map(([value, label]) => ({
+    value,
+    label,
+    count: jobs.value.filter((job) => scheduleStatus(job) === value).length
+  }))
 ])
 
 async function load({ silent = false } = {}) {
@@ -81,10 +83,6 @@ async function load({ silent = false } = {}) {
   }
 }
 
-function scheduleLabel(job) {
-  return describeSchedule(parseCronExpression(job.cron_expression))
-}
-
 function agentLabel(job) {
   return (
     availableAgents.value.find((agent) => agent.agent_id === job.agent_slug)?.name || job.agent_slug
@@ -97,11 +95,9 @@ const autosave = createScheduledAgentAutosave({
       ? scheduledAgentApi.update(jobId, payload)
       : scheduledAgentApi.create({ ...payload, request_id: requestId }),
   onPersisted(savedJob, { created, finalizeDraft }) {
-    if (created) jobs.value = [{ ...savedJob, runs: [] }, ...jobs.value]
+    if (created) jobs.value = [savedJob, ...jobs.value]
     else {
-      jobs.value = jobs.value.map((job) =>
-        job.id === savedJob.id ? { ...job, ...savedJob, runs: job.runs || [] } : job
-      )
+      jobs.value = jobs.value.map((job) => (job.id === savedJob.id ? savedJob : job))
     }
     if (finalizeDraft) {
       creatingDraft.value = false
@@ -124,7 +120,7 @@ function queueAutoSave(change) {
 }
 
 async function selectJob(job) {
-  if (!(await flushAutoSave())) return
+  if (!(await flushAutoSave()) || job.id === selectedJobId.value) return
   creatingDraft.value = false
   selectedJobId.value = job.id
   autosave.leaveEditor()
@@ -178,6 +174,12 @@ async function runNow(job) {
     await load({ silent: true })
     if (ACCEPTED_RUN_NOW_STATUSES.has(run.status)) {
       message.success('已创建一次立即运行')
+    } else if (run.status === 'completed') {
+      message.success('本次运行已完成')
+    } else if (run.status === 'cancelled' || run.status === 'cancelling') {
+      message.info(run.status === 'cancelled' ? '本次运行已取消' : '本次运行正在取消')
+    } else if (run.status === 'waiting') {
+      message.info('本次运行正在等待处理')
     } else if (run.status === 'skipped') {
       message.warning(run.error_message || '本次运行已跳过')
     } else {
@@ -292,9 +294,9 @@ defineExpose({ beforeLeave: flushAutoSave, loading, saving })
             >
               <span class="task-copy">
                 <strong>{{ job.name }}</strong>
-                <small>{{ scheduleLabel(job) }}</small>
+                <small>{{ describeScheduledJob(job) }}</small>
               </span>
-              <span class="task-state">{{ job.enabled ? '开启' : '暂停' }}</span>
+              <span class="task-state">{{ statusLabels[scheduleStatus(job)] }}</span>
             </button>
           </div>
 
@@ -308,8 +310,8 @@ defineExpose({ beforeLeave: flushAutoSave, loading, saving })
       <Transition name="detail-slide">
         <main v-if="detailOpen" class="detail-pane">
           <header class="detail-toolbar">
-            <span class="task-status" :class="{ paused: selectedJob && !selectedJob.enabled }">
-              {{ detailStatusLabel }}
+            <span class="task-status" :class="{ inactive: selectedStatus !== 'active' }">
+              {{ selectedJob ? statusLabels[selectedStatus] : '新任务' }}
             </span>
             <div class="detail-actions">
               <template v-if="selectedJob">
@@ -322,13 +324,14 @@ defineExpose({ beforeLeave: flushAutoSave, loading, saving })
                   立即运行
                 </button>
                 <button
+                  v-if="selectedStatus !== 'ended'"
                   type="button"
                   :disabled="Boolean(activeActionId)"
                   @click="toggle(selectedJob)"
                 >
-                  <Pause v-if="selectedJob.enabled" :size="15" aria-hidden="true" />
+                  <Pause v-if="selectedStatus === 'active'" :size="15" aria-hidden="true" />
                   <Play v-else :size="15" aria-hidden="true" />
-                  {{ selectedJob.enabled ? '暂停' : '恢复' }}
+                  {{ selectedStatus === 'active' ? '暂停' : '恢复' }}
                 </button>
                 <button
                   type="button"
@@ -595,7 +598,7 @@ defineExpose({ beforeLeave: flushAutoSave, loading, saving })
   color: var(--color-success-700);
   font-size: 12px;
 
-  &.paused {
+  &.inactive {
     color: var(--gray-500);
   }
 }

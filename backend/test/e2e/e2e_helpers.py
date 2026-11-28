@@ -74,6 +74,7 @@ async def create_lifecycle_agent(
     uid: str,
     *,
     tools: list[str] | None = None,
+    plugins: list[str] | None = None,
     system_prompt_suffix: str = "",
     slug_prefix: str = "ci-lifecycle-",
     model_spec: str = DETERMINISTIC_MODEL,
@@ -92,6 +93,7 @@ async def create_lifecycle_agent(
             "context": {
                 "model": model_spec,
                 "system_prompt": f"不要调用工具，只输出 {DETERMINISTIC_OUTPUT}。{system_prompt_suffix}",
+                **({"plugins": plugins} if plugins is not None else {}),
                 "tools": list(dict.fromkeys(["present_artifacts", *(tools or [])])),
                 "knowledges": [],
                 "mcps": [],

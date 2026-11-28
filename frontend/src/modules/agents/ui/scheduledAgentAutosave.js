@@ -19,7 +19,7 @@ export function createRetriableRequestIds(createRequestId = newScheduledAgentReq
   }
 }
 
-function isUnknownCreateResult(error) {
+function isUnknownSaveResult(error) {
   if (error?.status == null) return true
   const status = Number(error.status)
   return !Number.isInteger(status) || status === 408 || status >= 500
@@ -38,6 +38,8 @@ export function createScheduledAgentAutosave({
   let draftToken = 0
   let draftJobId = null
   let draftRequestId = null
+  let lastSaved = null
+  const uncertainFields = new Set()
   let pendingCreate = null
   let revision = 0
   let state = 'idle'
@@ -57,8 +59,24 @@ export function createScheduledAgentAutosave({
     publish('saving')
     const creating = !saveRequest.jobId
     if (creating && !pendingCreate) pendingCreate = saveRequest
+    const baseline =
+      lastSaved && lastSaved.baseline === saveRequest.baseline
+        ? lastSaved.payload
+        : saveRequest.baseline || {}
+    const payload = creating
+      ? saveRequest.payload
+      : Object.fromEntries(Object.entries(saveRequest.payload).filter(
+          ([key, value]) => uncertainFields.has(key) || value !== baseline[key]
+        ))
     try {
-      const savedJob = await persist(saveRequest)
+      const changed = creating || Object.keys(payload).length > 0
+      if (!changed && !draftJobId) {
+        publish('saved')
+        return true
+      }
+      const savedJob = changed ? await persist({ ...saveRequest, payload }) : lastSaved.job
+      lastSaved = { baseline: saveRequest.baseline, payload: saveRequest.payload, job: savedJob }
+      uncertainFields.clear()
       let finalizeDraft = false
       if (creating) {
         pendingCreate = null
@@ -83,7 +101,10 @@ export function createScheduledAgentAutosave({
       if (saveRequest.revision === revision) publish('saved')
       return true
     } catch (error) {
-      const unknownCreateResult = creating && isUnknownCreateResult(error)
+      if (!creating && isUnknownSaveResult(error)) {
+        for (const key of Object.keys(payload)) uncertainFields.add(key)
+      }
+      const unknownCreateResult = creating && isUnknownSaveResult(error)
       if (creating && !unknownCreateResult) {
         pendingCreate = null
         draftRequestId = createRequestId()
@@ -131,7 +152,7 @@ export function createScheduledAgentAutosave({
     return currentDrain
   }
 
-  function queue({ payload, error }, selectedJobId) {
+  function queue({ payload, error, baseline }, selectedJobId) {
     clearTimer()
     revision += 1
     if (error || !payload) {
@@ -141,6 +162,7 @@ export function createScheduledAgentAutosave({
     }
     latest = {
       payload,
+      baseline,
       jobId: selectedJobId || draftJobId,
       requestId:
         selectedJobId || draftJobId ? null : draftRequestId || (draftRequestId = createRequestId()),
@@ -156,6 +178,8 @@ export function createScheduledAgentAutosave({
     draftJobId = null
     draftRequestId = createRequestId()
     pendingCreate = null
+    lastSaved = null
+    uncertainFields.clear()
     publish('idle')
   }
 
@@ -165,6 +189,8 @@ export function createScheduledAgentAutosave({
     draftJobId = null
     draftRequestId = null
     pendingCreate = null
+    lastSaved = null
+    uncertainFields.clear()
     publish('idle')
   }
 

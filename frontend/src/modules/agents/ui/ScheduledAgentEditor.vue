@@ -14,9 +14,12 @@ import {
   applyFrequencyChange,
   buildCronExpression,
   dayOptions,
+  isFixedOffset,
   monthOptions,
+  oneTimeScheduleAt,
   parseCronExpression,
   scheduleFrequencies,
+  scheduleStatus,
   weekdayOptions
 } from '@/modules/agents/model/scheduleFrequency'
 
@@ -38,27 +41,54 @@ const defaultSchedule = {
   cronExpression: '0 9 * * *'
 }
 
-const agentValues = computed(() =>
-  props.agents.map((agent) => agent.agent_id).filter(Boolean)
-)
+const agentValues = computed(() => props.agents.map((agent) => agent.agent_id).filter(Boolean))
+const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+const ended = computed(() => props.job && scheduleStatus(props.job) === 'ended')
 
 function initialForm(job) {
-  const schedule = job ? parseCronExpression(job.cron_expression) : defaultSchedule
+  const { at, cron_expression: cron, target } = job ?? {}
+  const schedule = cron ? parseCronExpression(cron) : defaultSchedule
   return {
     name: job?.name ?? '新建定时任务',
     prompt: job?.prompt || '',
+    target: target ?? 'new',
     project_id: job?.project_id || '',
     agent_slug: job?.agent_slug || agentValues.value[0] || '',
     ...schedule,
     cronExpression:
       schedule?.cronExpression || buildCronExpression(schedule) || defaultSchedule.cronExpression,
+    frequency: at ? 'once' : schedule.frequency,
+    originalAt: at ?? null,
+    atLocal: at?.slice(0, 19) ?? '',
     model_spec: job?.model_spec || '',
-    timezone: job?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai',
+    timezone: job?.timezone || browserTimezone,
     tool_approval_mode: job?.tool_approval_mode || DEFAULT_TOOL_APPROVAL_MODE
   }
 }
 
 const form = reactive(initialForm(props.job))
+const sessionBound = computed(() => form.target === 'this_session')
+const scheduleTimezone = computed(() =>
+  form.frequency === 'once' || !isFixedOffset(form.timezone) ? form.timezone : browserTimezone
+)
+const scheduledAt = computed(() => {
+  if (form.frequency !== 'once') return null
+  if (form.originalAt?.slice(0, 19) === form.atLocal) return form.originalAt
+  return oneTimeScheduleAt(form.atLocal, scheduleTimezone.value)
+})
+const oneTimeError = computed(() => {
+  if (form.frequency !== 'once') return ''
+  if (!form.atLocal) return '请选择执行日期和时间'
+  if (!scheduledAt.value) return '此时间在所选时区无效或重复，请选择其他时间'
+  if (
+    scheduledAt.value !== form.originalAt &&
+    scheduledAt.value !== props.job?.at &&
+    Date.parse(scheduledAt.value) <= Date.now()
+  ) {
+    return '请选择将来的执行日期和时间'
+  }
+  return ''
+})
 let hydrating = false
 const nameInput = ref(null)
 const agentDropdownOpen = ref(false)
@@ -90,7 +120,10 @@ function focusName() {
   nameInput.value?.select()
 }
 
-onMounted(focusName)
+onMounted(async () => {
+  await nextTick()
+  focusName()
+})
 
 const daysInSelectedMonth = computed(() => {
   if (form.frequency !== 'yearly') return 31
@@ -115,7 +148,11 @@ function validationMessage() {
   if (!form.project_id || form.project_id === AUTO_PROJECT_ID) return '请选择一个 Project'
   if (!form.agent_slug) return '请选择执行智能体'
   if (form.frequency === 'weekly' && !form.weekdays.length) return '请至少选择一个执行日'
-  if (form.frequency !== 'custom' && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.time)) {
+  if (oneTimeError.value) return oneTimeError.value
+  if (
+    !['custom', 'once'].includes(form.frequency) &&
+    !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.time)
+  ) {
     return '请选择执行时间'
   }
   if (form.frequency === 'custom' && (form.cronExpression || '').trim().split(/\s+/).length !== 5) {
@@ -124,22 +161,26 @@ function validationMessage() {
   return ''
 }
 
-function changePayload() {
-  const validationError = validationMessage()
-  if (validationError) return { error: validationError, payload: null }
+function serializeForm() {
   return {
-    error: '',
-    payload: {
-      name: form.name.trim(),
-      prompt: form.prompt.trim(),
-      project_id: form.project_id,
-      agent_slug: form.agent_slug,
-      cron_expression: buildCronExpression(form),
-      model_spec: form.model_spec,
-      timezone: form.timezone,
-      tool_approval_mode: form.tool_approval_mode
-    }
+    name: form.name.trim(),
+    prompt: form.prompt.trim(),
+    project_id: form.project_id,
+    agent_slug: form.agent_slug,
+    cron_expression: buildCronExpression(form),
+    at: scheduledAt.value,
+    model_spec: form.model_spec,
+    timezone: isFixedOffset(scheduleTimezone.value) ? null : scheduleTimezone.value,
+    tool_approval_mode: form.tool_approval_mode,
+    target: form.target
   }
+}
+
+let baseline = serializeForm()
+
+function changePayload() {
+  const error = validationMessage()
+  return { error, payload: error ? null : serializeForm(), baseline }
 }
 
 function toggleWeekday(day) {
@@ -163,6 +204,7 @@ watch(
     if (jobId === previousJobId) return
     hydrating = true
     Object.assign(form, initialForm(props.job))
+    baseline = serializeForm()
     await nextTick()
     hydrating = false
     if (previousJobId || !jobId) focusName()
@@ -219,13 +261,13 @@ function changeFrequency(frequency) {
               v-model:open="agentDropdownOpen"
               v-model:search="agentSearch"
               search-placeholder="搜索智能体"
-              :disabled="saving"
+              :disabled="saving || sessionBound"
             >
               <template #trigger>
                 <ActionTrigger
                   :label="selectedAgentLabel"
                   :open="agentDropdownOpen"
-                  :disabled="saving"
+                  :disabled="saving || sessionBound"
                   aria-label="执行智能体"
                 />
               </template>
@@ -241,9 +283,7 @@ function changeFrequency(frequency) {
                   :class="{ selected: form.agent_slug === agent.agent_id }"
                   @click="selectAgent(agent)"
                 >
-                  <span class="config-dropdown-item-label">{{
-                    agent.name || agent.agent_id
-                  }}</span>
+                  <span class="config-dropdown-item-label">{{ agent.name || agent.agent_id }}</span>
                   <Check
                     v-if="form.agent_slug === agent.agent_id"
                     :size="14"
@@ -257,12 +297,25 @@ function changeFrequency(frequency) {
             </ActionDropdown>
           </div>
         </div>
+        <div v-if="sessionBound" class="setting-row">
+          <span>执行位置</span>
+          <span class="setting-control">已绑定会话</span>
+        </div>
+        <label v-else class="setting-row">
+          <span>执行位置</span>
+          <span class="setting-control">
+            <select v-model="form.target" aria-label="执行位置">
+              <option value="new">每次新建会话</option>
+              <option value="new_once">新建会话并复用</option>
+            </select>
+          </span>
+        </label>
         <div class="setting-row">
           <span>Project</span>
           <div class="setting-control">
             <ProjectSelectionSection
               v-model="form.project_id"
-              :disabled="saving"
+              :disabled="saving || sessionBound"
               :allow-auto="false"
               eager-load
               aria-label="任务 Project"
@@ -298,9 +351,9 @@ function changeFrequency(frequency) {
       <h3 id="schedule-settings-heading">频率</h3>
       <div class="settings-card">
         <fieldset class="setting-row frequency-row">
-          <legend class="sr-only">重复频率</legend>
+          <legend class="sr-only">执行频率</legend>
           <div class="frequency-content">
-            <span aria-hidden="true">重复</span>
+            <span aria-hidden="true">频率</span>
             <div class="frequency-options">
               <label v-for="frequency in scheduleFrequencies" :key="frequency.value">
                 <input
@@ -351,16 +404,40 @@ function changeFrequency(frequency) {
           </div>
         </div>
         <label class="setting-row">
-          <span>{{ form.frequency === 'custom' ? 'Cron' : '时间' }}</span>
+          <span v-if="form.frequency === 'custom'">Cron</span>
+          <span v-else-if="form.frequency === 'once'">日期和时间</span>
+          <span v-else>时间</span>
           <input
             v-if="form.frequency === 'custom'"
             v-model="form.cronExpression"
             aria-label="Cron 表达式"
             placeholder="0 9 * * *"
           />
+          <input
+            v-else-if="form.frequency === 'once'"
+            v-model="form.atLocal"
+            type="datetime-local"
+            step="1"
+            aria-label="执行日期和时间"
+            :aria-invalid="Boolean(form.atLocal && oneTimeError)"
+            :aria-describedby="form.atLocal && oneTimeError ? 'schedule-time-error' : undefined"
+          />
           <input v-else v-model="form.time" type="time" aria-label="执行时间" />
         </label>
+        <div class="setting-row">
+          <span>时区</span>
+          <span class="setting-control">{{ scheduleTimezone }}</span>
+        </div>
       </div>
+      <p
+        v-if="form.atLocal && oneTimeError"
+        id="schedule-time-error"
+        class="schedule-note schedule-time-error"
+        role="alert"
+      >
+        {{ oneTimeError }}
+      </p>
+      <p v-if="ended" class="schedule-note">修改执行计划会重新安排任务。</p>
     </section>
   </section>
 </template>
@@ -465,6 +542,16 @@ function changeFrequency(frequency) {
   text-align: right;
 }
 
+.schedule-note {
+  margin: 6px 0 0;
+  color: var(--gray-600);
+  font-size: 12px;
+
+  &.schedule-time-error {
+    color: var(--color-error-700);
+  }
+}
+
 .settings-section {
   padding: 0 22px 18px;
 
@@ -559,6 +646,7 @@ function changeFrequency(frequency) {
 
 .frequency-options {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
 

@@ -1,8 +1,11 @@
+import dayjs from '../../../shared/lib/time.js'
+
 export const scheduleFrequencies = [
   { value: 'daily', label: '每天' },
   { value: 'weekly', label: '每周' },
   { value: 'monthly', label: '每月' },
   { value: 'yearly', label: '每年' },
+  { value: 'once', label: '单次' },
   { value: 'custom', label: '自定义' }
 ]
 
@@ -49,6 +52,7 @@ const expandWeekdays = (value) => {
 
 export const buildCronExpression = (schedule) => {
   const { frequency, time, weekdays, dayOfMonth, month, cronExpression } = schedule
+  if (frequency === 'once') return null
   if (frequency === 'custom') return String(cronExpression || '').trim()
   const [minute, hour] = normalizeTime(time)
   if (frequency === 'weekly') {
@@ -64,7 +68,7 @@ export const buildCronExpression = (schedule) => {
 export const applyFrequencyChange = (schedule, frequency) => ({
   ...schedule,
   cronExpression:
-    frequency === 'custom' && schedule.frequency !== 'custom'
+    frequency === 'custom' && !['custom', 'once'].includes(schedule.frequency)
       ? buildCronExpression(schedule)
       : schedule.cronExpression,
   frequency
@@ -130,4 +134,36 @@ export const describeSchedule = (schedule) => {
   if (frequency === 'monthly') return `每月 ${dayOfMonth || 1} 号 ${displayTime}`
   if (frequency === 'yearly') return `每年 ${month || 1} 月 ${dayOfMonth || 1} 号 ${displayTime}`
   return `每天 ${displayTime}`
+}
+
+export const scheduleStatus = (job) => job.status ?? (job.enabled ? 'active' : 'paused')
+
+export const describeScheduledJob = (job) =>
+  job.at
+    ? `单次 ${job.at.slice(0, 16).replace('T', ' ')} · ${job.timezone}`
+    : describeSchedule(parseCronExpression(job.cron_expression))
+
+export const isFixedOffset = (timezone) => /^[+-]\d{2}:\d{2}$/.test(timezone)
+
+/** 将日期输入转换为含偏移的 ISO 时间，只接受能唯一确定瞬时的本地时间。 */
+export function oneTimeScheduleAt(value, timezone) {
+  if (!value) return null
+  const format = 'YYYY-MM-DDTHH:mm:ss'
+  const local = dayjs.utc(value)
+  if (!local.isValid()) return null
+  if (isFixedOffset(timezone)) return local.format(format) + timezone
+  // 跳时前后的偏移都要反算一次，才能区别正常时间、跳过的时间和重复的时间。
+  try {
+    const offsets = new Set([
+      local.subtract(1, 'day').tz(timezone).utcOffset(),
+      local.add(1, 'day').tz(timezone).utcOffset()
+    ])
+    const matches = [...offsets]
+      .map((offset) => local.subtract(offset, 'minute').tz(timezone))
+      .filter((candidate) => candidate.format(format) === local.format(format))
+    return matches.length === 1 ? matches[0].format(format + 'Z') : null
+  } catch (error) {
+    if (error instanceof RangeError) return null
+    throw error
+  }
 }

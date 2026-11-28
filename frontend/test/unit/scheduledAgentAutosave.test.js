@@ -49,7 +49,7 @@ test('首次创建在途的新输入继续保存且不会被旧回包收敛', as
         payload: { name: 'A', prompt: '旧内容' },
         requestId: 'draft-request-1'
       },
-      { jobId: 'job-1', payload: { name: 'A', prompt: '最新内容' }, requestId: null }
+      { jobId: 'job-1', payload: { prompt: '最新内容' }, requestId: null }
     ]
   )
   assert.equal(persisted[0].context.finalizeDraft, false)
@@ -147,7 +147,7 @@ test('创建响应丢失后先原样重放创建意图，再保存后续编辑',
         payload: { name: '任务', prompt: '原始意图' },
         requestId: 'stable-create-request'
       },
-      { jobId: 'job-1', payload: { name: '任务', prompt: '后续编辑' }, requestId: null }
+      { jobId: 'job-1', payload: { prompt: '后续编辑' }, requestId: null }
     ]
   )
 })
@@ -278,4 +278,67 @@ test('保存请求在途时出现非法编辑，旧回包不能覆盖状态或�
   assert.equal(await flushing, false)
   assert.equal(states.at(-1), 'invalid')
   assert.equal(await autosave.flush(), false)
+})
+
+test('编辑只提交本地变动，保留其他客户端的更新，并跳过撤销后的空变更', async () => {
+  const baseline = { name: '原名', prompt: '原指令', target: 'new' }
+  const server = { ...baseline, prompt: 'Agent 已修改' }
+  const patches = []
+  const published = []
+  const autosave = createScheduledAgentAutosave({
+    async persist({ payload }) {
+      patches.push(payload)
+      Object.assign(server, payload)
+      return { id: 'job', ...server }
+    },
+    onPersisted(job) { published.push(job) },
+    onState() {}
+  })
+  for (const fields of [{}, { name: '新名' }, { name: '新名', target: 'new_once' }]) {
+    autosave.queue({ baseline, payload: { ...baseline, ...fields } }, 'job')
+    assert.equal(await autosave.flush(), true)
+  }
+  autosave.queue({ baseline, payload: { ...baseline, name: '新名', target: 'new_once' } }, 'job')
+  assert.equal(await autosave.flush(), true)
+  assert.equal(published.length, 2)
+  assert.deepEqual(patches, [{ name: '新名' }, { target: 'new_once' }])
+  assert.equal(server.prompt, 'Agent 已修改')
+})
+
+test('PATCH 回包丢失后撤销，仅重送未确认字段', async () => {
+  const baseline = { name: '旧名', prompt: '旧指令' }
+  const patches = []
+  const autosave = createScheduledAgentAutosave({
+    async persist({ payload }) {
+      patches.push(payload)
+      if (patches.length === 1) throw new Error('响应丢失')
+      return { id: 'job', ...baseline }
+    },
+    onPersisted() {},
+    onState() {}
+  })
+  autosave.queue({ baseline, payload: { ...baseline, name: '新名' } }, 'job')
+  assert.equal(await autosave.flush(), false)
+  autosave.queue({ baseline, payload: baseline }, 'job')
+  assert.equal(await autosave.flush(), true)
+  assert.deepEqual(patches, [{ name: '新名' }, { name: '旧名' }])
+})
+
+test('草稿转为已创建任务后使用新加载的表单基线', async () => {
+  const patches = []
+  const autosave = createScheduledAgentAutosave({
+    async persist({ jobId, payload }) {
+      if (jobId) patches.push(payload)
+      return { id: 'job', ...payload }
+    },
+    onPersisted() {},
+    onState() {}
+  })
+  autosave.beginDraft()
+  autosave.queue({ baseline: {}, payload: { name: '新任务', prompt: '初始' } }, null)
+  await autosave.flush()
+  const baseline = { name: '新任务', prompt: '另一端更新后的回包' }
+  autosave.queue({ baseline, payload: { ...baseline, name: '改名' } }, 'job')
+  await autosave.flush()
+  assert.deepEqual(patches, [{ name: '改名' }])
 })

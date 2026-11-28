@@ -231,7 +231,7 @@ def test_shipping_plugins_own_runtime_dependencies():
     from yuxi.modules.extensions.plugins.registry import get_plugin, get_plugins
 
     found = {spec["slug"]: spec for spec in skill_service.list_builtin_skill_specs()}
-    assert set(found) == {"image-gen", "deep-research", "knowledge-base", "mysql-reporter", "chat-widgets", "abridge"}
+    assert set(found) == {"image-gen", "deep-research", "knowledge-base", "mysql-reporter", "chat-widgets", "abridge", "scheduled-tasks"}
     for spec in found.values():
         assert not {"tool_dependencies", "mcp_dependencies", "skill_dependencies"}.intersection(spec)
     assert get_plugin("knowledge-base").mcp_slugs() == ("knowledge",)

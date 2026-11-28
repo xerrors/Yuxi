@@ -116,11 +116,13 @@ Token 趋势按 Run 创建时间归入上海时区的十四个小时、日或周
 
 ## 用户定时 Agent
 
-用户定时 Agent 由 `scheduled_agent_jobs` 保存 Project、Agent、提示词、审批模式和计划，worker 在 PostgreSQL 行锁下为到期任务创建唯一 occurrence。每次 occurrence 通过统一接收用例创建绑定原 Project 的独立 Thread、首个 Input 和 Turn/Run；触发记录保存输入关联，排队与执行状态分别从 Input、Turn 和 Run 读取。明确的领域错误终结 occurrence，未知瞬时错误在下一轮用确定的幂等键重查已接收输入；单条失败不阻断同批任务。Redis/ARQ 只负责唤醒。
+worker 在 PostgreSQL 事务中领取到期的任务，保存一次触发的指令、原因、计划时间、目标模式和 Thread ID。同一事务推进周期任务的下一次时间，或清空单次任务的下次时间，使其自然结束。一次性计划接受带偏移量的绝对时间，周期计划使用五段 cron 和 IANA 时区。页面手动试跑使用独立触发记录和请求 ID。停机错过多个周期时合并一次；已有未结束的同任务执行时沿用防重叠规则并记录跳过。
 
-任务 API 只返回当前用户拥有且未删除的任务，并在创建、更新和触发时重新校验 Project 归属与 Agent 可见性。停用或任务软删除只阻止未来触发；账号软删除在同一事务删除任务及 occurrence。任务支持 Run now、5 段 cron 和 IANA 时区，数据库保存 UTC 下一次触发时间；错过多个周期只合并一次，已有非终态执行时记录 skipped。
+每次实际投递使用触发 ID 幂等接收一条后台 Input，来源为 `scheduled_agent`。模型读到服务端写明的触发原因、计划时间和已保存指令。既有会话按 FIFO 接收 `follow_up`。恢复时先核对接收回执，已接收的 Input 始终关联原触发。复用专属会话或绑定当前会话时，人工待答、审批和暂停会推迟接收，恢复后按原触发重试。指定的当前会话归档、归属改变或权限失效时，历史保留失败原因。Redis/ARQ 在持久接收后负责派发。
 
-任务详情按每页十条查看全部运行历史，包含失败原因、跳过及排队状态，有对应会话时可跳转。`GET /api/scheduled-tasks/{job_id}/runs` 是产品内部接口，按当前用户归属查询，支持 `limit`（1–100，默认 10）与非负 `offset`，返回 `items/total/limit/offset`；未知、其他用户及已软删除任务均返回 404。排序使用计划触发时间和 ID 倒序；新记录可能使相邻 offset 页移动，刷新从第一页重读，不承诺跨请求快照。历史读取不改变调度或执行状态。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/schedules/repository.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
+定义和会话绑定由 Agent 域管理。每次新建和首次新建后复用沿用任务自身的执行位置；指定当前会话时，后端从工具调用者解析本人、项目、智能体与活动根会话。页面按用户归属查询，Agent 工具进一步限定当前项目和智能体。
+
+任务详情按每页十条查看全部运行历史，包含失败原因、跳过及排队状态，有对应会话时可跳转。`GET /api/scheduled-tasks/{job_id}/runs` 是产品内部接口，按当前用户归属查询，支持 `limit`（1–100，默认 10）与非负 `offset`，返回 `items/total/limit/offset`；未知、其他用户及已软删除任务均返回 404。排序使用计划触发时间和 ID 倒序；新记录可能使相邻 offset 页移动，刷新从第一页重读，不承诺跨请求快照。历史读取不改变调度或执行状态。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/scheduled_tasks.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
 
 ## 恢复和失败
 

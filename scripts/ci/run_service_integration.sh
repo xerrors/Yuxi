@@ -58,6 +58,9 @@ uv run --locked --group test pytest \
     test/integration/api/test_personal_abridge_browser.py \
     test/integration/api/test_dashboard_usage.py \
     test/integration/api/test_scheduled_agent_history.py \
+    test/integration/services/test_scheduled_agent_repository.py \
+    test/integration/services/test_scheduled_task_plans.py \
+    test/integration/services/test_schedule_tool_scope.py \
     test/integration/api/test_sandbox_runner_health.py \
     test/integration/services/test_app_initialization.py \
     test/integration/services/test_schema_migration_version.py \

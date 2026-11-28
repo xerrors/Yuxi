@@ -117,7 +117,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。候选 `v0.8.1.beta2` 的基线为 business 8 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 9 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -210,11 +210,26 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
   api uv run --no-sync --no-dev python -m yuxi.migrations.workspace_usage
 ```
 
-回读域版本应为 business 8 / knowledge 2。个人空间默认软配额为 10 GiB，可在 API 与 worker 的部署环境中统一设置正整数 `WORKSPACE_QUOTA_BYTES`。非法额度会阻止 API 和 worker 启动。worker 每五分钟统计有待处理变更的个人空间，按宿主目录的已分配块更新用量。用户写入工作区和沙盒创建、唤醒都触发登记。活跃沙盒持续统计，Cube VM 休眠或容器回收后，下一次成功统计结束本轮观察。达到额度后暂停新的文件上传和用户任务启动。一次获准的上传或运行中的任务都可能使实际用量超过额度。清理后，下一次成功统计低于额度即可恢复。
+回读域版本应为 business 8 / knowledge 2。保持 API 与 worker 停机，继续执行[定时任务迁移](#定时任务迁移)。
 
-升级时先让现有 Cube VM 休眠或结束旧版本容器，再部署新版 API、worker 和 runner。Compose 由 `storage-init` 在共享数据卷创建标记目录。升级要重建或拉取新版 `storage-init` 镜像并重新执行服务。已有用量快照保留，休眠用户首次在应用内写入或唤醒沙盒后刷新。直接从宿主增删文件的运维操作也可通过这些应用内入口触发重新计量。
+个人空间默认软配额为 10 GiB，可在 API 与 worker 的部署环境中统一设置正整数 `WORKSPACE_QUOTA_BYTES`。非法额度会阻止 API 和 worker 启动。worker 每五分钟统计有待处理变更的个人空间，按宿主目录的已分配块更新用量。用户写入工作区和沙盒创建、唤醒都触发登记。活跃沙盒持续统计，Cube VM 休眠或容器回收后，下一次成功统计结束本轮观察。达到额度后暂停新的文件上传和用户任务启动。一次获准的上传或运行中的任务都可能使实际用量超过额度。清理后，下一次成功统计低于额度即可恢复。
+
+已有用量快照保留，休眠用户首次在应用内写入或唤醒沙盒后刷新。直接从宿主增删文件的运维操作也可通过这些应用内入口触发重新计量。
 
 在个人空间侧栏点击或悬停用量说明图标，可查看最近一次统计是否失败。当前用户的 `GET /api/workspace/usage` 同时返回 `measurement_failed`、成功计量的 `used_bytes` 与 `measured_at`。worker 继续采用上次成功的用量判定准入，首次成功前允许写入。目录统计使用 worker 镜像的 GNU `du` 与容器的 `/proc`。持续失败时检查这两个依赖、用户目录的读取权限、挂载和超时日志。修复后在下一次巡检确认失败标志清除、统计时间已更新。
+
+### 定时任务迁移
+
+business 8 / knowledge 2 的实例先备份数据库并停止 API 与 worker，再用目标镜像执行一次迁移。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.scheduled_task_targets
+```
+
+回读版本应为 business 9 / knowledge 2。已有周期任务继续每次新建会话，保留启停状态、下一次时间和运行历史。迁移按原接收回执修正已提交但仍在派发或被标记为取消、失败的记录，并清除未提交记录的占位 Input ID。已有触发的未知派发失败次数从零开始。
+
+回读目标版本后，让现有 Cube VM 休眠或结束旧版本容器。重建或拉取新版 `storage-init` 镜像并重新执行服务，再部署新版 API、worker 和 runner。
 
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 

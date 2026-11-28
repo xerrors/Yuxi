@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -16,7 +18,7 @@ def _client() -> TestClient:
     app.include_router(router_module.scheduled_agents, prefix="/api")
 
     async def fake_db():
-        return object()
+        return SimpleNamespace(commit=AsyncMock())
 
     async def fake_user():
         return SimpleNamespace(uid="user-1", role="user")
@@ -95,12 +97,45 @@ def test_run_now_and_delete_keep_owner_scope(monkeypatch):
     ]
 
 
-def test_update_rejects_explicit_null_enabled(monkeypatch):
+def test_scheduled_task_api_passes_one_time_plan_and_partial_patch(monkeypatch):
+    async def echo(*, data, **_kwargs):
+        return data
+
+    monkeypatch.setattr(router_module, "create_scheduled_job", echo)
+    monkeypatch.setattr(router_module, "update_scheduled_job", echo)
+    client = _client()
+    at = "2027-01-10T09:30:00+08:00"
+    payload = {
+        "request_id": "schedule-once-1",
+        "name": "库存提醒",
+        "project_id": "project-1",
+        "agent_slug": "chatbot",
+        "prompt": "核对库存",
+        "at": at,
+        "target": "new_once",
+    }
+
+    created = client.post("/api/scheduled-tasks", json=payload).json()
+    assert created["at"] == at and created["target"] == "new_once"
+    assert "reuse_session" not in created
+    assert client.patch("/api/scheduled-tasks/job-1", json={"name": "新名称"}).json() == {"name": "新名称"}
+    assert client.patch("/api/scheduled-tasks/job-1", json={"at": at, "cron_expression": None}).json() == {
+        "at": at,
+        "cron_expression": None,
+    }
+
+    for fields in ({"target": "this_session"}, {"target_thread_id": "another-thread"}, {"reuse_session": True}):
+        assert client.post("/api/scheduled-tasks", json={**payload, **fields}).status_code == 422
+        assert client.patch("/api/scheduled-tasks/job-1", json=fields).status_code == 422
+
+
+@pytest.mark.parametrize("field", ["enabled", "target"])
+def test_update_rejects_explicit_null_switch(monkeypatch, field):
     async def forbidden_update(**_kwargs):
-        raise AssertionError("无效 enabled 不应进入 service")
+        raise AssertionError("无效开关不应进入 service")
 
     monkeypatch.setattr(router_module, "update_scheduled_job", forbidden_update)
 
-    response = _client().patch("/api/scheduled-tasks/job-1", json={"enabled": None})
+    response = _client().patch("/api/scheduled-tasks/job-1", json={field: None})
 
     assert response.status_code == 422

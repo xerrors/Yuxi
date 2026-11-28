@@ -25,6 +25,20 @@ async def create_legacy_schema(manager):
     await create_knowledge_tables(manager)
     await create_schema_version_table(manager)
     async with manager.async_engine.begin() as conn:
+        await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP CONSTRAINT ck_scheduled_agent_jobs_timing"))
+        await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP CONSTRAINT ck_scheduled_agent_jobs_target"))
+        await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP COLUMN target, DROP COLUMN run_at"))
+        await conn.execute(
+            text("ALTER TABLE scheduled_agent_jobs ALTER COLUMN cron_expression SET NOT NULL, ALTER COLUMN next_run_at SET NOT NULL")
+        )
+        await conn.execute(text("ALTER TABLE scheduled_agent_runs DROP CONSTRAINT ck_scheduled_agent_runs_target"))
+        await conn.execute(
+            text("ALTER TABLE scheduled_agent_runs DROP COLUMN target, DROP COLUMN retry_after, DROP COLUMN dispatch_failures")
+        )
+        await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP COLUMN reuse_thread_id"))
+        await conn.execute(text("DROP INDEX ix_scheduled_agent_runs_job_thread"))
+        await conn.execute(text("ALTER TABLE scheduled_agent_runs ADD CONSTRAINT uq_scheduled_agent_runs_thread UNIQUE(thread_id)"))
+        await conn.execute(text("ALTER TABLE scheduled_agent_runs ALTER COLUMN input_id SET NOT NULL"))
         await conn.execute(text("DROP TABLE workspace_usage"))
         await conn.execute(text("DROP TABLE workspace_recent_files"))
         await conn.execute(text("ALTER TABLE sessions DROP COLUMN agent_state_view"))
@@ -642,7 +656,12 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
 
         with pytest.raises(RuntimeError, match="business=5"):
             await require_current_schema(manager)
-        for module, version in (("agent_state_view", 6), ("workspace_recent_files", 7), ("workspace_usage", 8)):
+        for module, version in (
+            ("agent_state_view", 6),
+            ("workspace_recent_files", 7),
+            ("workspace_usage", 8),
+            ("scheduled_task_targets", 9),
+        ):
             result = await asyncio.to_thread(
                 subprocess.run,
                 [sys.executable, "-c", script, f"yuxi.migrations.{module}"],

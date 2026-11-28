@@ -13,9 +13,22 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from test.integration.support.postgres_schema import (
+    create_isolated_manager as _create_isolated_manager,
+)
+from test.integration.support.postgres_schema import (
+    drop_isolated_schema as _drop_isolated_schema,
+)
+from test.integration.support.postgres_schema import (
+    scoped_manager as _scoped_manager,
+)
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
-from yuxi.modules.agents.models.sandbox import UserSandbox
-from yuxi.infrastructure.postgres.schema import BUSINESS_SCHEMA_VERSION, KNOWLEDGE_SCHEMA_VERSION
+from yuxi.infrastructure.postgres.schema import (
+    BUSINESS_SCHEMA_VERSION,
+    KNOWLEDGE_SCHEMA_VERSION,
+    get_schema_versions,
+    require_current_schema,
+)
 from yuxi.migrations import main as schema_bootstrap
 from yuxi.migrations.schema import (
     create_business_tables,
@@ -24,20 +37,15 @@ from yuxi.migrations.schema import (
     ensure_business_schema,
     record_schema_version,
 )
-from yuxi.infrastructure.postgres.schema import get_schema_versions, require_current_schema
+from yuxi.modules.agents.models.sandbox import UserSandbox
 from yuxi.modules.knowledge.models import KnowledgeBase
-from test.integration.support.postgres_schema import (
-    create_isolated_manager as _create_isolated_manager,
-    drop_isolated_schema as _drop_isolated_schema,
-    scoped_manager as _scoped_manager,
-)
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
 @pytest.mark.parametrize(
     "business,knowledge",
-    [(2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (5, 1), (5, 2), (6, 1), (6, 2), (7, 1), (7, 2), (9, 2), (16, 2), (1, 1), (1, 3)],
+    [(2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (5, 1), (5, 2), (6, 1), (6, 2), (7, 1), (7, 2), (8, 2), (10, 2), (16, 2), (1, 1), (1, 3)],
 )
 async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatch, business, knowledge):
     """历史及未来版本不再隐式升级，数据与两个版本均保持原值。"""
@@ -86,9 +94,15 @@ async def test_legacy_business_8_without_usage_table_cannot_start_or_replay():
                     "VALUES ('old','old','original','user',0,0)"
                 )
             )
-        for entrypoint in (require_current_schema, schema_bootstrap.initialize_schema, upgrade_workspace_usage):
+        with pytest.raises(RuntimeError, match="business=8"):
+            await require_current_schema(manager)
+        with pytest.raises(RuntimeError, match="Unsupported Yuxi schema"):
+            await schema_bootstrap.initialize_schema(manager)
+        from yuxi.migrations.scheduled_task_targets import upgrade_scheduled_task_targets
+
+        for migration in (upgrade_workspace_usage, upgrade_scheduled_task_targets):
             with pytest.raises(RuntimeError, match="workspace_usage is missing"):
-                await entrypoint(manager)
+                await migration(manager)
         assert await get_schema_versions(manager) == {"business": 8, "knowledge": 2}
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT password_hash FROM users WHERE uid='old'")) == "original"
@@ -97,9 +111,10 @@ async def test_legacy_business_8_without_usage_table_cannot_start_or_replay():
         await _drop_isolated_schema(schema, admin, engine)
 
 
-@pytest.mark.parametrize("business", [7, 8])
+@pytest.mark.parametrize("business", [7, 8, 9])
 async def test_same_business_version_without_recent_files_is_rejected(business):
     """同编号开发分支缺最近文件表时，不得应用迁移或通过启动校验。"""
+    from yuxi.migrations.scheduled_task_targets import upgrade_scheduled_task_targets
     from yuxi.migrations.workspace_usage import upgrade_workspace_usage
 
     schema, admin, engine, manager = await _create_isolated_manager("pytest_other_business_branch")
@@ -110,18 +125,22 @@ async def test_same_business_version_without_recent_files_is_rejected(business):
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE users (uid VARCHAR(128) PRIMARY KEY)"))
             await conn.execute(text("INSERT INTO users VALUES ('legacy')"))
-            if business == 8:
+            if business >= 8:
                 await conn.execute(text("CREATE TABLE workspace_usage (uid VARCHAR(128) PRIMARY KEY)"))
-        with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
-            await upgrade_workspace_usage(manager)
-        if business == 8:
+        if business < 9:
+            with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
+                await upgrade_workspace_usage(manager)
+        if business >= 8:
+            with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
+                await upgrade_scheduled_task_targets(manager)
+        if business == 9:
             for entrypoint in (require_current_schema, schema_bootstrap.initialize_schema):
                 with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
                     await entrypoint(manager)
         assert await get_schema_versions(manager) == {"business": business, "knowledge": 2}
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT uid FROM users")) == "legacy"
-            assert await conn.scalar(text("SELECT to_regclass('workspace_usage') IS NOT NULL")) == (business == 8)
+            assert await conn.scalar(text("SELECT to_regclass('workspace_usage') IS NOT NULL")) == (business >= 8)
     finally:
         await _drop_isolated_schema(schema, admin, engine)
 
@@ -248,7 +267,7 @@ async def test_fresh_business_schema_contains_input_lifecycle_without_request_ta
         assert "conversation_thread_id" not in input_columns
         assert "agent_state_view" in session_columns
         assert {"workspace_recent_files", "workspace_usage"} <= tables
-        assert BUSINESS_SCHEMA_VERSION == 8
+        assert BUSINESS_SCHEMA_VERSION == 9
         assert KNOWLEDGE_SCHEMA_VERSION == 2
     finally:
         await _drop_isolated_schema(schema, admin_engine, scoped_engine)
@@ -721,7 +740,8 @@ async def test_workspace_usage_migration_preserves_snapshots_on_replay():
             await conn.execute(text("INSERT INTO workspace_usage VALUES ('existing', 4294967296, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
         await upgrade_workspace_usage(manager)
 
-        await require_current_schema(manager)
+        with pytest.raises(RuntimeError, match="business=8"):
+            await require_current_schema(manager)
         async with engine.begin() as conn:
             assert await conn.scalar(text("SELECT entries FROM workspace_recent_files WHERE uid='existing'")) == [{"path": "/kept.txt"}]
             measured = await conn.scalar(text("SELECT measured_at FROM workspace_usage WHERE uid='existing'"))
@@ -741,5 +761,68 @@ async def test_workspace_usage_migration_preserves_snapshots_on_replay():
             row = (await conn.execute(read_usage, {"uid": "new-user"})).one()
             assert tuple(row) == (8589934592, earlier_success, earlier_success)
         assert await get_schema_versions(manager) == {"business": 8, "knowledge": 2}
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_scheduled_task_migration_preserves_plans_and_repairs_only_matching_receipts():
+    """真实 v8 表形状升级两次，保留默认独立会话与正确的逐次关联。"""
+    from yuxi.migrations.scheduled_task_targets import upgrade_scheduled_task_targets
+
+    schema, admin, engine, manager = await _create_isolated_manager("pytest_schedule_sessions")
+    try:
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 8)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            for sql in (
+                "CREATE TABLE workspace_recent_files (uid text)",
+                "CREATE TABLE workspace_usage (uid text)",
+                """CREATE TABLE scheduled_agent_jobs (id text PRIMARY KEY, uid text,
+                    cron_expression text NOT NULL, next_run_at timestamptz NOT NULL)""",
+                """CREATE TABLE scheduled_agent_runs (id text PRIMARY KEY, job_id text, thread_id text NOT NULL,
+                    input_id text NOT NULL UNIQUE, status text, error_message text,
+                    CONSTRAINT uq_scheduled_agent_runs_thread UNIQUE(thread_id))""",
+                "CREATE TABLE agent_inputs (id text PRIMARY KEY, uid text, app_id text, thread_id text, source text, external_id text)",
+                "CREATE TABLE agent_input_receipts (input_id text, uid text, app_id text, thread_id text, idempotency_key text)",
+                "INSERT INTO scheduled_agent_jobs VALUES ('j', 'owner', '0 9 * * *', '2099-12-01T09:00:00Z')",
+                """INSERT INTO scheduled_agent_runs VALUES ('r1','j','t1','p1','cancelled','old'),
+                    ('r2','j','t2','p2','failed','retained'), ('r3','j','t3','ok','submitted',NULL)""",
+                """INSERT INTO agent_inputs VALUES ('received','owner',NULL,'t1','scheduled_agent','r1'),
+                    ('another','owner',NULL,'t2','scheduled_agent','unrelated')""",
+                """INSERT INTO agent_input_receipts VALUES ('received','owner',NULL,'t1','r1'), ('another','owner',NULL,'t2','r2')""",
+            ):
+                await conn.execute(text(sql))
+        await upgrade_scheduled_task_targets(manager)
+        await upgrade_scheduled_task_targets(manager)
+        assert await get_schema_versions(manager) == {"business": 9, "knowledge": 2}
+        await require_current_schema(manager)
+        async with engine.begin() as conn:
+            rows = await conn.execute(
+                text("SELECT id,status,input_id,error_message,target,dispatch_failures FROM scheduled_agent_runs ORDER BY id")
+            )
+            assert rows.all() == [
+                ("r1", "submitted", "received", None, "new", 0),
+                ("r2", "failed", None, "retained", "new", 0),
+                ("r3", "submitted", "ok", None, "new", 0),
+            ]
+            job = await conn.execute(
+                text(
+                    "SELECT id, target, reuse_thread_id, cron_expression, extract(hour FROM next_run_at AT TIME ZONE 'UTC'), run_at "
+                    "FROM scheduled_agent_jobs"
+                )
+            )
+            assert job.one() == ("j", "new", None, "0 9 * * *", 9, None)
+            await conn.execute(
+                text("INSERT INTO scheduled_agent_runs (id, job_id, thread_id, input_id, status) VALUES ('r4','j','t1',NULL,'dispatching')")
+            )
+            for statement, constraint in (
+                ("UPDATE scheduled_agent_jobs SET target = 'this_session'", "ck_scheduled_agent_jobs_target"),
+                ("UPDATE scheduled_agent_jobs SET run_at = next_run_at", "ck_scheduled_agent_jobs_timing"),
+                ("UPDATE scheduled_agent_runs SET target = 'invalid'", "ck_scheduled_agent_runs_target"),
+            ):
+                with pytest.raises(IntegrityError, match=constraint):
+                    async with conn.begin_nested():
+                        await conn.execute(text(statement))
     finally:
         await _drop_isolated_schema(schema, admin, engine)

@@ -42,6 +42,10 @@ from yuxi.shared.errors import InvalidInputError, ResourceNotFoundError, StateCo
 from yuxi.shared.hashing import hash_id
 
 
+class InputTemporarilyBlockedError(StateConflictError):
+    """等待或暂停在写入 Input 和回执前阻止接收，调用方可记录重试时间。"""
+
+
 def thread_id_for_creation(scope: ActorScope, idempotency_key: str) -> str:
     """以接收身份和幂等键生成跨 Thread/Session 别名稳定的 Thread ID。"""
     require_idempotency_key(idempotency_key)
@@ -356,7 +360,7 @@ async def accept_locked(
         active_turn is not None and active_turn.status == "waiting" and (active_turn.waitpoint or {}).get("kind") == "cooperation"
     )
     if active_turn is not None and (active_turn.status == "cancelling" or (active_turn.status == "waiting" and not cooperation_wait)):
-        raise StateConflictError("当前 Turn 正在等待控制输入或取消清理")
+        raise InputTemporarilyBlockedError("当前 Turn 正在等待控制输入或取消清理")
 
     mode = mode or ("follow_up" if cooperation_wait or active_turn is None else "steer")
     if cooperation_wait and mode == "steer":
@@ -418,7 +422,8 @@ async def accept_locked(
     if input_item.attachment_file_ids:
         await stage_input_attachments(db=db, scope=scope, input_item=input_item, file_ids=input_item.attachment_file_ids)
 
-    if source != "cooperation":
+    # 只有公开接口接收的用户输入会向父会话发送人工介入通知。
+    if source == "public_api":
         await notify_user_intervention(db, agent_session, key=receipt.id, action=mode)
     return receipt
 

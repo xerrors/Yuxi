@@ -29,6 +29,8 @@ const RUN_STATUS_LABELS = {
   failed: '失败',
   rejected: '已拒绝',
   cancelled: '已取消',
+  waiting: '等待处理',
+  cancelling: '取消中',
   interrupted: '已中断'
 }
 
@@ -109,7 +111,7 @@ function runRecordLabel(run) {
     <header>
       <div>
         <h3 id="runs-heading">运行历史记录</h3>
-        <p>点击记录进入本次运行创建的对话。</p>
+        <p>点击记录进入对应对话。复用会话会包含多次运行。</p>
       </div>
       <div class="history-actions">
         <span>{{ total }} 条</span>
@@ -139,7 +141,7 @@ function runRecordLabel(run) {
         <span class="run-copy">
           <strong>{{ run.trigger === 'manual' ? '手动运行' : '定时运行' }}</strong>
           <small v-if="run.error_message" :title="run.error_message">{{ run.error_message }}</small>
-          <small v-else>{{ canOpenSession(run) ? '查看对话和运行结果' : '尚未创建对话' }}</small>
+          <small v-else>{{ canOpenSession(run) ? '打开对应对话' : '尚未创建对话' }}</small>
         </span>
         <time :datetime="run.scheduled_for">{{ formatRunTime(run.scheduled_for) }}</time>
         <ExternalLink v-if="canOpenSession(run)" :size="15" aria-hidden="true" />

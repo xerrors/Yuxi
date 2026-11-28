@@ -22,12 +22,18 @@ async def resolve_agent_context_snapshot(
     db: AsyncSession | None = None,
 ) -> dict:
     """保存配置值与 Schema 默认值，保留资源选择而不固化授权结果。"""
-    context = agent_backend.context_schema()
-    context.update_config((agent_item.config_json or {}).get("context") or {})
+    context = configured_agent_context(agent_item, agent_backend)
     context.model = await resolve_agent_run_model_spec(model_spec, context.model, db)
     snapshot = {item.name: deepcopy(getattr(context, item.name)) for item in fields(context) if item.metadata.get("configurable", True)}
     snapshot["tool_approval_mode"] = resolve_agent_run_tool_approval_mode(tool_approval_mode)
     return snapshot
+
+
+def configured_agent_context(agent_item, agent_backend):
+    """结合后端默认值与智能体已保存的配置。"""
+    context = agent_backend.context_schema()
+    context.update_config((agent_item.config_json or {}).get("context") or {})
+    return context
 
 
 async def resolve_agent_run_model_spec(requested_model: str | None, configured_model: str | None, db: AsyncSession | None = None) -> str:

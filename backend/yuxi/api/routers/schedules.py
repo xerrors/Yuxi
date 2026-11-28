@@ -1,12 +1,13 @@
 """用户 Agent 定时任务 HTTP 适配层。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db, get_required_user
-from yuxi.modules.identity.models import User
-from yuxi.modules.schedules.service import (
+from yuxi.modules.agents.services.scheduled_tasks import (
     create_scheduled_job,
     delete_scheduled_job,
     list_scheduled_job_history,
@@ -14,6 +15,7 @@ from yuxi.modules.schedules.service import (
     run_scheduled_job_now,
     update_scheduled_job,
 )
+from yuxi.modules.identity.models import User
 
 scheduled_agents = APIRouter(prefix="/scheduled-tasks", tags=["scheduled-tasks"])
 
@@ -28,10 +30,12 @@ class ScheduledAgentCreate(BaseModel):
     project_id: str = Field(..., max_length=64)
     agent_slug: str = Field(..., max_length=64)
     prompt: str = Field(..., max_length=32_000)
-    cron_expression: str = Field(..., max_length=100)
-    timezone: str = Field(..., max_length=64)
+    cron_expression: str | None = Field(None, max_length=100)
+    at: str | None = Field(None, max_length=64)
+    timezone: str | None = Field(None, max_length=64)
     tool_approval_mode: str = Field("default", max_length=32)
     model_spec: str | None = Field(None, max_length=512)
+    target: Literal["new", "new_once"] | None = None
     enabled: bool = True
 
 
@@ -45,17 +49,19 @@ class ScheduledAgentUpdate(BaseModel):
     agent_slug: str | None = Field(None, max_length=64)
     prompt: str | None = Field(None, max_length=32_000)
     cron_expression: str | None = Field(None, max_length=100)
+    at: str | None = Field(None, max_length=64)
     timezone: str | None = Field(None, max_length=64)
     tool_approval_mode: str | None = Field(None, max_length=32)
     model_spec: str | None = Field(None, max_length=512)
+    target: Literal["new", "new_once"] | None = None
     enabled: bool | None = None
 
-    @field_validator("enabled", mode="before")
+    @field_validator("enabled", "target", mode="before")
     @classmethod
-    def reject_null_enabled(cls, value):
+    def reject_null_switch(cls, value, info):
         """拒绝把显式 null 静默解释为停用任务。"""
         if value is None:
-            raise ValueError("enabled 不得为 null")
+            raise ValueError(f"{info.field_name} 不得为 null")
         return value
 
 
@@ -80,7 +86,9 @@ async def create_job(
     db: AsyncSession = Depends(get_db),
 ):
     """创建一个用户自有的定时 Agent。"""
-    return await create_scheduled_job(user=current_user, db=db, data=payload.model_dump())
+    job = await create_scheduled_job(user=current_user, db=db, data=payload.model_dump())
+    await db.commit()
+    return job
 
 
 @scheduled_agents.get("/{job_id}/runs")
@@ -114,6 +122,7 @@ async def update_job(
     )
     if result is None:
         raise HTTPException(status_code=404, detail="定时任务不存在")
+    await db.commit()
     return result
 
 
@@ -124,7 +133,7 @@ async def run_now(
     current_user: User = Depends(get_required_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """立即按任务快照创建一次独立 Session 和 AgentRun。"""
+    """立即按任务快照向指定执行位置提交一次输入。"""
     result = await run_scheduled_job_now(
         job_id=job_id,
         request_id=payload.request_id,
@@ -141,4 +150,5 @@ async def delete_job(job_id: str, current_user: User = Depends(get_required_user
     """删除定时 Agent 定义。"""
     if not await delete_scheduled_job(job_id=job_id, user=current_user, db=db):
         raise HTTPException(status_code=404, detail="定时任务不存在")
+    await db.commit()
     return {"deleted": True, "job_id": job_id}
