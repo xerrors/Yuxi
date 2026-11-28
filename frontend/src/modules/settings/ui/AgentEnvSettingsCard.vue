@@ -222,9 +222,7 @@ onMounted(loadAgentEnv)
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--gray-150);
+  margin-top: 16px;
 }
 .env-footer-actions {
   display: flex;

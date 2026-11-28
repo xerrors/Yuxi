@@ -139,7 +139,7 @@ async page => {
     const result = await panel.evaluate(element => {
       const visible = el => el.getClientRects().length > 0
       const descriptions = [...element.querySelectorAll('.settings-section-description, .settings-form-description, .settings-service-description')].filter(visible)
-      const titles = [...element.querySelectorAll('.settings-section-title:not(.sandbox-heading *)')].filter(visible)
+      const titles = [...element.querySelectorAll('.settings-section-title')].filter(visible)
       const labels = [...element.querySelectorAll('.settings-form-label')].filter(visible)
       const rootStyle = getComputedStyle(document.documentElement)
       const probe = document.createElement('span')
@@ -149,7 +149,7 @@ async page => {
       probe.remove()
       const style = el => {
         const css = getComputedStyle(el)
-        return { text: el.textContent.trim().slice(0, 32), fontSize: css.fontSize, fontWeight: css.fontWeight, lineHeight: css.lineHeight, color: css.color, marginTop: css.marginTop, marginBottom: css.marginBottom, inHeader: Boolean(el.closest('.settings-header')), inEnvToolbar: Boolean(el.closest('.env-editor-toolbar')), sectionDescription: el.classList.contains('settings-section-description') }
+        return { text: el.textContent.trim().slice(0, 32), fontSize: css.fontSize, fontWeight: css.fontWeight, lineHeight: css.lineHeight, color: css.color, marginTop: css.marginTop, marginBottom: css.marginBottom, inHeader: Boolean(el.closest('.settings-header')), centeredTitle: Boolean(el.closest('.env-editor-toolbar, .sandbox-header')), sectionDescription: el.classList.contains('settings-section-description') }
       }
       return {
         titles: titles.map(style), descriptions: descriptions.map(style), labels: labels.map(style),
@@ -166,7 +166,7 @@ async page => {
     })
     for (const title of result.titles) {
       check(title.fontSize === '16px' && title.fontWeight === '600' && Math.abs(parseFloat(title.lineHeight) - 22.4) < 0.1, `${context} 标题层级漂移：${JSON.stringify(title)}`)
-      const marginBottom = title.inEnvToolbar ? '0px' : title.inHeader ? '6px' : '12px'
+      const marginBottom = title.centeredTitle ? '0px' : title.inHeader ? '6px' : '12px'
       check(title.marginTop === '0px' && title.marginBottom === marginBottom, `${context} 标题间距漂移：${JSON.stringify(title)}`)
     }
     for (const description of result.descriptions) {
@@ -199,7 +199,7 @@ async page => {
     const headers = panel.locator('.settings-header')
     for (let index = 0; index < await headers.count(); index++) {
       const header = headers.nth(index)
-      const copy = header.locator('.settings-header-copy, .sandbox-heading')
+      const copy = header.locator('.settings-header-copy')
       const actions = header.locator('.settings-header-actions')
       if (!await actions.count()) continue
       const a = await copy.boundingBox()

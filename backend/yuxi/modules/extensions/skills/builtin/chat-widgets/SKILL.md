@@ -1,7 +1,7 @@
 ---
 name: chat-widgets
 description: "在普通聊天中直接展示图片、图文卡片和数值图表，或用简短表单收集用户回答。展示图片或截图时优先 Image/ImageGroup；图片需要配合说明、参数或比较时组合 Card、Row、Col；分类比较用柱状图，时间趋势用折线图；需要填写多个条件时用 Form、文本输入、单选和日期。按用途主动读取本 Skill，无需用户指定组件或 JSON；普通文字回答保持 Markdown。"
-version: "2026.11.27"
+version: "2026.11.28"
 ---
 
 # 对话组件
@@ -208,7 +208,7 @@ version: "2026.11.27"
 | ListViewItem | `children`；可选 `gap`、`align`、`onClickAction`；有动作时整行可点击，内部只能放非交互组件 |
 | Title、Text、Caption | `value`；可选 `size`、`weight`、`textAlign`、`color` |
 | Badge | `label`；可选 `color`：secondary、success、warning、danger、info；`variant`：solid、soft（默认）、outline；`size`：sm、md、lg；`pill` |
-| Chart | `label`（图表说明）、`data`、`series`、`xAxis`；可选 `showLegend`、`height`；柱状图/折线图 |
+| Chart | `label`（图表说明）、`data`、`series`、`xAxis`；可选 `yAxisMin`、`showLegend`、`height`；柱状图/折线图 |
 | Image | `src`（HTTPS/同源 URL）或 `path`（沙盒虚拟绝对路径），二选一；`alt`（非空图片说明）；可选 `caption`（左下角短语）、`fit`：cover、contain；`aspectRatio`：0.5–3 的数字 |
 | ImageGroup | `children`，至少一个 Image；统一 5:4 缩略图横向滑动，不显示滚动条或数量角标；支持作为根节点 |
 | Icon | `name`：book-open、document、lightbulb、info、check、plus、search、chevron-right；可选 `size`：xs、sm、md、lg、xl；`color` |
@@ -227,6 +227,8 @@ version: "2026.11.27"
 组件用于呈现内容。比较分类用柱状图，观察时间趋势用折线图；Card 内放 Title、Caption、Chart。纯图片展示优先使用 Image 或 ImageGroup；图文说明可组合 Card、Row、Col。短语可用 caption 放在图片左下角，较长说明和来源放围栏外。
 
 Chart 的字段引用规则适用于所有业务数据。xAxis 是 data 中字符串列的**字段名引用**，不是坐标轴类型；series[].dataKey 是 data 中数值列的字段名引用。先确定实际数据列名，再从这些列名填写 xAxis 和 dataKey；列名改变时同步修改引用，保留列值中的用户数据。
+
+需要放大总量折线的小幅变化时，可在 Chart 中与 xAxis 同级填写纵轴起点，例如 `"yAxisMin": 7700`。起点是绝对值不超过 1e12 的有限数字，且小于或等于所有系列的最低数据点。上限和刻度间距由图表自动计算。省略该字段时使用默认纵轴范围。用柱高比较量级时省略该字段，以零刻度为参照。
 
 输出前逐条核对 data：
 

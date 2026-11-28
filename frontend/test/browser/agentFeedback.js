@@ -112,11 +112,10 @@ async (page) => {
     await route.fulfill({ response, json: snapshot })
   })
   await page.reload()
-  await page.locator('.chat-inline-notice').filter({ hasText: '本次运行已结束' }).waitFor()
-  await page.locator('.refs').first().waitFor()
-  // 等历史记录与 Turn 快照完成投影，避免在后续快照恢复前误判为没有按钮。
-  await page.waitForTimeout(800)
-  check(await page.locator('button.feedback-vote').count() === 0, '空白最终输出不能开放评价')
+  const emptyRunNotice = page.getByText('本次运行已结束', { exact: true })
+  await emptyRunNotice.waitFor()
+  const emptyRunGroup = page.locator('.group-box').filter({ has: emptyRunNotice })
+  check(await emptyRunGroup.locator('.refs').count() === 0, '空白最终输出不能显示消息操作栏')
   await page.unroute(sessionPattern)
 
   await page.setViewportSize({ width: 1440, height: 1000 })

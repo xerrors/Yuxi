@@ -19,8 +19,14 @@ async (page) => {
       const card = (children, size) => ({ type: 'Card', ...(size ? { size } : {}), children })
       const list = { type: 'ListView', children: [{ type: 'ListViewItem', children: [text('任务说明'), { type: 'Badge', label: '完成', color: 'success' }] }] }
       const form = { type: 'Form', onSubmitAction: { type: 'send_message', payload: { text: '继续' } }, children: [{ type: 'Input', name: 'city', label: '城市' }, { type: 'Button', label: '提交', submit: true }] }
+      const trend = {
+        type: 'Chart', label: '每日 star 总数', xAxis: 'date', height: 260,
+        series: [{ type: 'line', dataKey: 'stars', label: 'star 总数' }],
+        data: [7711, 7720, 7727, 7732, 7737, 7740, 7753].map((stars, index) => ({ date: `11-${22 + index}`, stars }))
+      }
       const cases = {
         chart: card([{ type: 'Chart', label: '每周订单', xAxis: 'week', series: [{ type: 'bar', dataKey: 'orders', label: '订单' }], data: [{ week: '周一', orders: 12 }, { week: '周二', orders: 20 }] }]),
+        trend: card([trend, { ...trend, label: '指定纵轴起点的 star 总数', yAxisMin: 7700 }], 'full'),
         nested: card([card([text('默认子卡片')]), card([text('小卡片')], 'sm'), card([text('大卡片')], 'lg'), list], 'full'),
         rootList: list,
         rootCard: card([text('独立卡片')]),
@@ -129,6 +135,7 @@ async (page) => {
     await page.evaluate(() => { window.widgetCompositionProbe.state.key = 'chart' })
     const chart = page.locator('#widget-composition-probe figure[aria-label="每周订单"]')
     await chart.locator('.widget-chart-canvas svg path').first().waitFor({ state: 'attached' })
+    await chart.locator('svg').getByText('0', { exact: true }).waitFor()
     const legend = chart.getByRole('button', { name: '订单', exact: true })
     await legend.click()
     if (await legend.getAttribute('aria-pressed') !== 'false') throw new Error('首次加载的图例无法隐藏系列')
@@ -137,6 +144,25 @@ async (page) => {
     await chart.locator('summary').click()
     await chart.getByRole('cell', { name: '20', exact: true }).waitFor()
     await chart.screenshot({ path: '/tmp/yuxi-chat-entry-chart.png' })
+
+    await page.evaluate(() => { window.widgetCompositionProbe.state.key = 'trend' })
+    const defaultChart = page.locator('#widget-composition-probe figure[aria-label="每日 star 总数"]')
+    const customChart = page.locator('#widget-composition-probe figure[aria-label="指定纵轴起点的 star 总数"]')
+    await defaultChart.locator('svg').getByText('0', { exact: true }).waitFor()
+    await customChart.locator('svg').getByText('7,700', { exact: true }).waitFor({ timeout: 5000 })
+    await customChart.screenshot({ path: '/tmp/yuxi-chart-y-axis-min-dark.png' })
+    await page.evaluate(() => window.widgetCompositionProbe.theme.setTheme('light'))
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await customChart.screenshot({ path: '/tmp/yuxi-chart-y-axis-min-light.png' })
+    const lastDate = await customChart.locator('svg').getByText('11-28', { exact: true }).boundingBox()
+    const plot = await customChart.locator('.widget-chart-canvas').boundingBox()
+    await page.mouse.move(lastDate.x + lastDate.width / 2, plot.y + plot.height / 2)
+    await customChart.locator('svg').getByText(/^7,?753$/).waitFor()
+    await customChart.locator('summary').click()
+    const values = await customChart.getByRole('cell').allTextContents()
+    if (values.join(',') !== '7711,7720,7727,7732,7737,7740,7753') {
+      throw new Error(`指定纵轴起点后，数据表未保留原值：${values.join('、')}`)
+    }
     return { passed: measurements.length, measurements, chart: true }
   } finally {
     await page.evaluate(theme => {

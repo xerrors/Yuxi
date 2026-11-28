@@ -134,6 +134,7 @@ function drawChart() {
       },
       yAxis: {
         type: 'value',
+        min: props.node.yAxisMin,
         axisLabel: { color: color('--widget-muted'), fontSize: 11 },
         splitNumber: 4,
         splitLine: { lineStyle: { color: color('--widget-border'), type: 'dashed' } }

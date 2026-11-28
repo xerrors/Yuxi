@@ -28,6 +28,13 @@ for (const [name, change, message] of [
   ['系列值不是数字', chart => { chart.data[1].high = '27' }, 'Chart data 第 2 条字段 "high" 必须是有限数字'],
   ['系列值为 null', chart => { chart.data[1].high = null }, 'Chart data 第 2 条字段 "high" 必须是有限数字'],
   ['系列值超范围', chart => { chart.data[1].low = -1e12 - 1 }, 'Chart data 第 2 条字段 "low" 的绝对值不能超过 1e12'],
+  ['纵轴起点不是数字', chart => { chart.yAxisMin = '15' }, 'Chart yAxisMin 必须是绝对值不超过 1e12 的有限数字'],
+  ['纵轴起点为 null', chart => { chart.yAxisMin = null }, 'Chart yAxisMin 必须是绝对值不超过 1e12 的有限数字'],
+  ['纵轴起点超范围', chart => { chart.yAxisMin = -1e12 - 1 }, 'Chart yAxisMin 必须是绝对值不超过 1e12 的有限数字'],
+  ['后续记录的任一系列低于纵轴起点', chart => {
+    chart.yAxisMin = 17
+    chart.data[1].low = 16
+  }, 'Chart yAxisMin 不能高于第 2 条数据字段 "low" 的值 16'],
   ['未声明数据字段', chart => { chart.data[1].extra = 1 }, 'Chart data 第 2 条包含未声明的字段 "extra"'],
   ['series 非数组', chart => { chart.series = {} }, 'Chart series 必须是包含 1–3 项的数组'],
   ['series 为空', chart => { chart.series = [] }, 'Chart series 必须是包含 1–3 项的数组'],
@@ -53,6 +60,15 @@ test('Chart 合法记录和边界仍可解析，JSON物理行数不影响记录�
     const source = JSON.stringify({ type: 'Card', children: [chart] }, null, 2)
     if (length === 60) assert.ok(source.split('\n').length > 60)
     assert.deepEqual(parseWidget(source).children[0], chart)
+  }
+})
+
+test('Chart 支持省略纵轴起点，也接受零、负数和等于最低数据点的起点', () => {
+  const chart = weatherChart()
+  assert.deepEqual(parseChart(chart).children[0], chart)
+  for (const yAxisMin of [0, -1.5, 17]) {
+    const configured = { ...chart, yAxisMin }
+    assert.deepEqual(parseChart(configured).children[0], configured)
   }
 })
 

@@ -22,6 +22,7 @@ async page => {
     const request = route.request()
     const path = '/' + request.url().split('/').slice(3).join('/').split('?')[0]
     const respond = (body, code = 200) => route.fulfill({ status: code, contentType: 'application/json', body: JSON.stringify(body) })
+    if (path === '/api/devices/sandbox-browser') return respond({ status: 'ready' })
     if (path === '/api/user/agent-env') {
       if (holdEnv) await new Promise(resolve => { releaseEnv = resolve })
       if (request.method() === 'PUT') { env = request.postDataJSON().env; revision++ }
@@ -91,6 +92,40 @@ async page => {
       check(overflow.scroll <= overflow.client + 1 && overflow.children.length === 0, `${width}px设置面板不应横向溢出：${JSON.stringify(overflow)}`)
       check(await panel.locator('.env-table-header').count() === 0, '不保留旧表格表头')
     }
+    /** 用另一个设置页的共享卡片外观验证实际级联结果。 */
+    const checkSurfaces = async () => {
+      const style = await panel.evaluate(el => {
+        const reference = document.createElement('div')
+        reference.className = 'settings-service-card'
+        el.append(reference)
+        const appearance = node => {
+          const css = getComputedStyle(node)
+          return [css.backgroundColor, css.borderTopColor, css.borderTopWidth, css.borderTopLeftRadius].join(' / ')
+        }
+        const cardAppearance = appearance(reference)
+        reference.remove()
+        const section = el.querySelector('.sandbox-settings')
+        return {
+          sectionBackground: getComputedStyle(section).backgroundColor,
+          cards: [...el.querySelectorAll('.sandbox-overview, .env-card')].map(node => appearance(node.closest('.settings-surface-card') || node)),
+          cardAppearance,
+          titles: [...el.querySelectorAll('.settings-section-title')].map(node => getComputedStyle(node).fontSize)
+        }
+      })
+      check(style.sectionBackground === 'rgba(0, 0, 0, 0)', '运行环境分区应透出设置弹窗底色')
+      check(style.cards.every(card => card === style.cardAppearance), '运行状态和变量应使用设置卡片底色、边框和圆角')
+      check(style.titles.every(size => size === '16px'), '运行环境和环境变量应使用设置分区字号')
+    }
+    const oldBackground = await page.addStyleTag({ content: '.agent-env-settings .sandbox-settings { background: var(--gray-0) }' })
+    let oldBackgroundRejected = false
+    try {
+      await checkSurfaces()
+    } catch (error) {
+      oldBackgroundRejected = error.message.includes('透出设置弹窗底色')
+    } finally {
+      await oldBackground.evaluate(el => el.remove())
+    }
+    check(oldBackgroundRejected, '应识别旧分区背景')
     check(await panel.locator('input[type=password]').count() === 1, '已保存值默认隐藏')
     check(await panel.getByRole('button', { name: '保存更改' }).isDisabled(), '未修改时无需保存')
     check(diskReads === 0, '打开设置不应查询磁盘或唤醒环境')
@@ -148,6 +183,7 @@ async page => {
       await page.evaluate(theme => window.settingsStyles.setTheme(theme), theme)
       for (const width of [1440, 1024, 768]) {
         await page.setViewportSize({ width, height: 900 })
+        await checkSurfaces()
         await checkCards(width)
         await checkMenu()
         await panel.screenshot({ path: `/tmp/yuxi-runtime-settings-${theme}-${width}.png` })
@@ -160,6 +196,14 @@ async page => {
     await panel.screenshot({ path: '/tmp/yuxi-runtime-settings-loading.png' })
     holdEnv = false; releaseEnv()
     await panel.locator('.ant-spin-spinning .ant-spin-dot').waitFor({ state: 'hidden' })
+    status = { ...status, state: 'failed', rebuild_required: true, generation: 2, error: 'HTTPStatusError: Cube 操作失败，请核对执行节点' }
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await panel.getByRole('button', { name: '刷新环境状态' }).click()
+    await panel.getByText(status.error, { exact: true }).waitFor()
+    await panel.getByText('恢复运行环境后可连接浏览器', { exact: true }).waitFor()
+    await panel.getByText('可在「环境操作」菜单中重建环境。', { exact: true }).waitFor()
+    await checkSurfaces()
+    await panel.screenshot({ path: '/tmp/yuxi-runtime-settings-dark-error.png' })
     status = { backend: 'container', state: 'not_created', busy: false, active_runs: [], active_operations: 0 }
     await panel.getByRole('button', { name: '刷新环境状态' }).click()
     await panel.getByText('任务独立', { exact: true }).waitFor()
@@ -173,7 +217,7 @@ async page => {
     await panel.getByText('执行节点暂不可用', { exact: true }).waitFor()
     await panel.screenshot({ path: '/tmp/yuxi-runtime-settings-empty-error.png' })
     check(unknownRequests.length === 0, `未声明请求：${JSON.stringify(unknownRequests)}`)
-    return { status: 'passed', widths: [1440, 1024, 768], cases: ['real settings modal', 'right aligned dropdown', 'Escape focus', 'horizontal cards', 'long keys', 'light/dark', 'conceal/reveal', 'add/save/read/delete', 'match/mismatch', 'draft invalidation', 'loading', 'empty', 'error', 'ephemeral'] }
+    return { status: 'passed', widths: [1440, 1024, 768], cases: ['real settings modal', 'right aligned dropdown', 'Escape focus', 'shared settings surfaces', 'horizontal cards', 'long keys', 'light/dark', 'conceal/reveal', 'add/save/read/delete', 'match/mismatch', 'draft invalidation', 'loading', 'empty', 'error', 'ephemeral'] }
   } finally {
     releaseEnv?.()
     await page.evaluate(saved => { window.settingsStyles?.destroy(); if (saved === null) localStorage.removeItem('theme'); else localStorage.setItem('theme', saved) }, savedTheme)

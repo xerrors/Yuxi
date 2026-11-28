@@ -1,7 +1,7 @@
 <template>
   <section class="sandbox-settings settings-section-block" aria-label="运行环境">
     <div class="settings-header sandbox-header">
-      <div class="sandbox-heading">
+      <div class="settings-header-copy">
         <h3 class="settings-section-title">运行环境</h3>
       </div>
       <div class="settings-header-actions">
@@ -44,104 +44,106 @@
       </div>
     </div>
 
-    <div class="sandbox-overview">
-      <div
-        class="sandbox-state-row"
-        aria-label="环境状态"
-        :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
-      >
-        <div class="sandbox-state-icon">
-          <component :is="statePresentation.icon" :size="14" aria-hidden="true" />
-        </div>
-        <div class="sandbox-state-content" :title="stateTitle">
-          <span
-            class="sandbox-state-value"
-            :class="`is-${statePresentation.tone}`"
-            aria-live="polite"
-            >{{ statePresentation.label }}</span
-          >
-          <div class="sandbox-state-meta">
-            <span v-if="timingText" class="sandbox-timing">{{ timingText }}</span>
-
+    <div class="sandbox-surface settings-surface-card">
+      <div class="sandbox-overview">
+        <div
+          class="sandbox-state-row"
+          aria-label="环境状态"
+          :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
+        >
+          <div class="sandbox-state-icon">
+            <component :is="statePresentation.icon" :size="14" aria-hidden="true" />
+          </div>
+          <div class="sandbox-state-content" :title="stateTitle">
             <span
-              v-if="ephemeral"
-              class="sandbox-scope"
-              :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
-              >{{ ephemeral ? '任务独立' : '所有对话共享' }}</span
+              class="sandbox-state-value"
+              :class="`is-${statePresentation.tone}`"
+              aria-live="polite"
+              >{{ statePresentation.label }}</span
             >
+            <div class="sandbox-state-meta">
+              <span v-if="timingText" class="sandbox-timing">{{ timingText }}</span>
+
+              <span
+                v-if="ephemeral"
+                class="sandbox-scope"
+                :title="ephemeral ? '每个任务独立临时环境，任务结束后销毁' : '所有对话共享此环境'"
+                >{{ ephemeral ? '任务独立' : '所有对话共享' }}</span
+              >
+            </div>
           </div>
-        </div>
-      </div>
-      <div
-        v-if="!ephemeral"
-        class="sandbox-disk"
-        :class="{ 'is-unqueried': !diskUsage }"
-        title="系统和主目录所在磁盘，不含共享工作区"
-      >
-        <div class="sandbox-disk-heading">
-          <span class="sandbox-label">磁盘</span>
-          <div v-if="diskUsage" class="sandbox-disk-content">
-            <span v-if="diskUsage" title="上次手动查询的结果"
-              >已用 {{ formatFileSize(diskUsage.used_bytes) }} · 可用
-              {{ formatFileSize(diskUsage.available_bytes) }}</span
-            >
-          </div>
-          <a-button
-            v-if="!diskUsage"
-            class="sandbox-disk-action"
-            type="link"
-            :loading="diskLoading"
-            :disabled="!['running', 'paused'].includes(status?.state)"
-            :aria-label="diskActionLabel"
-            :title="diskActionLabel"
-            @click="readDiskUsage"
-          >
-            查看用量
-          </a-button>
         </div>
         <div
-          v-if="diskPercent !== null"
-          class="sandbox-disk-meter"
-          role="meter"
-          aria-label="磁盘用量"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          :aria-valuenow="diskPercent"
-          :aria-valuetext="`已用 ${formatFileSize(diskUsage.used_bytes)}，可用 ${formatFileSize(diskUsage.available_bytes)}`"
+          v-if="!ephemeral"
+          class="sandbox-disk"
+          :class="{ 'is-unqueried': !diskUsage }"
+          title="系统和主目录所在磁盘，不含共享工作区"
         >
-          <div class="sandbox-disk-fill" :style="{ width: `${diskPercent}%` }" />
+          <div class="sandbox-disk-heading">
+            <span class="sandbox-label">磁盘</span>
+            <div v-if="diskUsage" class="sandbox-disk-content">
+              <span v-if="diskUsage" title="上次手动查询的结果"
+                >已用 {{ formatFileSize(diskUsage.used_bytes) }} · 可用
+                {{ formatFileSize(diskUsage.available_bytes) }}</span
+              >
+            </div>
+            <a-button
+              v-if="!diskUsage"
+              class="sandbox-disk-action"
+              type="link"
+              :loading="diskLoading"
+              :disabled="!['running', 'paused'].includes(status?.state)"
+              :aria-label="diskActionLabel"
+              :title="diskActionLabel"
+              @click="readDiskUsage"
+            >
+              查看用量
+            </a-button>
+          </div>
+          <div
+            v-if="diskPercent !== null"
+            class="sandbox-disk-meter"
+            role="meter"
+            aria-label="磁盘用量"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-valuenow="diskPercent"
+            :aria-valuetext="`已用 ${formatFileSize(diskUsage.used_bytes)}，可用 ${formatFileSize(diskUsage.available_bytes)}`"
+          >
+            <div class="sandbox-disk-fill" :style="{ width: `${diskPercent}%` }" />
+          </div>
         </div>
       </div>
+      <p v-if="diskError" class="settings-section-description" role="alert">{{ diskError }}</p>
+      <a-alert
+        v-if="error || failedGeneration"
+        type="error"
+        :message="error || '运行环境异常'"
+        :description="failedGeneration ? '可在「环境操作」菜单中重建环境。' : undefined"
+        show-icon
+      />
+      <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
+      <SandboxBrowserSettings
+        v-if="status?.backend === 'cube'"
+        :key="status.generation || 1"
+        :environment="status"
+        @environment-changed="refresh"
+      />
+      <ul v-if="status?.active_runs?.length" class="sandbox-runs">
+        <li v-for="run in status.active_runs" :key="run.id">
+          <span>{{ run.status === 'cancel_requested' ? '取消处理中' : '任务处理中' }}</span>
+          <RouterLink
+            target="_blank"
+            rel="noopener noreferrer"
+            :to="{ name: 'AgentCompWithThreadId', params: { thread_id: run.thread_id } }"
+            >查看对话</RouterLink
+          >
+        </li>
+      </ul>
+      <p v-if="status?.active_operations" class="settings-section-description">
+        活动操作及待清理命令：{{ status.active_operations }} 项。
+      </p>
     </div>
-    <p v-if="diskError" class="settings-section-description" role="alert">{{ diskError }}</p>
-    <a-alert
-      v-if="error || failedGeneration"
-      type="error"
-      :message="error || '运行环境异常'"
-      :description="failedGeneration ? '可在「环境操作」菜单中重建环境。' : undefined"
-      show-icon
-    />
-    <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
-    <SandboxBrowserSettings
-      v-if="status?.backend === 'cube'"
-      :key="status.generation || 1"
-      :environment="status"
-      @environment-changed="refresh"
-    />
-    <ul v-if="status?.active_runs?.length" class="sandbox-runs">
-      <li v-for="run in status.active_runs" :key="run.id">
-        <span>{{ run.status === 'cancel_requested' ? '取消处理中' : '任务处理中' }}</span>
-        <RouterLink
-          target="_blank"
-          rel="noopener noreferrer"
-          :to="{ name: 'AgentCompWithThreadId', params: { thread_id: run.thread_id } }"
-          >查看对话</RouterLink
-        >
-      </li>
-    </ul>
-    <p v-if="status?.active_operations" class="settings-section-description">
-      活动操作及待清理命令：{{ status.active_operations }} 项。
-    </p>
   </section>
 </template>
 
@@ -338,20 +340,13 @@ defineExpose({ refresh })
 <style scoped>
 .sandbox-settings {
   container: sandbox-overview / inline-size;
-  padding-bottom: 20px;
-  margin-bottom: 24px;
-  border-bottom: 1px solid var(--gray-150);
-  background: var(--gray-0);
 }
 .sandbox-settings .sandbox-header {
   flex-direction: row;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
 }
-.sandbox-heading .settings-section-title {
+.sandbox-header .settings-section-title {
   margin: 0;
-  font-size: 20px;
 }
 .sandbox-header .settings-header-actions {
   margin-left: auto;
@@ -458,8 +453,8 @@ defineExpose({ refresh })
   color: var(--color-text-secondary);
   cursor: not-allowed;
 }
-.sandbox-settings > :deep(.ant-alert),
-.sandbox-settings > .settings-section-description,
+.sandbox-surface > :deep(.ant-alert),
+.sandbox-surface > .settings-section-description,
 .sandbox-runs {
   margin: 12px 0 0;
 }

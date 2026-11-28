@@ -34,7 +34,7 @@
             :message="displayItem.message"
             :thread-id="threadId"
             :is-processing="isDisplayMessageProcessing(row.group, displayItem)"
-            :show-refs="showMsgRefs(displayItem.message, row.group)"
+            :show-refs="row.showMessageActions && displayItem.message.isLast && displayItem.message.status === 'finished' ? ['copy', 'sources'] : false"
             :hide-tool-calls="true"
             :mention="mentionConfig"
             :widget-action="widgetAction"
@@ -72,7 +72,7 @@
           {{ row.runNotice.message }}
         </div>
         <AgentArtifactsCard
-          v-if="row.artifacts.length && shouldShowRefs(row.group)"
+          v-if="row.artifacts.length && row.settled"
           :artifacts="row.artifacts"
           :thread-id="threadId"
           @saved="emit('artifact-saved', $event)"
@@ -80,10 +80,10 @@
         />
         <!-- 显示对话最后一个消息使用的模型 -->
         <RefsComponent
-          v-if="shouldShowRefs(row.group)"
+          v-if="row.showMessageActions"
           :thread-id="threadId"
-          :message="getLastMessage(row.group)"
-          :run="getMessageRun(getLastMessage(row.group))"
+          :message="row.lastMessage"
+          :run="getMessageRun(row.lastMessage)"
           :show-refs="['model', 'copy', 'sources']"
           :is-latest-message="false"
           :sources="getMessageGroupSources(row.group)"
@@ -174,16 +174,6 @@ const shouldSuppressRefsForApproval = () => props.suppressRefs || Boolean(state.
 const isRunGroupSettled = (group) =>
   isRunGroupExecutionSettled(runGroups.value, group, isProcessing.value || props.replyLoading)
 
-// Run 终态投影落定后才展示 Refs 操作栏与交付物卡片
-const shouldShowRefs = computed(() => {
-  return (group) => {
-    if (!getLastMessage(group) || group.status === 'streaming' || shouldSuppressRefsForApproval()) {
-      return false
-    }
-    return isRunGroupSettled(group)
-  }
-})
-
 /** 间隔超过一小时时，在新用户消息上方显示发送时间。 */
 const getMessageGroupTimeLabel = (group, previousGroup) => {
   const sentAt = group.messages.find((message) => message.type === 'human')?.created_at
@@ -214,6 +204,10 @@ const messageGroupRows = computed(() =>
     const turn = isCooperationWaitRun(run)
       ? state.value?.settledCooperationTurns.get(run.turn_id) ?? state.value?.detail?.yuxi.current_turn
       : null
+    const runNotice = getRunStatusNotice(run, displayItems.length > 0, turn)
+    const lastMessage = getLastMessage(group)
+    const settled = Boolean(lastMessage) && group.status !== 'streaming' && !shouldSuppressRefsForApproval() && isRunGroupSettled(group)
+    const hasAnswer = Boolean(MessageProcessor.parseAssistantMessageBody(lastMessage).content)
     return {
       key:
         group.displayKey ||
@@ -222,7 +216,10 @@ const messageGroupRows = computed(() =>
       group,
       timeLabel: getMessageGroupTimeLabel(group, runGroups.value[index - 1]),
       displayItems,
-      runNotice: getRunStatusNotice(run, displayItems.length > 0, turn),
+      runNotice,
+      lastMessage,
+      settled,
+      showMessageActions: settled && hasAnswer && !runNotice?.stopped,
       artifacts: MessageProcessor.extractArtifactsFromMessageGroup(group)
     }
   })
@@ -258,23 +255,6 @@ const getLastMessage = (group) => {
     if (group.messages[i].type === 'ai') return group.messages[i]
   }
   return null
-}
-
-const showMsgRefs = (msg, group) => {
-  if (shouldSuppressRefsForApproval()) {
-    return false
-  }
-
-  // 该消息所在对话未收尾（后面跟的是没有 human message 的 AI 续写，或仍在生成）时不展示
-  if (!isRunGroupSettled(group)) {
-    return false
-  }
-
-  // 只有真正完成的消息才显示 refs
-  if (msg.isLast && msg.status === 'finished') {
-    return ['copy', 'sources']
-  }
-  return false
 }
 
 const getMessageGroupSources = (group) => {

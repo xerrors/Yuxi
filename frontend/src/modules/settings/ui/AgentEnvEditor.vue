@@ -1,9 +1,7 @@
 <template>
   <div class="env-editor-container">
     <div class="env-editor-toolbar">
-      <div>
-        <h3 class="settings-section-title">环境变量</h3>
-      </div>
+      <h3 class="settings-section-title">环境变量</h3>
       <div class="env-editor-actions">
         <slot name="actions" />
         <a-button class="lucide-icon-btn" @click="addRow">
@@ -13,7 +11,7 @@
       </div>
     </div>
     <div class="env-card-list">
-      <div v-for="(row, index) in rows" :key="index" class="env-card">
+      <div v-for="(row, index) in rows" :key="index" class="env-card settings-surface-card">
         <div class="env-key-cell">
           <span v-if="isKeyLocked(row)" class="env-key">{{ row.key }}</span>
           <a-input
@@ -263,10 +261,6 @@ watch(
   grid-template-columns: minmax(160px, 0.85fr) minmax(120px, 1.15fr) 32px;
   align-items: center;
   gap: 12px;
-  padding: 14px 16px;
-  background: var(--gray-25);
-  border: 1px solid var(--border-surface);
-  border-radius: 8px;
 }
 .env-key-cell {
   display: flex;

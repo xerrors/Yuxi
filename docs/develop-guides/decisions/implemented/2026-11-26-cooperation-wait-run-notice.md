@@ -16,6 +16,8 @@ Owner：frontend/src/modules/session/model/runProcessGrouping.js
 
 `sessionRuntime` 保存单轮详情已确认的协作终态，供当前和历史消息使用。协作等待的持久取消事件可以直接确认它明确绑定的 Turn 和当前 Run，本地 Run 落后或轮次详情和历史暂不可用时仍能显示结果。旧等待段缺少所属 Turn 的终态，且已加载的 Run 中没有通过 `resume_from_run_id` 指向它的续跑时，复用已有单轮详情接口查询。续跑的创建和当前 Run 的切换同事务完成，取消结果归属于当前 Run。消息区也可使用会话详情中的当前 Turn。服务端继续按[协作与恢复契约](../../../mechanisms/agent-request-queue.md#独立委派)维护 Run 和 Turn。
 
+已收尾且含有可展示正文的消息提供复制等操作。停止提示和空正文隐藏消息操作栏；评价独立核对最终答复的身份。
+
 ## 替代方案
 
 使用页面的实时等待标记隐藏提示，会在快照先于等待标记到达、等待恢复或读取历史时漏掉旧执行段。仅使用会话详情确认取消，开始新一轮后会丢失旧轮次终态。改变已有 Items 响应来携带 Turn 状态会扩大公开协议。
@@ -27,5 +29,6 @@ Owner：frontend/src/modules/session/model/runProcessGrouping.js
 ## 验证
 
 - `playwright-cli run-code --filename=frontend/test/browser/cooperationWaitRunNotice.js` 在打开本地 Vite 的浏览器中回放公开 HTTP 和 SSE，覆盖等待、刷新、续跑尚无输出、恢复后的最终正文，以及详情和轮次历史同时读取失败和进入新轮次后的取消提示。原始缺陷会同时显示等待与中断提示。去掉续跑关联过滤会触发对已确认接续的历史 Turn 的多余请求。
+- 同一浏览器用例核对已完成答复可复制，实时取消、历史取消和空白答复隐藏对应的消息操作栏。
 - `node --test test/unit/messageGrouping.test.js` 核对匹配的取消、跨 Turn 或不同 Run 的取消、普通中断及空执行段的文案。
 - `node --test test/unit/agentRunEvents.test.js` 验证本地仍记录旧 Run 且快照不可用时，匹配当前 Run 的协作取消事件仍能结束该轮，归属不符的事件被丢弃。

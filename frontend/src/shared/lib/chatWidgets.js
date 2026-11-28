@@ -54,7 +54,7 @@ const properties = {
   Caption: ['value', ...textProperties],
   Badge: ['label', 'color', 'variant', 'size', 'pill'],
   Icon: ['name', 'size', 'color'],
-  Chart: ['label', 'data', 'series', 'xAxis', 'showLegend', 'height'],
+  Chart: ['label', 'data', 'series', 'xAxis', 'yAxisMin', 'showLegend', 'height'],
   Image: ['src', 'path', 'alt', 'caption', 'fit', 'aspectRatio'],
   ImageGroup: ['children'],
   Divider: [],
@@ -234,6 +234,10 @@ export function parseWidget(source) {
         /^[a-zA-Z][a-zA-Z0-9_]{0,39}$/.test(value) &&
         !['constructor', 'prototype', '__proto__'].includes(value)
       if (!isColumnKey(node.xAxis)) throw new Error('Chart xAxis 必须是合法数据列名')
+      const { yAxisMin } = node
+      const maxValue = 1e12
+      if (yAxisMin !== undefined && (!Number.isFinite(yAxisMin) || Math.abs(yAxisMin) > maxValue))
+        throw new Error('Chart yAxisMin 必须是绝对值不超过 1e12 的有限数字')
       if (!Array.isArray(node.series) || !node.series.length || node.series.length > 3)
         throw new Error('Chart series 必须是包含 1–3 项的数组')
       const seriesKeys = new Set()
@@ -274,8 +278,10 @@ export function parseWidget(source) {
             throw new Error(`${location}缺少系列字段 "${dataKey}"（由 series.dataKey 指定）`)
           if (!Number.isFinite(row[dataKey]))
             throw new Error(`${location}字段 "${dataKey}" 必须是有限数字`)
-          if (Math.abs(row[dataKey]) > 1e12)
+          if (Math.abs(row[dataKey]) > maxValue)
             throw new Error(`${location}字段 "${dataKey}" 的绝对值不能超过 1e12`)
+          if (yAxisMin !== undefined && yAxisMin > row[dataKey])
+            throw new Error(`Chart yAxisMin 不能高于第 ${index + 1} 条数据字段 "${dataKey}" 的值 ${row[dataKey]}`)
         }
         const extraKey = Object.keys(row).find((key) => !columns.includes(key))
         if (extraKey !== undefined) throw new Error(`${location}包含未声明的字段 "${extraKey}"`)

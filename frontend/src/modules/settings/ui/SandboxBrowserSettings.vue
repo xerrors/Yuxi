@@ -1,7 +1,7 @@
 <template>
   <div class="sandbox-browser" aria-label="沙盒浏览器">
     <div>
-      <h4 class="settings-field-label">沙盒浏览器</h4>
+      <h4 class="settings-form-label">沙盒浏览器</h4>
       <span class="settings-section-description" role="status">{{ stateLabel }}</span>
       <p v-if="environmentUsable && error" class="sandbox-browser-error" role="alert">{{ error }}</p>
     </div>

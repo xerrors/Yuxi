@@ -16,9 +16,13 @@ Chart 的 xAxis 容易被理解为坐标轴类型，而实际协议要求它引�
 
 内置 `backend/yuxi/modules/extensions/skills/builtin/chat-widgets/SKILL.md` 拥有模型可见说明：xAxis 与 series.dataKey 是数据列名引用；先确定数据列名，再填写引用，输出前逐条核对字段存在、类型和字段集合。现有分类模板使用 activity 数据列，消除 category 看起来像固定轴类型的歧义。采用通用字段契约，不追加领域示例或猜测映射。
 
+可选数值字段 `yAxisMin` 设置单张图的纵轴下限，绝对值最多 1e12，且不能高于任一系列的数据点。省略时沿用 ECharts 默认下限。
+
 ## 替代方案
 
 不断追加天气、价格等模板会扩大维护面且无法覆盖任意字段改名。解析器猜测日期列会在多列数据中改变用户意图。只改错误提示能改善定位，但无法减少生成侧的歧义。
+
+全部图表默认缩放会改变已有持久消息的视觉比例。按图设置保留作者选择展示范围的能力。
 
 ## 后果
 
@@ -26,8 +30,4 @@ Chart 的 xAxis 容易被理解为坐标轴类型，而实际协议要求它引�
 
 ## 验证
 
-`docker compose exec -T frontend node --test test/unit/widgetChartValidation.test.js`：Passed，24 项通过，覆盖缺字段、类型、范围、重复引用、额外字段、记录数和合法边界；不同业务列名同步改名后均可解析，遗漏同步时准确拒绝。新增提示断言在修复前因聚合文案而失败。
-
-Skill 的四个现有 widget 围栏均经实际 parseWidget 验证通过。真实 Vite 页面上的 WidgetRenderer 显示具体横轴缺失、系列缺失和超限错误，修正 xAxis 后正常绘制 SVG 图表；浅深色截图已核对。
-
-前端完整 unit 616 项、lint、typecheck、build 及工程契约检查 Passed；新增通用列名测试另行通过。真实模型生成效果评测 Not run：本次验证覆盖说明与可执行契约的一致性，未进行模型调用。
+解析器单测 `widgetChartValidation.test.js` 覆盖列引用、数值范围，以及后续记录中低于下限的其他系列。浏览器回归 `widgetCompositionLayout.js` 对同组数据核对显式下限和默认零刻度，并检查悬停和表格中的原始数值。

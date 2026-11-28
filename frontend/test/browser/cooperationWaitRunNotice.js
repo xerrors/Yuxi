@@ -16,7 +16,10 @@ async page => {
     const completed = phase === 'completed'
     const resumed = completed || phase === 'resuming'
     const runs = [waitRun]
-    if (resumed) runs.push({ id: resumeId, turn_id: turnId, status: completed ? 'completed' : 'running', run_type: 'resume' })
+    if (resumed) runs.push({
+      id: resumeId, turn_id: turnId, status: completed ? 'completed' : 'running', run_type: 'resume',
+      timing: completed ? { finished_at: '2026-11-26T10:01:02Z', total_latency_ms: 2000 } : undefined
+    })
     return {
       id: turnId, status: completed ? 'completed' : ['cancelled', 'next-turn'].includes(phase) ? 'cancelled' : 'in_progress',
       yuxi: {
@@ -35,7 +38,7 @@ async page => {
   const nextTurn = { id: nextTurnId, status: 'completed', yuxi: {
     current_run_id: nextRunId, result_run_id: nextRunId, waitpoint: null,
     runs: [{ id: nextRunId, turn_id: nextTurnId, status: 'completed', run_type: 'chat' }],
-    output: [message(nextRunId, followUp, 'final_answer', nextTurnId)]
+    output: [message(nextRunId, followUp, undefined, nextTurnId)]
   } }
   const priorTurnId = 'prior-cooperation-turn', priorWaitId = 'prior-wait', priorResumeId = 'prior-resume'
   const priorAnswer = '历史协作已续跑并完成。'
@@ -92,6 +95,7 @@ async page => {
     if (pathname === '/api/v1/agents/sessions') return reply({ data: [thread()], has_more: false })
     if (pathname.endsWith('/queue')) return reply({ inputs: [], status: 'ready' })
     if (pathname.endsWith('/cooperation')) return reply({ sessions: [] })
+    if (pathname.endsWith('/feedback')) return reply({ items: [] })
     if (pathname === '/api/system/info') return reply({ success: true, data: { branding: { name: 'Yuxi' } } })
     if (pathname === '/api/auth/me') return reply({ id: 1, uid: 'cooperation-wait-user', username: '测试用户', role: 'user' })
     if (pathname === '/api/agent') return reply({ agents: [agent] })
@@ -127,7 +131,17 @@ async page => {
     await page.getByText(finalMessage, { exact: true }).waitFor()
     await waiting.waitFor({ state: 'hidden' })
     if (await interrupted.count()) throw new Error('同一轮恢复后仍显示历史等待段的中断提示')
+    const completedGroup = page.locator('.group-box').filter({ hasText: finalMessage })
+    const completedFooter = completedGroup.locator('.refs')
+    await completedFooter.locator('button[aria-label="点赞"]:enabled').waitFor()
+    await completedFooter.getByRole('button', { name: '点踩', exact: true }).waitFor()
+    await completedFooter.getByTitle('复制', { exact: true }).waitFor()
+    await completedFooter.hover()
+    await completedFooter.getByTitle('点击显示执行耗时', { exact: true }).click()
+    await completedFooter.getByText('耗时 2.0s', { exact: true }).waitFor()
+    await completedGroup.screenshot({ path: '/tmp/yuxi-completed-message-footer.png' })
     const cancelled = page.getByText('本次运行已取消', { exact: true })
+    const cancelledGroup = page.locator('.group-box').filter({ has: cancelled })
     phase = 'waiting'
     await reopenStreaming()
     await checkWaiting()
@@ -139,19 +153,35 @@ async page => {
     finishStream('cancelled', runId)
     await snapshotFailures
     await cancelled.waitFor({ timeout: 5000 })
+    if (await cancelledGroup.locator('.refs').count()) throw new Error('取消后仍渲染消息操作栏')
     snapshotUnavailable = false
+    await page.evaluate(() => localStorage.setItem('theme', 'dark'))
+    await page.setViewportSize({ width: 1024, height: 768 })
     await page.reload()
     await cancelled.waitFor()
+    await cancelledGroup.getByText(waitMessage, { exact: true }).waitFor()
+    if (await cancelledGroup.locator('.refs').count()) throw new Error('刷新后仍渲染已取消消息的操作栏')
+    await cancelledGroup.screenshot({ path: '/tmp/yuxi-cancelled-message.png' })
     if (await interrupted.count()) throw new Error('已取消的等待轮次仍显示中断提示')
     phase = 'next-turn'
     await page.reload()
     await page.getByText(followUp, { exact: true }).waitFor()
+    const legacyFooter = page.locator('.group-box').filter({ hasText: followUp }).locator('.refs')
+    await legacyFooter.getByTitle('复制', { exact: true }).waitFor()
+    if (await legacyFooter.locator('.feedback-vote').count()) throw new Error('未标记最终答复的历史消息不应显示评价')
     await page.getByText(waitMessage, { exact: true }).waitFor()
     await page.getByText(priorAnswer, { exact: true }).waitFor()
     await cancelled.waitFor({ timeout: 5000 })
     if (await interrupted.count()) throw new Error('历史取消的轮次显示中断提示')
     if (readPriorTurn) throw new Error('存在明确续跑的历史等待段重复读取了轮次详情')
-    return { waiting: true, refreshed: true, resumed: true, cancelled: true, cancelledHistory: true }
+
+    nextTurn.yuxi.output = [message(nextRunId, '   ', 'final_answer', nextTurnId)]
+    await page.reload()
+    const ended = page.getByText('本次运行已结束', { exact: true })
+    await ended.waitFor()
+    const emptyRunGroup = page.locator('.group-box').filter({ has: ended })
+    if (await emptyRunGroup.locator('.refs').count()) throw new Error('空白最终答复仍显示消息操作栏')
+    return { waiting: true, refreshed: true, resumed: true, cancelled: true, cancelledHistory: true, emptyFinalAnswer: true }
   } finally {
     for (const release of streams) release('')
     await page.goto('about:blank')
