@@ -21,7 +21,7 @@ async function createForm(selection) {
     configurableItems: ref({ knowledges: item })
   }
   const props = reactive({ modelValue: state.agentConfig.value, configurableItems: state.configurableItems.value,
-    segment: 'tools', showSegmented: false, readonly: false, creatableResourceKinds: [] })
+    readonly: false, creatableResourceKinds: [] })
   let form
   await renderToString(createSSRApp({ setup() {
     form = component.setup(props, { expose() {}, emit(name, value) {
@@ -36,11 +36,11 @@ for (const selection of ['all', []]) {
   test(`空资源分组隐藏且保留配置 ${JSON.stringify(selection)}，候选项新增后显示`, async () => {
     const { state, form } = await createForm(selection)
     assert.deepEqual(form.filteredConfigurableItems.value, {})
-    assert.equal(form.isCurrentSegmentEmpty.value, true)
+    assert.equal(Object.keys(form.filteredConfigurableItems.value).length, 0)
     assert.deepEqual(state.agentConfig.value.knowledges, selection)
     state.configurableItems.value.knowledges.options.push({ value: 'kb-a', label: '知识库 A' })
     assert.ok(form.filteredConfigurableItems.value.knowledges)
-    assert.equal(form.isCurrentSegmentEmpty.value, false)
+    assert.equal(Object.keys(form.filteredConfigurableItems.value).length, 1)
     assert.deepEqual(state.agentConfig.value.knowledges, selection)
   })
 }
@@ -98,4 +98,20 @@ test('选择全部或历史知识库连接器时仍需启用知识库插件', as
     props.modelValue = { knowledges: ['kb-a'], plugins: [], mcps }
     assert.equal(form.shouldShowKnowledgePluginWarning('knowledges'), true)
   }
+})
+
+test('连续配置保留字段顺序和摘要提示词的编辑类型', async () => {
+  const { form, props } = await createForm(undefined)
+  props.modelValue = {}
+  props.configurableItems = {
+    model: { kind: 'llm', type: 'string' },
+    system_prompt: { kind: 'prompt', type: 'string' },
+    mcps: { kind: 'mcps', type: 'list', options: [{ key: 'mcp', name: '连接器' }] },
+    summary_threshold: { type: 'number' },
+    summary_prompt: { kind: 'prompt', type: 'string' },
+    summary_keep_messages: { type: 'number' }
+  }
+
+  assert.deepEqual(Object.keys(form.filteredConfigurableItems.value), Object.keys(props.configurableItems))
+  assert.equal(form.filteredConfigurableItems.value.summary_prompt.kind, 'prompt')
 })

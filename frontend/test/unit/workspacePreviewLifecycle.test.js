@@ -11,7 +11,7 @@ async function mainRegion(component, state) {
   const app = createSSRApp({ ...component, setup: () => state })
   app.config.warnHandler = () => {}
   const html = await renderToString(app)
-  return html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)[1]
+  return html.match(/<section\b[^>]*class="sidebar-page-content"[^>]*>([\s\S]*?)<\/section>/)[1]
 }
 
 test('概览文件在主区域预览，关闭返回概览，重新打开按用户操作记录', async (t) => {

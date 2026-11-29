@@ -85,7 +85,7 @@ async page => {
     await chart.getByText('上报完整', { exact: true }).waitFor()
     check((await chart.locator('.dashboard-metric-value').allTextContents()).join() === '0,0,0', '真实零被显示成未知')
     await page.goto(`${origin}/agent-manage?tab=schedules`)
-    await page.locator('.task-row').filter({ hasText: job.name }).click()
+    await page.locator('.task-card').getByRole('button', { name: job.name, exact: true }).click()
     const history = page.locator('.history-section')
     await history.getByText('25 条', { exact: true }).waitFor()
     check(await history.locator('.run-row').count() === 10, '第一页未显示十条')

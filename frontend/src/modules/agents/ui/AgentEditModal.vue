@@ -5,17 +5,12 @@ import { message, Modal } from 'ant-design-vue'
 import {
   ArrowLeft,
   ArrowRight,
-  Bot,
   FileArchive,
-  Microscope,
   Plus,
   RefreshCw,
-  Settings2,
-  SlidersHorizontal,
   Upload,
   User,
   Users,
-  Wrench,
   X
 } from '@lucide/vue'
 
@@ -25,6 +20,7 @@ import { skillApi } from '@/apis/skill_api'
 import { isAllAgentResourceSelection, normalizeAgentConfigurableItems } from '@/modules/agents/model/agentConfigUtils'
 import McpFormModal from '@/modules/extensions/ui/McpFormModal.vue'
 import SkillInstallFlowModal from '@/modules/extensions/ui/SkillInstallFlowModal.vue'
+import AgentEditorSurface from '@/modules/agents/ui/AgentEditorSurface.vue'
 import AgentBoundSkillPanel from '@/modules/agents/ui/AgentBoundSkillPanel.vue'
 import AgentRuntimeConfigForm from '@/modules/agents/ui/AgentRuntimeConfigForm.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
@@ -36,22 +32,23 @@ import { useUserStore } from '@/modules/identity'
 import { MAX_IMAGE_UPLOAD_SIZE_BYTES, MAX_IMAGE_UPLOAD_SIZE_MB } from '@/shared/lib/upload_limits'
 
 const props = defineProps({
-  backendOptions: { type: Array, default: () => [] }
+  backendOptions: { type: Array, default: () => [] },
+  inline: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['saved'])
+const emit = defineEmits(['saved', 'detail-closed'])
 
 const userStore = useUserStore()
 const agentStore = useAgentStore()
 const router = useRouter()
 
 const DEFAULT_AGENT_BACKEND_ID = 'ChatbotAgent'
-const runtimeAgentModalTabs = ['model', 'tools', 'other']
 
 const showAgentModal = ref(false)
 const editingAgentId = ref(null)
+const inlineEdit = computed(() => props.inline && Boolean(editingAgentId.value))
+const inlineAgentId = computed(() => showAgentModal.value && inlineEdit.value ? editingAgentId.value : '')
 const editingCapabilities = ref({})
-const agentModalActiveTab = ref('basic')
 const agentIconUploading = ref(false)
 const saving = ref(false)
 const boundSkillSaving = ref(false)
@@ -75,7 +72,9 @@ const sharedSkillFlow = ref(null)
 const resourceCreationOpen = computed(() => mcpCreateOpen.value || sharedSkillPreparing.value || sharedSkillOpen.value)
 const openingBlocked = computed(() => saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value
   || (showAgentModal.value && createOutcomeUnknown.value))
-onBeforeRouteLeave(() => !(saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value))
+onBeforeRouteLeave(() => props.inline
+  ? closeAgentModal()
+  : !(saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value))
 let createConfigRevision = 0
 // 新的打开或关闭操作使旧编辑响应失效，避免覆盖创建草稿。
 let modalOpenRevision = 0
@@ -83,6 +82,7 @@ const agentShareConfigFormRef = ref(null)
 const shareConfigNeedsRepair = ref(false)
 const agentNameInputRef = ref(null)
 const agentModalContentRef = ref(null)
+const agentModalMainRef = ref(null)
 const agentShareConfig = ref({
   version: 2,
   read_scope: { access_level: 'user', department_ids: [], user_uids: [] },
@@ -185,24 +185,6 @@ const captureProfileBaseline = () => {
 
 const hasAnyUnsavedChanges = computed(() => agentStore.hasConfigChanges || hasProfileChanges.value)
 
-const agentModalMenuItems = computed(() => {
-  const items = [{ key: 'basic', label: '基本信息', icon: Bot }]
-  if (editingAgentId.value) {
-    items.push(
-      { key: 'model', label: '模型配置', icon: SlidersHorizontal },
-      { key: 'tools', label: '工具配置', icon: Wrench },
-      { key: 'skill', label: '专属 Skill', icon: Microscope },
-      { key: 'other', label: '其他配置', icon: Settings2 }
-    )
-  }
-  return items
-})
-
-const showAgentModalSidebar = computed(() => agentModalMenuItems.value.length > 1)
-const runtimeConfigSegment = computed(() =>
-  runtimeAgentModalTabs.includes(agentModalActiveTab.value) ? agentModalActiveTab.value : 'model'
-)
-const isRuntimeAgentModalTab = (key) => runtimeAgentModalTabs.includes(key)
 const getDefaultBackendId = () =>
   props.backendOptions.length === 1 ? props.backendOptions[0].value : DEFAULT_AGENT_BACKEND_ID
 
@@ -297,7 +279,6 @@ const openCreate = () => {
   modalOpenRevision += 1
   editingAgentId.value = null
   editingCapabilities.value = {}
-  agentModalActiveTab.value = 'basic'
   resetAgentForm()
   createSkillFile.value = null
   createContext.value = {}
@@ -434,11 +415,12 @@ const openEdit = async (agent) => {
     message.warning('当前智能体不可编辑')
     return
   }
+  if (inlineAgentId.value && !await canDismiss()) return
+  if (revision !== modalOpenRevision || openingBlocked.value) return
 
   editingCapabilities.value = detail
   createOutcomeUnknown.value = false
   editingAgentId.value = detail.agent_id
-  agentModalActiveTab.value = 'basic'
   Object.assign(agentForm, {
     slug: detail.agent_id || '',
     name: detail.name || '',
@@ -462,6 +444,9 @@ const openEdit = async (agent) => {
   if (revision !== modalOpenRevision || openingBlocked.value) return
   captureProfileBaseline()
   showAgentModal.value = true
+  await nextTick()
+  if (agentModalMainRef.value) agentModalMainRef.value.scrollTop = 0
+  if (inlineEdit.value) agentModalContentRef.value?.focus({ preventScroll: true })
 }
 
 const restoreChatAgentSelectionIfNeeded = async () => {
@@ -470,33 +455,47 @@ const restoreChatAgentSelectionIfNeeded = async () => {
   if (fallbackAgentId) await agentStore.selectAgent(fallbackAgentId)
 }
 
-const selectAgentModalTab = (tab) => {
-  if (boundSkillSaving.value) return
-  agentModalActiveTab.value = tab
+/** 更换内嵌编辑对象前保护草稿，同时保留弹窗创建的放弃确认。 */
+const canDismiss = async () => {
+  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || discardConfirmOpen.value) return false
+  if (!showAgentModal.value) return true
+
+  const needsConfirmation = editingAgentId.value
+    ? inlineEdit.value && hasAnyUnsavedChanges.value
+    : snapshotCreateDraft() !== initialCreateDraft.value
+  if (!needsConfirmation) return true
+
+  discardConfirmOpen.value = true
+  const discard = await new Promise((resolve) => Modal.confirm({
+    title: editingAgentId.value ? '放弃智能体修改？' : '放弃创建智能体？',
+    content: '已填写的内容尚未保存。',
+    okText: editingAgentId.value ? '放弃修改' : '放弃创建',
+    cancelText: '继续编辑',
+    afterClose: () => { if (showAgentModal.value) agentModalContentRef.value?.focus({ preventScroll: true }) },
+    onOk: () => resolve(true),
+    onCancel: () => resolve(false)
+  }))
+  discardConfirmOpen.value = false
+  return discard
 }
 
-/** 关闭新建前确认放弃输入，编辑和提交中的限制沿用原流程。 */
+/** 关闭时使仍在读取的旧编辑请求失效。 */
 const closeAgentModal = async () => {
-  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || discardConfirmOpen.value) return
-  if (!editingAgentId.value && snapshotCreateDraft() !== initialCreateDraft.value) {
-    discardConfirmOpen.value = true
-    const discard = await new Promise((resolve) => Modal.confirm({
-      title: '放弃创建智能体？',
-      content: '已填写的内容尚未保存。',
-      okText: '放弃创建',
-      cancelText: '继续编辑',
-      afterClose: () => { if (showAgentModal.value) agentModalContentRef.value?.focus() },
-      onOk: () => resolve(true),
-      onCancel: () => resolve(false)
-    }))
-    discardConfirmOpen.value = false
-    if (!discard) return
-  }
+  if (!await canDismiss()) return false
   modalOpenRevision += 1
+  const wasOpen = showAgentModal.value
+  if (inlineAgentId.value && agentStore.selectedAgentId === inlineAgentId.value) agentStore.resetAgentConfig()
   showAgentModal.value = false
   createConfigRevision += 1
   createConfigLoading.value = false
-  await restoreChatAgentSelectionIfNeeded()
+  if (wasOpen) await restoreChatAgentSelectionIfNeeded()
+  return true
+}
+
+/** 关闭详情后将焦点交还给管理列表。 */
+const closeInlineEditor = async () => {
+  const agentId = editingAgentId.value
+  if (await closeAgentModal()) emit('detail-closed', agentId)
 }
 
 /** 保留未保存的 Agent 配置，由父级统一执行 Skill 编辑跳转。 */
@@ -511,6 +510,7 @@ const navigateToSkill = async (route) => {
 }
 
 const beforeAgentIconUpload = (file) => {
+  if (openingBlocked.value) return false
   if (!file.type.startsWith('image/')) {
     message.error('只能上传图片文件')
     return false
@@ -561,7 +561,6 @@ const buildAgentPayload = () => {
 const saveAgent = async () => {
   if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || createOutcomeUnknown.value || createConfigLoading.value) return
   if (!agentForm.name.trim()) {
-    agentModalActiveTab.value = 'basic'
     if (!editingAgentId.value) {
       createAdvancedOpen.value = false
       createError.value = '请填写智能体名称'
@@ -575,7 +574,6 @@ const saveAgent = async () => {
     ? agentShareConfigFormRef.value?.validate?.()
     : null
   if (validation && !validation.valid) {
-    agentModalActiveTab.value = 'basic'
     if (!editingAgentId.value) {
       createAdvancedOpen.value = false
       createError.value = validation.message
@@ -597,6 +595,7 @@ const saveAgent = async () => {
       }
       const updated = await agentStore.updateAgentProfile(editingAgentId.value, payload)
       shareConfigNeedsRepair.value = false
+      if (inlineEdit.value) editingCapabilities.value = updated
       captureProfileBaseline()
       emit('saved', { mode: 'edit', agent: updated })
       message.success(payload.config_json ? '智能体配置已保存。新建对话时生效。' : '智能体已保存')
@@ -606,8 +605,10 @@ const saveAgent = async () => {
       emit('saved', { mode: 'create', agent: created })
       message.success('智能体已创建')
     }
-    showAgentModal.value = false
-    await restoreChatAgentSelectionIfNeeded()
+    if (!inlineEdit.value) {
+      showAgentModal.value = false
+      await restoreChatAgentSelectionIfNeeded()
+    }
   } catch (error) {
     if (creatingRequest && (!error.status || error.status >= 500)) {
       createOutcomeUnknown.value = true
@@ -624,20 +625,17 @@ const saveAgent = async () => {
 defineExpose({
   openCreate,
   openEdit,
-  close: closeAgentModal
+  close: closeAgentModal,
+  inlineAgentId
 })
 </script>
 
 <template>
-  <a-modal
+  <AgentEditorSurface
     :open="showAgentModal"
-    class="agent-edit-modal"
-    :aria-label="agentModalTitle"
-    :class="{ 'create-agent-modal': !editingAgentId }"
-    :width="editingAgentId ? 820 : 740"
-    :centered="!editingAgentId"
-    :footer="null"
-    :closable="false"
+    :editing="Boolean(editingAgentId)"
+    :inline="inlineEdit"
+    :title="agentModalTitle"
     @cancel="closeAgentModal"
     @after-open-change="handleAgentModalAfterOpenChange"
   >
@@ -660,15 +658,34 @@ defineExpose({
           </a-segmented>
           <span v-else class="agent-modal-title">个人使用</span>
         </div>
+        <h2 v-else-if="inlineEdit" class="agent-modal-title inline-editor-title" :title="agentForm.name">
+          {{ agentForm.name || agentModalTitle }}
+        </h2>
         <span v-else class="agent-modal-title">{{ agentModalTitle }}</span>
         <div v-if="!editingAgentId" class="create-dialog-header-actions">
           <span class="create-dialog-location">{{ createAdvancedOpen ? '高级配置 · 可选' : '基本信息' }}</span>
           <a-button type="text" class="create-dialog-close" aria-label="关闭创建弹窗" :disabled="saving || agentIconUploading || resourceCreationOpen" @click="closeAgentModal"><X :size="18" aria-hidden="true" /></a-button>
         </div>
-        <div class="agent-modal-actions" v-else-if="hasAnyUnsavedChanges">
-          <a-button :disabled="saving || boundSkillSaving" @click="closeAgentModal">取消</a-button>
-          <a-button type="primary" :loading="saving" :disabled="boundSkillSaving || agentIconUploading || resourceCreationOpen || createOutcomeUnknown || createConfigLoading" @click="saveAgent">
+        <div v-else-if="inlineEdit || hasAnyUnsavedChanges" class="agent-modal-actions">
+          <a-button v-if="!inlineEdit" :disabled="saving || boundSkillSaving" @click="closeAgentModal">取消</a-button>
+          <a-button
+            v-if="hasAnyUnsavedChanges"
+            type="primary"
+            :loading="saving"
+            :disabled="boundSkillSaving || agentIconUploading || resourceCreationOpen || createOutcomeUnknown || createConfigLoading"
+            @click="saveAgent"
+          >
             保存
+          </a-button>
+          <a-button
+            v-if="inlineEdit"
+            type="text"
+            class="inline-editor-close lucide-icon-btn"
+            aria-label="关闭智能体详情"
+            :disabled="openingBlocked"
+            @click="closeInlineEditor"
+          >
+            <X :size="16" aria-hidden="true" />
           </a-button>
         </div>
       </div>
@@ -677,29 +694,9 @@ defineExpose({
       ref="agentModalContentRef"
       tabindex="-1"
       class="agent-modal-content"
-      :class="{
-        'without-sidebar': !showAgentModalSidebar,
-        'create-mode': !editingAgentId
-      }"
+      :class="{ 'create-mode': !editingAgentId, 'inline-mode': inlineEdit }"
     >
-      <aside v-if="showAgentModalSidebar" class="agent-modal-sidebar" aria-label="智能体配置分组">
-        <button
-          v-for="item in agentModalMenuItems"
-          :key="item.key"
-          type="button"
-          class="agent-modal-nav-item"
-          :class="{ active: agentModalActiveTab === item.key }"
-          :disabled="boundSkillSaving"
-          @click="selectAgentModalTab(item.key)"
-        >
-          <span class="nav-item-main">
-            <component :is="item.icon" :size="16" />
-            <span>{{ item.label }}</span>
-          </span>
-        </button>
-      </aside>
-
-      <div class="agent-modal-main">
+      <div ref="agentModalMainRef" class="agent-modal-main">
         <a-alert v-if="!editingAgentId && (createOutcomeUnknown || createError)" class="create-save-error" :type="createOutcomeUnknown ? 'warning' : 'error'" show-icon :message="createOutcomeUnknown ? '创建结果尚未确认，请取消并刷新列表核对。' : createError" />
         <a-alert
           v-if="shareConfigNeedsRepair"
@@ -708,7 +705,7 @@ defineExpose({
           role="alert"
           message="共享配置无效。已暂设为仅所有者，请检查共享范围并保存。"
         />
-        <section v-show="editingAgentId ? agentModalActiveTab === 'basic' : !createAdvancedOpen" class="agent-modal-section">
+        <section v-show="editingAgentId || !createAdvancedOpen" class="agent-modal-section" :inert="saving || boundSkillSaving">
           <div class="agent-profile-header">
             <div class="agent-icon-preview" aria-label="智能体图标与名称">
               <div class="agent-profile-main">
@@ -839,18 +836,15 @@ defineExpose({
           </div>
         </section>
 
-        <section v-if="editingAgentId && agentModalActiveTab === 'skill'" class="agent-modal-section">
-          <AgentBoundSkillPanel :key="editingAgentId" :agent-slug="editingAgentId" @navigate="navigateToSkill" @busy="boundSkillSaving = $event" />
-        </section>
-
         <section
           v-if="editingAgentId || createAdvancedOpen || Object.keys(createConfigItems).length"
-          v-show="editingAgentId ? isRuntimeAgentModalTab(agentModalActiveTab) : createAdvancedOpen"
+          v-show="editingAgentId || createAdvancedOpen"
           ref="createConfigSectionRef"
           :tabindex="editingAgentId ? null : -1"
-          :aria-label="editingAgentId ? null : '高级配置'"
+          :aria-label="editingAgentId ? '配置' : '高级配置'"
           class="agent-modal-section runtime-section"
         >
+          <h2 v-if="editingAgentId" class="edit-section-title">配置</h2>
           <a-form v-if="!editingAgentId" :model="agentForm" layout="vertical" class="create-identity-form">
             <a-form-item name="slug" html-for="agent-profile-slug">
               <template #label>Agent 标识 <small>可选</small></template>
@@ -873,8 +867,6 @@ defineExpose({
               :configurable-items="runtimeConfigItems"
               :readonly="runtimeConfigReadonly"
               :creatable-resource-kinds="creatableResourceKinds"
-              :segment="editingAgentId ? runtimeConfigSegment : 'all'"
-              :show-segmented="false"
               @refresh="refreshRuntimeOptions"
               @manage-resource="manageRuntimeResource"
             >
@@ -887,6 +879,15 @@ defineExpose({
             </AgentRuntimeConfigForm>
           </a-spin>
         </section>
+        <section v-if="showAgentModal && editingAgentId" class="agent-modal-section">
+          <AgentBoundSkillPanel
+            :key="editingAgentId"
+            :agent-slug="editingAgentId"
+            :disabled="openingBlocked"
+            @navigate="navigateToSkill"
+            @busy="boundSkillSaving = $event"
+          />
+        </section>
       </div>
     </div>
     <footer v-if="!editingAgentId" class="create-dialog-footer">
@@ -898,7 +899,7 @@ defineExpose({
         <a-button type="primary" :loading="saving" :disabled="boundSkillSaving || agentIconUploading || resourceCreationOpen || createOutcomeUnknown || createConfigLoading" @click="saveAgent">创建</a-button>
       </div>
     </footer>
-  </a-modal>
+  </AgentEditorSurface>
   <McpFormModal v-model:open="mcpCreateOpen" @submitted="handleMcpCreated" />
   <SkillInstallFlowModal :open="sharedSkillOpen" :flow="sharedSkillFlow" target="shared" @close="sharedSkillOpen = false" @completed="handleSharedSkillCreated" />
 </template>
@@ -906,6 +907,10 @@ defineExpose({
 <style lang="less" scoped>
 .create-usage-option { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
 .create-dialog-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.create-dialog-heading :deep(.ant-segmented-item-selected),
+.create-dialog-heading :deep(.ant-segmented-thumb) {
+  box-shadow: none;
+}
 .create-dialog-header-actions { display: flex; align-items: center; gap: 12px; }
 .create-dialog-location { color: var(--gray-700); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .create-dialog-close { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; }
@@ -916,7 +921,6 @@ defineExpose({
 .create-field-label { display: block; color: var(--gray-800); font-size: 12px; line-height: 18px; small { margin-left: 4px; color: var(--gray-600); font-weight: 400; } }
 .create-mode {
   .agent-modal-section { background: transparent; }
-  .agent-modal-main { padding: 16px 18px 24px 24px; }
   .agent-profile-header { margin-bottom: 24px; }
   .agent-icon-upload { border: 0; background: transparent; }
   .agent-icon-preview { align-items: flex-start; }
@@ -976,13 +980,21 @@ defineExpose({
 }
 
 .agent-modal-title {
+  margin: 0;
   color: var(--gray-900);
   font-size: 16px;
   font-weight: 600;
 }
 
+.inline-editor-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-modal-actions {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 8px;
 
@@ -991,94 +1003,35 @@ defineExpose({
   }
 }
 
+.agent-modal-actions .inline-editor-close {
+  min-width: 32px;
+  padding: 0;
+}
+
 .agent-modal-content {
   display: grid;
-  grid-template-columns: 144px minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   height: min(72vh, 640px);
   min-height: 0;
   overflow: hidden;
   background: var(--gray-0);
 
-  &.without-sidebar {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   &.create-mode {
     background: transparent;
-    grid-template-rows: minmax(0, 1fr);
     height: auto;
     min-height: 0;
     max-height: min(68vh, calc(100dvh - 200px));
 
-    .runtime-section { min-height: 0; }
   }
 }
 
-.agent-modal-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-height: 0;
-  padding: 8px;
-  overflow-y: auto;
-  background: transparent;
-}
+.agent-modal-content.inline-mode {
+  flex: 1;
+  height: auto;
 
-.agent-modal-nav-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  min-height: 34px;
-  padding: 6px 9px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--gray-800);
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background 0.16s ease,
-    border-color 0.16s ease,
-    color 0.16s ease;
-
-  &:hover {
-    background: var(--gray-50);
-    color: var(--gray-900);
+  .agent-modal-main {
+    padding-inline: var(--page-padding);
   }
-
-  &:focus-visible {
-    outline: 2px solid var(--main-100);
-    outline-offset: 1px;
-    border-color: var(--main-200);
-  }
-
-  &.active {
-    background: var(--gray-100);
-    color: var(--gray-900);
-
-    span {
-      font-weight: 600;
-    }
-  }
-}
-
-.nav-item-main {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  gap: 8px;
-
-  svg {
-    flex-shrink: 0;
-    color: var(--gray-600);
-  }
-}
-
-.agent-modal-nav-item.active .nav-item-main svg {
-  color: var(--gray-700);
 }
 
 .agent-modal-main {
@@ -1086,7 +1039,7 @@ defineExpose({
   min-height: 0;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  padding: 12px 18px 24px 8px;
+  padding: 16px 18px 24px 24px;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--gray-300) transparent;
@@ -1117,10 +1070,24 @@ defineExpose({
   background: var(--gray-0);
 }
 
+.agent-modal-content:not(.create-mode) {
+  .agent-modal-section + .agent-modal-section {
+    margin-top: 28px;
+    padding-top: 24px;
+    border-top: 1px solid var(--gray-150);
+  }
+}
+
+.edit-section-title {
+  margin: 0 0 16px;
+  color: var(--gray-900);
+  font-size: 16px;
+  font-weight: 600;
+}
+
 .runtime-section {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
 
   :deep(.agent-runtime-config-form) {
     display: flex;
@@ -1391,12 +1358,7 @@ defineExpose({
   }
 
   .agent-modal-content {
-    grid-template-columns: 1fr;
     height: min(78vh, 680px);
-
-    &:not(.without-sidebar) {
-      grid-template-rows: auto minmax(0, 1fr);
-    }
 
     &.create-mode {
       height: auto;
@@ -1405,16 +1367,6 @@ defineExpose({
     }
   }
 
-  .agent-modal-nav-item {
-    flex: 0 0 auto;
-    width: auto;
-    white-space: nowrap;
-  }
-
-  .agent-modal-sidebar {
-    flex-direction: row;
-    overflow-x: auto;
-  }
   .create-dialog-heading { gap: 8px; }
   .create-dialog-location { display: none; }
   .create-dialog-close { width: 44px; height: 44px; }

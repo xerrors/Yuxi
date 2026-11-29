@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   applyFrequencyChange,
   buildCronExpression,
+  compareScheduledJobs,
   describeSchedule,
   describeScheduledJob,
   oneTimeScheduleAt,
@@ -74,5 +75,21 @@ const endedJob = { status: 'ended', at: '2027-01-10T09:30:00+08:00', timezone: '
 assert.equal(describeScheduledJob(endedJob), '单次 2027-01-10 09:30 · Asia/Shanghai')
 assert.equal(scheduleStatus(endedJob), 'ended')
 assert.equal(scheduleStatus({ enabled: false }), 'paused')
+
+const scheduleJobs = [
+  { id: 'ended', status: 'ended', enabled: false, next_run_at: null },
+  { id: 'paused-newer', status: 'paused', next_run_at: '2026-11-29T00:00:00Z' },
+  { id: 'later', status: 'active', next_run_at: '2026-11-29T08:00:00Z' },
+  { id: 'unscheduled', status: 'active', next_run_at: null },
+  { id: 'sooner', enabled: true, next_run_at: '2026-11-29T09:00:00+08:00' },
+  { id: 'same-instant', status: 'active', next_run_at: '2026-11-29T01:00:00Z' },
+  { id: '900-us', status: 'active', next_run_at: '2026-11-29T01:00:00.000900Z' },
+  { id: '100-us', status: 'active', next_run_at: '2026-11-29T01:00:00.000100Z' },
+  { id: 'paused-older', enabled: false, next_run_at: '2026-11-28T00:00:00Z' }
+]
+assert.deepEqual(
+  [...scheduleJobs].sort(compareScheduledJobs).map(({ id }) => id),
+  ['sooner', 'same-instant', '100-us', '900-us', 'later', 'unscheduled', 'paused-newer', 'paused-older', 'ended']
+)
 
 console.log('scheduleFrequency: all assertions passed')

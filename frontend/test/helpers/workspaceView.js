@@ -51,6 +51,7 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
       name: 'workspace-view-boundaries', enforce: 'pre',
       resolveId(id, importer) {
         if (!importer?.includes('/pages/WorkspaceView.vue')) return
+        if (id.endsWith('/SidebarPageLayout.vue')) return
         if (id.endsWith('.vue')) return '\0workspace-view-child/' + id.split('/').at(-1).replace('.vue', '')
         if (id === 'vue-router') return '\0workspace-view-router'
         if (/\/modules\/identity(?:\/index\.js)?$/.test(id)) return '\0workspace-view-user'
@@ -60,7 +61,7 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
       load(id) {
         if (id.startsWith('\0workspace-view-child/')) {
           const name = id.split('/').at(-1)
-          return `import { h } from 'vue'; export default { render() { return h('section', { 'data-child': '${name}' }) } }`
+          return `import { h } from 'vue'; export default { render() { return h('div', { 'data-child': '${name}' }) } }`
         }
         return exports[id.replace('\0workspace-view-', '')]
       }

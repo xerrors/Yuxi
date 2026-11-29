@@ -138,6 +138,33 @@ export const describeSchedule = (schedule) => {
 
 export const scheduleStatus = (job) => job.status ?? (job.enabled ? 'active' : 'paused')
 
+const scheduleStatusOrder = { active: 0, paused: 1, ended: 2 }
+
+/** 依次排列已开启、已暂停和已结束任务，已开启任务按服务端下次执行时间排序。 */
+export function compareScheduledJobs(left, right) {
+  const status = scheduleStatus(left)
+  const order = scheduleStatusOrder[status] - scheduleStatusOrder[scheduleStatus(right)]
+  if (order || status !== 'active') return order
+
+  const leftTime = nextRunTimestamp(left)
+  const rightTime = nextRunTimestamp(right)
+  if (leftTime !== rightTime) return leftTime - rightTime
+  if (leftTime === Infinity) return 0
+  return subMillisecond(left.next_run_at) - subMillisecond(right.next_run_at)
+}
+
+/** 缺少下次执行时间的任务排在已开启组末尾。 */
+function nextRunTimestamp(job) {
+  const timestamp = Date.parse(job.next_run_at)
+  return Number.isNaN(timestamp) ? Infinity : timestamp
+}
+
+/** 服务端可返回微秒，毫秒相同时继续比较 ISO 小数秒的剩余位数。 */
+function subMillisecond(isoTime) {
+  const remainder = /\.\d{3}(\d+)/.exec(isoTime)?.[1]
+  return remainder ? Number('0.' + remainder) : 0
+}
+
 export const describeScheduledJob = (job) =>
   job.at
     ? `单次 ${job.at.slice(0, 16).replace('T', ' ')} · ${job.timezone}`

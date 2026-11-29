@@ -6,7 +6,10 @@ import { agentApi } from '@/apis/agent_api'
 import { skillApi } from '@/apis/skill_api'
 import MarkdownPreview from '@/modules/workspace/ui/MarkdownPreview.vue'
 
-const props = defineProps({ agentSlug: { type: String, required: true } })
+const props = defineProps({
+  agentSlug: { type: String, required: true },
+  disabled: { type: Boolean, default: false }
+})
 const emit = defineEmits(['navigate', 'busy'])
 const binding = ref(null)
 const content = ref('')
@@ -37,7 +40,7 @@ async function loadPreview() {
 }
 
 async function create() {
-  if (saving.value) return
+  if (props.disabled || saving.value) return
   saving.value = true
   emit('busy', true)
   try {
@@ -53,7 +56,7 @@ async function create() {
 }
 
 async function upload(file) {
-  if (saving.value) return
+  if (props.disabled || saving.value) return
   saving.value = true
   emit('busy', true)
   try {
@@ -72,7 +75,7 @@ async function upload(file) {
 }
 
 function selectPackage(event) {
-  if (saving.value) return
+  if (props.disabled || saving.value) return
   const file = event.target.files?.[0]
   event.target.value = ''
   if (!file) return
@@ -84,7 +87,7 @@ function selectPackage(event) {
 }
 
 function openDetail() {
-  if (saving.value || loading.value || !binding.value?.skill) return
+  if (props.disabled || saving.value || loading.value || !binding.value?.skill) return
   emit('navigate', {
     name: 'ExtensionSkillDetail',
     params: { slug: binding.value.skill.slug },
@@ -99,15 +102,15 @@ onMounted(load)
   <section class="bound-skill-panel">
     <header class="bound-skill-header">
       <div>
-        <h3>专属 Skill</h3>
+        <h2>专属 Skill</h2>
         <p>操作流程与资源，运行时自动加载。</p>
       </div>
       <div v-if="binding?.skill && !error" class="header-actions">
-        <a-button type="text" :disabled="saving || loading" @click="load">
+        <a-button type="text" :disabled="disabled || saving || loading" @click="load">
           <template #icon><RefreshCw :size="14" /></template>
           刷新
         </a-button>
-        <a-button :disabled="saving || loading" @click="openDetail">{{ binding.can_manage ? '编辑 Skill' : '查看文件' }}</a-button>
+        <a-button :disabled="disabled || saving || loading" @click="openDetail">{{ binding.can_manage ? '编辑 Skill' : '查看文件' }}</a-button>
       </div>
     </header>
     <div v-if="loading" class="skill-loading"><a-spin aria-label="加载专属 Skill" /></div>
@@ -122,14 +125,14 @@ onMounted(load)
         <BookOpen :size="28" :stroke-width="1.4" class="empty-icon" aria-hidden="true" />
         <p>尚未添加专属 Skill</p>
         <div v-if="binding?.can_manage" class="empty-actions">
-          <a-button :loading="saving" @click="create">
+          <a-button :loading="saving" :disabled="disabled" @click="create">
             <template #icon><Plus :size="14" /></template>
             创建 Skill
           </a-button>
-          <a-button type="text" :disabled="saving" @click="fileInput.click()">导入 ZIP</a-button>
+          <a-button type="text" :disabled="disabled || saving" @click="fileInput.click()">导入 ZIP</a-button>
         </div>
       </div>
-      <input v-if="binding?.can_manage && !binding.skill" ref="fileInput" type="file" accept=".zip" hidden @change="selectPackage" />
+      <input v-if="binding?.can_manage && !binding.skill" ref="fileInput" type="file" accept=".zip" :disabled="disabled || saving" hidden @change="selectPackage" />
     </template>
   </section>
 </template>
@@ -146,9 +149,9 @@ onMounted(load)
   justify-content: space-between;
   gap: 12px;
 }
-h3 {
+h2 {
   margin: 0 0 6px;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--color-text);
 }
