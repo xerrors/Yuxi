@@ -586,9 +586,9 @@ async def test_steer_successor_waits_for_durable_runtime_cleanup(sessions, monke
         assert (await db.get(AgentRun, successor_id)).status == "pending"
     assert resource.read_text() == "owned"
 
-    def cleanup(uid, run_id):
-        """释放指定旧 Run 的资源。"""
-        assert (uid, run_id) == (current.uid, current.id)
+    def cleanup(uid, run_id, owner):
+        """释放指定旧 Run 的资源；销毁绑定持久化的 attempt owner，供 provider 精确过滤。"""
+        assert (uid, run_id, owner) == (current.uid, current.id, "owner")
         resource.unlink(missing_ok=True)
 
     monkeypatch.setattr(run_lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=cleanup))

@@ -20,7 +20,7 @@ import yuxi.modules.agents.services.leases as lease_worker
 import yuxi.modules.agents.services.runner as run_worker
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.messages import Message
-from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
@@ -628,10 +628,10 @@ async def test_runtime_cleanup_does_not_hold_db_transaction_during_release(postg
 
         started = threading.Event()
         proceed = threading.Event()
-        calls: list[tuple[str, str]] = []
+        calls: list[tuple[str, str, str | None]] = []
 
-        def cleanup_run(uid: str, target_run_id: str) -> None:
-            calls.append((uid, target_run_id))
+        def cleanup_run(uid: str, target_run_id: str, owner: str | None) -> None:
+            calls.append((uid, target_run_id, owner))
             started.set()
             assert proceed.wait(timeout=10)
 
@@ -654,13 +654,14 @@ async def test_runtime_cleanup_does_not_hold_db_transaction_during_release(postg
 
         async with postgres_sessions() as db:
             assert (await db.get(AgentRun, run_id)).runtime_cleanup_pending is False
-        assert calls and calls[0][1] == run_id
+        # 无 attempt 记录时 owner 为空：保持既有全量清理语义，不猜测身份。
+        assert calls == [(run.uid, run_id, None)]
     finally:
         await cleanup_agent_run_threads(postgres_sessions, [thread_id])
 
 
 async def test_runtime_cleanup_does_not_release_another_generations_flag(postgres_sessions, monkeypatch: pytest.MonkeyPatch):
-    """越代守卫：旧清理者苏醒时 Run 已被新 attempt 领取并再次挂起责任，不得清除新一代标志。"""
+    """越代守卫：旧清理者苏醒时 Run 已被新 attempt 领取并再次挂起责任，不得清除新一代标志，也不得记为成功。"""
     run_id, thread_id, _ = await _create_run(postgres_sessions, status="pending")
     let_finish = threading.Event()
     try:
@@ -691,11 +692,87 @@ async def test_runtime_cleanup_does_not_release_another_generations_flag(postgre
             gen2.runtime_cleanup_pending = True
             await db.commit()
         let_finish.set()
-        assert await asyncio.wait_for(task, 10) is True
+        # 责任仍悬挂且归新一代：本方交还被跳过，调用方（恢复扫描/retry 收尾）不得把清理记为成功。
+        assert await asyncio.wait_for(task, 10) is False
         async with postgres_sessions() as db:
             assert (await db.get(AgentRun, run_id)).runtime_cleanup_pending is True
     finally:
         let_finish.set()
+        async with postgres_sessions() as db:
+            current = await db.get(AgentRun, run_id)
+            if current is not None:
+                current.runtime_cleanup_pending = False
+                await db.commit()
+        await cleanup_agent_run_threads(postgres_sessions, [thread_id])
+
+
+async def test_interleaved_cleanup_destroys_only_the_attempt_it_owns(postgres_sessions, monkeypatch, tmp_path):
+    """交错两清理者：迟到的旧清理只作用于它负责的那一次执行，新 attempt 的命令仍可运行。
+
+    以文件模拟沙盒资源：provider 按 owner 精确销毁（等价 Container 的 label 校验与
+    Cube 的命令 owner 过滤）。旧清理者被放行前，先让责任交还、新 attempt 领取并启动
+    新命令；迟到的销毁必须跳过新命令，且越代不得把清理记为成功。
+    """
+    run_id, thread_id, _ = await _create_run(postgres_sessions, status="pending")
+    stale_marker = tmp_path / "command-stale-attempt"
+    stale_marker.write_text("running")
+    new_marker = tmp_path / "command-new-attempt"
+    entered = threading.Event()
+    proceed = threading.Event()
+    calls: list[tuple[str, str, str | None]] = []
+    try:
+        async with postgres_sessions() as db:
+            staged = await db.get(AgentRun, run_id)
+            staged.runtime_cleanup_pending = True
+            db.add(
+                AgentRunAttempt(
+                    run_id=run_id,
+                    attempt_no=1,
+                    worker_id="stale-attempt",
+                    started_at=utc_now(),
+                    finished_at=utc_now(),
+                    outcome="retry_released",
+                )
+            )
+            await db.commit()
+
+        def cleanup_run(uid: str, target_run_id: str, owner: str | None) -> None:
+            calls.append((uid, target_run_id, owner))
+            entered.set()
+            assert proceed.wait(timeout=10)
+            (tmp_path / f"command-{owner}").unlink(missing_ok=True)
+
+        monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(cleanup_run)})())
+        monkeypatch.setattr(lifecycle.pg_manager, "get_async_session_context", lambda: _session_context(postgres_sessions))
+        async with postgres_sessions() as db:
+            run = await db.get(AgentRun, run_id)
+        task = asyncio.create_task(lifecycle.complete_run_runtime_cleanup(run))
+        assert await asyncio.to_thread(entered.wait, 10)
+
+        async with postgres_sessions() as db:
+            # 第二清理者先行交还责任，新 attempt 领取并启动新命令；迟到的旧销毁此刻仍在途。
+            waiting = await db.get(AgentRun, run_id)
+            waiting.runtime_cleanup_pending = False
+            _, acquired = await AgentRunRepository(db).mark_running(run_id, worker_id="new-attempt", lease_seconds=60)
+            assert acquired
+            await db.commit()
+        new_marker.write_text("running")
+        async with postgres_sessions() as db:
+            current = await db.get(AgentRun, run_id)
+            current.runtime_cleanup_pending = True
+            await db.commit()
+
+        proceed.set()
+        assert await asyncio.wait_for(task, 10) is False
+        # 销毁请求携带旧 attempt 的持久 owner，而非已被清空的 Run 行字段。
+        assert calls == [(run.uid, run_id, "stale-attempt")]
+        assert not stale_marker.exists()
+        assert new_marker.read_text() == "running"
+        async with postgres_sessions() as db:
+            # 新一代悬挂责任归新一代清理者，旧清理者不得越代交还。
+            assert (await db.get(AgentRun, run_id)).runtime_cleanup_pending is True
+    finally:
+        proceed.set()
         async with postgres_sessions() as db:
             current = await db.get(AgentRun, run_id)
             if current is not None:
