@@ -854,6 +854,17 @@ class AgentRunRepository:
         await self.db.flush()
         return run, True
 
+    async def get_latest_attempt_identity(self, run_id: str) -> tuple[int, str] | None:
+        """读取最近一次领取的执行序号和沙盒 owner，包含已释放租约的 Attempt。"""
+        result = await self.db.execute(
+            select(AgentRunAttempt.attempt_no, AgentRunAttempt.worker_id)
+            .where(AgentRunAttempt.run_id == run_id)
+            .order_by(AgentRunAttempt.attempt_no.desc())
+            .limit(1)
+        )
+        row = result.one_or_none()
+        return (row.attempt_no, row.worker_id) if row is not None else None
+
     async def list_run_attempts(self, run_id: str) -> list[AgentRunAttempt]:
         """按执行序号读取一个 Run 的完整 attempt 历史。"""
         result = await self.db.execute(

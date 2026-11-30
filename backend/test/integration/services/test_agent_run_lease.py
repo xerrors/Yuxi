@@ -13,14 +13,14 @@ import pytest
 from agent_run_test_helpers import cleanup_agent_run_threads, create_agent_run
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.modules.agents.services.leases as lease_worker
 import yuxi.modules.agents.services.runner as run_worker
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.messages import Message
-from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
@@ -554,8 +554,6 @@ async def test_cancelling_recovery_isolates_bad_checkpoint(postgres_sessions, mo
 
 async def test_cancelled_cleanup_never_releases_responsibility_early(postgres_sessions, monkeypatch, tmp_path):
     """外部命令未结束时取消清理协程，不得提前交还清理责任；销毁期间不持有数据库事务/行锁，也不误清已领取的新 attempt。"""
-    from sqlalchemy import text
-
     sessions = postgres_sessions
     run_id, thread_id, _ = await _create_run(sessions)
     started, finish = threading.Event(), threading.Event()
@@ -614,11 +612,7 @@ async def test_cancelled_cleanup_never_releases_responsibility_early(postgres_se
 
 
 async def test_runtime_cleanup_does_not_hold_db_transaction_during_release(postgres_sessions, monkeypatch: pytest.MonkeyPatch):
-    """负向守卫：cleanup_run 阻塞期间不持有 Run 行锁与 idle in transaction 连接。
-
-    沙盒销毁是阻塞 HTTP（现场实测 22~26 秒）；若它仍在事务内，下面的 NOWAIT 取行锁
-    会 LockNotAvailableError，且 cleanup 责任标志的确认写会被同一事务连坐。
-    """
+    """用真实 PostgreSQL 检查销毁阻塞时的 Run 行锁和清理连接事务。"""
     run_id, thread_id, _ = await _create_run(postgres_sessions, status="completed")
     try:
         async with postgres_sessions() as db:
@@ -629,6 +623,14 @@ async def test_runtime_cleanup_does_not_hold_db_transaction_during_release(postg
         started = threading.Event()
         proceed = threading.Event()
         calls: list[tuple[str, str, str | None]] = []
+        cleanup_pids: list[int] = []
+
+        @asynccontextmanager
+        async def cleanup_session():
+            """记录清理事务的 PostgreSQL PID，供独立会话回读。"""
+            async with _session_context(postgres_sessions) as db:
+                cleanup_pids.append(await db.scalar(text("SELECT pg_backend_pid()")))
+                yield db
 
         def cleanup_run(uid: str, target_run_id: str, owner: str | None) -> None:
             calls.append((uid, target_run_id, owner))
@@ -636,21 +638,29 @@ async def test_runtime_cleanup_does_not_hold_db_transaction_during_release(postg
             assert proceed.wait(timeout=10)
 
         monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(cleanup_run)})())
-        monkeypatch.setattr(lifecycle.pg_manager, "get_async_session_context", lambda: _session_context(postgres_sessions))
+        monkeypatch.setattr(lifecycle.pg_manager, "get_async_session_context", cleanup_session)
 
         async with postgres_sessions() as db:
             run = await db.get(AgentRun, run_id)
         task = asyncio.create_task(lifecycle.complete_run_runtime_cleanup(run))
-        assert await asyncio.to_thread(started.wait, 10)
         try:
+            assert await asyncio.to_thread(started.wait, 10)
             async with postgres_sessions() as probe:
                 locked = await probe.scalar(select(AgentRun.id).where(AgentRun.id == run_id).with_for_update(nowait=True))
                 assert locked == run_id
                 assert (await probe.get(AgentRun, run_id)).runtime_cleanup_pending is True
-                await probe.rollback()
+                # 探针复用同一连接时，能取得连接就已经证明清理事务归还了它。
+                assert not await probe.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                        "WHERE pid = :pid AND pid <> pg_backend_pid() AND xact_start IS NOT NULL)"
+                    ),
+                    {"pid": cleanup_pids[0]},
+                ), "销毁阻塞期间仍有清理事务"
         finally:
             proceed.set()
-        assert await asyncio.wait_for(task, 10) is True
+            released = await asyncio.wait_for(task, 10)
+        assert released is True
 
         async with postgres_sessions() as db:
             assert (await db.get(AgentRun, run_id)).runtime_cleanup_pending is False
@@ -719,60 +729,52 @@ async def test_interleaved_cleanup_destroys_only_the_attempt_it_owns(postgres_se
     new_marker = tmp_path / "command-new-attempt"
     entered = threading.Event()
     proceed = threading.Event()
-    calls: list[tuple[str, str, str | None]] = []
+    task = None
     try:
         async with postgres_sessions() as db:
-            staged = await db.get(AgentRun, run_id)
-            staged.runtime_cleanup_pending = True
-            db.add(
-                AgentRunAttempt(
-                    run_id=run_id,
-                    attempt_no=1,
-                    worker_id="stale-attempt",
-                    started_at=utc_now(),
-                    finished_at=utc_now(),
-                    outcome="retry_released",
-                )
-            )
+            repo = AgentRunRepository(db)
+            run, acquired = await repo.mark_running(run_id, worker_id="stale-attempt", lease_seconds=60)
+            assert acquired and await repo.release_lease_for_retry(run_id, worker_id="stale-attempt")
             await db.commit()
 
-        def cleanup_run(uid: str, target_run_id: str, owner: str | None) -> None:
-            calls.append((uid, target_run_id, owner))
-            entered.set()
-            assert proceed.wait(timeout=10)
-            (tmp_path / f"command-{owner}").unlink(missing_ok=True)
+        def cleanup_run(uid: str, target_run_id: str, owner: str | None = None) -> None:
+            """模拟 provider 的 owner 过滤和无 owner 时的全量销毁。"""
+            assert (uid, target_run_id) == (run.uid, run_id)
+            if not entered.is_set():
+                entered.set()
+                assert proceed.wait(timeout=10)
+            targets = tmp_path.glob("command-*") if owner is None else [tmp_path / f"command-{owner}"]
+            for target in targets:
+                target.unlink(missing_ok=True)
 
         monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(cleanup_run)})())
         monkeypatch.setattr(lifecycle.pg_manager, "get_async_session_context", lambda: _session_context(postgres_sessions))
-        async with postgres_sessions() as db:
-            run = await db.get(AgentRun, run_id)
         task = asyncio.create_task(lifecycle.complete_run_runtime_cleanup(run))
         assert await asyncio.to_thread(entered.wait, 10)
 
+        # 由另一清理者真正解除责任，新 attempt 才可领取并重新挂起清理。
+        assert await lifecycle.complete_run_runtime_cleanup(run) is True
+        assert not stale_marker.exists()
         async with postgres_sessions() as db:
-            # 第二清理者先行交还责任，新 attempt 领取并启动新命令；迟到的旧销毁此刻仍在途。
-            waiting = await db.get(AgentRun, run_id)
-            waiting.runtime_cleanup_pending = False
             _, acquired = await AgentRunRepository(db).mark_running(run_id, worker_id="new-attempt", lease_seconds=60)
             assert acquired
             await db.commit()
         new_marker.write_text("running")
         async with postgres_sessions() as db:
-            current = await db.get(AgentRun, run_id)
-            current.runtime_cleanup_pending = True
+            assert await AgentRunRepository(db).release_lease_for_retry(run_id, worker_id="new-attempt")
             await db.commit()
 
         proceed.set()
-        assert await asyncio.wait_for(task, 10) is False
-        # 销毁请求携带旧 attempt 的持久 owner，而非已被清空的 Run 行字段。
-        assert calls == [(run.uid, run_id, "stale-attempt")]
-        assert not stale_marker.exists()
+        released = await asyncio.wait_for(task, 10)
         assert new_marker.read_text() == "running"
+        assert released is False
         async with postgres_sessions() as db:
             # 新一代悬挂责任归新一代清理者，旧清理者不得越代交还。
             assert (await db.get(AgentRun, run_id)).runtime_cleanup_pending is True
     finally:
         proceed.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
         async with postgres_sessions() as db:
             current = await db.get(AgentRun, run_id)
             if current is not None:

@@ -60,7 +60,8 @@ async def test_stale_cleanup_does_not_touch_commands_of_new_attempt(monkeypatch,
     marker.write_text("running")
     pending = SimpleNamespace(id="run-1", uid="user-1", status="running", worker_id="w-2", updated_at=None, runtime_cleanup_pending=True)
     cleared = SimpleNamespace(id="run-1", uid="user-1", status="running", worker_id="w-2", updated_at=None, runtime_cleanup_pending=False)
-    db = SimpleNamespace(scalar=AsyncMock(side_effect=[pending, "w-1", cleared]), flush=AsyncMock())
+    db = SimpleNamespace(scalar=AsyncMock(side_effect=[pending, cleared]), flush=AsyncMock())
+    monkeypatch.setattr(lifecycle.AgentRunRepository, "get_latest_attempt_identity", AsyncMock(return_value=(1, "w-1")))
     calls: list[tuple[str, str, str | None]] = []
 
     def cleanup_run(uid: str, run_id: str, owner: str | None) -> None:

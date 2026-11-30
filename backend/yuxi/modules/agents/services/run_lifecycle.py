@@ -13,7 +13,7 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.inputs import AgentInput
-from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
@@ -222,37 +222,27 @@ async def finish_run_lifecycle(run: AgentRun) -> None:
 
 
 async def complete_run_runtime_cleanup(run: AgentRun) -> bool:
-    """确认该 Run 拥有的命令与环境已释放后才解除持久清理责任。
-
-    容器销毁（阻塞 HTTP，慢时数十秒）不持数据库事务/行锁：先短事务读取责任标志、
-    快照代次（status/worker_id/updated_at），并从持久化的 AgentRunAttempt 读取本次
-    责任执行的 owner（Run 行上的 worker_id 会随 retry 释放被清空，不能直接转传），
-    事务外按该 owner 销毁——Container 与 Cube 都只作用于该 owner 的资源，迟到的
-    清理请求不会拆掉新一代已启动的命令。之后再进短事务持同一 Run 锁，仅当代次与
-    快照全等且标志仍为真时才交还责任；越代清理者不得清除新一代标志。返回值为
-    "清理责任已确认解除"：新悬挂责任时返回 False，由恢复扫描按新一代标志再收敛。
-    """
+    """事务外按持久 Attempt 的 owner 销毁资源，在 Run 锁内确认同一次执行的清理责任。"""
     async with pg_manager.get_async_session_context() as db:
         current = await db.scalar(select(AgentRun).where(AgentRun.id == run.id).with_for_update(key_share=True))
         if current is None:
             raise RuntimeError("Run 的 cleanup Owner 不存在")
         needs_cleanup = bool(current.runtime_cleanup_pending)
         owner_uid, run_id = current.uid, current.id
-        generation = (current.status, current.worker_id, current.updated_at)
-        executor = await db.scalar(
-            select(AgentRunAttempt.worker_id).where(AgentRunAttempt.run_id == run_id).order_by(AgentRunAttempt.attempt_no.desc()).limit(1)
-        )
+        attempt = await AgentRunRepository(db).get_latest_attempt_identity(run_id) if needs_cleanup else None
     if not needs_cleanup:
         if current.status == "cancelled":
             await finish_cancelled_run(current)
         return True
-    await await_io(asyncio.to_thread(get_sandbox_provider().cleanup_run, owner_uid, run_id, executor))
+    owner = attempt[1] if attempt is not None else None
+    await await_io(asyncio.to_thread(get_sandbox_provider().cleanup_run, owner_uid, run_id, owner))
     async with pg_manager.get_async_session_context() as db:
         current = await db.scalar(select(AgentRun).where(AgentRun.id == run.id).with_for_update(key_share=True))
         if current is None:
             raise RuntimeError("Run 的 cleanup Owner 不存在")
         released = not current.runtime_cleanup_pending
-        if current.runtime_cleanup_pending and (current.status, current.worker_id, current.updated_at) == generation:
+        # retry 释放后取消只改变 Run 状态；重新领取才会产生新的 Attempt。
+        if current.runtime_cleanup_pending and await AgentRunRepository(db).get_latest_attempt_identity(run_id) == attempt:
             current.runtime_cleanup_pending = False
             released = True
             await db.flush()
@@ -263,26 +253,28 @@ async def complete_run_runtime_cleanup(run: AgentRun) -> bool:
 
 async def settle_waiting_cancel(*, thread_id: str, turn_id: str, uid: str, app_id: str | None) -> bool:
     """清理等待 checkpoint，再把 cancelling Turn 变为 cancelled。"""
-    # 预读只负责定位承担清理的 Run；容器销毁必须在进入持锁事务之前完成（cleanup 幂等，
-    # 迟到/重复执行由 runner 的 404 容忍兜底），权威校验仍在下方锁事务内重做。
+    scope = ActorScope(uid=uid, app_id=app_id)
+    scope_keys = {"thread_id": thread_id, "turn_id": turn_id, "uid": uid, "app_id": app_id}
+    # 外部销毁前验证完整作用域，且不在销毁期间占用 Thread/Turn 锁。
     async with pg_manager.get_async_session_context() as db:
-        pre_turn = await AgentTurnRepository(db).get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=uid, app_id=app_id)
-        pre_run = (
-            await AgentRunRepository(db).get_run(pre_turn.current_run_id)
-            if pre_turn and pre_turn.status == "cancelling" and pre_turn.waitpoint
-            else None
-        )
-    if pre_run is not None and pre_run.status == "interrupted":
-        await complete_run_runtime_cleanup(pre_run)
-    async with pg_manager.get_async_session_context() as db:
-        scope = ActorScope(uid=uid, app_id=app_id)
-        # 与新轮领取串行（容器清理已在锁外完成）；checkpoint 按 Thread 保存，锁内复查决定终局。
-        await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-        turn = await AgentTurnRepository(db).get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=uid, app_id=app_id, for_update=True)
+        turn = await AgentTurnRepository(db).get_for_scope(**scope_keys)
         if turn is None or turn.status != "cancelling" or not turn.waitpoint:
             return False
-        run = await AgentRunRepository(db).get_run(turn.current_run_id)
+        await require_thread(db=db, scope=scope, thread_id=thread_id)
+        run = await AgentRunRepository(db).get_for_scope(run_id=turn.current_run_id, **scope_keys)
         if run is None or run.status != "interrupted":
+            return False
+    if not await complete_run_runtime_cleanup(run):
+        return False
+
+    async with pg_manager.get_async_session_context() as db:
+        # checkpoint 按 Thread 保存，持锁复查已清理的等待点并串行收尾。
+        await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
+        turn = await AgentTurnRepository(db).get_for_scope(**scope_keys, for_update=True)
+        if turn is None or turn.status != "cancelling" or not turn.waitpoint or turn.current_run_id != run.id:
+            return False
+        run = await AgentRunRepository(db).get_for_scope(run_id=turn.current_run_id, **scope_keys)
+        if run is None or run.status != "interrupted" or run.runtime_cleanup_pending:
             return False
         await _clear_waitpoint_checkpoint(run)
         await AgentTurnRepository(db).set_terminal(turn, status="cancelled")

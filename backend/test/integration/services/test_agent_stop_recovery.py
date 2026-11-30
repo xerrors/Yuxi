@@ -1,6 +1,7 @@
 """停止完成、空队列与用户优先恢复的 PostgreSQL 回归。"""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +23,7 @@ from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.services import inputs, leases, runner, runs, scheduler, threads, turns
+from yuxi.shared.errors import ResourceNotFoundError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 pytest_plugins = ["test.integration.services.agent_input_fixtures"]
@@ -55,6 +57,45 @@ async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(ses
     async with sessions() as db:
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
         assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+
+
+async def test_cancel_during_retry_cleanup_finishes_turn_after_one_release(sessions, monkeypatch, tmp_path):
+    """重试清理期间取消同一 Attempt，第一次成功销毁就应结束 Turn。"""
+    run = await start_input_run(sessions)
+    async with sessions() as db:
+        assert await AgentRunRepository(db).release_lease_for_retry(run.id, worker_id="owner")
+        await db.commit()
+
+    command = tmp_path / "owner-command"
+    command.touch()
+    started, proceed = threading.Event(), threading.Event()
+
+    def cleanup_run(uid, run_id, owner):
+        """阻塞该 Attempt 的销毁，并以命令文件验证只释放一次。"""
+        assert (uid, run_id, owner) == (SCOPE.uid, run.id, "owner")
+        started.set()
+        assert proceed.wait(10)
+        command.unlink()
+
+    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=cleanup_run))
+    cleanup = asyncio.create_task(lifecycle.complete_run_runtime_cleanup(run))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        async with sessions() as db:
+            await turns.cancel_turn(db=db, scope=SCOPE, thread_id=run.thread_id, turn_id=run.turn_id, idempotency_key="cancel-retry")
+        async with sessions() as db:
+            assert (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+            assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
+    finally:
+        proceed.set()
+        released = await cleanup
+
+    assert not command.exists()
+    assert released
+    async with sessions() as db:
+        current = await db.get(AgentRun, run.id)
+        assert current.status == "cancelled" and not current.runtime_cleanup_pending
+        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
 
 
 async def test_user_message_resumes_paused_queue_before_old_steer(sessions):
@@ -144,6 +185,52 @@ async def test_waiting_cancel_with_empty_queue_finishes_without_pause(sessions, 
         turn = await db.get(AgentTurn, run.turn_id)
         assert turn.status == "cancelled" and turn.waitpoint is None
         assert not (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused
+
+
+@pytest.mark.parametrize("invalid_scope", ["deleted_thread", "foreign_run"])
+async def test_waiting_cancel_checks_scope_before_destroying_resources(sessions, monkeypatch, tmp_path, invalid_scope):
+    """Thread 或 Run 作用域失效时，取消收尾不能销毁已有命令。"""
+    run = await start_input_run(sessions)
+    async with sessions() as db:
+        current = await db.get(AgentRun, run.id)
+        await settle_run(
+            db=db,
+            run=current,
+            worker_id="owner",
+            status="interrupted",
+            token_usage=None,
+            waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
+        )
+        await db.commit()
+        await turns.cancel_turn(
+            db=db,
+            scope=SCOPE,
+            thread_id=run.thread_id,
+            turn_id=run.turn_id,
+            idempotency_key="stop-before-scope-change",
+            cleanup_waiting=False,
+        )
+        if invalid_scope == "deleted_thread":
+            (await SessionRepository(db).get_session_by_thread_id(run.thread_id)).status = "deleted"
+        else:
+            (await db.get(AgentRun, run.id)).uid = "foreign-owner"
+        await db.commit()
+
+    command = tmp_path / "command"
+    command.touch()
+    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=lambda *_: command.unlink()))
+    monkeypatch.setattr(lifecycle, "_clear_waitpoint_checkpoint", AsyncMock())
+
+    arguments = {"thread_id": run.thread_id, "turn_id": run.turn_id, "uid": SCOPE.uid, "app_id": SCOPE.app_id}
+    if invalid_scope == "deleted_thread":
+        with pytest.raises(ResourceNotFoundError, match="Thread 不存在"):
+            await lifecycle.settle_waiting_cancel(**arguments)
+    else:
+        await lifecycle.settle_waiting_cancel(**arguments)
+    assert command.exists()
+    async with sessions() as db:
+        assert (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
 
 
 @pytest.mark.parametrize("kind", ["answer", "approval", "cooperation"])
