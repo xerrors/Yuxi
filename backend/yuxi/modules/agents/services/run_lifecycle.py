@@ -222,34 +222,60 @@ async def finish_run_lifecycle(run: AgentRun) -> None:
 
 
 async def complete_run_runtime_cleanup(run: AgentRun) -> bool:
-    """确认该 Run 拥有的命令与环境已释放后才解除持久清理责任。"""
+    """事务外按持久 Attempt 的 owner 销毁资源，在 Run 锁内确认同一次执行的清理责任。"""
     async with pg_manager.get_async_session_context() as db:
         current = await db.scalar(select(AgentRun).where(AgentRun.id == run.id).with_for_update(key_share=True))
         if current is None:
             raise RuntimeError("Run 的 cleanup Owner 不存在")
-        if current.runtime_cleanup_pending:
-            # 与 retry 领取持同一 Run 锁；取消也必须等待外部清理结束后才能释放。
-            await await_io(asyncio.to_thread(get_sandbox_provider().cleanup_run, current.uid, current.id))
+        needs_cleanup = bool(current.runtime_cleanup_pending)
+        owner_uid, run_id = current.uid, current.id
+        attempt = await AgentRunRepository(db).get_latest_attempt_identity(run_id) if needs_cleanup else None
+    if not needs_cleanup:
+        if current.status == "cancelled":
+            await finish_cancelled_run(current)
+        return True
+    owner = attempt[1] if attempt is not None else None
+    await await_io(asyncio.to_thread(get_sandbox_provider().cleanup_run, owner_uid, run_id, owner))
+    async with pg_manager.get_async_session_context() as db:
+        current = await db.scalar(select(AgentRun).where(AgentRun.id == run.id).with_for_update(key_share=True))
+        if current is None:
+            raise RuntimeError("Run 的 cleanup Owner 不存在")
+        released = not current.runtime_cleanup_pending
+        # retry 释放后取消只改变 Run 状态；重新领取才会产生新的 Attempt。
+        if current.runtime_cleanup_pending and await AgentRunRepository(db).get_latest_attempt_identity(run_id) == attempt:
             current.runtime_cleanup_pending = False
+            released = True
             await db.flush()
     if current.status == "cancelled":
         await finish_cancelled_run(current)
-    return True
+    return released
 
 
 async def settle_waiting_cancel(*, thread_id: str, turn_id: str, uid: str, app_id: str | None) -> bool:
     """清理等待 checkpoint，再把 cancelling Turn 变为 cancelled。"""
+    scope = ActorScope(uid=uid, app_id=app_id)
+    scope_keys = {"thread_id": thread_id, "turn_id": turn_id, "uid": uid, "app_id": app_id}
+    # 外部销毁前验证完整作用域，且不在销毁期间占用 Thread/Turn 锁。
     async with pg_manager.get_async_session_context() as db:
-        scope = ActorScope(uid=uid, app_id=app_id)
-        # 与其他清理和新轮领取串行；checkpoint 按 Thread 保存，末尾复查无法撤销迟到的清理。
-        await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-        turn = await AgentTurnRepository(db).get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=uid, app_id=app_id, for_update=True)
+        turn = await AgentTurnRepository(db).get_for_scope(**scope_keys)
         if turn is None or turn.status != "cancelling" or not turn.waitpoint:
             return False
-        run = await AgentRunRepository(db).get_run(turn.current_run_id)
+        await require_thread(db=db, scope=scope, thread_id=thread_id)
+        run = await AgentRunRepository(db).get_for_scope(run_id=turn.current_run_id, **scope_keys)
         if run is None or run.status != "interrupted":
             return False
-        await complete_run_runtime_cleanup(run)
+    if not await complete_run_runtime_cleanup(run):
+        return False
+
+    async with pg_manager.get_async_session_context() as db:
+        # checkpoint 按 Thread 保存，持锁复查已清理的等待点并串行收尾。
+        await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
+        turn = await AgentTurnRepository(db).get_for_scope(**scope_keys, for_update=True)
+        if turn is None or turn.status != "cancelling" or not turn.waitpoint or turn.current_run_id != run.id:
+            return False
+        run = await AgentRunRepository(db).get_for_scope(run_id=turn.current_run_id, **scope_keys)
+        if run is None or run.status != "interrupted" or run.runtime_cleanup_pending:
+            return False
         await _clear_waitpoint_checkpoint(run)
         await AgentTurnRepository(db).set_terminal(turn, status="cancelled")
 
