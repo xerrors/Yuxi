@@ -298,11 +298,12 @@ async def test_scheduled_task_run_now_reaches_exact_thread_and_turn(e2e_client, 
         history = history_response.json()["data"]
         assert any(item["id"] == turn["yuxi"]["output"][0]["id"] and item["yuxi"]["run_id"] == run_id for item in history)
 
-        jobs_response = await e2e_client.get("/api/scheduled-tasks", headers=e2e_headers)
-        assert jobs_response.status_code == 200, jobs_response.text
-        job = next(item for item in jobs_response.json()["jobs"] if item["id"] == job_id)
-        saved = next(item for item in job["runs"] if item["run_id"] == run_id)
+        runs_response = await e2e_client.get(f"/api/scheduled-tasks/{job_id}/runs", headers=e2e_headers)
+        assert runs_response.status_code == 200, runs_response.text
+        saved = next((item for item in runs_response.json()["items"] if item["id"] == execution["id"]), None)
+        assert saved is not None, runs_response.text
         assert saved["status"] == "completed"
+        assert saved["run_id"] == run_id
         assert saved["thread_id"] == thread_id and saved["turn_id"] == turn_id
         assert saved["session_available"] is True
 
