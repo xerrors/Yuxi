@@ -90,6 +90,7 @@
           </WorkspaceFileList>
           <WorkspacePreviewPane
             v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
+            :active="inWorkspace && !devicesActive"
             :editable="previewEditable" :saving="savingPreviewFile"
             @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
           />
