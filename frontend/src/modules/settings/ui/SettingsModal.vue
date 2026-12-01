@@ -31,6 +31,17 @@
             <span>账户设置</span>
           </button>
           <button
+            v-if="userStore.isLoggedIn"
+            type="button"
+            class="sider-item"
+            :class="{ activesec: activeTab === 'apiKeys' }"
+            :aria-pressed="activeTab === 'apiKeys'"
+            @click="activeTab = 'apiKeys'"
+          >
+            <KeyRound class="icon" :size="18" />
+            <span>API Key</span>
+          </button>
+          <button
             type="button"
             class="sider-item"
             :class="{ activesec: activeTab === 'base' }"
@@ -122,6 +133,16 @@
         >
           账户设置
         </button>
+          <button
+            v-if="userStore.isLoggedIn"
+            type="button"
+            class="nav-item"
+            :class="{ active: activeTab === 'apiKeys' }"
+            :aria-pressed="activeTab === 'apiKeys'"
+            @click="activeTab = 'apiKeys'"
+          >
+            API Key
+          </button>
         <button
           type="button"
           class="nav-item"
@@ -172,6 +193,10 @@
             <AccountSettingsComponent />
           </div>
 
+          <div v-show="activeTab === 'apiKeys'" v-if="userStore.isLoggedIn && loadedTabs.has('apiKeys')">
+            <ApiKeyManagementComponent />
+          </div>
+
           <div v-show="activeTab === 'base'" v-if="userStore.isSuperAdmin && loadedTabs.has('base')">
             <BasicSettingsSection />
           </div>
@@ -198,6 +223,7 @@ import {
   CircleUser,
   ExternalLink,
   Globe,
+  KeyRound,
   Settings,
   ShieldCheck,
   ScanText,
@@ -208,6 +234,9 @@ import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 
 const AccountSettingsComponent = createAsyncPanel(
   () => import('@/modules/settings/ui/AccountSettingsComponent.vue')
+)
+const ApiKeyManagementComponent = createAsyncPanel(
+  () => import('@/modules/settings/ui/ApiKeyManagementComponent.vue')
 )
 const BasicSettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/BasicSettingsSection.vue'))
 const SecuritySettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/SecuritySettingsSection.vue'))
@@ -242,7 +271,7 @@ const visible = computed({
 
 const availableTabs = computed(() => {
   const tabs = []
-  if (userStore.isLoggedIn) tabs.push('account')
+  if (userStore.isLoggedIn) tabs.push('account', 'apiKeys')
   if (userStore.isSuperAdmin) tabs.push('base', 'security', 'ocr', 'webSearch')
   return tabs
 })

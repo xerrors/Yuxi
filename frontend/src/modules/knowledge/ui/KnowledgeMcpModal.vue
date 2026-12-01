@@ -5,6 +5,7 @@
     :width="620"
     title="MCP 接入"
     class="knowledge-mcp-modal"
+    :after-close="handleAfterClose"
     @cancel="emit('update:open', false)"
   >
     <div class="mcp-modal-body">
@@ -50,28 +51,17 @@
 
       <div class="mcp-modal-actions">
         <a-button @click="emit('update:open', false)">关闭</a-button>
-        <RouterLink
-          :to="{ name: 'SystemManage', query: { tab: 'integration' } }"
-          custom
-          v-slot="{ href, navigate }"
-        >
-          <a-button
-            :href="href"
-            type="primary"
-            class="lucide-icon-btn"
-            @click="navigate($event)"
-          >
-            <KeyRound :size="14" />
-            管理 API Key
-          </a-button>
-        </RouterLink>
+        <a-button type="primary" class="lucide-icon-btn" @click="manageApiKeys">
+          <KeyRound :size="14" />
+          管理 API Key
+        </a-button>
       </div>
     </div>
   </a-modal>
 </template>
 
 <script setup>
-import { RouterLink } from 'vue-router'
+import { inject } from 'vue'
 import { Copy, KeyRound } from '@lucide/vue'
 import { message } from 'ant-design-vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
@@ -81,6 +71,21 @@ defineProps({
   knowledgeBaseId: { type: String, default: '' }
 })
 const emit = defineEmits(['update:open'])
+const { openSettingsModal } = inject('settingsModal', {})
+let openApiKeysAfterClose = false
+
+/** 关闭接入说明并记录设置跳转意图。 */
+function manageApiKeys() {
+  openApiKeysAfterClose = true
+  emit('update:open', false)
+}
+
+/** 等焦点回到知识库触发按钮后再打开设置。 */
+function handleAfterClose() {
+  if (!openApiKeysAfterClose) return
+  openApiKeysAfterClose = false
+  openSettingsModal?.('apiKeys')
+}
 
 // 开发与生产入口均代理 API，外部客户端使用浏览器可访问的同源地址。
 const mcpUrl = `${window.location.origin}/api/mcp`

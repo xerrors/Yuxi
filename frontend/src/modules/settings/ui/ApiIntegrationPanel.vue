@@ -107,7 +107,6 @@ const loading = ref(false)
 const error = ref('')
 const overview = ref(null)
 const knowledgeEnabled = ref(false)
-let loadSequence = 0
 const endpoints = computed(() => publicApiEndpoints(knowledgeEnabled.value))
 
 const totals = computed(() => overview.value?.totals || {})
@@ -128,20 +127,17 @@ const endpointColumns = [
 
 const methodColor = (method) => ({ GET: 'blue', POST: 'green', PUT: 'orange', DELETE: 'red' })[method] || 'default'
 
-/** 读取 APP 概览，避免修改 Key 前发出的请求覆盖更新后的数据。 */
+/** 读取当前 APP 概览。 */
 async function load() {
-  const sequence = ++loadSequence
   loading.value = true
   error.value = ''
   try {
-    const data = await apikeyApi.listApps()
-    if (sequence === loadSequence) overview.value = data
+    overview.value = await apikeyApi.listApps()
   } catch (e) {
-    if (sequence !== loadSequence) return
     overview.value = null
     error.value = e?.message || '加载 API 集成信息失败'
   } finally {
-    if (sequence === loadSequence) loading.value = false
+    loading.value = false
   }
 }
 
@@ -161,7 +157,7 @@ onMounted(() => {
   void loadKnowledgeCapability()
 })
 
-defineExpose({ loading, load })
+defineExpose({ loading })
 </script>
 
 <style lang="less" scoped>

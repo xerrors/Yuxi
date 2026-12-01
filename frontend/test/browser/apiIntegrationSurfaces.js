@@ -98,7 +98,7 @@ async (page) => {
     app.use(Antd)
     app.use(router)
     app.mount(host)
-    window.integrationReview = { state, theme, nextTick, router }
+    window.integrationReview = { state, theme, nextTick }
   })
   await page.getByText('有效接入凭据 · agents', { exact: true }).waitFor()
   await page.getByText('过期凭据 · knowledge · 无效', { exact: true }).waitFor()
@@ -185,9 +185,7 @@ async (page) => {
   const copied = await page.evaluate(() => navigator.clipboard.readText())
   check(copied === `${origin}/api/mcp`, '非安全连接复制失败')
   await page.screenshot({ path: '/tmp/yuxi-review-mcp-dark.png', animations: 'disabled' })
-  await mcp.getByRole('link', { name: '管理 API Key' }).click()
-  await page.waitForFunction(() => window.integrationReview.router.currentRoute.value.fullPath === '/system-manage?tab=integration')
-  await page.evaluate(() => { window.integrationReview.state.mcp = false })
+  await mcp.getByRole('button', { name: /^关\s*闭$/ }).click()
   await mcp.waitFor({ state: 'hidden' })
   failed = true
   await page.locator('#integration-review').getByRole('button', { name: '刷新接入概览' }).click()

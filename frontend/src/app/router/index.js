@@ -126,7 +126,7 @@ const router = createRouter({
           path: '',
           name: 'SystemManage',
           component: () => import('../../pages/SystemManageView.vue'),
-          ...requireAuth({ keepAlive: false })
+          ...requireAuth({ keepAlive: false, requiresAdmin: true })
         }
       ]
     },

@@ -31,6 +31,7 @@ import {
   Unplug,
   SquareTerminal
 } from '@lucide/vue'
+import { getSkillIcon } from '../../../shared/lib/skill_icon_utils.js'
 
 export const TOOL_ICON_MAP = {
   devices_list: Computer,
@@ -102,4 +103,5 @@ export const TOOL_ICON_MAP = {
   write_file: FileEdit
 }
 
-export const getToolIcon = (toolId) => TOOL_ICON_MAP[toolId] || null
+export const getToolIcon = (toolId) =>
+  Object.hasOwn(TOOL_ICON_MAP, toolId) ? TOOL_ICON_MAP[toolId] : getSkillIcon(toolId, null)

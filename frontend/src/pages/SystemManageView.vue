@@ -12,9 +12,6 @@ const AgentFeedbackList = createAsyncPanel(
   () => import('@/modules/dashboard/ui/AgentFeedbackList.vue')
 )
 const DashboardView = createAsyncPanel(() => import('./DashboardView.vue'))
-const ApiKeyManagementComponent = createAsyncPanel(
-  () => import('@/modules/settings/ui/ApiKeyManagementComponent.vue')
-)
 const DepartmentManagementComponent = createAsyncPanel(
   () => import('@/modules/settings/ui/DepartmentManagementComponent.vue')
 )
@@ -37,7 +34,7 @@ const apiIntegrationPanelRef = ref(null)
 const tabs = computed(() => {
   const tabs = []
   if (userStore.isAdmin) tabs.push({ key: 'providers', label: '模型供应商' })
-  tabs.push({ key: 'integration', label: 'API 集成' })
+  if (userStore.isSuperAdmin) tabs.push({ key: 'integration', label: 'API 集成' })
   if (userStore.isAdmin) tabs.push({ key: 'users', label: '用户管理' })
   if (userStore.isSuperAdmin) tabs.push({ key: 'departments', label: '部门管理' })
   if (userStore.isSuperAdmin) {
@@ -51,7 +48,7 @@ const activeTab = computed(() => {
   const visibleTab = tabs.value.find((item) => item.key === tab)
   if (visibleTab) return visibleTab.key
   if (tab === 'departments' && userStore.isAdmin) return 'users'
-  return tabs.value[0].key
+  return tabs.value[0]?.key
 })
 
 const loading = computed(() => providerPanelRef.value?.loading || apiIntegrationPanelRef.value?.loading || dashboardRef.value?.loading || false)
@@ -99,8 +96,7 @@ function requestTabChange({ key }) {
         <ModelProviderManagePanel ref="providerPanelRef" />
       </div>
       <div v-if="activeTab === 'integration'" class="tab-panel settings-tab-panel">
-        <ApiIntegrationPanel v-if="userStore.isSuperAdmin" ref="apiIntegrationPanelRef" />
-        <ApiKeyManagementComponent @changed="apiIntegrationPanelRef?.load()" />
+        <ApiIntegrationPanel ref="apiIntegrationPanelRef" />
       </div>
       <div v-if="directoryPanels[activeTab]" class="tab-panel settings-tab-panel">
         <KeepAlive :key="userStore.userRole">

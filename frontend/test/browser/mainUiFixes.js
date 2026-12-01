@@ -89,9 +89,8 @@ async (page) => {
   }
   await page.goto(origin + '/agent-manage?tab=integration')
   const integration = page.locator('.api-integration-panel')
-  await integration.locator('.metric-strip').waitFor()
+  await integration.locator('.metric-strip .metric-card').first().waitFor()
   check(!await integration.locator('.settings-section-description, .integration-section-hint').count(), 'API 概览不常驻显示内部协议说明')
-  await page.getByRole('button', { name: '创建 API Key', exact: true }).waitFor()
   await page.locator('.system-manage-view').screenshot({ path: '/tmp/yuxi-main-api-integration.png' })
 
   await page.goto(origin + '/agent-manage?tab=agents&agent=default-chatbot')

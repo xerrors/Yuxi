@@ -10,8 +10,6 @@ async (page) => {
   }))
   let role = 'superadmin'
   let key = null
-  let holdOverview = false
-  let staleOverview
   await page.route('**/api/**', async (route) => {
     const request = route.request()
     const path = request.url().slice(origin.length).split('?')[0]
@@ -25,16 +23,13 @@ async (page) => {
     }
     if (request.method() !== 'GET') return respond({ detail: '夹具不支持此写入' }, 405)
     if (path === '/api/auth/me') return respond({ ...member, role, username: '验收账号' })
-    if (path === '/api/user/apikey/') return respond({ api_keys: key && role === 'superadmin' ? [key] : [] })
+    if (path === '/api/user/apikey/') return respond({ api_keys: key && role !== 'admin' ? [key] : [] })
     if (path === '/api/user/apikey/apps') {
       const apps = key ? [{ app_id: key.app_id, keys: [{ ...key, is_valid: true }], end_user_count: 0, input_count: 0 }] : []
-      const snapshot = { apps, totals: { app_count: apps.length, key_count: apps.length, end_user_count: 0, input_count: 0 } }
-      if (holdOverview) {
-        holdOverview = false
-        staleOverview = () => respond(snapshot)
-        return
-      }
-      return respond(snapshot)
+      return respond({ apps, totals: { app_count: apps.length, key_count: apps.length, end_user_count: 0, input_count: 0 } })
+    }
+    if (path === '/api/knowledge/knowledge-bases/fixture-kb') {
+      return respond({ kb_id: 'fixture-kb', name: '示例知识库', supports_document_read: true })
     }
     if (path === '/api/departments') return respond(departments)
     if (path === '/api/auth/users/page') return respond({ items: [member], total: 1 })
@@ -62,34 +57,9 @@ async (page) => {
   const createKey = page.getByRole('button', { name: '创建 API Key', exact: true })
   const overview = page.locator('.api-integration-panel')
   await overview.getByText('尚未创建绑定 APP 的 API Key').waitFor()
-  await createKey.waitFor()
-  const keyPanel = page.locator('.apikey-management')
-  const overviewBox = await overview.boundingBox()
-  check(overviewBox.y + overviewBox.height <= (await keyPanel.boundingBox()).y, 'API Key 列表应位于接入概览下方')
   check(await sidebar.getAttribute('aria-current') === 'page', '系统管理侧栏入口没有激活')
-  check(await createKey.count() === 1, '同一页面重复展示创建入口')
+  check(await createKey.count() === 0 && !requests.some(entry => entry.path === '/api/user/apikey/'), '系统管理仍挂载 Key 管理')
   check(await header.getByRole('button', { name: 'API 集成' }).getAttribute('aria-pressed') === 'true', '旧链接没有激活 API 集成')
-  holdOverview = true
-  const refresh = overview.getByRole('button', { name: '刷新接入概览' })
-  await Promise.all([page.waitForRequest(origin + '/api/user/apikey/apps'), refresh.click()])
-  await createKey.click()
-  const create = page.getByRole('dialog', { name: '创建 API Key' })
-  await create.getByPlaceholder('如：生产环境API').fill('示例接入凭据')
-  await create.getByText('APP 终端用户身份', { exact: true }).click()
-  await create.getByPlaceholder('如：customer-service').fill('example-app')
-  await create.getByRole('button', { name: /^创\s*建$/ }).click()
-  const secret = page.getByRole('dialog').filter({ hasText: 'fixture-secret' })
-  await secret.waitFor()
-  await secret.getByRole('button', { name: 'Close' }).press('Enter')
-  await secret.waitFor({ state: 'hidden' })
-  await keyPanel.getByText('示例接入凭据', { exact: true }).waitFor()
-  await overview.getByText('示例接入凭据 · agents', { exact: true }).waitFor()
-  const staleResponse = page.waitForResponse(origin + '/api/user/apikey/apps')
-  await staleOverview()
-  await (await staleResponse).finished()
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-  check(await overview.getByText('示例接入凭据 · agents', { exact: true }).isVisible(), '旧概览响应覆盖创建后的数据')
-  await page.screenshot({ path: '/tmp/yuxi-system-management-api-light.png', animations: 'disabled' })
 
   await page.goto(origin + '/agent-manage?agent=fixture-agent')
   await page.waitForURL(origin + '/agent-manage?agent=fixture-agent')
@@ -173,20 +143,83 @@ async (page) => {
   check(!requests.some((entry) => entry.role === 'admin' && entry.path === '/api/departments'), '直接访问部门链接加载了部门列表')
 
   check(await header.getByRole('button', { name: /系统概览|智能体反馈/ }).count() === 0, '部门管理员看到数据总览标签')
+  await page.goto(origin + '/system-manage?tab=integration')
+  await header.getByRole('heading', { name: '系统管理', exact: true }).waitFor()
+  await sidebar.waitFor()
+  check(await header.getByRole('button', { name: 'API 集成', exact: true }).count() === 0, '部门管理员看到 API 集成标签')
+  await page.locator('.model-provider-manage-panel').waitFor()
+  check(await overview.count() === 0 && !requests.some(entry => entry.role === 'admin' && entry.path === '/api/user/apikey/apps'), '部门管理员直达集成链接加载了概览')
   await page.goto(origin + '/dashboard')
   await page.waitForURL(url => url.pathname === '/agent')
   check(!requests.some((entry) => entry.role === 'admin' && entry.path.startsWith('/api/dashboard/')), '部门管理员直接访问旧链接加载了数据总览')
 
-  role = 'user'
-  await page.goto(origin + '/system-manage?tab=departments')
-  await header.getByRole('button', { name: 'API 集成', pressed: true }).waitFor()
-  check(await userTab.count() === 0 && await departmentTab.count() === 0, '普通用户看到用户或部门管理标签')
-  check(await header.getByRole('button', { name: '模型供应商' }).count() === 0, '普通用户看到模型供应商标签')
+  const settings = page.locator('.settings-modal')
+  const keyTab = settings.getByRole('button', { name: 'API Key', exact: true })
+  const keyPanel = settings.locator('.apikey-management')
+  const knowledgePath = '/extensions/knowledge-bases/fixture-kb'
+  await page.goto(origin + knowledgePath)
+  const mcpTrigger = page.getByRole('button', { name: 'MCP 接入', exact: true })
+  await mcpTrigger.press('Enter')
+  const mcp = page.getByRole('dialog', { name: 'MCP 接入' })
+  await page.waitForFunction(() => document.activeElement?.closest('.knowledge-mcp-modal'))
+  await mcp.getByRole('button', { name: '管理 API Key' }).press('Enter')
+  await mcp.waitFor({ state: 'hidden' })
   await createKey.waitFor()
-  await page.getByText('暂无 API Key，点击上方按钮创建一个', { exact: true }).waitFor()
-  check(await overview.count() === 0, '普通用户看到超管接入概览')
+  check(await keyTab.getAttribute('aria-pressed') === 'true', '知识库入口没有直接选中 API Key')
+  check(page.url() === origin + knowledgePath, '打开 API Key 设置离开了知识库')
+  await page.waitForFunction(() => document.activeElement?.closest('.settings-modal'))
+  await page.keyboard.press('Escape')
+  await settings.waitFor({ state: 'hidden' })
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'MCP 接入')
+
+  role = 'user'
+  await page.goto(origin + '/system-manage?tab=integration')
+  const denied = page.getByText('无权访问此页面', { exact: true })
+  await denied.waitFor()
+  await page.waitForURL(url => url.pathname === '/agent')
+  const avatar = page.locator('.user-info-dropdown:visible').first()
+  await avatar.waitFor()
+  check(await sidebar.count() === 0, '普通用户看到系统管理侧栏入口')
+  check(await page.locator('.system-manage-view').count() === 0, '普通用户通过直达链接进入了系统管理')
+  await avatar.click()
+  await page.getByRole('menuitem', { name: '设置', exact: true }).click()
+  await keyTab.press('Enter')
+  await keyPanel.getByText('暂无 API Key，点击上方按钮创建一个', { exact: true }).waitFor()
+  await denied.waitFor({ state: 'hidden' })
+  await page.screenshot({ path: '/tmp/yuxi-api-key-settings-empty-dark.png', animations: 'disabled' })
+  await createKey.click()
+  const create = page.getByRole('dialog', { name: '创建 API Key' })
+  await create.getByPlaceholder('如：生产环境API').fill('示例接入凭据')
+  await create.getByText('APP 终端用户身份', { exact: true }).click()
+  await create.getByPlaceholder('如：customer-service').fill('example-app')
+  await create.getByRole('button', { name: /^创\s*建$/ }).click()
+  const secret = page.getByRole('dialog').filter({ hasText: 'fixture-secret' }).last()
+  await secret.waitFor()
+  await secret.getByRole('button', { name: 'Close' }).press('Enter')
+  await secret.waitFor({ state: 'hidden' })
+  await keyPanel.getByText('示例接入凭据', { exact: true }).waitFor()
+  for (const width of [1440, 1024]) {
+    await page.setViewportSize({ width, height: 900 })
+    check(await keyPanel.evaluate(element => {
+      const content = element.closest('.settings-content')
+      return content.scrollWidth <= content.clientWidth + 1
+    }), `API Key 设置在 ${width}px 出现面板横向溢出`)
+  }
   check(!requests.some((entry) => entry.role === 'user' && [
     '/api/user/apikey/apps', '/api/departments', '/api/auth/users/page'
   ].includes(entry.path)), '普通用户访问了管理数据端点')
+  await page.evaluate(() => localStorage.setItem('theme', 'light'))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.reload()
+  await avatar.click()
+  await page.getByRole('menuitem', { name: '设置', exact: true }).click()
+  await keyTab.click()
+  await keyPanel.getByText('示例接入凭据', { exact: true }).waitFor()
+  await page.screenshot({ path: '/tmp/yuxi-api-key-settings-light.png', animations: 'disabled' })
+
+  role = 'superadmin'
+  await page.goto(origin + destination)
+  await overview.getByText('示例接入凭据 · agents', { exact: true }).waitFor()
+  await page.screenshot({ path: '/tmp/yuxi-system-management-api-light.png', animations: 'disabled' })
   return { roles: ['guest', 'superadmin', 'admin', 'user'], legacy: destination, widths: [1440, 1024, 768] }
 }
