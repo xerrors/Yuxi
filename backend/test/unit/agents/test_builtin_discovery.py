@@ -157,7 +157,9 @@ async def test_each_graph_uses_its_own_run_context(monkeypatch, backend_id):
     monkeypatch.setattr(
         module,
         "load_chat_model",
-        lambda fully_specified_name, session_id, uid, max_retries: FakeListChatModel(responses=[session_id, uid]),
+        lambda fully_specified_name, session_id, uid, max_retries, metadata: FakeListChatModel(
+            responses=[session_id, uid], metadata=metadata
+        ),
     )
     monkeypatch.setattr(module, "get_langgraph_checkpointer", lambda _manager: None)
     graphs = []

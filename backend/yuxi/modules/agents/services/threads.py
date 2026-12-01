@@ -16,6 +16,7 @@ from yuxi.modules.agents.receipts import control_intent_hash, require_idempotenc
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
+from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
@@ -174,6 +175,12 @@ async def archive_thread(*, db: AsyncSession, scope: ActorScope, thread_id: str)
     agent_session.status = "archived"
     agent_session.updated_at = utc_now()
     await db.commit()
+
+
+async def get_thread_model_metrics(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> dict[str, float | int | None]:
+    """读取当前 Web 会话中已完成的主模型流统计。"""
+    session = await require_thread(db=db, scope=scope, thread_id=thread_id)
+    return await ModelMessageAuditRepository(db).session_stream_metrics(session.id)
 
 
 async def get_session_resource(*, db: AsyncSession, scope: ActorScope, thread_id: str, receipt=None) -> dict:

@@ -146,7 +146,7 @@
               title="刷新状态"
               aria-label="刷新状态"
               :disabled="isRefreshingState"
-              @click.stop="handleAgentStateRefresh()"
+              @click.stop="refreshStatePanel()"
             >
               <RefreshCw :size="14" :class="{ 'is-spinning': isRefreshingState }" />
             </button>
@@ -168,6 +168,30 @@
               :compression-disabled="mainThread?.compressionDisabled ?? true"
               @compress="mainThread?.compressContext()"
             />
+
+            <section v-if="statePanelOpen && currentChatId" class="state-section model-metrics">
+              <h3 class="state-section-title">会话模型统计</h3>
+              <p v-if="modelMetricsError" role="status">统计暂不可用，可刷新重试。</p>
+              <p v-else-if="!modelMetrics" role="status">正在读取统计…</p>
+              <dl v-else>
+                <div>
+                  <dt>平均首 token 延迟（TTFT）</dt>
+                  <dd>
+                    {{ modelMetrics.average_ttft_ms == null
+                      ? '暂无样本'
+                      : `${formatRunTimingDuration(modelMetrics.average_ttft_ms)} · ${modelMetrics.ttft_samples} 次调用` }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>模型输出速度（TPS）</dt>
+                  <dd>
+                    {{ modelMetrics.output_tokens_per_second == null
+                      ? '暂无样本'
+                      : `${modelMetrics.output_tokens_per_second.toFixed(1)} tok/s · ${modelMetrics.tps_samples} 次调用` }}
+                  </dd>
+                </div>
+              </dl>
+            </section>
 
             <section
               v-if="currentStateFiles.length"
@@ -420,6 +444,7 @@ import {
   getSessionAttentionLabel
 } from '../model/cooperationAttention'
 import { resolveContextUsageSummary } from '../model/contextUsage'
+import { formatRunTimingDuration } from '../model/runTiming'
 import { useSessionRuntimeStore } from '../model/sessionRuntime'
 import { useSessionCooperation } from '../model/useSessionCooperation'
 import { normalizeArtifacts } from '../model/artifacts'
@@ -782,10 +807,32 @@ const showFileEntry = showStateEntry
 const hasVisibleStateSections = computed(
   () =>
     Boolean(currentAgentState.value?.warnings?.length) ||
+    Boolean(currentChatId.value) ||
     Boolean(currentTokenUsage.value) ||
     currentStateFiles.value.length > 0 ||
     currentArtifactFiles.value.length > 0 ||
     cooperationSessions.value.length > 1
+)
+
+const modelMetrics = ref(null)
+const modelMetricsError = ref(false)
+const modelMetricsRefresh = ref(0)
+watch(
+  [workspaceActive, pageVisible, statePanelOpen, currentChatId, modelMetricsRefresh],
+  async ([active, visible, open, threadId], _, onCleanup) => {
+    modelMetrics.value = null
+    modelMetricsError.value = false
+    if (!active || !visible || !open || !threadId) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    try {
+      const stats = await agentApi.getThreadModelMetrics(threadId, controller.signal)
+      if (!controller.signal.aborted) modelMetrics.value = stats
+    } catch {
+      if (!controller.signal.aborted) modelMetricsError.value = true
+    }
+  },
+  { immediate: true }
 )
 
 const shouldRefreshStateWhileStreaming = computed(
@@ -949,9 +996,15 @@ async function handleAgentStateRefresh() {
   }
 }
 
+function refreshStatePanel() {
+  modelMetricsRefresh.value++
+  return handleAgentStateRefresh()
+}
+
 function handleTerminal(threadId) {
   markThreadFilesChanged(threadId)
   if (workspaceActive.value && pageVisible.value && threadId === currentChatId.value) {
+    if (statePanelOpen.value) modelMetricsRefresh.value++
     void sessionRuntime.fetchAgentState(threadId)
   }
 }
@@ -1644,6 +1697,35 @@ watch(
   font-size: 13px;
   font-weight: 600;
   color: var(--gray-800);
+}
+
+.model-metrics {
+  h3,
+  p,
+  dl,
+  dd {
+    margin: 0;
+  }
+
+  dl,
+  p {
+    margin-top: 8px;
+    color: var(--gray-600);
+    font-size: 12px;
+  }
+
+  dl > div {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    margin-top: 4px;
+  }
+
+  dd {
+    color: var(--gray-800);
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 .state-section-chevron {

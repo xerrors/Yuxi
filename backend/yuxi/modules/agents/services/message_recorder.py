@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
+from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
 from yuxi.modules.agents.runtime.base import json_safe
+from yuxi.modules.agents.runtime.callbacks.session_model_metrics import SessionModelMetrics
 from yuxi.modules.agents.tool_results import TOOL_FAILURE_MESSAGE, normalize_tool_result, unwrap_tool_result
 
 
@@ -35,6 +38,22 @@ class RunMessageRecorder:
         self.worker_id = worker_id
         self._models: dict[tuple[str, str], _ModelOperation] = {}
         self._tools: dict[str, float | None] = {}
+
+    @asynccontextmanager
+    async def collect_model_metrics(self):
+        """图流退出时，将已确认成功的调用绑定到本次 lease 下已完成的审计。"""
+        metrics = SessionModelMetrics()
+        try:
+            yield metrics
+        finally:
+            if metrics.completed:
+                try:
+                    async with pg_manager.get_async_session_context() as db:
+                        await ModelMessageAuditRepository(db).save_stream_metrics(
+                            run_id=self.run_id, thread_id=self.thread_id, worker_id=self.worker_id, samples=metrics.completed
+                        )
+                except Exception:
+                    logger.opt(exception=True).warning(f"Failed to persist model stream metrics: run={self.run_id}")
 
     async def consume(self, event: dict[str, Any]) -> dict[str, Any]:
         """记录原生事件，返回供公开适配使用的同结构事件且不修改源 payload。"""

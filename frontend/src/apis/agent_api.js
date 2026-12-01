@@ -106,6 +106,9 @@ export const agentApi = {
       `/api/v1/agents/sessions/${threadId}/state?include_relations=${includeRelations}`
     ),
 
+  getThreadModelMetrics: (threadId, signal) =>
+    apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/model-metrics`, { signal }),
+
   getCooperationSummary: (threadId) => apiGet(`/api/v1/agents/sessions/${threadId}/cooperation`),
 
   /**

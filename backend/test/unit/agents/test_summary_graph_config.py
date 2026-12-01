@@ -119,15 +119,21 @@ async def test_graph_passes_session_session_to_model(monkeypatch, graph_module, 
     monkeypatch.setattr(graph_module, "get_langgraph_checkpointer", lambda _manager: None)
     captured = {}
 
-    def load_model(fully_specified_name, *, session_id, uid, max_retries):
+    def load_model(fully_specified_name, *, session_id, uid, max_retries, metadata):
         """用装配参数作为模型占位，核对传给图的对象。"""
-        captured.update(spec=fully_specified_name, session_id=session_id, uid=uid)
+        captured.update(spec=fully_specified_name, session_id=session_id, uid=uid, metadata=metadata, max_retries=max_retries)
         return captured
 
     monkeypatch.setattr(graph_module, "load_chat_model", load_model)
     monkeypatch.setattr(graph_module, "create_agent", lambda **kwargs: kwargs)
     graph = await agent_class().get_graph(context=context)
-    assert graph["model"] == {"spec": context.model, "session_id": context.thread_id, "uid": context.uid}
+    assert graph["model"] == {
+        "spec": context.model,
+        "session_id": context.thread_id,
+        "uid": context.uid,
+        "max_retries": 0,
+        "metadata": {"yuxi_session_model": True},
+    }
 
 
 @pytest.mark.parametrize("agent_class", [chatbot_graph.ChatbotAgent])
