@@ -19,6 +19,7 @@ from pydantic import Field, SecretStr
 from yuxi import get_version
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.models.providers.cache import USER_UID_SIGNATURE_SECRET_ENV, ModelInfo, model_cache
+from yuxi.modules.models.stream_metrics import ObserveModelStream
 from yuxi.modules.models.utils import get_docker_safe_url
 
 USER_UID_HEADER = "x-yuxi-uid"
@@ -77,7 +78,7 @@ def load_chat_model(
             **kwargs,
         )
     if info.provider_type == "gemini":
-        return ChatGoogleGenerativeAI(
+        return ChatGeminiAdapter(
             model=info.model_id,
             google_api_key=SecretStr(api_key),
             **kwargs,
@@ -119,7 +120,11 @@ def resolve_chat_model_spec(model_spec: str | None, *, fallback: str | None = No
     raise ValueError("model spec 不能为空")
 
 
-class ChatAnthropicAdapter(ChatAnthropic):
+class ChatGeminiAdapter(ObserveModelStream, ChatGoogleGenerativeAI):
+    """Gemini 复用会话的 SDK 流采样。"""
+
+
+class ChatAnthropicAdapter(ObserveModelStream, ChatAnthropic):
     """anthropic 家族在每次发送边界重签用户 UID 头，其余行为由上游负责。"""
 
     user_uid: str | None = Field(default=None, exclude=True)
@@ -147,7 +152,7 @@ class ChatAnthropicAdapter(ChatAnthropic):
         return payload
 
 
-class ChatCompletionsAdapter(ChatOpenAI):
+class ChatCompletionsAdapter(ObserveModelStream, ChatOpenAI):
     """在解析边界保留扩展字段，HTTP、重试和工具绑定由上游负责。"""
 
     replay_reasoning: bool = Field(default=False, exclude=True)

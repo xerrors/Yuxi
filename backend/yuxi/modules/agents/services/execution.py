@@ -409,7 +409,6 @@ async def stream_agent_execution(
             callbacks.append(model_request_recorder)
         kwargs = {
             "context": context,
-            "callbacks": callbacks,
             "metadata": langfuse_run.metadata,
             "tags": langfuse_run.tags,
             "run_name": agent_item.name or agent_item.slug,
@@ -420,29 +419,31 @@ async def stream_agent_execution(
         sequence_offset = 0
         last_sequence = -1
         while True:
-            source = (
-                agent.stream_resume_with_state(graph_input, **kwargs)
-                if is_resume
-                else agent.stream_messages_with_state(graph_input, **kwargs)
-            )
-            final_state = None
-            steer_before_model = False
-            async with aclosing(source):
-                async for event in source:
-                    if isinstance(event, GraphExecutionResult):
-                        final_state = event.checkpoint
-                        steer_before_model = event.steer_before_model
-                        continue
-                    # 同 Run 续图时，序号在公开投影与审计之前统一为递增序列。
-                    event = {**event, "seq": sequence_offset + event["seq"]}
-                    last_sequence = event["seq"]
-                    public_events, state_signature = await _project_graph_event(
-                        event, recorder=recorder, adapter=adapter, state_signature=state_signature
-                    )
-                    for public_event in public_events:
-                        if public_event["type"] == "agent.session.turn.output_text.delta":
-                            accumulated_content.append(public_event["delta"])
-                        yield public_event
+            async with recorder.collect_model_metrics() as metrics:
+                kwargs["callbacks"] = [*callbacks, metrics]
+                source = (
+                    agent.stream_resume_with_state(graph_input, **kwargs)
+                    if is_resume
+                    else agent.stream_messages_with_state(graph_input, **kwargs)
+                )
+                final_state = None
+                steer_before_model = False
+                async with aclosing(source):
+                    async for event in source:
+                        if isinstance(event, GraphExecutionResult):
+                            final_state = event.checkpoint
+                            steer_before_model = event.steer_before_model
+                            continue
+                        # 同 Run 续图时，序号在公开投影与审计之前统一为递增序列。
+                        event = {**event, "seq": sequence_offset + event["seq"]}
+                        last_sequence = event["seq"]
+                        public_events, state_signature = await _project_graph_event(
+                            event, recorder=recorder, adapter=adapter, state_signature=state_signature
+                        )
+                        for public_event in public_events:
+                            if public_event["type"] == "agent.session.turn.output_text.delta":
+                                accumulated_content.append(public_event["delta"])
+                            yield public_event
             if final_state is None:
                 raise ValueError("Agent 执行流缺少最终 checkpoint")
             interrupts = _extract_interrupts(final_state)

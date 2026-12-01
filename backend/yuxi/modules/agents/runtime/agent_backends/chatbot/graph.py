@@ -120,6 +120,7 @@ class ChatbotAgent(BaseAgent):
                 session_id=context.thread_id,
                 uid=context.uid,
                 max_retries=0,
+                metadata={"yuxi_session_model": True},
             )
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
