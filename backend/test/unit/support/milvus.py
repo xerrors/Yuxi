@@ -81,7 +81,7 @@ def make_kb(collection: FakeCollection) -> MilvusKB:
 
     async def active_generation_expr(kb_id):
         """检索通道单测使用固定 PG 可见范围；真实范围由 integration 验证。"""
-        return 'generation == 1 and file_id in ["file-1"]'
+        return "generation == 1 and file_id in {files_1}", {"files_1": ["file-1"]}
 
     kb._get_or_create_milvus_collection = get_collection
     kb._get_existing_milvus_collection = AsyncMock(return_value=collection)

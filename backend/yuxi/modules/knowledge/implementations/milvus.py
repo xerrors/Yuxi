@@ -356,7 +356,7 @@ class MilvusKB(KnowledgeExecutor):
             else:
                 recall_top_k = final_top_k
 
-            active_expr = await self._build_active_generation_expr(kb_id)
+            active_expr, active_params = await self._build_active_generation_expr(kb_id)
             file_expr = await self._build_file_name_expr(kb_id, merged_kwargs.get("file_name"))
             file_ids_expr = self._build_explicit_file_ids_expr(merged_kwargs.get("file_ids"))
             text_expr, highlighter = self._build_text_search(merged_kwargs, search_mode, query_text)
@@ -377,6 +377,7 @@ class MilvusKB(KnowledgeExecutor):
                     param=search_params,
                     limit=recall_top_k,
                     expr=filter_expr,
+                    expr_params=active_params,
                     output_fields=output_fields,
                     highlighter=highlighter,
                 )
@@ -406,6 +407,7 @@ class MilvusKB(KnowledgeExecutor):
                     param=bm25_search_params,
                     limit=bm25_top_k,
                     expr=filter_expr,
+                    expr_params=active_params,
                     output_fields=output_fields,
                     highlighter=highlighter,
                 )
@@ -431,6 +433,7 @@ class MilvusKB(KnowledgeExecutor):
                     param={"metric_type": VECTOR_METRIC_TYPE, "params": {"nprobe": 10}},
                     limit=recall_top_k,
                     expr=filter_expr,
+                    expr_params=active_params,
                 )
                 bm25_request = AnnSearchRequest(
                     data=[query_text],
@@ -441,6 +444,7 @@ class MilvusKB(KnowledgeExecutor):
                     },
                     limit=bm25_top_k,
                     expr=filter_expr,
+                    expr_params=active_params,
                 )
                 results = await run_milvus_query_io(
                     collection.hybrid_search,
@@ -489,6 +493,7 @@ class MilvusKB(KnowledgeExecutor):
                     allowed = await run_milvus_query_io(
                         collection.query,
                         expr=f"({filter_expr}) and chunk_id in {json.dumps(chunk_ids)}",
+                        expr_params=active_params,
                         output_fields=["chunk_id"],
                     )
                     allowed_ids = {chunk["chunk_id"] for chunk in allowed}
@@ -967,15 +972,17 @@ class MilvusKB(KnowledgeExecutor):
 
     # ==== 内部辅助：检索过滤与结果装配 ====
 
-    async def _build_active_generation_expr(self, kb_id: str) -> str:
-        """先过滤非服务代次，避免不可见候选占满 Milvus top-k。"""
-        grouped: dict[int, list[str]] = {}
+    async def _build_active_generation_expr(self, kb_id: str) -> tuple[str, dict[str, list[str]]]:
+        """按 PostgreSQL 活动代次绑定文件清单，在 Milvus 截取 top-k 前过滤。"""
+        params: dict[str, list[str]] = {}
+        clauses = []
         for file_id, generation in await KnowledgeFileRepository().list_active_generations(kb_id):
-            grouped.setdefault(generation, []).append(file_id)
-        return (
-            " or ".join(f"(generation == {generation} and file_id in {json.dumps(file_ids)})" for generation, file_ids in grouped.items())
-            or "file_id in []"
-        )
+            key = f"files_{generation}"
+            if key not in params:
+                clauses.append(f"(generation == {generation} and file_id in {{{key}}})")
+                params[key] = []
+            params[key].append(file_id)
+        return " or ".join(clauses) or "file_id in []", params
 
     async def _file_deleted(self, kb_id: str, file_id: str) -> bool:
         """索引写入期间文件被删除时，本次代次不能留下 chunk。"""

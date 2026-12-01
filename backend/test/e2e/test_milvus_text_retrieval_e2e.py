@@ -343,6 +343,35 @@ async def test_worker_index_and_all_search_modes_use_text_constraints(e2e_client
             collection.upsert(active_entities)
             collection.flush()
 
+        # 模拟 PG 已无文件，而 Milvus 仍保留同代次的高分投影。
+        orphan = {
+            **active_entities[0],
+            "id": "orphan",
+            "chunk_id": "orphan",
+            "file_id": "removed-file",
+            "content": "Milvus",
+            "embedding": [1, 0, 0, 0],
+        }
+        try:
+            collection.upsert([{**row, "embedding": [0, 1, 0, 0]} for row in active_entities] + [orphan])
+            collection.flush()
+            [unfiltered] = collection.search(
+                data=[[1, 0, 0, 0]],
+                anns_field="embedding",
+                param={"metric_type": "COSINE", "params": {"nprobe": 10}},
+                limit=1,
+                consistency_level="Strong",
+            )
+            assert unfiltered[0].id == orphan["id"]
+            for mode in ("vector", "keyword", "hybrid"):
+                [visible] = await query(mode, final_top_k=1, bm25_top_k=1)
+                assert visible["metadata"]["file_id"] in file_ids.values()
+                assert visible["content"] in samples.values()
+        finally:
+            collection.delete(expr='id == "orphan"')
+            collection.upsert(active_entities)
+            collection.flush()
+
         assert len(await query("vector")) == 5
         for mode in ("vector", "keyword", "hybrid"):
             [result] = await query(mode, required_terms="Milvus", excluded_terms="legacy", exact_phrase="vector database")
