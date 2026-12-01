@@ -71,7 +71,7 @@ def prepare_file_preview(path: str, raw_content: bytes) -> PreviewResult:
     """把文件字节准备为文本或二进制预览结果。"""
     filename = PurePosixPath(path).name or "preview"
     preview_type, supported, message = detect_preview_type(path, raw_content)
-    if preview_type in {"image", "pdf", "office"}:
+    if preview_type in {"image", "pdf", "office", "audio", "video"}:
         # Office 只交给文档解析器，避免内容嗅探把附件识别为其他类型。
         media_type = detect_media_type(filename) if preview_type == "office" else detect_media_type(path, raw_content)
         return PreviewResult(
@@ -123,6 +123,9 @@ def detect_preview_type(path: str, raw_content: bytes) -> tuple[str, bool, str |
         return "html", True, None
     if suffix in _TEXT_EXTENSIONS:
         return "text", True, None
+    media_type = detect_media_type(path, raw_content)
+    if media_type.startswith(("audio/", "video/")):
+        return media_type.split("/", 1)[0], True, None
     if b"\x00" in head:
         return "unsupported", False, "当前文件是二进制文件，暂不支持预览"
     if any(head.startswith(signature) for signature in _BINARY_SIGNATURES):

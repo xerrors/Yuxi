@@ -218,6 +218,14 @@
       <template v-else-if="file?.previewType === 'pdf' && file?.previewUrl">
         <PdfPreview :url="file.previewUrl" class="pdf-preview" />
       </template>
+      <template v-else-if="file?.previewType === 'audio' || file?.previewType === 'video'">
+        <MediaFilePreview
+          v-if="active"
+          :key="file.previewUrl"
+          :type="file.previewType"
+          :url="file.previewUrl"
+        />
+      </template>
       <template v-else-if="file?.previewType === 'office'">
         <div v-if="!officePreviewActive" class="unsupported-preview">
           当前文件暂不支持预览，请下载后查看
@@ -276,6 +284,7 @@ import MarkdownPreview from '@/modules/workspace/ui/MarkdownPreview.vue'
 import PdfPreview from '@/shared/ui/PdfPreview.vue'
 import OfficePreview from '@/shared/ui/OfficePreview.vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
+import MediaFilePreview from './MediaFilePreview.vue'
 import { useThemeStore } from '@/shared/model/theme'
 import { escapeHtml } from '@/shared/lib/html'
 import {
@@ -292,6 +301,7 @@ const HTML_PREVIEW_SCALE_MIN = 0.6
 const HTML_PREVIEW_SCALE_MAX = 1.5
 
 const props = defineProps({
+  active: { type: Boolean, default: true },
   showSaveAction: { type: Boolean, default: true },
   showEditActions: { type: Boolean, default: true },
   draft: { type: String, default: null },

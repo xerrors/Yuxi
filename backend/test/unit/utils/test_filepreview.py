@@ -68,3 +68,22 @@ def test_prepare_file_preview_keeps_unsupported_binary_content_hidden():
     assert result.content is None
     assert result.preview_type == "unsupported"
     assert result.supported is False
+
+
+@pytest.mark.parametrize(
+    ("raw_content", "preview_type", "media_type"),
+    [
+        (b"ID3\x04\x00\x00", "audio", "audio/mpeg"),
+        (b"RIFF\x00\x00\x00\x00WAVE", "audio", "audio/wav"),
+        (b"\x00\x00\x00\x18ftypisom", "video", "video/mp4"),
+        (b"\x1aE\xdf\xa3\x00\x00webm", "video", "video/webm"),
+    ],
+)
+def test_prepare_file_preview_preserves_detected_audio_and_video(raw_content, preview_type, media_type):
+    """根据已有文件签名选择播放器类型，并返回未截断的原件。"""
+    result = prepare_file_preview("media.bin", raw_content)
+
+    assert result.preview_type == preview_type
+    assert result.media_type == media_type
+    assert result.content == raw_content
+    assert result.supported is True

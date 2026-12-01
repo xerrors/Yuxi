@@ -32,6 +32,22 @@ test('概览文件在主区域预览，关闭返回概览，重新打开按用�
   assert.deepEqual(opened, [entry.path])
 })
 
+test('个人空间保留预览时，仅在文件区可见时激活播放器', async (t) => {
+  const { state, component, route } = await mountWorkspaceView(t)
+  await state.loadWorkspacePreview({ path: '/tone.mp3', name: 'tone.mp3' })
+  const preview = () => mainRegion(component, state)
+  assert.match(await preview(), /data-child="WorkspacePreviewPane"[^>]*active="true"/)
+
+  route.query = { tab: 'devices' }
+  assert.match(await preview(), /data-child="WorkspacePreviewPane"[^>]*active="false"/)
+
+  route.query = {}
+  assert.match(await preview(), /data-child="WorkspacePreviewPane"[^>]*active="true"/)
+
+  route.name = 'AgentComp'
+  assert.match(await preview(), /data-child="WorkspacePreviewPane"[^>]*active="false"/)
+})
+
 test('刷新个人文件内容不推进访问时间，离开后异步响应不能覆盖新位置', async (t) => {
   const { state, boundary, instance } = await mountWorkspaceView(t)
   const path = '/agents/MEMORY.md'

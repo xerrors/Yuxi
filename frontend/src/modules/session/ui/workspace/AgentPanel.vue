@@ -264,6 +264,7 @@
           containerClass="side-preview-shell"
           contentClass="side-file-content"
           :file="currentFile"
+          :active="visible && componentActive && activeSection?.type === 'file'"
           :filePath="currentFilePath"
           :fullHeight="true"
           :showFileIcon="false"

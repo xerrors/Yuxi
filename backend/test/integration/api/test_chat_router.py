@@ -507,6 +507,48 @@ async def test_public_office_artifact_preview_returns_original_file(test_client,
         await delete_created_threads(thread_id)
 
 
+@pytest.mark.parametrize(
+    ("filename", "content", "media_type", "preview_type"),
+    [
+        ("sample.mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00", "audio/mpeg", "audio"),
+        ("sample.mp4", b"\x00\x00\x00\x18ftypisom", "video/mp4", "video"),
+    ],
+)
+async def test_media_preview_in_viewer_and_artifact_preserves_authorized_download(
+    test_client, standard_user, admin_headers, filename, content, media_type, preview_type
+):
+    """音视频预览在 Viewer 与产物入口均返回原件，跨账号不可读取。"""
+    headers = standard_user["headers"]
+    thread_id = await _create_thread_for_user(test_client, headers)
+    try:
+        path = await _upload_project_file(test_client, headers, thread_id, filename, content, artifact_path=True)
+        artifact_url = f"/api/v1/agents/sessions/{thread_id}/artifacts/{path.lstrip('/')}"
+        paths = [
+            ("/api/viewer/filesystem/file", {"thread_id": thread_id, "path": f"/{filename}"}),
+            (artifact_url, {"preview": True}),
+        ]
+        for url, params in paths:
+            response = await test_client.get(url, params=params, headers=headers)
+            assert response.status_code == 200, response.text
+            assert response.headers["content-type"] == media_type
+            assert response.headers["x-yuxi-preview-type"] == preview_type
+            assert response.headers["content-disposition"].startswith("attachment;")
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.content == content
+
+            unauthenticated = await test_client.get(url, params=params)
+            assert unauthenticated.status_code == 401
+            denied = await test_client.get(url, params=params, headers=admin_headers)
+            assert denied.status_code == 404
+
+        download = await test_client.get(artifact_url, headers=headers)
+        assert download.status_code == 200, download.text
+        assert download.content == content
+    finally:
+        await archive_public_thread(test_client, headers, thread_id)
+        await delete_created_threads(thread_id)
+
+
 async def _create_thread_for_user(test_client, headers: dict[str, str]) -> str:
     agents_resp = await test_client.get("/api/agent", headers=headers)
     assert agents_resp.status_code == 200, agents_resp.text

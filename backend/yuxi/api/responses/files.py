@@ -48,12 +48,14 @@ def _preview_response(result: PreviewResult) -> dict | Response:
     if not isinstance(result.content, bytes):
         return result.payload()
     filename = quote(result.filename or "preview")
-    disposition = "attachment" if result.preview_type == "office" else "inline"
+    # 媒体和 Office 原件由前端读取，直接导航时按附件处理。
+    download_only = result.preview_type in {"office", "audio", "video"}
+    disposition = "attachment" if download_only else "inline"
     headers = {
         "Content-Disposition": f"{disposition}; filename*=UTF-8''{filename}",
         "X-Yuxi-Preview-Type": result.preview_type,
         "X-Yuxi-Preview-Filename": filename,
     }
-    if result.preview_type == "office":
+    if download_only:
         headers["X-Content-Type-Options"] = "nosniff"
     return Response(result.content, media_type=result.media_type or "application/octet-stream", headers=headers)

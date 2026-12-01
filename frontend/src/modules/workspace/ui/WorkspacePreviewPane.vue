@@ -3,6 +3,7 @@
     <AgentFilePreview
       :file="file"
       :file-path="filePath"
+      :active="active"
       :show-download="true"
       :show-close="true"
       :full-height="true"
@@ -24,6 +25,7 @@ import AgentFilePreview from '@/modules/session/ui/workspace/AgentFilePreview.vu
 defineProps({
   file: { type: Object, required: true },
   filePath: { type: String, default: '' },
+  active: { type: Boolean, default: true },
   editable: { type: Boolean, default: false },
   saving: { type: Boolean, default: false }
 })
