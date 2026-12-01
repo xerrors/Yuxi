@@ -836,17 +836,23 @@ class KnowledgeGraphService:
         WHERE seed.entity_id IN $entity_ids
         MATCH p = (seed)-[*1..2]-(n:MilvusKB:`{label}`)
         WITH p LIMIT $path_limit
-        UNWIND nodes(p) AS node
-        WITH DISTINCT node
-        WITH node, CASE WHEN node.entity_id IN $entity_ids THEN 0 ELSE 1 END AS seed_rank
-        ORDER BY seed_rank
-        LIMIT $max_nodes
-        WITH collect(node) AS graph_nodes
-        UNWIND graph_nodes AS node
-        OPTIONAL MATCH (node)-[rel]-(other)
-        WHERE other IN graph_nodes
-        WITH graph_nodes, collect(DISTINCT rel) AS rels
-        WITH graph_nodes, [item IN rels WHERE item IS NOT NULL] AS edges
+        WITH collect(p) AS paths
+        CALL (paths) {{
+            UNWIND paths AS path
+            UNWIND nodes(path) AS node
+            WITH DISTINCT node
+            ORDER BY CASE WHEN node.entity_id IN $entity_ids THEN 0 ELSE 1 END
+            LIMIT $max_nodes
+            RETURN collect(node) AS graph_nodes
+        }}
+        CALL (paths, graph_nodes) {{
+            UNWIND paths AS path
+            UNWIND relationships(path) AS rel
+            WITH DISTINCT rel
+            WHERE startNode(rel) IN graph_nodes AND endNode(rel) IN graph_nodes
+            LIMIT $max_edges
+            RETURN collect(rel) AS edges
+        }}
         RETURN graph_nodes AS nodes, edges
         """
         result = await run_neo4j_query_io(
@@ -872,6 +878,7 @@ class KnowledgeGraphService:
                 entity_ids=entity_ids,
                 path_limit=node_limit * 4,
                 max_nodes=node_limit,
+                max_edges=self._edge_limit(max_nodes),
             ).single()
             if not record:
                 return {"nodes": [], "edges": []}
@@ -1368,7 +1375,12 @@ class KnowledgeGraphService:
         final_nodes = nodes[:limit]
         node_ids = {node["id"] for node in final_nodes}
         final_edges = [edge for edge in edges if edge.get("source_id") in node_ids and edge.get("target_id") in node_ids]
-        return {"nodes": final_nodes, "edges": final_edges[: limit * 2]}
+        return {"nodes": final_nodes, "edges": final_edges[: KnowledgeGraphService._edge_limit(limit)]}
+
+    @staticmethod
+    def _edge_limit(node_limit: int) -> int:
+        """图投影最多保留节点预算两倍的边。"""
+        return max(0, node_limit) * 2
 
     def _normalize_node(self, raw_node: Any, kb_id: str | None = None) -> dict[str, Any]:
         if hasattr(raw_node, "element_id"):
