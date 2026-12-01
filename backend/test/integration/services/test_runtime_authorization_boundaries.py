@@ -574,4 +574,4 @@ async def test_shipping_graph_does_not_discover_unactivated_plugin_mcp(authorize
     assert result["messages"][-1].content == "AUTHORIZATION_OK"
     assert len(model.requests) == 1
     assert "ocr_parse_file" not in {tool.name for tool in model.bound_tools}
-    assert context.mcp_tool_servers == {}
+    assert context.mcp_tool_sources == {}

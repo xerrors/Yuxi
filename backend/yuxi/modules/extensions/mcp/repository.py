@@ -24,15 +24,13 @@ async def get_all_mcp_servers(db: AsyncSession, *, direct_only: bool = False) ->
     return list(result.scalars().all())
 
 
-async def list_enabled_mcp_servers(db: AsyncSession, *, names: list[str] | None = None, direct_only: bool = False) -> list[MCPServer]:
+async def list_enabled_mcp_servers(db: AsyncSession, *, direct_only: bool = False) -> list[MCPServer]:
     """按服务开关和受支持传输读取配置目录。"""
     from yuxi.modules.extensions.mcp.runtime import SUPPORTED_TRANSPORTS
 
     stmt = select(MCPServer).where(
         _published(direct_only=direct_only), MCPServer.enabled == 1, MCPServer.transport.in_(SUPPORTED_TRANSPORTS)
     )
-    if names is not None:
-        stmt = stmt.where(MCPServer.slug.in_(names))
     return list((await db.scalars(stmt)).all())
 
 
@@ -167,7 +165,7 @@ async def runtime_mcp_servers(db, slugs, user_id):
     ).all()
 
 
-async def runtime_mcp_policy(db, slug, uid):
+async def runtime_mcp_policy(db, server_id, uid):
     """同一语句读取有效调用者和最新服务策略，不读取个人凭据。"""
     from yuxi.modules.identity.models import User
 
@@ -175,7 +173,7 @@ async def runtime_mcp_policy(db, slug, uid):
         await db.execute(
             select(User, MCPServer)
             .select_from(User)
-            .outerjoin(MCPServer, (MCPServer.slug == slug) & _published())
+            .outerjoin(MCPServer, (MCPServer.id == server_id) & _published())
             .where(User.uid == uid, User.is_deleted == 0)
             .execution_options(populate_existing=True)
         )

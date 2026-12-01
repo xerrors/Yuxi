@@ -122,7 +122,7 @@ async def test_real_employee_mcp_through_worker(employee, via_plugin, expected, 
                 delta, finish = {"role": "assistant", "content": "MCP_ATTENDANCE_RESULT:" + str(actual)}, "stop"
             else:
                 names = {item["function"]["name"] for item in body["tools"]}
-                if "query_my_attendance" not in names:
+                if "mcp__enterprise-attendance__query_my_attendance" not in names:
                     send_json_response(self, 400, {"error": {"message": "个人考勤 MCP 未进入模型工具"}})
                     return
                 delta = {
@@ -133,7 +133,7 @@ async def test_real_employee_mcp_through_worker(employee, via_plugin, expected, 
                             "id": "attendance-call",
                             "type": "function",
                             "function": {
-                                "name": "query_my_attendance",
+                                "name": "mcp__enterprise-attendance__query_my_attendance",
                                 "arguments": json.dumps({"start_date": "2026-10-12", "end_date": "2026-10-13"}),
                             },
                         }

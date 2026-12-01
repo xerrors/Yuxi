@@ -99,7 +99,7 @@ async def test_personal_mcp_availability_through_worker(mode, via_plugin):
                 }
                 finish = "tool_calls"
             elif via_plugin and tools[-1]["tool_call_id"] == "activate-plugin" and not mode.startswith("disconnect"):
-                assert "query_my_attendance" not in names
+                assert f"mcp__{server_slug}__query_my_attendance" not in names
                 assert "未激活" in str(tools[-1]["content"])
                 observed.append("ordinary-chat")
                 delta, finish = {"role": "assistant", "content": "普通聊天正常。"}, "stop"
@@ -110,7 +110,7 @@ async def test_personal_mcp_availability_through_worker(mode, via_plugin):
                     return
                 observed.append("tool-result")
                 delta, finish = {"role": "assistant", "content": "REAL_ATTENDANCE:" + result}, "stop"
-            elif "query_my_attendance" in names:
+            elif f"mcp__{server_slug}__query_my_attendance" in names:
                 if mode.startswith("disconnect") and not revoked:
                     response = httpx.delete(root + f"/api/system/mcp-servers/{server_slug}/connection", headers=headers)
                     assert response.status_code == 200
@@ -124,7 +124,7 @@ async def test_personal_mcp_availability_through_worker(mode, via_plugin):
                             "id": "availability-call",
                             "type": "function",
                             "function": {
-                                "name": "query_my_attendance",
+                                "name": f"mcp__{server_slug}__query_my_attendance",
                                 "arguments": json.dumps({"start_date": "2026-10-12", "end_date": "2026-10-13"}),
                             },
                         }
@@ -132,7 +132,7 @@ async def test_personal_mcp_availability_through_worker(mode, via_plugin):
                 }
                 finish = "tool_calls"
             else:
-                assert "query_my_attendance" not in names
+                assert f"mcp__{server_slug}__query_my_attendance" not in names
                 observed.append("ordinary-chat")
                 delta, finish = {"role": "assistant", "content": "普通聊天正常。"}, "stop"
             common = {"id": "availability", "object": "chat.completion.chunk", "created": 1, "model": "deterministic-chat"}

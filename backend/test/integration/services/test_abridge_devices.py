@@ -188,7 +188,7 @@ async def test_real_login_personal_device_isolation_and_revocation(bridge):
     assert (await scenario["http"].get("/api/devices/overview", headers=headers)).status_code == 404
     assert (await scenario["http"].get("/api/system/config/options", headers=headers)).status_code == 403
     runtime = await resolve_runtime_mcp_tools(["abridge"], uid="stable-person")
-    listed = await next(tool for tool in runtime["abridge"] if tool.name == "devices_list").ainvoke({})
+    listed = await next(tool for tool in runtime["abridge"].tools if tool.name == "devices_list").ainvoke({})
     assert device["id"] in str(listed)
     async with scenario["db"]() as db:
         first_user = await db.scalar(select(User).where(User.id == scenario["id"]))
@@ -380,7 +380,7 @@ async def test_personal_cube_connection_is_an_ordinary_device(bridge, monkeypatc
         shown = (await product.get("/api/devices", headers=headers)).raise_for_status().json()["devices"]
         assert [(row["id"], row["status"], row["kind"]) for row in shown] == [(device_id, "online", "browser")]
         runtime = await resolve_runtime_mcp_tools(["abridge"], uid="stable-person")
-        devices_list = next(tool for tool in runtime["abridge"] if tool.name == "devices_list")
+        devices_list = next(tool for tool in runtime["abridge"].tools if tool.name == "devices_list")
         call = {"type": "tool_call", "name": "devices_list", "id": "list-personal-devices", "args": {}}
         listed = await devices_list.ainvoke(call)
         assert listed.status == "success"

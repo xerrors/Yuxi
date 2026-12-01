@@ -49,7 +49,7 @@ async def test_unavailable_mcp_preserves_chat_and_reports_reason(e2e_client, e2e
             system = str([message for message in body["messages"] if message["role"] == "system"])
             assert "secret-canary" not in system and "TaskGroup" not in system
             names = {item["function"]["name"] for item in body.get("tools", [])}
-            assert "query_my_attendance" not in names
+            assert f"mcp__{slug}__query_my_attendance" not in names
             if with_skill:
                 assert "ocr_parse_file" not in names
             observed.append(system)

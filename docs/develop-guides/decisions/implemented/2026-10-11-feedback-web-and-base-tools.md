@@ -24,6 +24,8 @@ Owner：backend/yuxi/modules/extensions/tools/builtin/__init__.py
 
 ## 后果
 
+模型工具名称的冲突处理见[外部 MCP 工具的模型名称](./2026-12-01-mcp-tool-namespace.md)。
+
 `ask_user_question` 成为所有正常 Agent 图的基础能力，不再受 tools 选择影响；显式等待行为由现有人工交互流程处理。没有 Run 的上下文可见改进标记工具，但工具执行会明确拒绝无归属写入。Public 反馈尚未发布，不承诺保留撤下的地址。
 
 ## 验证
@@ -32,7 +34,7 @@ Owner：backend/yuxi/modules/extensions/tools/builtin/__init__.py
 | --- | --- | --- | --- | --- | --- |
 | 反馈属于 Web，Public 没有新增反馈协议 | HTTP、身份 | Web feedback router、后端约定 | 真实 HTTP integration，Public 路由与 schema 回读 | 产品 JWT 访问旧 Public 地址返回 404；full/agents Key 不能使用 Web 反馈 | Passed |
 | 基础工具自动注册、无需配置与 Skill | 模型、ToolNode、授权 | builtin 基础集合、runtime、middlewares | unit 与 worker E2E | tools/skills 为空、无 Run 的注册；未激活 Skill 引用基础工具也不能隐藏它；配置重复不重复注册 | Passed |
-| 通用白名单不绕过资源或执行身份校验 | 授权、持久化 | authorization、feedback service | unit、PG integration | 同名 MCP 仍拒绝冲突、未激活普通 Skill 依赖仍不可调用、无真实 Run 不能保存标记 | Passed |
+| 通用白名单不绕过资源或执行身份校验 | 授权、持久化 | authorization、feedback service | unit、PG integration | 未激活普通 Skill 依赖仍不可调用、无真实 Run 不能保存标记 | Passed |
 | Web 点赞、预设与管理员回看继续可用 | DOM、HTTP、PG | 前端 API、feedback store、admin list | unit、5173 浏览器交互、PG 回读 | 回读不覆盖新保存、空说明仍可提交 | Passed |
 
 已执行证据：

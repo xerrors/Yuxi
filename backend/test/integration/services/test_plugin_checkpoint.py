@@ -29,7 +29,7 @@ async def test_plugin_activation_survives_postgres_reconnect(monkeypatch):
         plugins=["example"],
         mcps=[],
         mcp_tools={},
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_unavailable={},
         registered_builtin_tool_names=set(),
         middleware_tool_names={"load_plugin"},

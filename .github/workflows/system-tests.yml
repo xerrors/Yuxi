@@ -305,7 +305,7 @@ jobs:
         timeout-minutes: 10
         run: CI_TEST_REPORT_DIR=test/ci-reports TEST_USERNAME="$E2E_USERNAME" TEST_PASSWORD="$E2E_PASSWORD" bash backend/test/run_tests.sh e2e-core
       - name: Verify MCP failure isolation through worker
-        run: docker compose exec -T -e E2E_USERNAME -e E2E_PASSWORD api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-09.xml --durations=20 test/e2e/test_mcp_failure_isolation.py -q
+        run: docker compose exec -T -e E2E_USERNAME -e E2E_PASSWORD api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-09.xml --durations=20 test/e2e/test_mcp_failure_isolation.py test/e2e/test_mcp_tool_namespace.py -q
       - name: Verify permission revocation through worker
         run: docker compose exec -T -e E2E_USERNAME -e E2E_PASSWORD api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-15.xml --durations=20 test/e2e/test_permission_revocation_e2e.py -q
       - name: Verify Agent knowledge MCP tools and sources

@@ -107,28 +107,28 @@ async def test_oidc_alone_does_not_enable_abridge_and_option_override_is_effecti
         option = ConfigOption(key="abridge_options", name="设备管理", value={})
         db.add_all([server, option])
         await db.commit()
-        assert not await get_enabled_mcp_servers(names=["abridge"], db=db)
+        assert not await get_enabled_mcp_servers(db=db)
         assert await available_mcp_servers(db, ["abridge"], user_id=scenario["id"]) == {}
 
         option.value = {"url": "https://bridge.example"}
         await db.commit()
-        assert not await get_enabled_mcp_servers(names=["abridge"], db=db)
+        assert not await get_enabled_mcp_servers(db=db)
         monkeypatch.setattr(pg_manager, "get_async_session_context", scenario["db"])
         incomplete = await connection_settings()
         assert incomplete.public_origin == "" and not incomplete.configured
         assert (await personal_devices("stable-person"))["state"] == "not_configured"
         monkeypatch.setenv("ABRIDGE_PUBLIC_ORIGIN", "https://bridge.example")
-        assert await get_enabled_mcp_servers(names=["abridge"], db=db) == [server]
+        assert await get_enabled_mcp_servers(db=db) == [server]
         assert list(await available_mcp_servers(db, ["abridge"], user_id=scenario["id"])) == ["abridge"]
 
         option.value = {"url": ""}
         await db.commit()
-        assert not await get_enabled_mcp_servers(names=["abridge"], db=db)
+        assert not await get_enabled_mcp_servers(db=db)
         monkeypatch.setenv("ABRIDGE_URL", "https://environment.example")
-        assert await get_enabled_mcp_servers(names=["abridge"], db=db) == [server]
+        assert await get_enabled_mcp_servers(db=db) == [server]
         with monkeypatch.context() as disabled:
             disabled.setenv("YUXI_OIDC_PROVIDER_ENABLED", "false")
-            assert not await get_enabled_mcp_servers(names=["abridge"], db=db)
+            assert not await get_enabled_mcp_servers(db=db)
 
         db.add(
             MCPServer(

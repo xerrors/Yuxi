@@ -84,14 +84,14 @@ class MCPOAuthService:
         await self.db.commit()
         return connection.status
 
-    async def static_credentials(self, slug, uid, *, tool_name=None, expected_revision=None, catalog=False):
+    async def static_credentials(self, server_id, uid, *, tool_name=None, expected_revision=None, catalog=False):
         """每次出站回读本人的静态认证头及其连接世代。"""
 
         async def policy(tool):
             """目录读取允许停用服务；运行调用继续检查启停。"""
             if catalog:
-                return await self.require_catalog_policy(slug, uid, expected_revision)
-            return await self.require_runtime_policy(slug, uid, tool, expected_revision)
+                return await self.require_catalog_policy(server_id, uid, expected_revision)
+            return await self.require_runtime_policy(server_id, uid, tool, expected_revision)
 
         user, server = await policy(None)
         connection = await mcp_connection(self.db, server.id, user.id, lock=True)
@@ -105,13 +105,10 @@ class MCPOAuthService:
         await self.db.commit()
         return header, value, generation
 
-    async def reject_credentials(self, slug, uid, generation):
+    async def reject_credentials(self, server_id, uid, generation):
         """迟到的旧请求不能撤销用户后来替换的静态凭证。"""
         user = await active_mcp_user(self.db, uid=uid)
-        server = await get_mcp_server(self.db, slug)
-        if not server:
-            return
-        connection = await mcp_connection(self.db, server.id, user.id, lock=True)
+        connection = await mcp_connection(self.db, server_id, user.id, lock=True)
         if connection and connection.generation == generation and connection.status == "connected":
             connection.status, connection.credentials, connection.expires_at = "reconnect_required", None, None
             await self.db.commit()
@@ -249,14 +246,14 @@ class MCPOAuthService:
         connection.status, connection.credentials, connection.expires_at = "disconnected", None, None
         await self.db.commit()
 
-    async def access_token(self, slug, uid, *, tool_name=None, expected_revision=None, catalog=False):
+    async def access_token(self, server_id, uid, *, tool_name=None, expected_revision=None, catalog=False):
         """每次出站前读取有效用户与授权，锁内刷新并原子保存轮换令牌。"""
 
         async def policy(tool):
             """目录读取允许停用服务；运行调用继续检查启停。"""
             if catalog:
-                return await self.require_catalog_policy(slug, uid, expected_revision)
-            return await self.require_runtime_policy(slug, uid, tool, expected_revision)
+                return await self.require_catalog_policy(server_id, uid, expected_revision)
+            return await self.require_runtime_policy(server_id, uid, tool, expected_revision)
 
         user, server = await policy(None)
         if server.auth_mode != "oauth":
@@ -297,20 +294,17 @@ class MCPOAuthService:
         await self.db.commit()
         return token
 
-    async def reject_access_token(self, slug, uid, rejected_token):
+    async def reject_access_token(self, server_id, uid, rejected_token):
         """远端 401 只撤销实际被拒绝的当前 token，不覆盖其他 worker 的新授权。"""
         user = await active_mcp_user(self.db, uid=uid)
-        server = await get_mcp_server(self.db, slug)
-        if not server:
-            return
-        connection = await mcp_connection(self.db, server.id, user.id, lock=True)
+        connection = await mcp_connection(self.db, server_id, user.id, lock=True)
         if connection and connection.credentials and decrypt(connection.credentials).get("access_token") == rejected_token:
             connection.status, connection.credentials = "reconnect_required", None
             await self.db.commit()
 
-    async def require_catalog_policy(self, slug, uid, expected_revision):
+    async def require_catalog_policy(self, server_id, uid, expected_revision):
         """管理目录允许停用服务，仍只绑定调用者本人的当前配置。"""
-        policy = await runtime_mcp_policy(self.db, slug, uid)
+        policy = await runtime_mcp_policy(self.db, server_id, uid)
         if policy is None:
             raise PermissionDeniedError("连接器用户不可用")
         user, server = policy
@@ -322,9 +316,9 @@ class MCPOAuthService:
             raise StateConflictError("连接器配置已改变，请重新运行", code="mcp_reconnect_required")
         return user, server
 
-    async def require_runtime_policy(self, slug, uid, tool_name, expected_revision):
+    async def require_runtime_policy(self, server_id, uid, tool_name, expected_revision):
         """连接锁等待及远端刷新结束后重新检查当前执行策略。"""
-        policy = await runtime_mcp_policy(self.db, slug, uid)
+        policy = await runtime_mcp_policy(self.db, server_id, uid)
         if policy is None:
             raise PermissionDeniedError("连接器用户不可用")
         user, server = policy

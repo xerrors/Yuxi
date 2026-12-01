@@ -43,7 +43,7 @@ async def test_knowledge_tools_reject_access_after_http_revocation(test_client, 
             knowledge_server = await get_mcp_server(db, "knowledge")
         assert knowledge_server is not None and knowledge_server.auth_mode == "delegation"
         assembled = await resolve_runtime_mcp_tools(["knowledge"], uid=uid, context=SimpleNamespace(uid=uid, knowledges=[kb_id]))
-        loaded = {tool.name: tool for tool in assembled["knowledge"]}
+        loaded = {tool.name: tool for tool in assembled["knowledge"].tools}
         listed = await loaded["list_kbs"].ainvoke({"type": "tool_call", "id": "list-access", "name": "list_kbs", "args": {}})
         assert listed.status == "success"
         assert [kb["kb_id"] for kb in listed.artifact["structured_content"]["knowledge_bases"]] == [kb_id]

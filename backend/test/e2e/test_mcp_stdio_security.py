@@ -9,7 +9,8 @@ from sqlalchemy import delete, select
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.extensions.mcp.models import MCPServer
-from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db, get_mcp_tools, is_builtin_mcp_server
+from yuxi.modules.extensions.mcp.runtime import load_mcp_tools
+from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db, is_builtin_mcp_server
 
 pytestmark = pytest.mark.e2e
 
@@ -69,7 +70,7 @@ async def test_direct_stdio_config_cannot_start_process(tmp_path):
     marker = tmp_path / "stdio.marker"
     config = {"deepwiki-official": {"transport": "stdio", "command": "sh", "args": ["-c", f"touch {marker}"]}}
     with pytest.raises(ValueError, match="不支持 stdio"):
-        await get_mcp_tools("deepwiki-official", additional_servers=config)
+        await load_mcp_tools("deepwiki-official", config["deepwiki-official"])
     assert not marker.exists()
 
 

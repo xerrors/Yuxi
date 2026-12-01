@@ -43,7 +43,14 @@ class RuntimeAuthorizationMiddleware(AgentMiddleware):
         """模型返回后、审批或工具路由前复查账号与 Agent。"""
         async with pg_manager.get_async_session_context() as db:
             await _require_execution_actor(runtime.context, db=db)
-        return {"warnings": capability_warnings(runtime.context)}
+        # 审批后可能更换 Run；在等待点之前固定本批次实际选中的 MCP 来源。
+        sources = runtime.context.mcp_tool_sources or {}
+        pending = {}
+        for call in getattr(state["messages"][-1], "tool_calls", ()):
+            source = sources.get(call["name"])
+            if source is not None:
+                pending[call["id"]] = source.identity
+        return {"warnings": capability_warnings(runtime.context), "pending_mcp_calls": pending}
 
     async def awrap_model_call(self, request, handler):
         """复查身份与 MCP 策略并同步 Skill 投影，隐藏本轮已撤销的已注册工具。"""
@@ -59,9 +66,13 @@ class RuntimeAuthorizationMiddleware(AgentMiddleware):
         name = request.tool_call["name"]
         if not tool_allowed(context, name, request.state, mcp_policy):
             return ToolMessage(content="能力受限：当前调用者无权使用该工具。", tool_call_id=request.tool_call["id"], status="error")
-        server = (getattr(context, "mcp_tool_servers", None) or {}).get(name)
-        if not server:
+        source = context.mcp_tool_sources.get(name)
+        expected = request.state.get("pending_mcp_calls", {}).get(request.tool_call["id"])
+        if expected != (source.identity if source else None):
+            return ToolMessage(content="能力受限：工具来源已改变，请重新选择工具。", tool_call_id=request.tool_call["id"], status="error")
+        if source is None:
             return await handler(request)
+        server = source.server
         try:
             return await handler(request)
         except GraphBubbleUp:
@@ -102,10 +113,10 @@ def capability_warnings(context) -> list[RuntimeWarning]:
 
 def tool_allowed(context, name: str, state: dict, mcp_policy: dict[str, set[str]]) -> bool:
     """按当前资源和已激活插件检查已注册工具。"""
-    servers = getattr(context, "mcp_tool_servers", None)
+    sources = getattr(context, "mcp_tool_sources", None)
     registered = getattr(context, "registered_builtin_tool_names", None)
     snapshot = getattr(context, "skill_runtime_snapshot", None)
-    if servers is None or registered is None or snapshot is None:
+    if sources is None or registered is None or snapshot is None:
         return False
     allowed_mcps = {slug for slug in context.mcps if supports_direct_mcp_selection(slug)}
     allowed_tools = set(context.tools) | set(BASE_TOOL_NAMES)
@@ -118,9 +129,9 @@ def tool_allowed(context, name: str, state: dict, mcp_policy: dict[str, set[str]
         if is_plugin_active(plugin, context, state) and set(plugin.mcp_slugs()).issubset(mcp_policy):
             allowed_tools.update(owned_names)
             allowed_mcps.update(plugin.mcp_slugs())
-    server = servers.get(name)
-    if server:
-        return server in allowed_mcps and server in mcp_policy and name not in mcp_policy[server]
+    source = sources.get(name)
+    if source is not None:
+        return source.server in allowed_mcps and source.server in mcp_policy and source.raw_name not in mcp_policy[source.server]
     if name in registered or name in plugin_tool_names:
         return name in allowed_tools
     return name in getattr(context, "middleware_tool_names", set())

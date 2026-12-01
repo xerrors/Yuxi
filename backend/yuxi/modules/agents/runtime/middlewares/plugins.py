@@ -1,5 +1,6 @@
 """插件渐进披露与平台拥有的激活状态。"""
 
+import asyncio
 from typing import Annotated, NotRequired
 
 from deepagents.middleware._utils import append_to_system_message
@@ -15,6 +16,7 @@ from yuxi.modules.extensions.mcp.builtin import supports_direct_mcp_selection
 from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools
 from yuxi.modules.extensions.plugins.base import YuxiPlugin, is_plugin_active
 from yuxi.modules.extensions.plugins.registry import get_plugin, get_plugins
+from yuxi.modules.extensions.tools.runtime import register_mcp_tools
 from yuxi.shared.errors import PermissionDeniedError
 
 
@@ -64,6 +66,8 @@ class PluginLoaderMiddleware(AgentMiddleware):
     def __init__(self):
         """注册无外部副作用的统一加载入口。"""
 
+        self._discovery_locks: dict[str, asyncio.Lock] = {}
+
         async def load_plugin(plugin_id: str, runtime: ToolRuntime) -> Command | ToolMessage:
             """加载已启用插件的说明及能力，工具从下一次模型请求开始可用。"""
             context = runtime.context
@@ -95,7 +99,7 @@ class PluginLoaderMiddleware(AgentMiddleware):
                 ]
                 return ToolMessage(content="插件未激活：" + "；".join(details), tool_call_id=runtime.tool_call_id, status="error")
             try:
-                self._register_mcp_sources(context, loaded)
+                register_mcp_tools(context, loaded, require_all=True)
             except ValueError as exc:
                 return ToolMessage(content=f"插件未激活：{exc}", tool_call_id=runtime.tool_call_id, status="error")
             entry_path = snapshot["runtime_skills"][plugin.entry_skill]["path"]
@@ -135,10 +139,7 @@ class PluginLoaderMiddleware(AgentMiddleware):
             if is_plugin_active(plugin, context, request.state):
                 servers.extend(plugin.mcp_slugs())
         loaded = await self._load_mcps(context, tuple(dict.fromkeys(servers)))
-        try:
-            self._register_mcp_sources(context, loaded)
-        except ValueError as exc:
-            raise RuntimeError(f"插件 MCP 装配失败：{exc}") from exc
+        loaded = register_mcp_tools(context, loaded)
         tools = list(request.tools)
         names = {tool.name for tool in tools}
         for server_tools in loaded.values():
@@ -149,50 +150,40 @@ class PluginLoaderMiddleware(AgentMiddleware):
                 tools.append(tool)
         return await handler(request.override(tools=tools))
 
-    @staticmethod
-    def _register_mcp_sources(context, loaded):
-        """校验完整目录后同步登记来源，使同批并行加载也不能争用工具名称。"""
-        sources = dict(context.mcp_tool_servers)
-        local_names = set(getattr(context, "registered_builtin_tool_names", None) or ())
-        local_names.update(getattr(context, "middleware_tool_names", ()))
-        for plugin in get_plugins():
-            if plugin.plugin_id in getattr(context, "plugins", ()):
-                local_names.update(tool.name for tool in getattr(plugin, "tools", ()))
-        for server, tools in loaded.items():
-            server_names = set()
-            for tool in tools:
-                if tool.name in local_names or tool.name in server_names or sources.get(tool.name, server) != server:
-                    raise ValueError(f"连接器 {server} 工具名冲突：{tool.name}，请联系管理员调整工具名称")
-                server_names.add(tool.name)
-                sources[tool.name] = server
-        # 无 await 的检查和发布共享本 Run 上下文；失败时不占用任何名称。
-        context.mcp_tool_servers.update(sources)
+    async def awrap_tool_call(self, request, handler):
+        """为动态 MCP 工具绑定本 Run 中已发现的执行对象。"""
+        if request.tool is None:
+            context = request.runtime.context
+            name = request.tool_call["name"]
+            sources = getattr(context, "mcp_tool_sources", None)
+            if sources is None:
+                return await handler(request)
+            expected = request.state.get("pending_mcp_calls", {}).get(request.tool_call["id"])
+            if name not in sources and expected:
+                # 恢复可跳过模型节点。只为这次调用重新装配当前仍激活的原插件连接。
+                server = expected["server"]
+                if any(server in plugin.mcp_slugs() and is_plugin_active(plugin, context, request.state) for plugin in get_plugins()):
+                    loaded = await self._load_mcps(context, (server,))
+                    register_mcp_tools(context, loaded)
+            source = sources.get(name)
+            if source is not None:
+                request = request.override(tool=source.tool)
+        return await handler(request)
 
     async def _load_mcps(self, context, servers):
         """沿用当前用户连接和本 Run 工具缓存，不创建新授权。"""
         if not servers:
             return {}
-        if getattr(context, "mcp_tool_servers", None) is None:
+        if getattr(context, "mcp_tool_sources", None) is None:
             raise RuntimeError("MCP 工具来源尚未装配")
         try:
             return await resolve_runtime_mcp_tools(
                 list(servers),
                 uid=context.uid,
                 run_tools=context.mcp_tools,
+                discovery_locks=self._discovery_locks,
                 unavailable=context.mcp_unavailable,
                 context=context,
             )
         except (PermissionError, PermissionDeniedError) as exc:
             raise AgentExecutionRevoked("连接器发现时执行权限已撤销") from exc
-
-    async def awrap_tool_call(self, request, handler):
-        """为动态 MCP 工具绑定本 Run 中已发现的执行对象。"""
-        if request.tool is None:
-            context = request.runtime.context
-            name = request.tool_call["name"]
-            server = (getattr(context, "mcp_tool_servers", None) or {}).get(name)
-            if server:
-                tool = next((tool for tool in context.mcp_tools.get(server, []) if tool.name == name), None)
-                if tool is not None:
-                    request = request.override(tool=tool)
-        return await handler(request)
