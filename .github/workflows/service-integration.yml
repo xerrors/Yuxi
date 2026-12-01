@@ -9,6 +9,7 @@ on:
     paths:
       - '.env.template'
       - 'backend/**'
+      - 'scripts/check-mcp-namespace-cutover.sql'
       - 'scripts/ci/run_service_integration.sh'
       - '.github/workflows/service-integration.yml'
 
