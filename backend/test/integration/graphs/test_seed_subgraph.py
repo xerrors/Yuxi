@@ -59,3 +59,24 @@ async def test_seed_subgraph_keeps_only_sampled_relationships(monkeypatch):
             assert sorted(edge["type"] for edge in result["edges"]) == ["MENTIONS", "RELATION"]
         finally:
             session.run(f"MATCH (n:`{kb}`) DETACH DELETE n").consume()
+
+
+async def test_seed_subgraph_ranks_chunks_when_seeds_fill_node_budget(monkeypatch):
+    """种子数达到节点预算时，独立采样路径仍保留可排名的正文。"""
+    kb = f"pytest_seed_{uuid4().hex}"
+    service = KnowledgeGraphService()
+    seeds = {f"seed{i}": 1.0 for i in range(100)}
+    chunks = {f"chunk{i}" for i in range(100)}
+    monkeypatch.setattr(service.graph_repo, "visible_graph_ids", AsyncMock(return_value=(chunks, set(seeds))))
+    with service.driver.session() as session:
+        try:
+            session.run(
+                f"UNWIND range(0,99) AS i CREATE (s:Entity:MilvusKB:`{kb}` "
+                "{entity_id:'seed'+toString(i), source_chunk_id:'chunk'+toString(i)}), "
+                f"(c:Chunk:MilvusKB:`{kb}` {{chunk_id:'chunk'+toString(i)}}), "
+                "(s)-[:MENTIONS {chunk_id:'chunk'+toString(i)}]->(c)"
+            ).consume()
+            ranked = await service.query_and_rank_chunks_by_ppr(kb, seeds, max_nodes=100, top_k=50, damping=0.85)
+            assert len({chunk_id for chunk_id, score in ranked if chunk_id in chunks and score > 0}) == 50
+        finally:
+            session.run(f"MATCH (n:`{kb}`) DETACH DELETE n").consume()

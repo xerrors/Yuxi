@@ -830,7 +830,7 @@ class KnowledgeGraphService:
             return {"nodes": [], "edges": []}
         seed_entity_ids = list(dict.fromkeys(entity_ids))
         label = safe_neo4j_label(kb_id)
-        # 先按路径预算取样，再在库内只保留 max_nodes 个节点，种子优先；边只取保留节点之间的关系。
+        # 先按路径预算取样，再在库内只保留 max_nodes 个节点，按路径顺序保留种子和邻居；边只取保留节点之间的关系。
         cypher = f"""
         MATCH (seed:Entity:MilvusKB:`{label}`)
         WHERE seed.entity_id IN $entity_ids
@@ -838,10 +838,11 @@ class KnowledgeGraphService:
         WITH p LIMIT $path_limit
         WITH collect(p) AS paths
         CALL (paths) {{
-            UNWIND paths AS path
-            UNWIND nodes(path) AS node
-            WITH DISTINCT node
-            ORDER BY CASE WHEN node.entity_id IN $entity_ids THEN 0 ELSE 1 END
+            UNWIND range(0, size(paths) - 1) AS path_idx
+            WITH path_idx, nodes(paths[path_idx]) AS path_nodes
+            UNWIND range(0, size(path_nodes) - 1) AS node_idx
+            WITH path_nodes[node_idx] AS node, min([path_idx, node_idx]) AS first_position
+            ORDER BY first_position
             LIMIT $max_nodes
             RETURN collect(node) AS graph_nodes
         }}
