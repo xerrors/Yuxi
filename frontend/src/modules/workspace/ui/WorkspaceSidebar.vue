@@ -1,61 +1,72 @@
 <template>
-  <aside class="workspace-sidebar" aria-label="空间导航">
-    <strong class="sidebar-heading">个人空间</strong>
-    <nav aria-label="资源位置">
+  <PageSidebar title="个人空间" nav-label="资源位置">
+    <button
+      class="page-sidebar-item"
+      type="button"
+      :aria-current="activeKey === 'overview' ? 'page' : null"
+      @click="$emit('select-overview')"
+    >
+      <LayoutGrid :size="16" aria-hidden="true" />概览
+    </button>
+    <button
+      class="page-sidebar-item"
+      type="button"
+      :aria-current="atPersonalRoot ? 'page' : null"
+      @click="$emit('select-personal')"
+    >
+      <FolderClosed :size="16" aria-hidden="true" />全部文件
+    </button>
+    <button
+      class="page-sidebar-item"
+      type="button"
+      :aria-current="activeKey === 'devices' ? 'page' : null"
+      @click="$emit('select-devices')"
+    >
+      <MonitorCog :size="16" aria-hidden="true" />设备与运行环境
+    </button>
+    <section>
+      <h2 class="page-sidebar-group-title">资源</h2>
       <button
-        :aria-current="activeKey === 'overview' ? 'page' : null"
-        @click="$emit('select-overview')"
-      >
-        <LayoutGrid :size="16" />概览
-      </button>
-      <button :aria-current="atPersonalRoot ? 'page' : null" @click="$emit('select-personal')">
-        <FolderClosed :size="16" />全部文件
-      </button>
-      <button
+        v-for="shortcut in shortcuts"
+        :key="shortcut.path"
+        class="page-sidebar-item"
         type="button"
-        :aria-current="activeKey === 'devices' ? 'page' : null"
-        @click="$emit('select-devices')"
+        :aria-current="atShortcut(shortcut.path) ? 'page' : null"
+        @click="$emit('select-path', shortcut.path)"
       >
-        <MonitorCog :size="16" aria-hidden="true" />设备与运行环境
+        <component :is="shortcut.icon" :size="16" aria-hidden="true" />{{ shortcut.name }}
       </button>
-      <section>
-        <h2>资源</h2>
-        <button
-          v-for="shortcut in shortcuts"
-          :key="shortcut.path"
-          :aria-current="atShortcut(shortcut.path) ? 'page' : null"
-          @click="$emit('select-path', shortcut.path)"
-        >
-          <component :is="shortcut.icon" :size="16" />{{ shortcut.name }}
-        </button>
-      </section>
-      <section v-for="group in groups" :key="group.name">
-        <h2>{{ group.name }}</h2>
-        <button
-          v-for="kb in group.items"
-          :key="kb.kb_id"
-          class="knowledge-item"
-          :aria-current="isCurrentKnowledgeBase(kb) ? 'page' : null"
-          :title="kb.name"
-          @click="$emit('select-knowledge-base', kb)"
-        >
-          <component :is="group.icon" :size="16" aria-hidden="true" /><span>{{ kb.name }}</span>
-        </button>
-      </section>
-      <small v-if="knowledgeListStatus === 'loading' && !knowledgeBases.length" role="status">正在加载知识库…</small>
-      <small v-else-if="knowledgeListStatus === 'error'" role="alert">
-        知识库加载失败
-        <a-button type="link" size="small" @click="$emit('reload-knowledge-bases')">重试</a-button>
-      </small>
-      <small v-else-if="knowledgeListStatus === 'ready' && !knowledgeBases.length">暂无可访问知识库</small>
-    </nav>
-    <WorkspaceUsage class="sidebar-usage" />
-  </aside>
+    </section>
+    <section v-for="group in groups" :key="group.name">
+      <h2 class="page-sidebar-group-title">{{ group.name }}</h2>
+      <button
+        v-for="kb in group.items"
+        :key="kb.kb_id"
+        class="page-sidebar-item"
+        type="button"
+        :aria-current="isCurrentKnowledgeBase(kb) ? 'page' : null"
+        :title="kb.name"
+        @click="$emit('select-knowledge-base', kb)"
+      >
+        <component :is="group.icon" :size="16" aria-hidden="true" /><span>{{ kb.name }}</span>
+      </button>
+    </section>
+    <small v-if="knowledgeListStatus === 'loading' && !knowledgeBases.length" role="status">正在加载知识库…</small>
+    <small v-else-if="knowledgeListStatus === 'error'" role="alert">
+      知识库加载失败
+      <a-button type="link" size="small" @click="$emit('reload-knowledge-bases')">重试</a-button>
+    </small>
+    <small v-else-if="knowledgeListStatus === 'ready' && !knowledgeBases.length">暂无可访问知识库</small>
+    <template #footer>
+      <WorkspaceUsage />
+    </template>
+  </PageSidebar>
 </template>
 
 <script setup>
 import { computed } from 'vue'
 import { Bookmark, createLucideIcon, FolderClosed, LayersPlus, LayoutGrid, MonitorCog } from '@lucide/vue'
+import PageSidebar from '@/shared/ui/PageSidebar.vue'
 import WorkspaceUsage from './WorkspaceUsage.vue'
 
 const props = defineProps({
@@ -115,73 +126,10 @@ const groups = computed(() =>
 </script>
 
 <style scoped lang="less">
-.workspace-sidebar {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--gray-10);
-  border-right: 1px solid var(--gray-150);
-}
-.sidebar-heading {
-  flex: none;
-  display: flex;
-  align-items: center;
-  min-height: var(--workspace-header-content-height);
-  padding: 8px 12px;
-  color: var(--gray-1000);
-  font-size: 16px;
-}
-nav {
-  flex: 1;
-  min-height: 0;
-  padding: 0 8px 16px;
-  overflow-y: auto;
-}
-.sidebar-usage {
-  flex: none;
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--gray-150);
-}
-nav button:where(:not(.ant-btn)) {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 36px;
-  width: 100%;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--gray-800);
-  text-align: left;
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-nav button:where(:not(.ant-btn)):hover {
-  background: var(--gray-50);
-}
-button[aria-current] {
-  background: var(--gray-100);
-  color: var(--gray-1000);
-  font-weight: 600;
-}
-nav svg {
-  flex: none;
-}
-.knowledge-item span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-h2,
-small {
-  margin: 16px 10px 4px;
-  font-size: 12px;
-  color: var(--gray-600);
-}
 small {
   display: block;
+  margin: 16px 10px 4px;
+  color: var(--gray-600);
+  font-size: 12px;
 }
 </style>

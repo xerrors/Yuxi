@@ -47,9 +47,10 @@ test('专属 Skill 加载失败可重试，首次导入不传修订且冲突保�
   }
   globalThis.__boundSkillTest = deps
   Object.assign(message, deps.message)
+  const props = { agentSlug: 'current-agent', disabled: false }
   let panel
   await renderToString(createSSRApp({ setup() {
-    panel = component.setup({ agentSlug: 'current-agent' }, {
+    panel = component.setup(props, {
       expose() {},
       emit: (event, route) => {
         if (event === 'busy') busyStates.push(route)
@@ -68,6 +69,13 @@ test('专属 Skill 加载失败可重试，首次导入不传修订且冲突保�
   assert.match(await readFile(new URL('../../src/modules/agents/ui/AgentBoundSkillPanel.vue', import.meta.url), 'utf8'), /<MarkdownPreview :content="content" compact/)
   assert.equal(panel.binding.value.revision, 'before')
   const file = { name: 'skill.zip' }
+  props.disabled = true
+  deps.agentApi.createAgentBoundSkill = () => assert.fail('父表单忙碌时不能创建 Skill')
+  await panel.create()
+  await panel.upload(file)
+  assert.equal(uploaded, undefined)
+  assert.deepEqual(busyStates, [])
+  props.disabled = false
   await panel.upload(file)
   assert.deepEqual(uploaded, ['current-agent', file])
   assert.equal(panel.binding.value.revision, 'before')

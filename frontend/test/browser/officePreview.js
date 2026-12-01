@@ -154,9 +154,9 @@ async (page) => {
     const viewer = await page.locator('.office-preview-host').elementHandle()
     const reader = page.getByRole('region', { name: '文件预览' })
     await page.setViewportSize({ width: 1024, height: 900 })
-    check(await viewer.evaluate(node => node.closest('.workspace-main') !== null), '缩窄后应保留同一主区域预览器')
+    check(await viewer.evaluate(node => node.closest('.sidebar-page-content') !== null), '缩窄后应保留同一主区域预览器')
     check(await reader.getByTitle('全屏预览').count() === 0, '个人空间还提供弹窗预览入口')
-    const mainRect = await page.locator('.workspace-main').boundingBox()
+    const mainRect = await page.locator('.sidebar-page-content').boundingBox()
     const readerRect = await reader.boundingBox()
     check(Math.abs(readerRect.width - mainRect.width) < 2 && Math.abs(readerRect.height - mainRect.height) < 2,
       '文件预览没有占满第三栏')
@@ -224,7 +224,7 @@ async (page) => {
     await previewText('李果果').waitFor({ state: 'attached' })
     await screenshot('knowledge-xlsx', page.locator('.ant-modal:visible').filter({ has: page.locator('.office-preview') }))
 
-    await page.setViewportSize({ width: 1024, height: 590 })
+    await page.setViewportSize({ width: 900, height: 590 })
     const grid = sheets.locator('.excel-wrapper')
     const zoom = () => grid.evaluate(element => element.__flyfishViewerZoomProvider.getState().scale)
     const wheel = async (deltaY) => {

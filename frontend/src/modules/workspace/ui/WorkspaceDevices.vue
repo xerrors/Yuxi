@@ -46,7 +46,7 @@ watch(
 }
 
 .workspace-devices :deep(.page-header) {
-  min-height: calc(var(--workspace-header-content-height) + 1px);
+  min-height: calc(var(--sidebar-page-heading-height) + 1px);
   padding: 6px var(--workspace-content-inset);
 }
 

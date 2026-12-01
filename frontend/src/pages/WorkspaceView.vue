@@ -26,77 +26,77 @@
       @select-file="handleFileSearchSelect"
     />
 
-    <div class="workspace-shell">
-      <WorkspaceSidebar
-        :active-key="devicesActive ? 'devices' : activeSourceKey"
-        :current-path="currentPath"
-        :knowledge-bases="knowledgeBases"
-        :knowledge-list-status="knowledgeListStatus"
-        :current-uid="userStore.uid"
-        @select-overview="returnToFiles(selectOverview)"
-        @select-personal="returnToFiles(selectWorkspacePath, '/')"
-        @select-devices="router.push({ path: route.path, query: { tab: 'devices' } })"
-        @select-knowledge-base="returnToFiles(selectKnowledgeBase, $event)"
-        @reload-knowledge-bases="loadKnowledgeBases"
-        @select-path="returnToFiles(selectWorkspacePath, $event)"
-      />
-      <main class="workspace-main">
-        <WorkspaceDevices
-          v-if="devicesVisited" v-show="devicesActive" :active="devicesActive"
+    <SidebarPageLayout>
+      <template #sidebar>
+        <WorkspaceSidebar
+          :active-key="devicesActive ? 'devices' : activeSourceKey"
+          :current-path="currentPath"
+          :knowledge-bases="knowledgeBases"
+          :knowledge-list-status="knowledgeListStatus"
+          :current-uid="userStore.uid"
+          @select-overview="returnToFiles(selectOverview)"
+          @select-personal="returnToFiles(selectWorkspacePath, '/')"
+          @select-devices="router.push({ path: route.path, query: { tab: 'devices' } })"
+          @select-knowledge-base="returnToFiles(selectKnowledgeBase, $event)"
+          @reload-knowledge-bases="loadKnowledgeBases"
+          @select-path="returnToFiles(selectWorkspacePath, $event)"
         />
-        <div v-if="filesVisited" v-show="!devicesActive" class="workspace-files">
-          <a-alert
-            v-if="uploadError && !isKnowledgeSource" class="upload-error" type="error"
-            :message="uploadError" show-icon closable @close="uploadError = ''"
-          />
-          <WorkspaceOverview
-            v-if="activeSourceKey === 'overview'" v-show="!previewFile" ref="overviewRef"
-            @open-file="loadWorkspacePreview" @open-artifact="loadArtifactPreview" @open-directory="selectWorkspacePath"
-          >
-            <template #actions>
-              <WorkspaceActions :uploading="uploadingFile" writable v-on="toolbarEvents" />
-            </template>
-          </WorkspaceOverview>
-          <WorkspaceFileList
-            v-else v-show="!previewFile"
-            :entries="entries"
-            :current-path="currentPath"
-            :selected-path="selectedEntry?.path || ''"
-            :selected-paths="selectedPaths"
-            :deleting-paths="deletingPaths"
-            :selection-mode="selectionMode"
-            :loading="loadingTree"
-            :readonly="isKnowledgeSource"
-            :root-label="selectedKnowledgeBase?.name || '全部文件'"
-            :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : workspaceBreadcrumbItems"
-            :pagination="isKnowledgeSource ? knowledgePagination : null"
-            :uploadable="personalUploadEnabled"
-            @select-entry="handleSelectEntry"
-            @breadcrumb-click="handleListBreadcrumbClick"
-            @update:selected-paths="selectedPaths = $event"
-            @update:selection-mode="handleSelectionModeChange"
-            @delete-selected="confirmDeleteEntries(selectedEntries)"
-            @delete-entry="(entry) => confirmDeleteEntries([entry])"
-            @download-entry="downloadEntry"
-            @page-change="handleKnowledgePageChange"
-            @upload-drop="handleDropUpload"
-          >
-            <template #actions>
-              <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="openAgentsGuideModal">
-                <CircleHelp :size="16" />
-              </a-button>
-              <WorkspaceActions :uploading="uploadingFile" :writable="personalUploadEnabled" v-on="toolbarEvents" />
-            </template>
-          </WorkspaceFileList>
-          <WorkspacePreviewPane
-            v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
-            :active="inWorkspace && !devicesActive"
-            :editable="previewEditable" :saving="savingPreviewFile"
-            @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
-          />
-        </div>
-      </main>
-    </div>
+      </template>
+      <WorkspaceDevices
+        v-if="devicesVisited" v-show="devicesActive" :active="devicesActive"
+      />
+      <div v-if="filesVisited" v-show="!devicesActive" class="workspace-files">
+        <a-alert
+          v-if="uploadError && !isKnowledgeSource" class="upload-error" type="error"
+          :message="uploadError" show-icon closable @close="uploadError = ''"
+        />
+        <WorkspaceOverview
+          v-if="activeSourceKey === 'overview'" v-show="!previewFile" ref="overviewRef"
+          @open-file="loadWorkspacePreview" @open-artifact="loadArtifactPreview" @open-directory="selectWorkspacePath"
+        >
+          <template #actions>
+            <WorkspaceActions :uploading="uploadingFile" writable v-on="toolbarEvents" />
+          </template>
+        </WorkspaceOverview>
+        <WorkspaceFileList
+          v-else v-show="!previewFile"
+          :entries="entries"
+          :current-path="currentPath"
+          :selected-path="selectedEntry?.path || ''"
+          :selected-paths="selectedPaths"
+          :deleting-paths="deletingPaths"
+          :selection-mode="selectionMode"
+          :loading="loadingTree"
+          :readonly="isKnowledgeSource"
+          :root-label="selectedKnowledgeBase?.name || '全部文件'"
+          :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : workspaceBreadcrumbItems"
+          :pagination="isKnowledgeSource ? knowledgePagination : null"
+          :uploadable="personalUploadEnabled"
+          @select-entry="handleSelectEntry"
+          @breadcrumb-click="handleListBreadcrumbClick"
+          @update:selected-paths="selectedPaths = $event"
+          @update:selection-mode="handleSelectionModeChange"
+          @delete-selected="confirmDeleteEntries(selectedEntries)"
+          @delete-entry="(entry) => confirmDeleteEntries([entry])"
+          @download-entry="downloadEntry"
+          @page-change="handleKnowledgePageChange"
+          @upload-drop="handleDropUpload"
+        >
+          <template #actions>
+            <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="openAgentsGuideModal">
+              <CircleHelp :size="16" />
+            </a-button>
+            <WorkspaceActions :uploading="uploadingFile" :writable="personalUploadEnabled" v-on="toolbarEvents" />
+          </template>
+        </WorkspaceFileList>
+        <WorkspacePreviewPane
+          v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
+          :active="inWorkspace && !devicesActive"
+          :editable="previewEditable" :saving="savingPreviewFile"
+          @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
+        />
+      </div>
+    </SidebarPageLayout>
 
     <a-modal
       v-model:open="createDirectoryModalVisible"
@@ -154,6 +154,7 @@ import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref,
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import { CircleHelp } from '@lucide/vue'
+import SidebarPageLayout from '@/shared/ui/SidebarPageLayout.vue'
 import WorkspaceActions from '@/modules/workspace/ui/WorkspaceActions.vue'
 import WorkspaceOverview from '@/modules/workspace/ui/WorkspaceOverview.vue'
 import WorkspaceFileList from '@/modules/workspace/ui/WorkspaceFileList.vue'
@@ -1012,6 +1013,8 @@ onUnmounted(closePreview)
 }
 
 .workspace-view {
+  --workspace-content-inset: var(--page-padding);
+  --workspace-action-size: 32px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1022,37 +1025,15 @@ onUnmounted(closePreview)
   display: none;
 }
 
-.workspace-shell {
-  position: relative;
-  display: grid;
-  --workspace-header-content-height: 44px;
-  --workspace-sidebar-width: clamp(188px, 15vw, 240px);
-  grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr);
-  flex: 1 1 auto;
-  min-height: 0;
-  background: var(--gray-0);
-  overflow: hidden;
-}
-
-.workspace-main {
-  --workspace-content-inset: var(--page-padding);
-  --workspace-action-size: 32px;
-  container-type: inline-size;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
 .workspace-files { display: contents; }
 
 .workspace-files > :deep(.workspace-list-shell),
 .workspace-files > :deep(.workspace-overview),
 .workspace-files > :deep(.workspace-preview-pane) { flex: 1; min-height: 0; }
 
-.workspace-main :deep(.workspace-overview .page-header),
-.workspace-main :deep(.workspace-file-list .file-browser-header) {
-  min-height: calc(var(--workspace-header-content-height) + 1px);
+.workspace-view :deep(.workspace-overview .page-header),
+.workspace-view :deep(.workspace-file-list .file-browser-header) {
+  min-height: calc(var(--sidebar-page-heading-height) + 1px);
   padding: 6px var(--workspace-content-inset);
   flex-direction: row;
   flex-wrap: wrap;
@@ -1060,18 +1041,18 @@ onUnmounted(closePreview)
   gap: 8px 16px;
 }
 
-.workspace-main :deep(.workspace-overview .page-header-left) { width: auto; }
-.workspace-main :deep(.workspace-file-list .file-browser-breadcrumb-label) {
+.workspace-view :deep(.workspace-overview .page-header-left) { width: auto; }
+.workspace-view :deep(.workspace-file-list .file-browser-breadcrumb-label) {
   color: var(--gray-600);
 }
-.workspace-main :deep(.workspace-file-list .file-browser-breadcrumb-item.active .file-browser-breadcrumb-label) {
+.workspace-view :deep(.workspace-file-list .file-browser-breadcrumb-item.active .file-browser-breadcrumb-label) {
   color: var(--gray-2000);
   font-size: 16px;
   font-weight: 600;
 }
 
-.workspace-main :deep(.workspace-overview .page-header-right),
-.workspace-main :deep(.workspace-file-list .file-browser-actions) {
+.workspace-view :deep(.workspace-overview .page-header-right),
+.workspace-view :deep(.workspace-file-list .file-browser-actions) {
   width: auto;
   max-width: 100%;
   margin-left: auto;
@@ -1080,18 +1061,14 @@ onUnmounted(closePreview)
   gap: 8px;
 }
 
-.workspace-main :deep(.workspace-overview .page-header-right .ant-btn),
-.workspace-main :deep(.workspace-file-list .file-browser-actions .ant-btn) {
+.workspace-view :deep(.workspace-overview .page-header-right .ant-btn),
+.workspace-view :deep(.workspace-file-list .file-browser-actions .ant-btn) {
   height: var(--workspace-action-size);
 }
 
-.workspace-main :deep(.workspace-toolbar-icon) {
+.workspace-view :deep(.workspace-toolbar-icon) {
   width: var(--workspace-action-size);
   padding: 0;
-}
-
-@media (max-width: 1023px) {
-  .workspace-shell { --workspace-sidebar-width: 164px; }
 }
 
 .agents-guide-content {
