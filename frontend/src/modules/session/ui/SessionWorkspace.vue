@@ -175,20 +175,20 @@
               <p v-else-if="!modelMetrics" role="status">正在读取统计…</p>
               <dl v-else>
                 <div>
-                  <dt>平均首 token 延迟（TTFT）</dt>
-                  <dd>
-                    {{ modelMetrics.average_ttft_ms == null
-                      ? '暂无样本'
-                      : `${formatRunTimingDuration(modelMetrics.average_ttft_ms)} · ${modelMetrics.ttft_samples} 次调用` }}
+                  <dt title="Time to first token (TTFT)">平均首 token 延迟</dt>
+                  <dd v-if="modelMetrics.average_ttft_ms != null">
+                    <strong>{{ formatRunTimingDuration(modelMetrics.average_ttft_ms) }}</strong>
+                    <span>{{ modelMetrics.ttft_samples }} 次调用</span>
                   </dd>
+                  <dd v-else>暂无样本</dd>
                 </div>
                 <div>
-                  <dt>模型输出速度（TPS）</dt>
-                  <dd>
-                    {{ modelMetrics.output_tokens_per_second == null
-                      ? '暂无样本'
-                      : `${modelMetrics.output_tokens_per_second.toFixed(1)} tok/s · ${modelMetrics.tps_samples} 次调用` }}
+                  <dt title="Tokens per second (TPS)">输出速度</dt>
+                  <dd v-if="modelMetrics.output_tokens_per_second != null">
+                    <strong>{{ modelMetrics.output_tokens_per_second.toFixed(1) }} <small>tok/s</small></strong>
+                    <span>{{ modelMetrics.tps_samples }} 次调用</span>
                   </dd>
+                  <dd v-else>暂无样本</dd>
                 </div>
               </dl>
             </section>
@@ -1700,31 +1700,50 @@ watch(
 }
 
 .model-metrics {
-  h3,
-  p,
-  dl,
-  dd {
+  gap: 8px;
+
+  h3, p, dl, dd {
     margin: 0;
   }
 
-  dl,
-  p {
-    margin-top: 8px;
-    color: var(--gray-600);
-    font-size: 12px;
+  dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr));
+    gap: 8px;
   }
 
   dl > div {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 2px 12px;
-    margin-top: 4px;
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--gray-25);
+  }
+
+  dt, dd, p {
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   dd {
-    color: var(--gray-800);
+    margin-top: 4px;
+    display: grid;
+    gap: 2px;
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  strong {
+    color: var(--color-text);
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+
+  small {
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    font-weight: 400;
   }
 }
 
