@@ -234,12 +234,22 @@ async def prepare_input_attachments(*, db, input_item, binding) -> None:
             )
             await db.flush()
     except Exception as exc:
-        error = exc.message if isinstance(exc, StateConflictError) else "附件准备失败，等待恢复重试"
+        report_failure = True
+        if isinstance(exc, PermissionError):
+            error = "附件准备时读写权限不足，等待恢复重试"
+            report_failure = False
+        else:
+            error = exc.message if isinstance(exc, StateConflictError) else "附件准备失败，等待恢复重试"
+
         for attachment in preparing:
             await db.refresh(attachment)
-            attachment.error = error
+            # 权限故障首次出现时保留诊断栈，同一错误跨 worker 重试时只保留快照。
+            if attachment.error != error:
+                attachment.error = error
+                report_failure = True
         await db.flush()
-        logger.exception("附件准备失败，保留 Input 等待重试: {}", input_item.id)
+        if report_failure:
+            logger.exception("附件准备失败，保留 Input 等待重试: {}", input_item.id)
 
 
 def require_attachment_files(uid: str, paths: Iterable[str]) -> None:
