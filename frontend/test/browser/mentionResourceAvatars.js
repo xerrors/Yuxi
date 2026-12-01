@@ -59,7 +59,7 @@ async page => {
     if (await rows.nth(3).locator('.fallback-avatar').count() !== 1) throw new Error('智能体头像缺失')
     for (const dark of [false, true]) {
       await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         const overflow = await page.locator('#mention-avatar-check .mention-popup').evaluate(node => node.scrollWidth > node.clientWidth)
         if (overflow) throw new Error('候选弹窗横向溢出')

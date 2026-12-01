@@ -47,11 +47,11 @@ async (page) => {
       throw new Error('会话路由重新显示欢迎布局')
     await page.screenshot({ path: '/tmp/yuxi-session-thread-layout.png' })
     await page.evaluate(() => document.documentElement.classList.add('dark'))
-    await page.setViewportSize({ width: 390, height: 844 })
+    await page.setViewportSize({ width: 1024, height: 844 })
     if (await page.locator('.agent-view .start-screen, .agent-view .chat-greeting-input').count())
       throw new Error('窄屏暗色会话重新显示欢迎布局')
-    await page.screenshot({ path: '/tmp/yuxi-session-thread-dark-mobile.png' })
-    return { pendingSendLayout: layout, threadRouteLayout: true, darkMobileLayout: true }
+    await page.screenshot({ path: '/tmp/yuxi-session-thread-dark-1024.png' })
+    return { pendingSendLayout: layout, threadRouteLayout: true, darkBoundaryWidth: 1024 }
   } finally {
     await page.evaluate(() => window.__releaseLayoutSend?.(false))
     const threadId = await page.evaluate(() => window.__layoutThreadId)

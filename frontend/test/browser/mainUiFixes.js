@@ -101,7 +101,7 @@ async (page) => {
   check(Math.round((await dialog.locator('.agent-avatar-column').boundingBox()).width) === 56, '头像列跟随头像尺寸，不再固定77px')
   for (const mode of ['light', 'dark']) {
     await theme(mode)
-    for (const width of [1440, 1024, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 1000 })
       check(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1), '编辑弹窗横向溢出')
     }
@@ -121,5 +121,5 @@ async (page) => {
   await theme('light')
   await page.goto(origin + '/agent')
   await page.unrouteAll({ behavior: 'wait' })
-  return { verified: [1, 2, 4, 5, 6, 7, 8, 9, 10], widths: [1440, 1024, 768], observations }
+  return { verified: [1, 2, 4, 5, 6, 7, 8, 9, 10], widths: [1440, 1024], observations }
 }

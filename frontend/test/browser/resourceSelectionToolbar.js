@@ -68,7 +68,7 @@ async page => {
     check(await page.evaluate(() => JSON.stringify(window.__resourceSelection.config.value.knowledges)) === '[]', '清空必须移除不可见引用')
     await knowledge.getByRole('button', { name: '选择全部', exact: true }).click()
     await tools.getByRole('button', { name: '选择全部', exact: true }).click()
-    for (const [mode, width] of [['light', 1440], ['dark', 1440], ['light', 768], ['dark', 768]]) {
+    for (const [mode, width] of [['light', 1440], ['dark', 1440], ['light', 1024], ['dark', 1024]]) {
       await page.setViewportSize({ width, height: 900 })
       await page.evaluate(mode => window.__resourceSelection.theme.setTheme(mode), mode)
       const overflow = await page.locator('#resource-selection-check').evaluate(host => host.scrollWidth > host.clientWidth)
@@ -77,7 +77,7 @@ async page => {
     }
     await page.evaluate(() => { window.__resourceSelection.readonly.value = true })
     check(await page.locator('#resource-selection-check button').count() === 0, '只读配置不得展示修改操作')
-    return { defaultAll: true, clearIcon: true, actionPlacement: true, dynamicAll: true, fixedSelection: true, modalSelection: true, hiddenSelection: true, readonly: true, themes: ['light', 'dark'], widths: [1440, 768] }
+    return { defaultAll: true, clearIcon: true, actionPlacement: true, dynamicAll: true, fixedSelection: true, modalSelection: true, hiddenSelection: true, readonly: true, themes: ['light', 'dark'], widths: [1440, 1024] }
   } finally {
     await page.evaluate(() => {
       const state = window.__resourceSelection

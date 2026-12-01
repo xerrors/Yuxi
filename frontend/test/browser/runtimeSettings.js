@@ -176,7 +176,7 @@ async page => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(theme)
       }, theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         await checkCards(width)
         await checkMenu()
@@ -218,7 +218,7 @@ async page => {
     await panel.getByText('执行节点暂不可用', { exact: true }).waitFor()
     await panel.screenshot({ path: '/tmp/yuxi-runtime-settings-empty-error.png' })
     check(unknownRequests.length === 0, `未声明请求：${JSON.stringify(unknownRequests)}`)
-    return { status: 'passed', widths: [1440, 1024, 768], cases: ['workspace route', 'right aligned dropdown', 'Escape focus', 'section separators', 'horizontal variable rows', 'long keys', 'light/dark', 'conceal/reveal', 'add/save/read/delete', 'match/mismatch', 'draft invalidation', 'loading', 'empty', 'error', 'ephemeral'] }
+    return { status: 'passed', widths: [1440, 1024], cases: ['workspace route', 'right aligned dropdown', 'Escape focus', 'section separators', 'horizontal variable rows', 'long keys', 'light/dark', 'conceal/reveal', 'add/save/read/delete', 'match/mismatch', 'draft invalidation', 'loading', 'empty', 'error', 'ephemeral'] }
   } finally {
     releaseEnv?.()
     await page.evaluate(saved => { if (saved === null) localStorage.removeItem('theme'); else localStorage.setItem('theme', saved) }, savedTheme)

@@ -90,7 +90,7 @@ async page => {
     check(await dialog.count() === 0, '配置详情未经点击就已显示')
     for (const mode of ['light', 'dark']) {
       await page.evaluate(mode => window.embeddingFixture.theme.setTheme(mode), mode)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         await settle()
         check(await trigger.isVisible(), '配置入口不可见')

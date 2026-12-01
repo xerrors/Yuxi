@@ -216,7 +216,7 @@ async function toolResultImages(page) {
     )
     for (const dark of [false, true]) {
       await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), dark)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         const fits = await page
           .locator('#long-text pre')
@@ -233,7 +233,7 @@ async function toolResultImages(page) {
     await page.waitForFunction(() =>
       window.toolResultProbe.urls.every((url) => window.toolResultProbe.revoked.includes(url))
     )
-    return { authenticated, layout, blobUrlsReleased: true, themes: 2, widths: [1440, 1024, 768] }
+    return { authenticated, layout, blobUrlsReleased: true, themes: 2, widths: [1440, 1024] }
   } finally {
     releaseLate()
     await page.evaluate(() => {

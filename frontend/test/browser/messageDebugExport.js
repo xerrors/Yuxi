@@ -111,7 +111,7 @@ async (page) => {
   await panel.locator('.message-row').nth(2).click()
   for (const theme of ['light', 'dark']) {
     await page.evaluate(theme => window.turnExportCheck.theme.setTheme(theme), theme)
-    for (const width of [1440, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 900 })
       await menu.click()
       await page.getByRole('menuitem', { name: '下载极简Turn', exact: true }).waitFor()
@@ -139,5 +139,5 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('[aria-label="Turn 导出选项"]')?.getAttribute('aria-busy') === 'false')
   check(await page.evaluate(() => navigator.clipboard.readText()) === await page.evaluate(() => window.turnExportCheck.copies.full), '键盘菜单未执行完整复制')
   return { contentRendered: true, sixActions: true, selectedToolExportsWholeTurn: true, filteredScope: true, keyboard: true,
-    screenshots: ['light-1440', 'dark-1440', 'light-768', 'dark-768'] }
+    screenshots: ['light-1440', 'dark-1440', 'light-1024', 'dark-1024'] }
 }

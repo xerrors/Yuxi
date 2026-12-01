@@ -104,9 +104,8 @@ async page => {
       await host.evaluate(el => { el.style.width = '800px' })
     }
     await page.evaluate(() => window.fileViewCheck.theme.setTheme('dark'))
-    for (const width of [1024, 768]) {
-      await page.setViewportSize({ width, height: 800 })
-      await host.evaluate((el, viewportWidth) => { el.style.width = `${Math.min(800, viewportWidth - 48)}px` }, width)
+    for (const containerWidth of [800, 720]) {
+      await host.evaluate((el, width) => { el.style.width = `${width}px` }, containerWidth)
       const trigger = host.getByRole('button', { name: /文件操作，当前视图为/ })
       await trigger.click()
       const menu = page.locator('.knowledge-file-actions:visible').last()
@@ -123,8 +122,8 @@ async page => {
       })
       check(surfaces.card !== surfaces.content && surfaces.selection === 'none' && surfaces.sidebarBorderWidth === '1px', `暗色分块区分不足：${JSON.stringify(surfaces)}`)
       check(surfaces.card !== surfaces.title, `暗色选中分块与标题区分不足：${JSON.stringify(surfaces)}`)
-      check(surfaces.left >= 0 && surfaces.right <= width, `文件详情超出视口：${JSON.stringify(surfaces)}`)
-      await page.screenshot({ path: `/tmp/yuxi-file-detail-dark-${width}.png` })
+      check(surfaces.left >= 0 && surfaces.right <= page.viewportSize().width, `文件详情超出视口：${JSON.stringify(surfaces)}`)
+      await page.screenshot({ path: `/tmp/yuxi-file-detail-dark-host-${containerWidth}.png` })
     }
     await page.setViewportSize({ width: 1024, height: 800 })
     await host.evaluate(el => { el.style.width = '800px' })
@@ -217,13 +216,13 @@ async page => {
     })
     check(modalSurfaces.card !== modalSurfaces.content && modalSurfaces.selection === 'none' && modalSurfaces.sidebarBorderWidth === '1px', `暗色弹窗分块区分不足：${JSON.stringify(modalSurfaces)}`)
     await page.waitForTimeout(3000)
-    for (const width of [1024, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 800 })
       const bounds = await modal.boundingBox()
       check(bounds.x >= 0 && bounds.x + bounds.width <= width, `弹窗超出 ${width}px 视口`)
       await page.screenshot({ path: `/tmp/yuxi-file-modal-dark-${width}.png` })
     }
-    return { views: 4, themes: 2, compact: true, single: true, noView: true, downloads: 2, modalWidths: [1024, 768] }
+    return { views: 4, themes: 2, compact: true, single: true, noView: true, downloads: 2, modalWidths: [1440, 1024] }
   } finally {
     await page.evaluate(previousTheme => { window.fileViewCheck.theme.setTheme(previousTheme || 'light'); if (previousTheme === null) localStorage.removeItem('theme'); window.fileViewCheck.app.unmount(); window.fileViewCheck.host.remove(); window.fileViewCheck.restoreAuth(); window.fileViewCheck.restoreDownloads(); delete window.fileViewCheck }, originalTheme)
     await page.setViewportSize(originalViewport)

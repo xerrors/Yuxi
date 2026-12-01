@@ -42,7 +42,7 @@ async page => {
   await open()
   check(await card.getByRole('textbox', { name: '解析模型' }).inputValue() === 'VLM（视觉模型解析）', '刷新丢失模型选择')
   const screenshots = []
-  for (const [width, theme] of [[1440, 'light'], [768, 'dark']]) {
+  for (const [width, theme] of [[1440, 'light'], [1024, 'dark']]) {
     await page.setViewportSize({ width, height: 1000 })
     await page.evaluate(async value => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme(value) }, theme)
     await card.hover()

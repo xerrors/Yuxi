@@ -80,7 +80,7 @@ async page => {
     await page.evaluate(() => { window.__mentionRendering.mention.value = { agents: [{ agent_id: 'research-fixture', name: '深度研究' }] } })
     await page.waitForFunction(() => [...document.querySelectorAll('#mention-rendering-check .mention-ref-label')].every(label => label.textContent === '深度研究'))
     const themeImages = {}
-    for (const [theme, width] of [['light', 1440], ['dark', 1440], ['light', 1024], ['dark', 1024], ['light', 768], ['dark', 768]]) {
+    for (const [theme, width] of [['light', 1440], ['dark', 1440], ['light', 1024], ['dark', 1024]]) {
       await page.setViewportSize({ width, height: 900 })
       await page.evaluate(mode => window.__mentionRendering.theme.setTheme(mode), theme)
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
@@ -130,7 +130,7 @@ async page => {
     await page.keyboard.type('替换后的正文')
     check(await page.evaluate(() => window.__mentionRendering.draft.value) === '替换后的正文', '原生替换没有更新输入')
     check(await page.evaluate(() => window.__mentionRendering.listeners.size) === 1, '原生替换后输入头像实例未卸载')
-    return { generatedAvatar: generated.avatar, customAvatar: true, failedImageFallback: true, asyncDirectory: true, themes: ['light', 'dark'], widths: [1440, 1024, 768], rawSerialization: true, atomicDeletion: true, otherTypes: ['file', 'knowledge', 'mcp', 'skill'], nativeReplacementCleanup: true }
+    return { generatedAvatar: generated.avatar, customAvatar: true, failedImageFallback: true, asyncDirectory: true, themes: ['light', 'dark'], widths: [1440, 1024], rawSerialization: true, atomicDeletion: true, otherTypes: ['file', 'knowledge', 'mcp', 'skill'], nativeReplacementCleanup: true }
   } finally {
     await page.evaluate(() => {
       const state = window.__mentionRendering

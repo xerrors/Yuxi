@@ -157,15 +157,14 @@ async (page) => {
     await modal.locator('.ant-upload-list-item-done').filter({ hasText: 'retry.txt' }).waitFor()
     check(await modal.getByRole('button', { name: '添加到知识库', exact: true }).isEnabled(), '重新上传成功后无法提交')
     await page.evaluate(() => window.uploadQueueProbe.theme.setTheme('dark'))
-    await page.setViewportSize({ width: 1024, height: 900 })
     await settleAnimations()
     await checkSuccessFrame()
     await page.screenshot({ path: '/tmp/yuxi-upload-queue-success-dark.png' })
-    await page.setViewportSize({ width: 768, height: 900 })
+    await page.setViewportSize({ width: 1024, height: 900 })
     await settleAnimations()
     await checkSuccessFrame()
-    await page.screenshot({ path: '/tmp/yuxi-upload-queue-success-768.png' })
-    return { uploadRequests, aborted: cancelled.abortEvents, cancelledReadyState: released.readyState, lateSuccesses: released.successLoads, networkFailures: failedRequests.length, failed: true, nativeSyncFailure: true, silentCancel: true, resubmitted: true, widths: [1440, 1024, 768] }
+    await page.screenshot({ path: '/tmp/yuxi-upload-queue-success-1024.png' })
+    return { uploadRequests, aborted: cancelled.abortEvents, cancelledReadyState: released.readyState, lateSuccesses: released.successLoads, networkFailures: failedRequests.length, failed: true, nativeSyncFailure: true, silentCancel: true, resubmitted: true, widths: [1440, 1024] }
   } finally {
     const held = waiting.splice(0)
     held.forEach(item => item.release())

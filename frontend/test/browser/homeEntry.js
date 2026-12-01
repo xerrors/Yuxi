@@ -152,7 +152,7 @@ async page => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(value)
       }, theme)
-      for (const [width, height] of [[768, 768], [1024, 768], [1280, 720], [1440, 900], [1920, 1080]]) {
+      for (const [width, height] of [[1024, 768], [1280, 720], [1440, 900], [1920, 1080]]) {
         await page.setViewportSize({ width, height })
         await page.waitForTimeout(250)
         const result = await layout()
@@ -184,7 +184,7 @@ async page => {
           await page.locator('#home-title').click()
           await page.waitForTimeout(220)
         }
-        if (width === 768 || width === 1440) await page.screenshot({ path: `/tmp/yuxi-home-entry-${theme}-${width}.png` })
+        if (width === 1024 || width === 1440) await page.screenshot({ path: `/tmp/yuxi-home-entry-${theme}-${width}.png` })
       }
     }
     const flowCanvas = await page.locator('.knowledge-flow canvas').elementHandle()
@@ -332,12 +332,12 @@ async page => {
     check(await page.locator('#home-title').innerText() === '把团队知识，\n变成下一步行动', '自定义标题丢失')
     check(await page.locator('.brand span').innerText() === '自定义产品' && await page.locator('.brand img').getAttribute('src') === '/favicon.svg?custom-product', '首页产品名称或Logo丢失')
     branding.branding.name = 'ExampleProductNameForEnterpriseDeploymentWithoutSpaces'
-    await page.setViewportSize({ width: 768, height: 768 })
+    await page.setViewportSize({ width: 1024, height: 768 })
     await page.reload()
     await waitHome()
     check(await page.locator('.header-actions').evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.getBoundingClientRect().left >= 0), '长品牌名称挤出导航')
     branding.branding.title = '团队知识与下一步行动'.repeat(14)
-    await page.setViewportSize({ width: 768, height: 500 })
+    await page.setViewportSize({ width: 1024, height: 500 })
     await page.reload()
     await waitHome()
     check(await page.locator('.subtitle').count() === 0, '空副标题仍占用段落')

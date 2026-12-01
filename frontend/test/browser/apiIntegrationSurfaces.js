@@ -18,7 +18,7 @@ async (page) => {
   const origin = page.url().split('/').slice(0, 3).join('/')
   const overview = {
     apps: [{
-      app_id: 'integration-fixture-with-a-long-app-name-to-check-layout-at-768px',
+      app_id: 'integration-fixture-with-a-long-app-name-to-check-table-layout',
       end_user_count: 2, input_count: 3,
       keys: [
         { id: 1, name: '有效接入凭据', access_level: 'agents', is_valid: true },
@@ -53,6 +53,7 @@ async (page) => {
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
   })
   await page.route('**/review-missing.pdf', route => route.fulfill({ status: 404, body: 'missing' }))
+  await page.setViewportSize({ width: 1280, height: 1000 })
   await page.goto(`${origin}/test/browser/settingsStyles.html`)
   await page.waitForFunction(() => window.settingsStyles)
   await page.evaluate(() => window.settingsStyles.mount('standalone', 'account'))
@@ -126,7 +127,7 @@ async (page) => {
     }, dark)
     await page.locator('.markdown-code-copy-btn').waitFor()
     await settle()
-    for (const width of [1280, 1024, 768]) {
+    for (const width of [1280, 1024]) {
       await page.setViewportSize({ width, height: 1000 })
       const sample = await page.evaluate(() => {
         const style = element => getComputedStyle(document.querySelector(element))

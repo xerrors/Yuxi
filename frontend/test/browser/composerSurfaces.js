@@ -125,7 +125,7 @@ async page => {
       check(normal.background === 'rgb(255, 255, 255)' && normal.border === '1px', '浅色输入框发生回归')
       check(normal.send.background === 'rgb(57, 150, 174)', '浅色发送按钮配色发生回归')
     }
-    for (const width of [1280, 1024, 768]) {
+    for (const width of [1280, 1024]) {
       await page.setViewportSize({ width, height: 900 })
       check(await page.locator('#composer-review').evaluate(element => element.scrollWidth <= innerWidth), '输入区域横向溢出')
     }

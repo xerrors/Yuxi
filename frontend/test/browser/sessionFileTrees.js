@@ -401,6 +401,7 @@ async page => {
   while (await activeClose.count()) await activeClose.click()
   check(await panel.getByRole('tab').count() === 1 && await isSelected(start) && await plus.count() === 0, '关闭最后一个标签应回到开始页并隐藏加号')
 
+  // 768px 专门检查文件面板启用窄窗样式后仍受视口约束。
   await page.setViewportSize({ width: 768, height: 860 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.evaluate(() => {

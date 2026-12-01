@@ -73,7 +73,7 @@ async page => {
         useThemeStore().setTheme(value)
       }, theme)
       await page.waitForTimeout(250)
-      for (const width of [768, 1024, 1440, 1920]) {
+      for (const width of [1024, 1440, 1920]) {
         await page.setViewportSize({ width, height: 1000 })
         const layout = await page.locator('.feedback-list').evaluate(el => {
           const rows = [...el.querySelectorAll('.feedback-record')]

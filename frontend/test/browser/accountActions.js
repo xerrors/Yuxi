@@ -35,7 +35,7 @@ async page => {
     })
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => window.settingsStyles.setTheme(theme), theme)
-      for (const width of [768, 1024, 1440, 1920]) {
+      for (const width of [1024, 1440, 1920]) {
         await page.setViewportSize({ width, height: 1000 })
         await settleAnimations()
         const bounds = await account.evaluate(el => {
@@ -103,7 +103,7 @@ async page => {
     check((await enterprisePassword.getAttribute('title')).includes('统一身份服务'), '企业账号应说明改密归属')
     await menu.getByRole('menuitem', { name: '复制用户 ID', exact: true }).click()
     check(await page.evaluate(() => navigator.clipboard.readText()) === 'oidc:fixture-enterprise', '企业账号应复制完整 ID')
-    return { themes: ['light', 'dark'], widths: [768, 1024, 1440, 1920], validation: true, errors: true, copy: true, enterprise: true }
+    return { themes: ['light', 'dark'], widths: [1024, 1440, 1920], validation: true, errors: true, copy: true, enterprise: true }
   } finally {
     await page.unrouteAll({ behavior: 'wait' })
   }

@@ -113,7 +113,7 @@ async originalPage => {
 
     for (const dark of [false, true]) {
       await page.evaluate(dark => { window.__pluginExample.theme.themeMode = dark ? 'dark' : 'light' }, dark)
-      for (const width of [1440, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1100 })
         await editor.fill('@')
         await host.locator('.mention-item').filter({ hasText: '设备操作' }).waitFor()

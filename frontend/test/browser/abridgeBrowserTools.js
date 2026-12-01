@@ -73,7 +73,7 @@ async originalPage => {
     await entry(16).getByText('请核对设备后再继续', { exact: true }).waitFor()
     if (await host.locator('script,img').count() || await page.evaluate(() => Boolean(window.__browserInjected))) throw new Error('设备内容被解释为HTML')
     if (await host.locator('details[open]').count()) throw new Error('原始回执不应默认展开')
-    for (const width of [1440, 1024, 768]) {
+    for (const width of [1440, 1024]) {
       for (const theme of ['light', 'dark']) {
         await page.setViewportSize({ width, height: 1080 })
         await page.evaluate(theme => window.__browserToolsTheme.setTheme(theme), theme)

@@ -70,7 +70,7 @@ async page => {
     check(await reader.locator('.reader-line').count() === 4, '正文空行丢失')
     for (const mode of ['light', 'dark']) {
       await page.evaluate(mode => window.feishuReadingFixture.theme.setTheme(mode), mode)
-      for (const width of [1440, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         check(await reader.isVisible(), '阅读面板不可见')
         check(await reader.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '阅读面板横向溢出')

@@ -90,7 +90,7 @@ async (originalPage) => {
     const measurements = []
     for (const dark of [false, true]) {
       await page.evaluate(value => window.widgetImageProbe.theme.setTheme(value), dark ? 'dark' : 'light')
-      for (const width of [1440, 1024, 768, 375]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         await image.waitFor()
         await page.waitForFunction(() => { const img = document.querySelector('#widget-sandbox-probe .widget-image img'); return img?.complete && img.naturalWidth === 640 && img.getBoundingClientRect().height > 0 })
@@ -99,8 +99,8 @@ async (originalPage) => {
         measurements.push({ dark, width, ...dimensions })
       }
       await image.waitFor()
-      await page.locator('#widget-sandbox-probe').screenshot({ path: `/tmp/yuxi-widget-image-${dark ? 'dark' : 'light'}-mobile.png` })
-      await page.setViewportSize({ width: 1024, height: 900 })
+      await page.locator('#widget-sandbox-probe').screenshot({ path: `/tmp/yuxi-widget-image-${dark ? 'dark' : 'light'}-1024.png` })
+      await page.setViewportSize({ width: 1440, height: 900 })
       await image.waitFor()
       await page.locator('#widget-sandbox-probe').screenshot({ path: `/tmp/yuxi-widget-image-${dark ? 'dark' : 'light'}.png` })
     }
@@ -119,7 +119,8 @@ async (originalPage) => {
     const strip = page.locator('#widget-sandbox-probe .widget-imagegroup')
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => window.widgetImageProbe.theme.setTheme(value), theme)
-      for (const width of [1024, 768, 375]) {
+      // 375px 专门验证图片带保留两张完整缩略图与第三张的提示。
+      for (const width of [1024, 375]) {
         await page.setViewportSize({ width, height: 900 })
         await page.waitForFunction(() => {
           const images = [...document.querySelectorAll('#widget-sandbox-probe .widget-imagegroup img')]
@@ -163,9 +164,6 @@ async (originalPage) => {
     await dialog.screenshot({ path: '/tmp/yuxi-widget-image-preview-dark.png' })
     await page.evaluate(() => window.widgetImageProbe.theme.setTheme('light'))
     await dialog.screenshot({ path: '/tmp/yuxi-widget-image-preview.png' })
-    await page.setViewportSize({ width: 375, height: 812 })
-    await dialog.screenshot({ path: '/tmp/yuxi-widget-image-preview-mobile.png' })
-    await page.setViewportSize({ width: 1024, height: 900 })
     await dialog.getByRole('button', { name: '关闭图片预览', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
     await page.waitForFunction(() => document.querySelectorAll('#widget-sandbox-probe .widget-imagegroup .widget-image')[2] === document.activeElement)
@@ -232,7 +230,7 @@ async (originalPage) => {
     await dialog.getByRole('button', { name: '下一张', exact: true }).click()
     try {
       await dialog.locator('.widget-image [role="status"]').waitFor()
-      await page.setViewportSize({ width: 375, height: 900 })
+      await page.setViewportSize({ width: 1024, height: 900 })
       const heights = await strip.locator('.widget-image').evaluateAll(images => images.map(img => img.getBoundingClientRect().height))
       check(Math.abs(heights[0] - heights[1]) < 1, `未就绪缩略图破坏图片带高度：${JSON.stringify(heights)}`)
     } finally {

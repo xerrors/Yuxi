@@ -26,7 +26,7 @@ async page => {
       if (current) await dialog.locator('.remove-url-btn').click()
       if (current === 1) {
         await page.evaluate(() => window.urlImportFixture.theme.setTheme('dark'))
-        await page.setViewportSize({ width: 768, height: 900 })
+        await page.setViewportSize({ width: 1024, height: 900 })
       }
       await input.fill('https://example.com/article')
       await dialog.getByRole('button', { name: '加载 URLs', exact: true }).click()
@@ -34,7 +34,7 @@ async page => {
       check(await dialog.getByRole('button', { name: '添加到知识库', exact: true }).isDisabled(), '失败 URL 被允许入库')
       check(!(await dialog.innerText()).includes('private-url-diagnostic'), '内部诊断进入页面')
       check(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '错误文案使弹窗溢出')
-      if (current < 2) await dialog.screenshot({ path: `/tmp/yuxi-url-import-${current === 0 ? 'disabled-light' : 'blocked-dark-768'}.png`, animations: 'disabled' })
+      if (current < 2) await dialog.screenshot({ path: `/tmp/yuxi-url-import-${current === 0 ? 'disabled-light' : 'blocked-dark-1024'}.png`, animations: 'disabled' })
     }
     return { errorCases: messages.length, screenshots: 2 }
   } finally {

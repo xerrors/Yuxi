@@ -201,14 +201,14 @@ async (page) => {
   await page.getByText('历史消息 0051：', { exact: false }).waitFor()
   await page.getByRole('button', { name: '加载更早消息', exact: true }).waitFor({ state: 'attached' })
   await page.evaluate(() => document.documentElement.classList.add('dark'))
-  await page.setViewportSize({ width: 768, height: 960 })
+  await page.setViewportSize({ width: 1024, height: 960 })
   await page.waitForTimeout(400) // 等宽度重排完成，再模拟用户上滚。
   await chat.evaluate(el => { el.scrollTop = 300 })
   await page.getByText('历史消息 0001：', { exact: false }).waitFor()
   await page.waitForFunction(() => !document.querySelector('.history-load-btn'))
   check(requests.length === 11, `末页没有停止读取: ${requests.length}`)
   await page.locator('.ant-message-notice').waitFor({ state: 'hidden' })
-  await page.screenshot({ path: '/tmp/yuxi-history-dark-768.png' })
+  await page.screenshot({ path: '/tmp/yuxi-history-dark-1024.png' })
   const completedRequests = [...requests]
   longRun = true
   requests.length = 0
@@ -383,5 +383,5 @@ async (page) => {
     check(result === ([403, 404, 410].includes(status) ? false : null), `缓存Thread复核${status}错误分类失效：${result}`)
   }
   check(rechecks >= 5, '已缓存Thread跳过服务端可见性复核')
-  return { initialItems: 300, appendedItems: 300, anchorShift: restoredTop - movedTop, sameRunAnchorShift: longTop - longAnchor.top, totalItems: 950, requests: completedRequests, loading: true, retry: true, firstHistoryRetryRestoresInput: true, agentFailureRetryRestoresInput: true, independentReadingAndSingleInputPreparation: true, cachedRouteRevalidation: true, dark768: true, input: { sends, receipts, streams, compositionGuard: true, nextDraftRetained: true }, unknown: [...unknown] }
+  return { initialItems: 300, appendedItems: 300, anchorShift: restoredTop - movedTop, sameRunAnchorShift: longTop - longAnchor.top, totalItems: 950, requests: completedRequests, loading: true, retry: true, firstHistoryRetryRestoresInput: true, agentFailureRetryRestoresInput: true, independentReadingAndSingleInputPreparation: true, cachedRouteRevalidation: true, darkBoundaryWidth: 1024, input: { sends, receipts, streams, compositionGuard: true, nextDraftRetained: true }, unknown: [...unknown] }
 }

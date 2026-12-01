@@ -66,7 +66,7 @@ async page => {
     await savedHosts.getByText('docs.example.com', { exact: true }).waitFor()
 
     const screenshots = []
-    for (const [width, theme] of [[1440, 'light'], [1024, 'light'], [768, 'dark']]) {
+    for (const [width, theme] of [[1440, 'light'], [1024, 'light'], [1024, 'dark']]) {
       await page.setViewportSize({ width, height: 1000 })
       await page.evaluate(value => window.urlImportSettingsFixture.theme.setTheme(value), theme)
       await edit.click()

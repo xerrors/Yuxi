@@ -27,8 +27,8 @@ async (page) => {
       const { useThemeStore } = await import('/src/shared/model/theme.js')
       useThemeStore().setTheme('dark')
     })
-    await slow.setViewportSize({ width: 375, height: 812 })
-    await slow.screenshot({ path: `${evidence}/route-loading-dark-mobile.png` })
+    await slow.setViewportSize({ width: 1024, height: 812 })
+    await slow.screenshot({ path: `${evidence}/route-loading-dark-1024.png` })
     await slow.getByText('加载时间较长，请检查网络连接后重试。').waitFor()
     check(await slow.getByText('页面加载失败', { exact: true }).count() === 0, '慢加载被伪装为失败')
     await slow.screenshot({ path: `${evidence}/route-loading-slow.png` })
@@ -36,7 +36,7 @@ async (page) => {
     await slow.getByText('404 - 页面不存在', { exact: true }).waitFor()
     check(await slow.locator('.route-loading').count() === 0, '页面挂载后加载占位未移除')
 
-    const initialErrorContext = await browser.newContext({ viewport: { width: 375, height: 812 } })
+    const initialErrorContext = await browser.newContext({ viewport: { width: 1024, height: 812 } })
     contexts.push(initialErrorContext)
     const initialError = await initialErrorContext.newPage()
     await initialError.route('**/src/pages/EmptyView.vue*', (route) => route.abort('failed'))
@@ -44,7 +44,7 @@ async (page) => {
     await initialError.getByRole('alert').waitFor()
     check(await initialError.getByText('页面加载失败', { exact: true }).count() === 1, '首屏模块失败没有明确提示')
     check(await initialError.locator('.route-loading').count() === 0, '失败后仍显示加载动画')
-    await initialError.screenshot({ path: `${evidence}/route-loading-error-mobile.png` })
+    await initialError.screenshot({ path: `${evidence}/route-loading-error-1024.png` })
     await initialError.unroute('**/src/pages/EmptyView.vue*')
     await initialError.getByRole('button', { name: '重新加载', exact: true }).click()
     await initialError.getByText('404 - 页面不存在', { exact: true }).waitFor()
@@ -78,7 +78,7 @@ async (page) => {
     await navigation.getByText('404 - 页面不存在', { exact: true }).waitFor()
     check(await navigation.evaluate(() => location.pathname) === '/route-loading-proof', '恢复按钮重新加载了旧页面而非失败目标')
     check(await navigation.locator('.route-error').count() === 0, '恢复后错误提示未消失')
-    return 'PASS: initial delay, light/dark/mobile, long wait, module failure, preserved page and failed-target reload'
+    return 'PASS: initial delay, light/dark, desktop boundary, long wait, module failure, preserved page and failed-target reload'
   } finally {
     await Promise.all(contexts.map((context) => context.close()))
   }

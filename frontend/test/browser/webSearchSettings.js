@@ -114,7 +114,7 @@ async page => {
   await page.evaluate(() => window.webSettingsTheme.setTheme('dark'))
   await page.waitForFunction(() => getComputedStyle(document.querySelector('.ant-select-selector')).backgroundColor === 'rgb(3, 3, 3)')
   await page.screenshot({ path: '/tmp/yuxi-web-search-simple-dark.png', fullPage: true, animations: 'disabled' })
-  await page.setViewportSize({ width: 768, height: 1000 })
+  await page.setViewportSize({ width: 1024, height: 1000 })
   check(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄屏出现横向溢出')
   await panel.evaluate(el => { el.style.maxWidth = '500px' })
   await page.waitForFunction(() => {

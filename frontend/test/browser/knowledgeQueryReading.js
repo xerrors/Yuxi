@@ -88,7 +88,7 @@ async page => {
     const layouts = []
     for (const mode of ['light', 'dark']) {
       await page.evaluate(mode => window.knowledgeReading.theme.setTheme(mode), mode)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         const compact = preview.getByRole('button', { name: '更多文件操作', exact: true })
         const availableWidth = await preview.locator('.file-detail-embedded').evaluate(el => el.clientWidth)

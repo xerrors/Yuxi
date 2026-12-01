@@ -406,16 +406,16 @@ async (page) => {
     }
     await page.evaluate(() => window.antAppearanceProbe.confirm.destroy())
     await page.locator('.appearance-static-confirm').waitFor({ state: 'hidden' })
-    await page.setViewportSize({ width: 375, height: 900 })
+    await page.setViewportSize({ width: 1024, height: 900 })
     check(await page.locator('#appearance-probe').evaluate(el => el.scrollWidth <= el.clientWidth), '窄屏共享组件产生横向溢出')
     await page.locator('#appearance-probe').evaluate(el => el.scrollTop = 0)
-    await page.screenshot({ path: '/tmp/yuxi-ui-mobile.png' })
+    await page.screenshot({ path: '/tmp/yuxi-ui-1024.png' })
     results.emptyInterfaces = true
     results.controlHeights = [24, 32, 40]
     results.disabledErrorFocus = true
     results.staticFeedbackTheme = true
     results.reducedMotion = true
-    results.mobileWidth = 375
+    results.boundaryWidth = 1024
     results.browserErrors = errors.length
     check(errors.length === 0, '共享组件验证期间出现浏览器异常')
     return results

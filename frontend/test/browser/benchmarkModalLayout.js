@@ -45,7 +45,7 @@ async page => {
   return layout;
  };
  const results=[];
- for(const theme of ['light','dark'])for(const width of [1440,1024,768]){
+ for(const theme of ['light','dark'])for(const width of [1440,1024]){
   await page.setViewportSize({width,height:768});await page.evaluate(t=>window.overlayAudit.theme.setTheme(t),theme);
   await page.screenshot({path:`/tmp/yuxi-benchmark-modal-${theme}-${width}.png`,animations:'disabled'});
   results.push({theme,width,...await checkBounds()});

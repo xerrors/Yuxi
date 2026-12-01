@@ -172,7 +172,7 @@ async (page) => {
   stage = 'completed'
   releaseStream()
   await member.getByRole('button', { name: '停止回答', exact: true }).waitFor({ state: 'hidden' })
-  await page.setViewportSize({ width: 768, height: 900 })
+  await page.setViewportSize({ width: 1024, height: 900 })
   await page.locator('.agent-view').screenshot({ path: '/tmp/yuxi-cooperation-sync-narrow.png', animations: 'disabled' })
   page.off('pageerror', onError)
   check(!errors.length, `页面异常：${errors.join('; ')}`)

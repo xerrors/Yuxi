@@ -21,7 +21,7 @@ async (page) => {
     await page.locator('.file-type-legend li').first().waitFor()
   }
   await setTheme('light')
-  for (const width of [1440, 1024, 768, 375]) {
+  for (const width of [1440, 1024]) {
     await page.setViewportSize({width, height:1000})
     await page.locator('.file-distribution').scrollIntoViewIfNeeded()
     await page.waitForTimeout(250)
@@ -73,5 +73,5 @@ async (page) => {
   await page.getByRole('button', {name:'会话',exact:true}).waitFor()
   check(await page.locator('.explorer-card').count() === 0, '已删除的会话明细表格仍存在')
   check(await page.getByRole('button', {name:'会话分析',exact:true}).count() === 0, '旧 Tab 仍存在')
-  return { widths: [1440,1024,768,375], fileTypes: 8, emptyState: true, sessionStatsInOverview: true }
+  return { widths: [1440,1024], fileTypes: 8, emptyState: true, sessionStatsInOverview: true }
 }

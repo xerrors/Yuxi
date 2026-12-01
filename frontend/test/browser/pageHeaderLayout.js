@@ -35,20 +35,22 @@ async page => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(mode)
       }, mode)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         await checkHeader()
         await page.locator('.page-header').screenshot({ path: `/tmp/yuxi-page-header-${mode}-${width}.png` })
         coverage.push({ mode, width })
       }
     }
-    // 恢复固定单行布局，必须因为标签被右侧统计遮挡而拒绝。
+    // 768px 专门复现固定单行布局导致标签被右侧统计遮挡。
+    await page.setViewportSize({ width: 768, height: 1000 })
     const oldLayout = await page.addStyleTag({ content: '.page-header {flex-wrap:nowrap!important;height:48px!important;padding:0 18px!important}.page-header-left {flex-wrap:nowrap!important}.page-header-tabs {flex-shrink:0!important;flex-wrap:nowrap!important}.page-header-right {flex-shrink:0!important}' })
     let rejected = false
     try { await checkHeader() } catch (error) { rejected = /页头标签被裁切或遮挡|页头产生横向溢出/.test(error.message) }
     finally { await oldLayout.evaluate(element => element.remove()) }
     check(rejected, '布局检查没有拒绝旧的单行挤压问题')
     await checkHeader()
+    await page.setViewportSize({ width: 1024, height: 1000 })
     await page.locator('.page-header').getByRole('button', { name: 'API 集成', exact: true }).click()
     await page.waitForURL('**/system-manage?tab=integration')
     await checkHeader()

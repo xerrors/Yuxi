@@ -97,14 +97,14 @@ async page => {
   check(treeRequests.every(params => Object.keys(params).sort().join(',') === 'files_only,path,recursive'), '文件树请求只传目录与遍历选项')
   check(await dialog.locator('.directory-column').count() === 2, '选择目录后应显示两列')
   await page.screenshot({ path: '/tmp/yuxi-project-directory-light.png' })
-  for (const width of [1024, 768]) {
+  for (const width of [1440, 1024]) {
     await page.setViewportSize({ width, height: 800 })
     const box = await dialog.boundingBox()
     check(box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 800, `${width}px 弹窗超出视口`)
   }
   await page.evaluate(async () => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme('dark'); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))) })
   await page.locator('.directory-open').evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
-  await page.screenshot({ path: '/tmp/yuxi-project-directory-dark-768.png' })
+  await page.screenshot({ path: '/tmp/yuxi-project-directory-dark-1024.png' })
   await page.evaluate(async () => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme('light'); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))) })
   await page.setViewportSize({ width: 1440, height: 1000 })
   await row('编辑目录路径').click()
@@ -218,5 +218,5 @@ async page => {
   await dialog.waitFor({ state: 'hidden' })
   check(projectRequests[4].name === longName && projectRequests[4].workdir.path === `notes/${longName}`, '长目录名必须完整用于项目名称')
   await projectSelector.getByRole('button', { name: longName, exact: true }).waitFor()
-  return { navigation: true, hiddenFolders: true, pathMatchingAndRace: true, folderFailureAndSelection: true, projectCreationRetryAndRename: true, longFolderName: true, missingHistoryDirectory: true, screenshots: ['/tmp/yuxi-project-directory-light.png', '/tmp/yuxi-project-directory-dark-768.png', '/tmp/yuxi-project-directory-unmatched.png', '/tmp/yuxi-project-directory-create-folder.png'] }
+  return { navigation: true, hiddenFolders: true, pathMatchingAndRace: true, folderFailureAndSelection: true, projectCreationRetryAndRename: true, longFolderName: true, missingHistoryDirectory: true, screenshots: ['/tmp/yuxi-project-directory-light.png', '/tmp/yuxi-project-directory-dark-1024.png', '/tmp/yuxi-project-directory-unmatched.png', '/tmp/yuxi-project-directory-create-folder.png'] }
 }

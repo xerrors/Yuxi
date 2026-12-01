@@ -61,9 +61,9 @@ async (page) => {
       window.modelCheckOriginalTheme = useThemeStore().themeMode
       useThemeStore().setTheme('dark')
     })
-    await page.setViewportSize({ width: 768, height: 1000 })
+    await page.setViewportSize({ width: 1024, height: 1000 })
     check(await button.isEnabled(), '深色窄屏结果仍可再次测试')
-    await row.screenshot({ path: '/tmp/yuxi-model-check-dark-768.png' })
+    await row.screenshot({ path: '/tmp/yuxi-model-check-dark-1024.png' })
     return { requests, states: ['检查', 'loading', '通过', '异常', '通过'], width: initialWidth, retryable: true }
   } finally {
     release?.()

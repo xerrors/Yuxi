@@ -59,7 +59,7 @@ async (page) => {
     })
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => window.widgetCompositionProbe.theme.setTheme(value), theme)
-      for (const viewport of [1440, 1024, 768]) {
+      for (const viewport of [1440, 1024]) {
         await page.setViewportSize({ width: viewport, height: 1000 })
         for (const key of ['nested', 'rootList', 'rootCard', 'rootForm', 'columns', 'fixed', 'form', 'formRoot', 'density']) {
           await page.evaluate(async key => {

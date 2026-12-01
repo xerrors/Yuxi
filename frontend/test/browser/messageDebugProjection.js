@@ -75,8 +75,8 @@ async (page) => {
   await panel.getByRole('searchbox').fill('')
   await page.evaluate(() => document.documentElement.classList.add('dark'))
   await page.screenshot({ path: '/tmp/yuxi-debug-projection-dark.png' })
-  await page.setViewportSize({ width: 375, height: 812 })
-  await page.screenshot({ path: '/tmp/yuxi-debug-projection-mobile.png' })
+  await page.setViewportSize({ width: 1024, height: 812 })
+  await page.screenshot({ path: '/tmp/yuxi-debug-projection-1024.png' })
   check(await panel.locator('.record-kind').first().isVisible(), '窄屏胶囊不可见')
   mode = 'error'
   await panel.getByRole('button', { name: '刷新审计', exact: true }).click()

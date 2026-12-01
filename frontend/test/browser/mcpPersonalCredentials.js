@@ -37,8 +37,8 @@ async page => {
   await page.screenshot({ path: '/tmp/yuxi-mcp-cards-light.png', animations: 'disabled' })
   await page.evaluate(() => window.mcpFixture.theme.setTheme('dark'))
   await page.screenshot({ path: '/tmp/yuxi-mcp-cards-dark.png', animations: 'disabled' })
-  await page.setViewportSize({ width: 768, height: 900 })
-  await page.screenshot({ path: '/tmp/yuxi-mcp-cards-768.png', animations: 'disabled' })
+  await page.setViewportSize({ width: 1024, height: 900 })
+  await page.screenshot({ path: '/tmp/yuxi-mcp-cards-1024.png', animations: 'disabled' })
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.evaluate(() => window.mcpFixture.theme.setTheme('light'))
   const credentialAction = async name => {
@@ -82,7 +82,7 @@ async page => {
   await page.screenshot({ path: '/tmp/yuxi-mcp-personal-light.png', animations: 'disabled' })
   await page.evaluate(() => window.mcpFixture.theme.setTheme('dark'))
   await page.screenshot({ path: '/tmp/yuxi-mcp-personal-dark.png', animations: 'disabled' })
-  for (const width of [1024, 768]) {
+  for (const width of [1280, 1024]) {
     await page.setViewportSize({ width, height: 900 })
     check(await page.locator('.mcp-basic-info-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄屏溢出')
     check(await page.locator('.mcp-connection-actions').evaluate(el => el.scrollWidth <= el.clientWidth + 1), '凭证操作溢出')

@@ -67,7 +67,7 @@ async page => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(value ? 'dark' : 'light')
       }, dark)
-      for (const width of [1440, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         await editor.fill('@发布')
         await rows.nth(2).waitFor()

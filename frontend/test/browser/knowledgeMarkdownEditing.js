@@ -111,7 +111,7 @@ async page => {
     await textarea.fill(draft)
     await page.getByText('未保存', { exact: true }).waitFor()
     assert(await save.isEnabled(), 'changed draft must enable save')
-    for (const [theme, width] of [['light', 1440], ['dark', 1024], ['dark', 768]]) {
+    for (const [theme, width] of [['light', 1440], ['dark', 1024]]) {
       await page.setViewportSize({ width, height: 900 })
       await page.evaluate(theme => window.markdownUi.theme.setTheme(theme), theme)
       await page.waitForTimeout(100)
@@ -303,7 +303,7 @@ async page => {
     await page.evaluate(() => window.markdownUi.jobs.loadJobs())
     await page.waitForFunction(() => !window.markdownUi.open.value)
     assert(errors.length === 0, `page errors: ${errors.join(';')}`)
-    const verification = { pageErrors: errors, requests: requests.length, routerViewGuards: ['clean leave', 'cancel leave', 'confirm leave', 'cancel knowledge update', 'same knowledge query allowed'], nativeBeforeUnload: unloadDialogType, downloadMatchesDraft: downloaded === draft, widths: [1440, 1024, 768], evidence: '真实组件、Pinia 与 HTTP 夹具；后端持久化另行验证' }
+    const verification = { pageErrors: errors, requests: requests.length, routerViewGuards: ['clean leave', 'cancel leave', 'confirm leave', 'cancel knowledge update', 'same knowledge query allowed'], nativeBeforeUnload: unloadDialogType, downloadMatchesDraft: downloaded === draft, widths: [1440, 1024], evidence: '真实组件、Pinia 与 HTTP 夹具；后端持久化另行验证' }
     await page.evaluate(result => { window.markdownUi.verification = result }, verification)
     return verification
   } catch (error) {

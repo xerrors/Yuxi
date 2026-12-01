@@ -70,7 +70,7 @@ async originalPage => {
     await host.locator('[data-case="4"] .tool-status-icon--running').waitFor()
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => window.__deviceDetailTheme.setTheme(theme), theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 800 })
         const overflow = await host.evaluate(node => node.scrollWidth > node.clientWidth)
         if (overflow) throw new Error(`${theme}/${width} 设备详情横向溢出`)

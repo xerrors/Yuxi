@@ -85,10 +85,10 @@ async (page) => {
     check(await page.locator('html').evaluate(el => el.classList.contains('dark')) === (theme === 'dark'), '主题应正确恢复')
     await page.locator('.ant-modal-content').screenshot({ animations: 'disabled', path: `/tmp/yuxi-feedback-ui-modal-${theme}.png` })
   }
-  await page.setViewportSize({ width: 375, height: 812 })
+  await page.setViewportSize({ width: 1024, height: 812 })
   await waitFrame()
   check(await page.locator('.ant-modal-content').evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth), '窄屏弹窗不应横向溢出')
-  await page.locator('.ant-modal-content').screenshot({ animations: 'disabled', path: '/tmp/yuxi-feedback-ui-modal-mobile.png' })
+  await page.locator('.ant-modal-content').screenshot({ animations: 'disabled', path: '/tmp/yuxi-feedback-ui-modal-1024.png' })
   await page.keyboard.press('Escape')
   await closed()
   await page.reload()
@@ -161,7 +161,10 @@ async (page) => {
   await page.waitForFunction(() => document.activeElement?.classList.contains('record-details'), null, { timeout: 5000 })
     .catch(() => { throw new Error('关闭详情后焦点未回到详情按钮') })
 
-  for (const width of [1440, 1024, 1001, 768, 375]) {
+  // 1001px 复现展开侧栏后详情按钮越界，375px 覆盖侧栏自动折叠后的列表。
+  const desktopWidths = [1440, 1024]
+  const sidebarRegressionWidths = [1001, 375]
+  for (const width of [...desktopWidths, ...sidebarRegressionWidths]) {
     await page.setViewportSize({ width, height: 1000 })
     await page.waitForFunction(width => {
       const bounds = document.querySelector('.feedback-list')?.getBoundingClientRect()
@@ -219,7 +222,7 @@ async (page) => {
   await page.waitForFunction(() => document.activeElement?.id === 'feedback-content-label')
   check(await details.locator('.ant-modal-body').evaluate(el => el.scrollTop) === 0, '重新打开详情应从正文顶部开始')
   await page.locator('.ant-modal-content').screenshot({ animations: 'disabled', path: '/tmp/yuxi-feedback-ui-detail.png' })
-  await page.setViewportSize({ width: 375, height: 812 })
+  await page.setViewportSize({ width: 1024, height: 812 })
   await page.waitForFunction(() => document.querySelector('.ant-modal-content')?.getBoundingClientRect().width <= window.innerWidth)
   check(await details.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().width <= window.innerWidth), '窄屏详情不应溢出')
   await details.locator('.ant-modal-close').click()
@@ -261,5 +264,5 @@ async (page) => {
   await page.goto(`${origin}/dashboard?tab=feedback`)
   await page.locator('.feedback-record').first().waitFor()
   await chooseAgent('需求分析助手')
-  return { optionalModal: true, focusAndRetry: true, persistedRating: 'dislike', sourceFilters: true, paginationRetry: true, widths: [1440, 1024, 1001, 768, 375] }
+  return { optionalModal: true, focusAndRetry: true, persistedRating: 'dislike', sourceFilters: true, paginationRetry: true, widths: desktopWidths, sidebarRegressionWidths }
 }

@@ -47,7 +47,7 @@ async page => {
   const bounds = await panel.evaluate(el => { const list = el.querySelector('.header-filter-options'); return {width:el.getBoundingClientRect().width, scrollWidth:list.scrollWidth, clientWidth:list.clientWidth, scrollHeight:list.scrollHeight, clientHeight:list.clientHeight} })
   if (bounds.width > 300 || bounds.scrollWidth > bounds.clientWidth || bounds.scrollHeight <= bounds.clientHeight) throw new Error(JSON.stringify(bounds))
   await page.screenshot({path:'/tmp/yuxi-department-filter.png', animations: 'disabled'})
-  await page.setViewportSize({width: 768, height: 768})
+  await page.setViewportSize({width: 1024, height: 768})
   await page.evaluate(() => window.settingsStyles.setTheme('dark'))
   await page.screenshot({path:'/tmp/yuxi-department-filter-dark.png', animations: 'disabled'})
   await page.getByText('用户管理', {exact:true}).click()

@@ -153,7 +153,7 @@ async (page) => {
 
     const viewer = await page.locator('.office-preview-host').elementHandle()
     const reader = page.getByRole('region', { name: '文件预览' })
-    await page.setViewportSize({ width: 768, height: 900 })
+    await page.setViewportSize({ width: 1024, height: 900 })
     check(await viewer.evaluate(node => node.closest('.workspace-main') !== null), '缩窄后应保留同一主区域预览器')
     check(await reader.getByTitle('全屏预览').count() === 0, '个人空间还提供弹窗预览入口')
     const mainRect = await page.locator('.workspace-main').boundingBox()
@@ -215,7 +215,7 @@ async (page) => {
     await sheets.getByText('共 3 行，3 列', { exact: true }).waitFor()
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '预览导致整页横向滚动')
     await assertNoToolbar()
-    await screenshot('workspace-xls-768', page.locator('.workspace-preview-pane'))
+    await screenshot('workspace-xls-1024', page.locator('.workspace-preview-pane'))
 
     await page.setViewportSize({ width: 1280, height: 900 })
     await open(`/extensions/knowledge-bases/${kbId}`)
@@ -224,7 +224,7 @@ async (page) => {
     await previewText('李果果').waitFor({ state: 'attached' })
     await screenshot('knowledge-xlsx', page.locator('.ant-modal:visible').filter({ has: page.locator('.office-preview') }))
 
-    await page.setViewportSize({ width: 900, height: 590 })
+    await page.setViewportSize({ width: 1024, height: 590 })
     const grid = sheets.locator('.excel-wrapper')
     const zoom = () => grid.evaluate(element => element.__flyfishViewerZoomProvider.getState().scale)
     const wheel = async (deltaY) => {

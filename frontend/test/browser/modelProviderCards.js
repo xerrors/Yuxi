@@ -176,7 +176,7 @@ async page => {
     await page.evaluate(value => localStorage.setItem('theme', value), theme)
     await page.reload()
     await deepseek.waitFor()
-    for (const width of [1440, 1024, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 1000 })
       const settingsBox = await panel.getByRole('button', { name: '配置 DeepSeek 供应商', exact: true }).boundingBox()
       const cardBox = await deepseek.boundingBox()

@@ -2,6 +2,7 @@
 async (page) => {
   const origin = page.url().split('/').slice(0, 3).join('/')
   const check = (value, message) => { if (!value) throw new Error(message) }
+  const widths = [1440, 1024]
   const requests = []
   const member = { id: 101, uid: 'fixture-user', username: '示例用户', role: 'user', department_id: 1, department_name: '示例部门' }
   const agent = { agent_id: 'fixture-agent', name: '示例智能体', visibility: 'private', can_manage: true, can_run: true }
@@ -44,12 +45,12 @@ async (page) => {
 
   const legacy = '/agent-manage?tab=integration&agent=fixture-agent#guide'
   const destination = '/system-manage?tab=integration&agent=fixture-agent#guide'
+  await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto(origin + legacy)
   await page.waitForURL(origin + '/login')
   check(await page.evaluate(() => sessionStorage.getItem('redirect')) === destination, '访客登录返回链接丢失定位参数')
 
   await page.addInitScript(() => localStorage.setItem('user_token', 'system-management-fixture'))
-  await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto(origin + legacy)
   await page.waitForURL(origin + destination)
   const sidebar = page.locator('.nav').getByRole('link', { name: '系统管理', exact: true })
@@ -103,9 +104,9 @@ async (page) => {
   await page.reload()
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'))
   await lastDepartment.waitFor()
-  for (const width of [1024, 768]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 })
-    check(await header.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), '管理标签在窄屏溢出')
+    check(await header.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), `管理标签在 ${width}px 出现横向溢出`)
     check(await page.locator('.settings-tab-panel').evaluate((element) => {
       element.scrollTop = element.scrollHeight
       const scrolled = element.scrollTop > 0 && element.scrollWidth <= element.clientWidth + 1
@@ -121,12 +122,12 @@ async (page) => {
   await header.getByRole('button', { name: '系统概览' }).click()
   await page.waitForURL(origin + '/system-manage?tab=overview#fixture')
   await page.locator('.stats-overview-container').waitFor()
-  await page.setViewportSize({ width: 768, height: 900 })
+  await page.setViewportSize({ width: 1024, height: 720 })
   const dashboardPanel = page.locator('.system-manage-content > .tab-panel:visible')
   check(await dashboardPanel.evaluate((element) => {
     element.scrollTop = element.scrollHeight
     return element.scrollTop > 0
-  }), '系统概览在窄屏无法滚动到全部统计卡片')
+  }), '系统概览在 1024px 视口无法滚动到全部统计卡片')
   await header.getByRole('button', { name: '智能体反馈', exact: true }).click()
   await page.waitForURL(origin + '/system-manage?tab=feedback#fixture')
   await page.locator('.feedback-list').waitFor()
@@ -198,7 +199,7 @@ async (page) => {
   await secret.getByRole('button', { name: 'Close' }).press('Enter')
   await secret.waitFor({ state: 'hidden' })
   await keyPanel.getByText('示例接入凭据', { exact: true }).waitFor()
-  for (const width of [1440, 1024]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 })
     check(await keyPanel.evaluate(element => {
       const content = element.closest('.settings-content')
@@ -221,5 +222,5 @@ async (page) => {
   await page.goto(origin + destination)
   await overview.getByText('示例接入凭据 · agents', { exact: true }).waitFor()
   await page.screenshot({ path: '/tmp/yuxi-system-management-api-light.png', animations: 'disabled' })
-  return { roles: ['guest', 'superadmin', 'admin', 'user'], legacy: destination, widths: [1440, 1024, 768] }
+  return { roles: ['guest', 'superadmin', 'admin', 'user'], legacy: destination, widths }
 }

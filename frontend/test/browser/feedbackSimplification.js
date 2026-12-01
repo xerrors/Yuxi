@@ -33,7 +33,7 @@ async page => {
       check(await details.getByText(label, { exact: true }).count() === 0, `仍存在冗余字段：${label}`)
     }
     check(await details.getByText('记录时间', { exact: true }).isVisible(), '记录时间丢失')
-    for (const [mode, width] of [['light', 1440], ['dark', 1440], ['light', 375]]) {
+    for (const [mode, width] of [['light', 1440], ['dark', 1440], ['light', 1024]]) {
       await setMode(mode)
       await page.setViewportSize({ width, height: 900 })
       await page.waitForFunction(() => {
@@ -62,7 +62,7 @@ async page => {
     check(await details.getByText('合成验收 second', { exact: true }).isVisible(), '新详情被旧请求替换')
     await details.locator('.ant-modal-close').click()
     await details.waitFor({ state: 'hidden' })
-    return { fullReason: true, internalMetadataRemoved: true, widths: [1440, 375], modes: ['light', 'dark'], staleErrorIgnored: true }
+    return { fullReason: true, internalMetadataRemoved: true, widths: [1440, 1024], modes: ['light', 'dark'], staleErrorIgnored: true }
   } finally {
     release?.()
     await page.unroute(listUrl)

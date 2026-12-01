@@ -99,7 +99,7 @@ async page => {
     if (await host.locator('.is-summary [role="button"], .is-summary [aria-expanded], .is-summary [tabindex]').count()) throw new Error('摘要保留了无效的交互入口')
     for (const dark of [false, true]) {
       await page.evaluate(value => { window.__toolCheck.theme.themeMode = value ? 'dark' : 'light' }, dark)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         await page.mouse.move(1, 1)
         await host.evaluate(node => { node.scrollTop = 0 })
@@ -132,7 +132,7 @@ async page => {
       }
     }
     if (errors.length) throw new Error(errors.join('\n'))
-    return { cases: 21, themes: 2, widths: [1440, 1024, 768], groupedMessages: 2, summaryOnly: true, scopedSessions: true, legacySessions: true, sharedSummaryStyles: styleEvidence, errors }
+    return { cases: 21, themes: 2, widths: [1440, 1024], groupedMessages: 2, summaryOnly: true, scopedSessions: true, legacySessions: true, sharedSummaryStyles: styleEvidence, errors }
   } finally {
     await page.evaluate(() => {
       const check = window.__toolCheck

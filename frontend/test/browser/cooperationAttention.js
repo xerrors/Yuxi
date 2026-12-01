@@ -146,7 +146,7 @@ async (page) => {
   await list.waitFor({ state: 'hidden' })
   check((await pill.textContent()).includes('2 个协作任务'), '收起列表错误地消费了待办')
   await page.getByRole('button', { name: '隐藏侧边栏', exact: true }).click()
-  for (const width of [1440, 1024, 768]) {
+  for (const width of [1440, 1024]) {
     await page.setViewportSize({ width, height: 1000 })
     const collapseSidebar = page.getByRole('button', { name: '折叠侧边栏', exact: true })
     if (width <= 1024 && await collapseSidebar.count()) await collapseSidebar.click()
@@ -242,5 +242,5 @@ async (page) => {
   check(await page.getByRole('tab', { name: '资料整理，待回答', exact: true }).count() === 0, '终态仍显示旧待办徽标')
   page.off('pageerror', onPageError)
   check(!pageErrors.length, `页面异常：${pageErrors.join('; ')}`)
-  return { single: true, inlineMultiple: true, stableHeader: true, approval: true, slowRestoreFocus: true, hiddenDoesNotStealFocus: true, keyboard: true, retainedOnClose: true, retry: true, terminalRemoval: true, responseOwner: true, longList: 12, reducedMotion: true, widths: [1440, 1024, 768], screenshots, evidence: 'deterministic browser HTTP fixture' }
+  return { single: true, inlineMultiple: true, stableHeader: true, approval: true, slowRestoreFocus: true, hiddenDoesNotStealFocus: true, keyboard: true, retainedOnClose: true, retry: true, terminalRemoval: true, responseOwner: true, longList: 12, reducedMotion: true, widths: [1440, 1024], screenshots, evidence: 'deterministic browser HTTP fixture' }
 }

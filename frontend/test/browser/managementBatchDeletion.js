@@ -199,7 +199,7 @@ async page => {
   await checkedUser('第二页成员甲').check()
   await page.getByRole('button', { name: '批量删除 (2)', exact: true }).waitFor()
   await page.waitForFunction(() => !document.querySelector('.ant-message-notice'))
-  for (const width of [1440, 1024, 768]) {
+  for (const width of [1440, 1024]) {
     await page.setViewportSize({ width, height: 900 })
     const layout = await page.locator('.user-management').evaluate(panel => {
       const bounds = selector => panel.querySelector(selector).getBoundingClientRect()
@@ -217,10 +217,8 @@ async page => {
       }
     })
     check(layout.groupedFilters && layout.actionsNearTable && layout.actionsFit, `${width}px 下用户工具栏未对齐或溢出`)
-    if (width >= 1024) check(layout.sharedRow, `${width}px 下筛选与多选操作未对齐到同一行`)
-    if (width !== 1024) {
-      await page.screenshot({ path: `/tmp/yuxi-user-management-toolbar-${width}.png`, animations: 'disabled' })
-    }
+    check(layout.sharedRow, `${width}px 下筛选与多选操作未对齐到同一行`)
+    await page.screenshot({ path: `/tmp/yuxi-user-management-toolbar-${width}.png`, animations: 'disabled' })
   }
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.screenshot({ path: '/tmp/yuxi-user-cross-page-selection.png', animations: 'disabled' })

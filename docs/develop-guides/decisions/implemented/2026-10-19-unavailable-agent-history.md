@@ -27,7 +27,7 @@ SessionWorkspace 独立加载历史与当前智能体可执行性；403/404 或 
 - `docker compose exec -T frontend pnpm run lint:check`、`pnpm run test:unit`、`pnpm run build` 通过，前端 726 个单测通过。相关单测覆盖 403/404、`can_run=false`、503/网络失败重试、跨对话迟到响应、同对话重试竞态、历史加载及只读消息交互。
 - Playwright 使用普通企业账号真实登录，创建隔离智能体与对话，经 worker 获取真实模型回答后撤销权限，再删除智能体。两种状态均保留原消息和标题、隐藏输入且没有重复错误弹窗；真实 HTTP 绕过 UI 提交消息、恢复、压缩返回 404，其他用户读取该历史也返回 404。超级管理员已有已删除智能体的考勤历史同样可读。
 - 浏览器对详情请求注入 503 和断网，历史保持可读，显示独立错误，点击重试恢复输入。新建对话首条消息请求注入 503 后，输入与重试按钮可用；恢复请求后真实模型完成回答。夹具结束先归档对话再删除测试智能体，保留消息且不残留活动测试入口。
-- 页面覆盖浅色、深色与 1440、1024、768px；768px 以下不列入项目适配范围。
+- 对应阶段的页面验收覆盖浅色、深色与 1440、1024、768px。当前适配范围见[设计规范](../../design.md#_8-响应式行为)。
 - `python3 scripts/verify_engineering_contracts.py`、`python3 -m unittest scripts.test_verify_engineering_contracts` 通过，检查器 66 个测试通过。`docker compose exec -T api uv run --group test pytest test/unit -m "not slow"`：2879 passed、97 skipped、7 subtests passed。跳过项沿用现有环境条件，不作为对应能力的通过证明。
 - `pnpm --dir docs run build`、文档相对链接检查和 `git diff --check` 通过。构建有既有大 chunk 提示，后端有现有依赖弃用及 pytest 缓存目录权限警告，无失败项。
 

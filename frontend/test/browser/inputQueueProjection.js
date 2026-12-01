@@ -61,6 +61,7 @@ async (page) => {
   await page.reload()
   await rows.filter({ hasText: '待处理消息 B' }).getByText('等待引导').waitFor()
   check(await page.locator('.history-display-item').getByText('待处理消息 B', { exact: true }).count() === 0, 'pending 输入进入正式历史')
+  // 390px 专门复现侧栏自动折叠后，队列内容、状态和操作相互挤压。
   await page.setViewportSize({ width: 390, height: 844 })
   await page.waitForFunction(() => document.querySelector('.app-layout.sidebar-collapsed')?.firstElementChild?.getBoundingClientRect().width <= 60)
   await page.waitForTimeout(250)

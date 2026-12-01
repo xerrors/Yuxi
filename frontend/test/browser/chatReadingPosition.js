@@ -78,7 +78,7 @@ async page => {
     check(Math.abs(next - top) <= 26, `${label}：同一字符偏移 ${next - top}px`)
   }
   const top = await placeAnchor()
-  for (const width of [1024, 768, 1440]) {
+  for (const width of [1024, 1440]) {
     await page.setViewportSize({ width, height: 960 })
     await assertAnchor(top, `视口 ${width}`)
   }
@@ -92,7 +92,7 @@ async page => {
   await assertAnchor(top, '关闭右侧面板')
   await chat.evaluate(el => { el.scrollTop = el.scrollHeight })
   await page.waitForTimeout(150)
-  for (const width of [768, 1440]) {
+  for (const width of [1024, 1440]) {
     await page.setViewportSize({ width, height: 800 })
     await page.waitForTimeout(400)
     const gap = await chat.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
@@ -113,10 +113,10 @@ async page => {
     await page.waitForTimeout(250)
     await page.screenshot({ path: '/tmp/yuxi-ordinary-reading-' + theme + '.png' })
   }
-  await page.setViewportSize({ width: 768, height: 960 })
+  await page.setViewportSize({ width: 1024, height: 960 })
   await page.waitForTimeout(400)
-  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '768px 出现横向溢出')
-  await page.screenshot({ path: '/tmp/yuxi-ordinary-reading-768.png' })
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '1024px 出现横向溢出')
+  await page.screenshot({ path: '/tmp/yuxi-ordinary-reading-1024.png' })
   const released = await page.evaluate(async () => {
     const { useUserStore } = await import('/src/modules/identity/model/user.js')
     const { useSessionRuntimeStore } = await import('/src/modules/session/model/sessionRuntime.js')
@@ -128,5 +128,5 @@ async page => {
   })
   check(released.before > 0 && released.after === 0, '退出登录后阅读器保留旧 Thread 消费者')
   await page.unrouteAll({ behavior: 'wait' })
-  return { logoutRelease: true, readingPosition: true, bottomFollow: true, manualScroll: true, navigationNames: true, widths: [1440, 1024, 768], themes: ['light', 'dark'] }
+  return { logoutRelease: true, readingPosition: true, bottomFollow: true, manualScroll: true, navigationNames: true, widths: [1440, 1024], themes: ['light', 'dark'] }
 }

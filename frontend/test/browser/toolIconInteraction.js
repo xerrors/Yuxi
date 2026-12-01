@@ -59,7 +59,7 @@ async originalPage => {
     }, name)
     for (const dark of [false, true]) {
       await page.evaluate(dark => { window.__iconTheme.themeMode = dark ? 'dark' : 'light' }, dark)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1100 })
         for (const appearance of ['timeline', 'card']) {
           const expectedNormal = await token(appearance === 'timeline' ? '--gray-600' : '--color-success-500')

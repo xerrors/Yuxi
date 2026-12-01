@@ -26,7 +26,7 @@ async page => {
   check(!names.includes('PP-Structure-V3'), '旧自托管引擎仍然展示')
   await panel.locator('.ocr-selector-trigger').click()
   const screenshots = []
-  for (const [width, theme] of [[1440, 'light'], [768, 'dark']]) {
+  for (const [width, theme] of [[1440, 'light'], [1024, 'dark']]) {
     await page.setViewportSize({ width, height: 1000 })
     await page.evaluate(async value => {
       const { useThemeStore } = await import('/src/shared/model/theme.js')

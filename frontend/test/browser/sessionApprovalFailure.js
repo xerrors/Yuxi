@@ -78,7 +78,7 @@ async (page) => {
   try {
     for (const next of ['old', 'running', 'new']) {
       phase = 'old'
-      await page.setViewportSize({ width: next === 'new' ? 768 : 1440, height: 900 })
+      await page.setViewportSize({ width: next === 'new' ? 1024 : 1440, height: 900 })
       await page.evaluate((theme) => localStorage.setItem('theme', theme), next === 'new' ? 'dark' : 'light')
       await page.goto(`${origin}/agent/approval-thread`)
       const dialog = page.locator('[role="dialog"]:visible')

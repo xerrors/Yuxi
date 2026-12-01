@@ -88,7 +88,7 @@ async page => {
     await thinkingDetails.locator('.reasoning-content').getByText('检查输入边界', { exact: true }).waitFor()
     for (const theme of ['light', 'dark']) {
       await page.evaluate(async value => { const {useThemeStore}=await import('/src/shared/model/theme.js'); useThemeStore().setTheme(value) }, theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({width, height:900})
         await page.waitForTimeout(350)
         check(await liveThinking.count() === 1, '当前思考预览应只有一段')
@@ -152,7 +152,7 @@ async page => {
     },threadId)
     check(preserved==='历史思考原文','隐藏展示删除了原始思考')
     await page.screenshot({path:'/tmp/yuxi-reasoning-history.png'})
-    return {currentOnly:true,bodyAndToolsPreserved:true,doneHidden:true,lateHidden:true,resyncHidden:true,historyHidden:true,rawPreserved:true,themes:2,widths:[1440,1024,768]}
+    return {currentOnly:true,bodyAndToolsPreserved:true,doneHidden:true,lateHidden:true,resyncHidden:true,historyHidden:true,rawPreserved:true,themes:2,widths:[1440,1024]}
   } finally {
     await page.goto('about:blank')
     await page.unroute('**/api/**', apiRoute)

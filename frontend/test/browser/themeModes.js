@@ -77,16 +77,16 @@ async page => {
     await setMode('dark')
     await page.emulateMedia({ colorScheme: 'light' })
     await waitDark(true)
-    await page.setViewportSize({ width: 375, height: 812 })
+    await page.setViewportSize({ width: 1024, height: 812 })
     await openMenu()
     await themeItem.click()
     await waitDark(false)
     const box = await themeItem.boundingBox()
-    check(box.x >= 0 && box.x + box.width <= 375, '窄屏主题菜单超出屏幕')
-    await screenshotMenu('auto-mobile')
+    check(box.x >= 0 && box.x + box.width <= 1024, '窄屏主题菜单超出屏幕')
+    await screenshotMenu('auto-1024')
     return { cycle: true, menuStaysOpen: true, outsideCloses: true, settingsCloses: true,
       reloadModes: 3, browserPreferenceLive: true, explicitModesOverrideBrowser: true,
-      dashboardShortcutRemoved: true, mobile: true }
+      dashboardShortcutRemoved: true, boundaryWidth: 1024 }
   } finally {
     await page.emulateMedia({ colorScheme: null })
     await page.setViewportSize(originalViewport)

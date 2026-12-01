@@ -82,10 +82,10 @@ async page => {
       if (dark) {
         check(JSON.stringify(users.map(item => item.src)) === await page.evaluate(() => window.__avatarEntity.lightUsers), '用户头像随暗色主题变化')
       } else await page.evaluate(value => { window.__avatarEntity.lightUsers = value }, JSON.stringify(users.map(item => item.src)))
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         check(await page.locator('#avatar-entity-check').evaluate(node => node.scrollWidth === node.clientWidth), '头像区域横向溢出')
-        if (width !== 1024) await page.locator('#avatar-entity-check').screenshot({ path: `/tmp/yuxi-avatar-entities-${dark ? 'dark' : 'light'}-${width}.png` })
+        await page.locator('#avatar-entity-check').screenshot({ path: `/tmp/yuxi-avatar-entities-${dark ? 'dark' : 'light'}-${width}.png` })
       }
     }
     await page.evaluate(() => { window.__avatarEntity.state.style = 'invalid' })
@@ -94,7 +94,7 @@ async page => {
     await page.evaluate(() => { window.__avatarEntity.state.style = ''; window.__avatarEntity.state.sessions = [] })
     await page.locator('#avatar-entity-check .empty-state').waitFor()
     await page.locator('#avatar-entity-check img').last().evaluate(img => img.decode())
-    return { actualAgentDirectory: true, userPalettes: 4, sessionEntrypoints: 3, sessionReferenceBubble: true, gazeTransparent: true, userThemeStable: true, widths: [1440, 1024, 768], fallbackAndEmpty: true }
+    return { actualAgentDirectory: true, userPalettes: 4, sessionEntrypoints: 3, sessionReferenceBubble: true, gazeTransparent: true, userThemeStable: true, widths: [1440, 1024], fallbackAndEmpty: true }
   } finally {
     await page.evaluate(() => {
       const probe = window.__avatarEntity

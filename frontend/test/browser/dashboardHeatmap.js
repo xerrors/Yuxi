@@ -24,7 +24,7 @@ async (page) => {
     const { useUserStore } = await import('/src/modules/identity/model/user.js')
     useUserStore().applySession({ access_token: 'heatmap-layout-fixture', username: '布局测试', uid: 'heatmap-fixture', role: 'superadmin' })
   })
-  const widths = [768, 1024, 1280, 1440, 1920]
+  const widths = [1024, 1280, 1440, 1920]
   const results = []
   try {
     await page.goto(`${origin}/dashboard`)

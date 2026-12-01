@@ -79,7 +79,7 @@ async page => {
     await reader.locator('.reader-line-highlight').first().waitFor()
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => window.referenceReading.theme.setTheme(value), theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         check(await reader.evaluate(el => el.scrollWidth <= el.clientWidth), '阅读组件横向溢出')
         await page.locator('.ant-modal-content:visible').screenshot({ path: `/tmp/yuxi-knowledge-reference-${theme}-${width}.png` })

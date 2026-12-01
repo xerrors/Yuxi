@@ -49,6 +49,7 @@ async function verifyEnterpriseLoginAndWorkspace(page) {
     throw new Error('无 OIDC 时仍显示第三方区域')
 
   oidcEnabled = true
+  // 800×600 专门复现长 OIDC 错误在固定 900×560 登录卡片内裁切表单的问题。
   await page.setViewportSize({ width: 800, height: 600 })
   for (const initializing of [false, true]) {
     firstRun = initializing

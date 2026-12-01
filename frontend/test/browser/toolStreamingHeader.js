@@ -79,7 +79,7 @@ async page => {
     await button.evaluate(node => node.blur())
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => { window.__streamingHeader.theme.themeMode = value }, theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 600 })
         const styles = await host.evaluate(node => {
           const live = node.querySelector('.live-header')

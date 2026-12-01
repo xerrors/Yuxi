@@ -34,8 +34,8 @@ async (page) => {
   await page.locator('.mcp-cards-page [role="alert"]').waitFor()
   check(await page.locator('.mcp-cards-page .ant-empty').count() === 0, '失败被显示为空列表')
   await shot('mcp-error-light')
-  await theme('dark'); await page.setViewportSize({ width: 768, height: 900 })
-  await shot('mcp-error-dark-768')
+  await theme('dark'); await page.setViewportSize({ width: 1024, height: 900 })
+  await shot('mcp-error-dark-1024')
   mode = 'empty'
   await page.getByRole('button', { name: /重\s*试/ }).click()
   await page.getByText('暂无连接器，点击上方按钮添加', { exact: true }).waitFor()
@@ -43,7 +43,7 @@ async (page) => {
   await page.getByRole('button', { name: '刷新连接器', exact: true }).click()
   await page.locator('.info-card-name').first().waitFor()
   await page.unroute('**/api/system/mcp-servers')
-  result.push('MCP loading/error/empty/recovery; animated opacity without displacement; light/dark/768')
+  result.push('MCP loading/error/empty/recovery; animated opacity without displacement; light/dark/1024')
 
   await theme('light'); await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`${origin}/extensions?tab=knowledge`)

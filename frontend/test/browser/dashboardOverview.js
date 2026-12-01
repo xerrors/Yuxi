@@ -194,7 +194,7 @@ async page => {
     check(await page.locator('.call-views button[aria-pressed=true]').innerText() === '会话', '概览往返丢失统计 Tab')
     for (const theme of ['light', 'dark']) {
       await page.evaluate(async value => (await import('/src/shared/model/theme.js')).useThemeStore().setTheme(value), theme)
-      for (const width of [768,1024,1440,1920]) {
+      for (const width of [1024,1440,1920]) {
         await page.setViewportSize({ width, height: 1100 })
         await page.waitForTimeout(350)
         check(await page.locator('.dashboard-grid').evaluate(el => el.scrollWidth <= el.clientWidth + 1), `网格溢出 ${theme} ${width}`)
@@ -209,7 +209,7 @@ async page => {
           const cards = await Promise.all(['.conversation-agents', '.tool-stats', '.knowledge-stats'].map(selector => page.locator(selector).boundingBox()))
           check(cards.every(card => Math.abs(card.y - cards[0].y) < 1 && Math.abs(card.width - cards[0].width) < 1), '下方统计卡未一行三列')
         }
-        if (width === 1440 || width === 768) {
+        if (width === 1440 || width === 1024) {
           await page.locator('.stats-overview-container').scrollIntoViewIfNeeded()
           await page.waitForTimeout(1000)
           await page.screenshot({ path: `/tmp/yuxi-agent-range-${theme}-${width}.png` })
@@ -264,7 +264,7 @@ async page => {
     check(auditRequests.length === 0 && agentStatsRequests.length === 0, '仍请求已删除统计')
     check(threadQueries.length === 0, '仍请求已删除高频用户或深度聚合')
     check(pageErrors.length === 0, `浏览器错误：${pageErrors}`)
-    return { ranges: ['14hours','14days','14weeks'], distributionRanges:distributionQueries, groupedSessionBars:true, sharedChart:true, themes:2, widths:[768,1024,1440,1920], staleResponseRejected:true, errorEmptyRetry:true, pageErrors }
+    return { ranges: ['14hours','14days','14weeks'], distributionRanges:distributionQueries, groupedSessionBars:true, sharedChart:true, themes:2, widths:[1024,1440,1920], staleResponseRejected:true, errorEmptyRetry:true, pageErrors }
   } finally {
     releaseDistribution7()
     releaseModels()

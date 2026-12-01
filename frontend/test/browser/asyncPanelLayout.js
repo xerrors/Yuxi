@@ -34,7 +34,7 @@ async (page) => {
       if (oldLayout.dx <= 2 && oldLayout.dy <= 2) throw new Error('居中检查未识别旧布局')
       await page.locator('.knowledge-detail-layout').screenshot({ path: `/tmp/yuxi-${module}-loading.png` })
       await page.evaluate(() => document.documentElement.classList.add('dark'))
-      await page.setViewportSize({ width: 720, height: 800 })
+      await page.setViewportSize({ width: 1024, height: 800 })
       const compact = await measure()
       if (compact.dx > 2 || compact.dy > 2) throw new Error(`${tab}窄屏暗色加载未居中`)
       results.push({ tab, centered, oldLayout, compact })

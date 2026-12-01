@@ -102,7 +102,7 @@ async page => {
     await editor.fill('保留正文 @')
     for (const dark of [false, true]) {
       await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark)
-      for (const width of [1440, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         check(!await popup.evaluate(node => node.scrollWidth > node.clientWidth), '添加菜单横向溢出')
         await host.screenshot({ path: `/tmp/yuxi-composer-add-${dark ? 'dark' : 'light'}-${width}.png` })

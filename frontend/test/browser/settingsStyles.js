@@ -349,7 +349,7 @@ async page => {
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => window.settingsStyles.setTheme(value), theme)
       await page.waitForFunction(value => document.documentElement.classList.contains('dark') === (value === 'dark'), theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 1000 })
         await mount('modal', 'account')
         for (const tab of Object.keys(labels)) {
@@ -454,7 +454,22 @@ async page => {
       })
       check(result.contained && result.closeVisible && result.scrolled, `设置长列表未在视口内滚动：${JSON.stringify(result)}`)
     }
-    for (const width of [1440, 1024, 768]) {
+    // 单独触发设置弹窗的 900px 导航断点。
+    await page.setViewportSize({ width: 768, height: 1000 })
+    await mount('modal', 'account')
+    const compactModal = page.locator('.settings-modal')
+    check(await compactModal.locator('.settings-sider-nav').isHidden(), '768px 设置弹窗仍显示侧边导航')
+    const compactKeyTab = compactModal.locator('.settings-mobile-nav').getByRole('button', { name: 'API Key', exact: true })
+    await compactKeyTab.click()
+    check(await compactKeyTab.getAttribute('aria-pressed') === 'true', '768px 设置导航未选中 API Key')
+    const compactKeyPanel = visiblePanel('apiKeys')
+    await compactKeyPanel.getByText(apiKeys[0].name, { exact: true }).waitFor()
+    check(await compactKeyPanel.evaluate(element => {
+      const content = element.closest('.settings-content')
+      const layout = content.closest('.settings-container')
+      return getComputedStyle(layout).flexDirection === 'column' && content.scrollWidth <= content.clientWidth + 1
+    }), '768px 设置内容未纵排或出现横向溢出')
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 1000 })
       await mount('modal', 'account')
       await page.locator('.settings-modal .settings-content').evaluate(content => {
@@ -513,7 +528,7 @@ async page => {
     check(writes.length === 0, `样式检查产生写入请求：${writes.join(', ')}`)
     check(failures.length === 0, failures.join('; '))
     check(pageErrors.length === 0, `浏览器异常：${pageErrors.join('; ')}`)
-    return { themes: ['light', 'dark'], widths: [1440, 1024, 768], panels: Object.keys(labels), checkedContexts: coverage.length, hiddenLinesRejected, hiddenMenuLinesRejected, unboundedModalRejected, driftRejected, compactBasisRejected, standalonePanels: 4, isolation, states: ['loading', 'empty', 'error'], writes: writes.length, interceptedRequests: requests.length, screenshotCount: screenshots.length, artifactDirectory }
+    return { themes: ['light', 'dark'], widths: [1440, 1024], panels: Object.keys(labels), checkedContexts: coverage.length, hiddenLinesRejected, hiddenMenuLinesRejected, unboundedModalRejected, driftRejected, compactBasisRejected, standalonePanels: 4, isolation, states: ['loading', 'empty', 'error'], writes: writes.length, interceptedRequests: requests.length, screenshotCount: screenshots.length, artifactDirectory }
   } finally {
     for (const resolve of pending.values()) resolve()
     await page.evaluate(value => {

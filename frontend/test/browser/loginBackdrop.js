@@ -43,6 +43,7 @@ async originalPage => {
     check(await page.locator('.login-bg-image').count() === 0, '缺失历史默认图片没有显示内置图')
     await page.setViewportSize({ width: 1024, height: 800 })
     check(await art.isVisible(), '1024px 下背景图不可见')
+    // 768px 专门检查登录页隐藏装饰图的媒体查询断点。
     await page.setViewportSize({ width: 768, height: 800 })
     check(await page.locator('.card-side.is-image').isHidden(), '窄屏没有隐藏装饰图')
     check(await page.getByRole('button', { name: /登录/ }).isVisible(), '窄屏登录入口不可见')

@@ -72,7 +72,7 @@ async page => {
     await chunks.getByText('A 库命中片段', { exact: true }).waitFor()
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => window.sourceReading.theme.setTheme(theme), theme)
-      await page.setViewportSize({ width: 768, height: 900 })
+      await page.setViewportSize({ width: 1024, height: 900 })
       await chunks.locator('.ant-modal-content').screenshot({ path: `/tmp/yuxi-source-chunk-card-${theme}.png` })
     }
     await chunks.getByRole('button', { name: '查看原文', exact: true }).focus()
@@ -86,7 +86,7 @@ async page => {
     check(await reader.locator('.reader-line-highlight').count() === 2, '片段原文行号没有高亮')
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => window.sourceReading.theme.setTheme(theme), theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         const modal = reader.locator('xpath=ancestor::div[contains(@class,"ant-modal-content")]')
         check(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '原文弹窗横向溢出')

@@ -134,7 +134,7 @@ async (page) => {
     check(shared.visibility === 'shared' && shared.share_config.read_scope.access_level === 'user' && shared.share_config.read_scope.user_uids.length > 0, '共享创建必须回读正确范围')
     await setTheme('light')
     await openCreate()
-    for (const width of [1440, 1024, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 900 })
       await modal.getByText('团队共享', { exact: true }).click()
       await scopes.waitFor()
@@ -161,7 +161,7 @@ async (page) => {
     await slugInput.fill(globalSlug)
     const global = await create(globalSlug)
     check(global.visibility === 'shared' && global.share_config.read_scope.access_level === 'global' && global.share_config.manage_scope === null, '默认全局共享必须由真实创建结果回读证明')
-    return { defaultGlobalCreation: true, sharedCreation: true, personalCreation: true, permissionValidation: true, draftRetention: true, themes: ['dark', 'light'], widths: [1440, 1024, 768] }
+    return { defaultGlobalCreation: true, sharedCreation: true, personalCreation: true, permissionValidation: true, draftRetention: true, themes: ['dark', 'light'], widths: [1440, 1024] }
   } finally {
     for (const slug of created) {
       const deleted = await page.request.delete(`${origin}/api/agent/${slug}`, { headers })

@@ -239,7 +239,7 @@ async page => {
   await page.getByRole('button', { name: '折叠侧边栏', exact: true }).click()
   await panel.waitFor({ state: 'hidden' })
   const screenshots = []
-  for (const width of [1440, 1024, 768]) {
+  for (const width of [1440, 1024]) {
     await page.setViewportSize({ width, height: 1000 })
     for (const theme of ['light', 'dark']) {
       await page.evaluate(async value => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme(value) }, theme)
@@ -252,7 +252,7 @@ async page => {
       check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '页面横向溢出')
       check(await panel.locator('.session-list').evaluate(el => el.scrollHeight > el.clientHeight), '长列表应支持独立滚动')
       await panel.click({ position: { x: 2, y: 24 } })
-      if (width === 1440 || (width === 768 && theme === 'dark')) {
+      if (width === 1440 || (width === 1024 && theme === 'dark')) {
         const path = `/tmp/yuxi-session-sidebar-floating-${theme}-${width}.png`
         await page.screenshot({ path })
         screenshots.push(path)
@@ -532,5 +532,5 @@ async page => {
   await page.goto(`${origin}/agent/${archivedSession.id}`)
   await workspace.getByText(`历史消息 ${archivedSession.id}`, { exact: true }).waitFor()
   await workspace.getByText('该对话已归档，只能查看历史记录，不能继续发送消息。', { exact: true }).waitFor()
-  return { hover: 'passed', keyboard: 'passed', pin: 'passed', unpinCloses: 'passed', panelSearch: 'passed', newChat: 'passed', agentViewScope: 'passed', singlePanel: 'passed', currentProjectReveal: 'passed', cancelledNavigation: 'passed', confirmedDuringCreation: 'passed', archivedDeepLink: 'passed', collapsedRefresh: 'passed', originalSidebarHistory: 'passed', returnToThread: 'passed', draftPreserved: 'passed', branding: 'passed', portalMenu: 'passed', sharedListState: 'passed', refreshRecovery: 'passed', accountScope: 'passed', dashboardStableFrames: fixedDashboardFrames.length, visibleStatusSync: 'passed', widths: [1440, 1024, 768], themes: ['light', 'dark'], screenshots }
+  return { hover: 'passed', keyboard: 'passed', pin: 'passed', unpinCloses: 'passed', panelSearch: 'passed', newChat: 'passed', agentViewScope: 'passed', singlePanel: 'passed', currentProjectReveal: 'passed', cancelledNavigation: 'passed', confirmedDuringCreation: 'passed', archivedDeepLink: 'passed', collapsedRefresh: 'passed', originalSidebarHistory: 'passed', returnToThread: 'passed', draftPreserved: 'passed', branding: 'passed', portalMenu: 'passed', sharedListState: 'passed', refreshRecovery: 'passed', accountScope: 'passed', dashboardStableFrames: fixedDashboardFrames.length, visibleStatusSync: 'passed', widths: [1440, 1024], themes: ['light', 'dark'], screenshots }
 }

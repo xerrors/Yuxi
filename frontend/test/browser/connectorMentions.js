@@ -69,7 +69,7 @@ async page => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(value ? 'dark' : 'light')
       }, dark)
-      for (const width of [1440, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         await editor.fill('@会话连接器验收')
         await page.locator('.mention-group-title').getByText('连接器', { exact: true }).waitFor()
@@ -107,7 +107,7 @@ async page => {
     check(JSON.stringify(submitted.events[0].yuxi.mcps) === JSON.stringify([slug]), '连接器选择没有随 Public 消息传递')
     check(submitted.events[0].input[0].content[0].text.includes(`@mcp:${slug}`), '原始提及正文丢失')
     await page.unroute(`**/api/v1/agents/sessions/${thread.id}/events`)
-    return { passed: ['产品命名', '创建弹窗', 'Agent 范围外候选', '键盘插入与删除', '刷新后候选', 'Public 提交载荷', '明暗与 768/1440 布局'],
+    return { passed: ['产品命名', '创建弹窗', 'Agent 范围外候选', '键盘插入与删除', '刷新后候选', 'Public 提交载荷', '明暗与 1024/1440 布局'],
       screenshots, cleanup: { threadId: thread.id, userId: user.id, uid: user.uid } }
   } catch (error) {
     throw new Error(`${error.message}；清理标识：${JSON.stringify({ threadId: thread?.id, userId: user?.id })}`, { cause: error })

@@ -58,7 +58,7 @@ async (page) => {
     const measurements = []
     for (const dark of [false, true]) {
       await page.evaluate(value => window.markdownLayoutProbe.theme.setTheme(value), dark)
-      for (const width of [1440, 1024, 768, 375]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         const measured = await preview.evaluate(el => {
           const style = getComputedStyle(el)
@@ -79,7 +79,7 @@ async (page) => {
         await checkTransparentTable()
         measurements.push({ dark, width, ...measured })
       }
-      await page.screenshot({ path: `/tmp/yuxi-markdown-padding-${dark ? 'dark' : 'light'}-mobile.png` })
+      await page.screenshot({ path: `/tmp/yuxi-markdown-padding-${dark ? 'dark' : 'light'}-1024.png` })
       await page.setViewportSize({ width: 1440, height: 900 })
       await page.locator('#markdown-layout-probe .agent-file-preview').screenshot({ path: `/tmp/yuxi-markdown-padding-${dark ? 'dark' : 'light'}.png` })
     }

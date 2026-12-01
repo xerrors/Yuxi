@@ -51,11 +51,12 @@ async (page) => {
   await card.waitFor()
   check(await card.evaluate(el => getComputedStyle(el).backgroundColor === 'rgb(30, 31, 31)'), '深色卡片必须与正文背景区分')
   await page.screenshot({ path: '/tmp/yuxi-source-capsules-dark.png', fullPage: true })
-  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setViewportSize({ width: 1024, height: 844 })
   await capsules.first().click()
   await card.waitFor()
-  check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '手机宽度没有横向溢出')
-  await page.screenshot({ path: '/tmp/yuxi-source-capsules-mobile.png', fullPage: true })
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '1024px 下页面横向溢出')
+  await page.screenshot({ path: '/tmp/yuxi-source-capsules-1024.png', fullPage: true })
+  // 320×200 专门复现浮层需要同时限制宽度、高度并在内部滚动的场景。
   await page.setViewportSize({ width: 320, height: 200 })
   await capsules.first().focus()
   // 胶囊聚焦会滚动原文；等滚动完成后再验证卡片自己的滚动。

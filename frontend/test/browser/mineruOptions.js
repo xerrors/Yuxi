@@ -34,7 +34,7 @@ async page => {
     await open()
     check(await card.getByRole('textbox', { name: '解析档位' }).inputValue() === '高精度（Advanced）', '重载档位选择丢失')
     const screenshots = []
-    for (const [width, theme] of [[1440, 'light'], [768, 'dark']]) {
+    for (const [width, theme] of [[1440, 'light'], [1024, 'dark']]) {
       await page.setViewportSize({ width, height: 1000 })
       await page.evaluate(async value => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
@@ -50,7 +50,7 @@ async page => {
       screenshots.push(path)
       await card.getByRole('button', { name: /^取\s*消$/ }).click()
     }
-    return { save: 'passed', reload: 'passed', themes: ['light', 'dark'], widths: [1440, 768], screenshots }
+    return { save: 'passed', reload: 'passed', themes: ['light', 'dark'], widths: [1440, 1024], screenshots }
   } finally {
     await page.evaluate(async value => {
       const { configOptionsApi } = await import('/src/apis/system_api.js')

@@ -173,7 +173,7 @@ async page => {
     await page.evaluate(() => window.__sandboxTiming.theme.setTheme('dark'))
     await checkStateAppearance('circle-play', '--color-success-900')
     await root.screenshot({ path: 'tmp/sandbox-timing-dark.png' })
-    for (const width of [1024, 768]) {
+    for (const width of [1440, 1024]) {
       await page.setViewportSize({ width, height: 900 })
       check(await root.evaluate(el => el.scrollWidth <= el.clientWidth), `${width}px不能横向溢出`)
       check(await root.locator('.sandbox-state-value').evaluate(el => el.getBoundingClientRect().height < 30), `${width}px状态标签保持一行`)
@@ -222,7 +222,7 @@ async page => {
     await page.waitForTimeout(16000)
     check(requests === afterUnmount, '卸载后不能继续查询')
     check(await page.evaluate(() => window.__sandboxTiming.timers.size === 0), '卸载后必须清理两个定时器')
-    return { status: 'passed', cases: ['running', 'local tick', 'automatic paused refresh', 'one-line status', 'keyboard menu', 'cancel rebuild', 'busy rebuild disabled', 'manual disk query only', 'disk read failure', 'unknown time', 'busy', 'deadline elapsed', 'error', 'unmount'], widths: [1440, 1024, 768], screenshots: ['tmp/sandbox-layout-light.png', 'tmp/sandbox-layout-menu.png', 'tmp/sandbox-layout-dark.png', 'tmp/sandbox-timing-1024.png', 'tmp/sandbox-timing-768.png', 'tmp/sandbox-timing-error.png'] }
+    return { status: 'passed', cases: ['running', 'local tick', 'automatic paused refresh', 'one-line status', 'keyboard menu', 'cancel rebuild', 'busy rebuild disabled', 'manual disk query only', 'disk read failure', 'unknown time', 'busy', 'deadline elapsed', 'error', 'unmount'], widths: [1440, 1024], screenshots: ['tmp/sandbox-layout-light.png', 'tmp/sandbox-layout-menu.png', 'tmp/sandbox-layout-dark.png', 'tmp/sandbox-timing-1024.png', 'tmp/sandbox-timing-1440.png', 'tmp/sandbox-timing-error.png'] }
   } finally {
     await page.evaluate(() => {
       const value = window.__sandboxTiming

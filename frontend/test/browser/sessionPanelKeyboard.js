@@ -77,6 +77,7 @@ async page => {
   await page.keyboard.press('End')
   await checkFocused('数据核对')
 
+  // 768px 让面板进入紧凑宽度区间，专门测试 280px 下限的键盘调整。
   for (const [width, dark] of [[1440, false], [768, true]]) {
     await page.setViewportSize({ width, height: 860 })
     await page.evaluate(async value => {

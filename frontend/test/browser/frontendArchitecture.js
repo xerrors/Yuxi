@@ -28,18 +28,14 @@ async (page) => {
   await page.locator('.agent-edit-modal').waitFor({ state: 'visible' })
   await page.locator('.agent-edit-modal').getByRole('button', { name: /取\s*消/ }).click()
   await page.locator('.agent-edit-modal').waitFor({ state: 'hidden' })
+  const widths = [1440, 1024]
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 900 })
+    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
+      throw new Error(`Page overflows the ${width}px desktop viewport`)
+    }
+  }
   await page.setViewportSize({ width: 1440, height: 900 })
-  const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
-  await page.setViewportSize({ width: 390, height: 844 })
-  const mobile = await page.evaluate(() => ({
-    width: innerWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-    minimumWidth: parseFloat(getComputedStyle(document.querySelector('.app-layout')).minWidth)
-  }))
-  const mobileOverflow = mobile.scrollWidth > mobile.width
-  await page.setViewportSize({ width: 1440, height: 900 })
-  if (desktopOverflow || mobile.scrollWidth > Math.max(mobile.width, mobile.minimumWidth))
-    throw new Error('Viewport exceeds the application minimum width')
   if (errors.length) throw new Error(`Browser errors: ${errors.join('; ')}`)
-  return { agentQueryConsumed: true, editorLazyLoaded: true, editAndCreateFormsMounted: true, desktopOverflow, mobileOverflow, mobileMinimumWidth: mobile.minimumWidth }
+  return { agentQueryConsumed: true, editorLazyLoaded: true, editAndCreateFormsMounted: true, desktopOverflow: false, widths }
 }

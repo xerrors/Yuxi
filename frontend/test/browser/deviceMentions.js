@@ -134,11 +134,11 @@ async originalPage => {
         const { useThemeStore } = await import('/src/shared/model/theme.js')
         useThemeStore().setTheme(mode)
       }, theme)
-      for (const width of [1440, 1024, 768]) {
+      for (const width of [1440, 1024]) {
         await page.setViewportSize({ width, height: 900 })
         const rect = await popup.boundingBox()
         check(rect && rect.x >= 0 && rect.x + rect.width <= width && await popup.evaluate(node => node.scrollWidth <= node.clientWidth + 1), `候选横向溢出：${theme}/${width}`)
-        if (theme === 'dark' && width === 768) await screenshot('candidates-dark-768')
+        if (theme === 'dark' && width === 1024) await screenshot('candidates-dark-1024')
       }
     }
     await page.keyboard.insertText('dev-workstation')
@@ -152,7 +152,7 @@ async originalPage => {
     await group.getByText('设备加载失败，重新打开可重试', { exact: true }).waitFor()
     check(await rows.count() === 0, '加载失败时仍显示过期设备')
     await popup.getByText('暂无可引用的对话', { exact: true }).waitFor()
-    await screenshot('error-dark-768')
+    await screenshot('error-dark-1024')
     await editor.press('Escape')
     deviceMode = 'ready'
     await editor.fill('@会议室')

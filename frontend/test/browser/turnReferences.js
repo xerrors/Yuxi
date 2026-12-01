@@ -69,9 +69,9 @@ async (page) => {
   await page.locator('.reference-citation').first().waitFor()
   check(await page.evaluate(() => document.documentElement.classList.contains('dark')), '暗色主题必须由真实应用初始化')
   await page.screenshot({ path: '/tmp/yuxi-turn-refs-dark.png', fullPage: true })
-  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setViewportSize({ width: 1024, height: 844 })
   check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '窄屏不能横向溢出')
-  await page.screenshot({ path: '/tmp/yuxi-turn-refs-mobile.png', fullPage: true })
+  await page.screenshot({ path: '/tmp/yuxi-turn-refs-1024.png', fullPage: true })
   await page.setViewportSize({ width: 1440, height: 1000 })
-  return { citations: 2, documentLocation: '8–12', refreshed: true, internalReferences: true, themes: ['light', 'dark'], mobile: true }
+  return { citations: 2, documentLocation: '8–12', refreshed: true, internalReferences: true, themes: ['light', 'dark'], boundaryWidth: 1024 }
 }

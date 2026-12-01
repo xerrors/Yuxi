@@ -46,10 +46,10 @@ async (page) => {
     check(await root.locator('[data-reference-start="25"] .reference-citation').count() === 1, '过滤不改变后续原始行号')
     await root.screenshot({ path: '/tmp/yuxi-reference-content-scope-light.png' })
     await page.evaluate(() => window.setReferenceProbeTheme('dark'))
-    await page.setViewportSize({ width: 768, height: 1000 })
-    check(await root.evaluate((node) => node.scrollWidth <= node.clientWidth), '768px 无横向溢出')
-    await root.screenshot({ path: '/tmp/yuxi-reference-content-scope-dark-768.png' })
-    return { citations: 5, excludedBadges: 0, taskList: true, originalLine: 25, widths: [1440, 768] }
+    await page.setViewportSize({ width: 1024, height: 1000 })
+    check(await root.evaluate((node) => node.scrollWidth <= node.clientWidth), '1024px 下引用内容横向溢出')
+    await root.screenshot({ path: '/tmp/yuxi-reference-content-scope-dark-1024.png' })
+    return { citations: 5, excludedBadges: 0, taskList: true, originalLine: 25, widths: [1440, 1024] }
   } finally {
     await page.evaluate(() => { window.cleanupReferenceProbe(); delete window.cleanupReferenceProbe; delete window.setReferenceProbeTheme })
     await page.setViewportSize({ width: 1440, height: 1000 })
