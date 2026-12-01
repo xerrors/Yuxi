@@ -355,6 +355,51 @@ async def test_failed_preparation_blocks_dispatch_and_cancel_keeps_submission(fi
     assert workdir.read_file(f"/uploads/{file['id']}_source.txt", 1024) == b"original"
 
 
+async def test_linked_attachment_permission_retries_report_once_and_recover(files_env, monkeypatch):
+    """同一权限故障只报告一次，恢复后原输入仍可消费原附件。"""
+    factory, upload, submit, workdir = files_env
+    async with factory() as db:
+        (await db.get(Project, "input-project")).directory_mode = "linked"
+        await db.commit()
+    file = await upload()
+
+    async def deny_write(*args, **kwargs):
+        """在文件写入边界模拟拒写，覆盖以 root 运行的测试环境。"""
+        raise PermissionError("write denied")
+
+    logs = []
+    sink = attachments.logger.add(logs.append, level="WARNING", filter=attachments.__name__)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(attachments, "_write_workdir_file", deny_write)
+            receipt = await submit(file, "linked-permission-recovery")
+            await scheduler.recover_pending_dispatches()
+            await scheduler.recover_pending_dispatches()
+    finally:
+        attachments.logger.remove(sink)
+
+    input_id = receipt["input_id"]
+    [report] = [entry.record for entry in logs if input_id in entry.record["message"]]
+    assert report["exception"].type is PermissionError and report["exception"].traceback is not None
+    async with factory() as db:
+        snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=input_id)
+        assert snapshot["status"] == "pending" and snapshot["attachment_status"] == "preparing"
+        assert "权限" in snapshot["attachment_error"]
+        attachment = await db.get(AgentAttachment, file["id"])
+        client = get_minio_client()
+        assert await client.adownload_file(client.KB_BUCKETS["documents"], attachment.object_name) == b"original"
+        (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused = False
+        await db.commit()
+
+    await scheduler.recover_pending_dispatches()
+    async with factory() as db:
+        item = await db.get(AgentInput, input_id)
+        assert item.status == "consumed" and await db.get(AgentRun, item.consumed_run_id)
+        attachment = await db.get(AgentAttachment, file["id"])
+        assert attachment.input_id == input_id and attachment.status == "ready" and attachment.error is None
+    assert workdir.read_file(f"/uploads/{file['id']}_source.txt", 1024) == b"original"
+
+
 @pytest.mark.parametrize("resolution", ["restore", "discard", "discard-after-restore"])
 @pytest.mark.parametrize("phase", ["before-preparation", "after-write", "after-check"])
 async def test_deleted_workdir_preserves_received_source_until_restore_or_explicit_delete(files_env, monkeypatch, resolution, phase):
