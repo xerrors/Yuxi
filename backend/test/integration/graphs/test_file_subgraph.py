@@ -231,6 +231,11 @@ async def test_file_subgraph_scopes_mentions_before_limit_and_rejects_other_file
             shared = next(node for node in response.json()["data"]["nodes"] if node["name"] == "alpha beta")
             assert shared["normalized"]["name"] == "alpha beta"
             assert "source_chunk_id" not in shared["properties"]
+            ranked = await service.query_and_rank_chunks_by_ppr(
+                kb_id, {shared["properties"]["entity_id"]: 1.0}, max_nodes=50, top_k=10, damping=0.85
+            )
+            assert [chunk_id for chunk_id, _ in ranked] == ["ca"]
+            assert ranked[0][1] > 0
 
     finally:
         with service.driver.session() as session:

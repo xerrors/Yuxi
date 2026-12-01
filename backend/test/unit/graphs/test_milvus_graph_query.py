@@ -225,6 +225,34 @@ def test_drop_graph_collections_propagates_storage_failure(monkeypatch, operatio
     assert caught.value is error
 
 
+@pytest.mark.asyncio
+async def test_ppr_ranking_runs_outside_event_loop(monkeypatch):
+    """PageRank 在线程池执行，不占用正在处理请求的事件循环。"""
+    import threading
+
+    loop_thread = threading.get_ident()
+    seen = []
+
+    def rank(subgraph, seed_weights, *, top_k, damping):
+        del subgraph, seed_weights, top_k, damping
+        seen.append(threading.get_ident())
+        return [("chunk", 1.0)]
+
+    monkeypatch.setattr(KnowledgeGraphService, "rank_chunks_by_ppr", staticmethod(rank))
+    service = KnowledgeGraphService()
+
+    async def subgraph(*args, **kwargs):
+        del args, kwargs
+        return {"nodes": [], "edges": []}
+
+    service.query_seed_subgraph = subgraph
+    result = await service.query_and_rank_chunks_by_ppr("kb", {"seed": 1.0}, max_nodes=10, top_k=1, damping=0.85)
+
+    assert result == [("chunk", 1.0)]
+    assert len(seen) == 1
+    assert seen[0] != loop_thread
+
+
 def test_graph_ppr_ranks_chunk_nodes_from_seed_entities():
     """查询图中的实体种子能够按 PPR 找到关联 chunk。"""
     subgraph = {

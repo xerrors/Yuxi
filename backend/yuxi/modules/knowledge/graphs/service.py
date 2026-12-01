@@ -37,7 +37,7 @@ from yuxi.modules.knowledge.repositories.chunks import KnowledgeChunkRepository
 from yuxi.modules.knowledge.repositories.document_resets import DocumentResetRepository
 from yuxi.modules.knowledge.repositories.graphs import KnowledgeGraphRepository
 from yuxi.modules.knowledge.repositories.projections import knowledge_projection_lock
-from yuxi.modules.knowledge.storage.offload import run_milvus_query_io, run_neo4j_query_io
+from yuxi.modules.knowledge.storage.offload import run_graph_rank_io, run_milvus_query_io, run_neo4j_query_io
 from yuxi.shared.datetime import utc_isoformat
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -830,18 +830,31 @@ class KnowledgeGraphService:
             return {"nodes": [], "edges": []}
         seed_entity_ids = list(dict.fromkeys(entity_ids))
         label = safe_neo4j_label(kb_id)
+        # 先按路径预算取样，再在库内只保留 max_nodes 个节点，按路径顺序保留种子和邻居；边只取保留节点之间的关系。
         cypher = f"""
         MATCH (seed:Entity:MilvusKB:`{label}`)
         WHERE seed.entity_id IN $entity_ids
         MATCH p = (seed)-[*1..2]-(n:MilvusKB:`{label}`)
         WITH p LIMIT $path_limit
         WITH collect(p) AS paths
-        UNWIND paths AS node_path
-        UNWIND nodes(node_path) AS node
-        WITH paths, collect(DISTINCT node) AS graph_nodes
-        UNWIND paths AS rel_path
-        UNWIND relationships(rel_path) AS rel
-        RETURN graph_nodes AS nodes, collect(DISTINCT rel) AS edges
+        CALL (paths) {{
+            UNWIND range(0, size(paths) - 1) AS path_idx
+            WITH path_idx, nodes(paths[path_idx]) AS path_nodes
+            UNWIND range(0, size(path_nodes) - 1) AS node_idx
+            WITH path_nodes[node_idx] AS node, min([path_idx, node_idx]) AS first_position
+            ORDER BY first_position
+            LIMIT $max_nodes
+            RETURN collect(node) AS graph_nodes
+        }}
+        CALL (paths, graph_nodes) {{
+            UNWIND paths AS path
+            UNWIND relationships(path) AS rel
+            WITH DISTINCT rel
+            WHERE startNode(rel) IN graph_nodes AND endNode(rel) IN graph_nodes
+            LIMIT $max_edges
+            RETURN collect(rel) AS edges
+        }}
+        RETURN graph_nodes AS nodes, edges
         """
         result = await run_neo4j_query_io(
             self._query_seed_subgraph_sync,
@@ -860,10 +873,13 @@ class KnowledgeGraphService:
         max_nodes: int,
     ) -> dict[str, Any]:
         with self.driver.session() as session:
+            node_limit = max(max_nodes, 1)
             record = session.run(
                 cypher,
                 entity_ids=entity_ids,
-                path_limit=max(max_nodes, 1) * 4,
+                path_limit=node_limit * 4,
+                max_nodes=node_limit,
+                max_edges=self._edge_limit(max_nodes),
             ).single()
             if not record:
                 return {"nodes": [], "edges": []}
@@ -885,7 +901,7 @@ class KnowledgeGraphService:
             entity_ids=list(seed_weights.keys()),
             max_nodes=max_nodes,
         )
-        return self.rank_chunks_by_ppr(subgraph, seed_weights, top_k=top_k, damping=damping)
+        return await run_graph_rank_io(self.rank_chunks_by_ppr, subgraph, seed_weights, top_k=top_k, damping=damping)
 
     @staticmethod
     def rank_chunks_by_ppr(
@@ -1360,7 +1376,12 @@ class KnowledgeGraphService:
         final_nodes = nodes[:limit]
         node_ids = {node["id"] for node in final_nodes}
         final_edges = [edge for edge in edges if edge.get("source_id") in node_ids and edge.get("target_id") in node_ids]
-        return {"nodes": final_nodes, "edges": final_edges[: limit * 2]}
+        return {"nodes": final_nodes, "edges": final_edges[: KnowledgeGraphService._edge_limit(limit)]}
+
+    @staticmethod
+    def _edge_limit(node_limit: int) -> int:
+        """图投影最多保留节点预算两倍的边。"""
+        return max(0, node_limit) * 2
 
     def _normalize_node(self, raw_node: Any, kb_id: str | None = None) -> dict[str, Any]:
         if hasattr(raw_node, "element_id"):
