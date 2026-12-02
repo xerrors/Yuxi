@@ -155,8 +155,10 @@ def validate_request(authorization: str | None, request: dict) -> str | None:
         ):
             return "feedback_not_saved"
         return None
-    if "DETERMINISTIC_CREATE_MCP" in serialized_messages and "effect_probe" not in tool_names:
-        return "creation_mcp_tool_missing"
+    if "DETERMINISTIC_CREATE_MCP" in serialized_messages:
+        expected = re.search(r"DETERMINISTIC_CREATE_MCP:([A-Za-z0-9_-]+)", serialized_messages)
+        if not expected or expected[1] not in tool_names:
+            return "creation_mcp_tool_missing"
     if "DETERMINISTIC_CANCEL_FOLLOWUP" in serialized_messages:
         return None
     question_flow = "DETERMINISTIC_ASK_USER" in serialized_messages

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Annotated, TypedDict
+from typing import Annotated, NotRequired, TypedDict
 
 from langchain.agents import AgentState
+
+from yuxi.modules.extensions.mcp.names import MCPToolIdentity
 
 
 def merge_artifacts(existing: list[str] | None, new: list[str] | None) -> list[str]:
@@ -23,6 +25,7 @@ class RuntimeWarning(TypedDict):
 class BaseState(AgentState):
     """Shared state fields for Yuxi agents."""
 
+    pending_mcp_calls: NotRequired[dict[str, MCPToolIdentity | None]]
     artifacts: Annotated[list[str], merge_artifacts]
     warnings: list[RuntimeWarning]
 

@@ -201,7 +201,7 @@ async def runtime_tools(context, *, selection="all"):
     """从正式运行入口取目录，业务预期由真实 HTTP 返回值独立证明。"""
     runtime = SimpleNamespace(uid=context.reader.uid, knowledges=selection, run_id="independent-run")
     loaded = await service.resolve_runtime_mcp_tools(["knowledge"], uid=context.reader.uid, context=runtime)
-    return loaded.get("knowledge", [])
+    return loaded["knowledge"] if "knowledge" in loaded else []
 
 
 async def update_server(context, **values):
@@ -233,7 +233,7 @@ async def test_withdrawn_plugin_mcp_hides_persisted_row_and_revokes_cached_tool(
     monkeypatch.delitem(service.BUILTIN_MCP_SERVERS, slug)
     await service.ensure_builtin_mcp_servers_in_db()
     async with context.sessions() as db:
-        assert not await service.get_enabled_mcp_servers(names=[slug], db=db)
+        assert slug not in {item.slug for item in await service.get_enabled_mcp_servers(db=db)}
         assert not await service.available_mcp_servers(db, [slug], user_id=context.reader.id)
         with pytest.raises(service.MCPServerNotFoundError):
             await service.set_server_enabled(db, slug, True)
@@ -305,6 +305,7 @@ async def test_owned_mcp_discovers_only_after_activation_and_recovers_after_tran
 
     context = isolated_mcp
     runtime = context.runtime
+    runtime.plugin_tool_names = set()
     runtime.tools, runtime.mcps, runtime.plugins, runtime.mcp_unavailable = [], ["knowledge"], ["knowledge-base"], {}
     runtime.skill_runtime_snapshot = {
         "plugin_entry_contents": {"knowledge-base": "Knowledge instructions"},
@@ -548,7 +549,7 @@ async def test_runtime_without_trusted_selection_never_defaults_to_all(isolated_
     unavailable = {}
     before = len(context.requests)
     loaded = await service.resolve_runtime_mcp_tools(["knowledge"], uid=context.reader.uid, context=runtime, unavailable=unavailable)
-    assert loaded.get("knowledge", []) == []
+    assert "knowledge" not in loaded
     assert "knowledge" in unavailable
     assert len(context.requests) == before, "缺失可信会话选择时仍向 Knowledge 发出了委托请求"
 
@@ -690,7 +691,7 @@ async def test_deployment_toggle_preserves_builtin_identity_and_admin_policy(iso
         assert row.auth_mode == "delegation"
         assert row.enabled == admin_enabled
         assert row.disabled_tools == ["query_kb"]
-        assert not await service.get_enabled_mcp_servers(names=["knowledge"], db=db)
+        assert "knowledge" not in {item.slug for item in await service.get_enabled_mcp_servers(db=db)}
         assert "knowledge" not in await service.available_mcp_servers(db, ["knowledge"], user_id=context.reader.id)
     monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
     await service.ensure_builtin_mcp_servers_in_db()
@@ -698,8 +699,8 @@ async def test_deployment_toggle_preserves_builtin_identity_and_admin_policy(iso
         row = await db.scalar(select(MCPServer).where(MCPServer.slug == "knowledge"))
         assert row.enabled == admin_enabled
         assert row.disabled_tools == ["query_kb"]
-        servers = await service.get_enabled_mcp_servers(names=["knowledge"], db=db)
-        assert servers == ([row] if admin_enabled else [])
+        servers = await service.get_enabled_mcp_servers(db=db)
+        assert (row in servers) == bool(admin_enabled)
 
 
 async def test_dynamic_plugin_restores_reenabled_tool_with_same_run_cache(isolated_mcp, monkeypatch):
@@ -721,7 +722,8 @@ async def test_dynamic_plugin_restores_reenabled_tool_with_same_run_cache(isolat
         plugins=["knowledge-base", "abridge"],
         mcps=[],
         mcp_tools={},
-        mcp_tool_servers={},
+        plugin_tool_names=set(),
+        mcp_tool_sources={},
         mcp_unavailable={},
         knowledges=["delegation-kb"],
         run_id="independent-skill-run",
@@ -764,4 +766,4 @@ async def test_dynamic_plugin_restores_reenabled_tool_with_same_run_cache(isolat
     second = await middleware.awrap_model_call(request, tools_for_model)
     assert "list_kbs" in second
     assert list_ids(await second["list_kbs"].ainvoke({})) == ["delegation-kb"]
-    assert runtime.mcp_tool_servers["list_kbs"] == "knowledge"
+    assert runtime.mcp_tool_sources["list_kbs"].server == "knowledge"

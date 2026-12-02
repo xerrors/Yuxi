@@ -1,9 +1,10 @@
 """远程 MCP 配置与工具入口：工具按运行装配，个人 OAuth 绑定真实运行用户。"""
 
-from collections.abc import Callable
+import asyncio
 from typing import Any
 
 import httpx
+from langchain_core.tools import BaseTool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,9 +25,7 @@ from yuxi.modules.extensions.mcp.repository import (
 from yuxi.modules.extensions.mcp.runtime import (
     MCPUnavailableError,
     SharedMCPAuth,
-)
-from yuxi.modules.extensions.mcp.runtime import (
-    get_mcp_tools as load_mcp_tools,
+    load_mcp_tools,
 )
 
 _SYNCED_MCP_FIELDS = (
@@ -108,41 +107,10 @@ async def ensure_builtin_mcp_servers_in_db() -> None:
             await session.commit()
 
 
-async def get_enabled_mcp_servers(
-    *, names: list[str] | None = None, db: AsyncSession | None = None, direct_only: bool = False
-) -> list[MCPServer]:
+async def get_enabled_mcp_servers(*, db: AsyncSession, direct_only: bool = False) -> list[MCPServer]:
     """统一读取可配置的启用服务；个人连接状态只在运行时解析。"""
-    if db is None:
-        from yuxi.infrastructure.postgres.manager import pg_manager
-
-        async with pg_manager.get_async_session_context() as session:
-            return await get_enabled_mcp_servers(names=names, db=session, direct_only=direct_only)
-
-    servers = await list_enabled_mcp_servers(db, names=names, direct_only=direct_only)
+    servers = await list_enabled_mcp_servers(db, direct_only=direct_only)
     return [server for server in servers if await _mcp_available(server, db=db)]
-
-
-async def get_mcp_tools(
-    server_slug: str,
-    additional_servers: dict[str, dict[str, Any]] | None = None,
-    disabled_tools: list[str] | None = None,
-) -> list[Callable[..., Any]]:
-    """发现共享与匿名远程工具，个人授权与平台委托由运行时按可信身份装配。"""
-    if additional_servers and server_slug in additional_servers:
-        config = additional_servers[server_slug]
-    else:
-        servers = await get_enabled_mcp_servers(names=[server_slug])
-        server = servers[0] if servers else None
-        if server is not None and server.auth_mode not in {"headers", "none"}:
-            raise ValueError("个人授权或平台委托的 MCP 必须经可信用户身份加载")
-        config = _to_runtime_mcp_config(server) if server is not None else None
-    if config and config.get("auth_mode") in PERSONAL_AUTH_MODES:
-        raise ValueError("个人 MCP 必须经可信用户身份加载")
-    if config and config.get("auth_mode") == "delegation":
-        raise ValueError("平台委托 MCP 由 Agent 运行时按当前用户装配，不支持共享连接加载")
-    if config and "auth" in config:
-        raise ValueError("共享 headers 连接不允许自带 auth，出站策略由装配层注入")
-    return await load_mcp_tools(server_slug, config, disabled_tools=disabled_tools)
 
 
 # =============================================================================
@@ -337,13 +305,12 @@ async def resolve_runtime_mcp_tools(
     server_slugs: list[str],
     *,
     uid: str | None,
-    run_tools: dict[str, list] | None = None,
+    run_tools: dict[str, list[BaseTool]] | None = None,
+    discovery_locks: dict[str, asyncio.Lock] | None = None,
     unavailable: dict[str, str] | None = None,
     context=None,
-) -> dict[str, list]:
+) -> dict[str, list[BaseTool]]:
     """按本人当前权限读取工具，本 Run 的目录由调用方独占持有，不跨运行或用户复用。"""
-    import asyncio
-
     from yuxi.infrastructure.postgres.manager import pg_manager
     from yuxi.modules.extensions.mcp.repository import active_mcp_user
 
@@ -369,13 +336,16 @@ async def resolve_runtime_mcp_tools(
         """隔离单服务发现故障，日志和提示只包含安全原因。"""
         try:
             if server.auth_mode in PERSONAL_AUTH_MODES:
-                return await personal_mcp_tools(server, uid, include_disabled=True)
-            config = _to_runtime_mcp_config(server)
-            if server.auth_mode == "delegation":
-                config.pop("headers", None)
-                config.update(await _delegation_connection(server, uid=uid, context=context))
-                return await load_mcp_tools(server.slug, config, disabled_tools=[])
-            return await get_mcp_tools(server.slug, additional_servers={server.slug: config}, disabled_tools=[])
+                tools = await personal_mcp_tools(server, uid)
+            else:
+                config = _to_runtime_mcp_config(server)
+                if server.auth_mode == "delegation":
+                    config.pop("headers", None)
+                    config.update(await _delegation_connection(server, uid=uid, context=context))
+                else:
+                    config["auth"] = SharedMCPAuth(server, config, uid=uid)
+                tools = await load_mcp_tools(server.slug, config)
+            return tools
         except Exception as exc:
             reason, permanent = runtime_mcp_failure(exc)
             if permanent:
@@ -389,14 +359,28 @@ async def resolve_runtime_mcp_tools(
             )
             return None
 
-    pending = {slug: server for slug, server in servers.items() if slug not in run_tools and slug not in unavailable}
-    loaded = await asyncio.gather(*(load(server) for server in pending.values()))
-    run_tools.update({slug: tools for slug, tools in zip(pending, loaded, strict=True) if tools is not None})
-    return {
-        slug: [tool for tool in run_tools[slug] if tool.name not in (server.disabled_tools or [])]
-        for slug, server in servers.items()
-        if slug in run_tools and slug not in unavailable
-    }
+    locks = discovery_locks if discovery_locks is not None else {}
+
+    async def discover(server):
+        """并行的插件调用复用同服务的发现，不阻塞其他服务。"""
+        slug = server.slug
+        async with locks.setdefault(slug, asyncio.Lock()):
+            if slug in run_tools or slug in unavailable:
+                return
+            tools = await load(server)
+            if tools is None:
+                return
+            if len({tool.name for tool in tools}) != len(tools):
+                unavailable[slug] = "工具目录重复声明同名工具，请检查连接器目录"
+                return
+            run_tools[slug] = tools
+
+    await asyncio.gather(*(discover(server) for slug, server in servers.items() if slug not in run_tools and slug not in unavailable))
+    enabled = {}
+    for slug, server in servers.items():
+        if slug in run_tools and slug not in unavailable:
+            enabled[slug] = [tool for tool in run_tools[slug] if tool.name not in (server.disabled_tools or [])]
+    return enabled
 
 
 def runtime_mcp_failure(exc: Exception) -> tuple[str, bool]:
@@ -466,13 +450,13 @@ async def inspect_mcp_server_tools(server: MCPServer, *, uid: str | None = None)
     if not await _mcp_available(server):
         raise ValueError("连接器在当前部署不可用")
     if server.auth_mode in PERSONAL_AUTH_MODES:
-        return await personal_mcp_tools(server, uid, include_disabled=True, management=True)
+        return await personal_mcp_tools(server, uid, management=True)
     config = _to_runtime_mcp_config(server)
     config["auth"] = None
     if getattr(server, "auth_mode", "headers") == "delegation":
         config.pop("headers", None)
         config.update(await _delegation_connection(server, uid=uid, management=True))
-    return await load_mcp_tools(server.slug, config, disabled_tools=[])
+    return await load_mcp_tools(server.slug, config)
 
 
 async def _mcp_available(server: MCPServer, *, db=None) -> bool:
@@ -496,7 +480,7 @@ async def _delegation_connection(server, *, uid, context=None, management=False)
     definition = BUILTIN_MCP_SERVERS.get(server.slug)
     if not server.code_owned or definition is None or definition.delegation is None:
         raise ValueError("未提供此内部 MCP 服务的认证模块")
-    policy = None if management else SharedMCPAuth(server.slug, server.to_mcp_config(), uid=uid, auth_mode=server.auth_mode)
+    policy = None if management else SharedMCPAuth(server, server.to_mcp_config(), uid=uid)
     return await definition.delegation(
         uid=uid,
         context=context,
@@ -508,13 +492,7 @@ async def _delegation_connection(server, *, uid, context=None, management=False)
 def _to_runtime_mcp_config(server: MCPServer) -> dict[str, Any]:
     """生成运行时 MCP 配置，内置连接字段始终以代码定义为准。"""
     if not is_builtin_mcp_server(server):
-        config = server.to_mcp_config()
-        if server.auth_mode != "headers":
-            config["auth_mode"] = server.auth_mode
-        return config
+        return server.to_mcp_config()
 
     builtin = normalize_mcp_manifest_entry(server.slug, BUILTIN_MCP_SERVERS[server.slug].manifest)
-    config = {key: builtin[key] for key in ("transport", "url", "headers", "timeout", "sse_read_timeout") if builtin.get(key) is not None}
-    if server.disabled_tools:
-        config["disabled_tools"] = server.disabled_tools
-    return config
+    return {key: builtin[key] for key in ("transport", "url", "headers", "timeout", "sse_read_timeout") if builtin.get(key) is not None}

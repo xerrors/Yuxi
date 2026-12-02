@@ -166,6 +166,12 @@ API 与 worker 从同一部署环境读取以下变量，配置后重新创建�
 
 OAuth 元数据只能使用超管配置的 MCP 来源与授权服务器来源，跨来源重定向会失败。企业内网服务需要浏览器与 API/worker 都能访问准确地址。地址、授权服务器或客户端配置变化后，用户需要重连。数据库结构与新库初始化边界见 [系统架构](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md)。
 
+## 在 Skill 或提示词中引用工具
+
+对于管理员添加的连接器，使用模型工具目录里的名称。例如，连接器 `team-a` 的 `edit_file` 在模型目录中叫 `mcp__team-a__edit_file`，本地文件工具仍叫 `edit_file`。名称过长、含特殊字符或分隔符有歧义时，模型目录提供摘要名称，并在描述中列出连接器和原名。写死旧名的 Skill 可能引导模型选到同名本地工具。请更新这类指令，也可用连接器及原名描述意图，让模型从当前目录选择。
+
+扩展页面和管理 API 继续按远端原名查看和开关工具。已有连接配置、个人凭据和知识库插件提示词可直接沿用。
+
 ## 内置远程 MCP
 
 内置 DeepWiki 使用 `deepwiki-official` 标识，通过 `https://mcp.deepwiki.com/mcp` 提供 Streamable HTTP 服务，无需认证即可查询公开 GitHub 仓库。详见 [DeepWiki 官方文档](https://docs.devin.ai/work-with-devin/deepwiki-mcp)。

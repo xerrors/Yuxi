@@ -212,7 +212,7 @@ async def test_preloaded_skill_edit_is_loaded_by_the_worker(
                                         "type": "input_text",
                                         "text": "DETERMINISTIC_AGENT_E2E_OK"
                                         + (f" DETERMINISTIC_BOUND_ROOT:{marker_token}" if skill_source == "bound" else "")
-                                        + (" DETERMINISTIC_CREATE_MCP" if create_with_resources else "")
+                                        + (f" DETERMINISTIC_CREATE_MCP:mcp__{mcp_slug}__effect_probe" if create_with_resources else "")
                                         + (f" DETERMINISTIC_BLOCK_BEFORE_RESPONSE:{gate}" if edit_during_run else ""),
                                     }
                                 ],

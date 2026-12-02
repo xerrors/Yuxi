@@ -145,7 +145,7 @@ async def test_graph_rejects_unprepared_context(agent_class):
 
 
 @pytest.mark.parametrize("tool_name", ["read_file", "create_session", "remote_probe"])
-async def test_graph_rejects_mcp_tools_that_shadow_middleware(monkeypatch, tool_name):
+async def test_graph_namespaces_mcp_tools_alongside_middleware(monkeypatch, tool_name):
     """远端工具经过真实 loader 后不能覆盖文件和协作工具。"""
     from langchain_core.tools import StructuredTool
 
@@ -169,13 +169,13 @@ async def test_graph_rejects_mcp_tools_that_shadow_middleware(monkeypatch, tool_
     monkeypatch.setattr(chatbot_graph, "get_langgraph_checkpointer", lambda _manager: None)
     monkeypatch.setattr(chatbot_graph, "create_agent", lambda **kwargs: kwargs)
 
-    if tool_name == "remote_probe":
-        graph = await chatbot_graph.ChatbotAgent().get_graph(context=context)
-        assert remote in graph["tools"]
-        assert context.mcp_tool_servers[tool_name] == "remote"
-    else:
-        with pytest.raises(RuntimeError, match=f"工具名冲突.*remote.*{tool_name}"):
-            await chatbot_graph.ChatbotAgent().get_graph(context=context)
+    graph = await chatbot_graph.ChatbotAgent().get_graph(context=context)
+    alias = f"mcp__remote__{tool_name}"
+    assert alias in {t.name for t in graph["tools"]}
+    assert remote.name == tool_name
+    assert context.mcp_tool_sources[alias].raw_name == tool_name
+    if tool_name != "remote_probe":
+        assert tool_name in context.middleware_tool_names
 
 
 @pytest.mark.parametrize(
@@ -253,6 +253,7 @@ async def test_image_fallback_uses_authorized_tools_from_shipping_middleware_ord
     """生产装配下，图片回退与实际模型看到的授权工具集一致。"""
     from langchain.agents.middleware.types import ModelRequest
     from langchain_core.messages import ToolMessage
+
     from yuxi.modules.agents.runtime.middlewares import authorization
     from yuxi.modules.extensions.tools.builtin.ocr_parse_file import ocr_parse_file
 
@@ -260,7 +261,7 @@ async def test_image_fallback_uses_authorized_tools_from_shipping_middleware_ord
     context.tools = ["ocr_parse_file"] if enabled else []
     context.mcps = []
     context.registered_builtin_tool_names = {"ocr_parse_file"}
-    context.mcp_tool_servers = {}
+    context.mcp_tool_sources = {}
     context.skill_runtime_snapshot = {"preloaded_skills": [], "effective_skills": [], "runtime_skills": {}}
     _patch_common_graph_deps(monkeypatch, chatbot_graph, {})
     monkeypatch.setattr(chatbot_graph, "create_memory_middleware", AsyncMock(return_value=None))
@@ -311,13 +312,14 @@ async def test_usage_counts_actual_authorized_and_bridged_model_request(monkeypa
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain_core.messages import AIMessage, ToolMessage
     from langchain_openai import ChatOpenAI
+
     from yuxi.modules.agents.runtime.middlewares import authorization
     from yuxi.modules.extensions.tools.builtin.ocr_parse_file import ocr_parse_file
 
     context = _context()
     context.tools, context.mcps = [], []
     context.registered_builtin_tool_names = {"ocr_parse_file"}
-    context.mcp_tool_servers = {}
+    context.mcp_tool_sources = {}
     context.skill_runtime_snapshot = {"preloaded_skills": [], "effective_skills": [], "runtime_skills": {}}
     _patch_common_graph_deps(monkeypatch, chatbot_graph, {})
     monkeypatch.setattr(chatbot_graph, "create_memory_middleware", AsyncMock(return_value=None))

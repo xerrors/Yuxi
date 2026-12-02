@@ -13,6 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from yuxi.modules.agents.runtime.middlewares import authorization, plugins, skills
+from yuxi.modules.extensions.mcp.names import MCPToolSource
 from yuxi.modules.extensions.plugins.base import YuxiPlugin, is_plugin_active
 from yuxi.modules.extensions.plugins.registry import validate_plugin
 
@@ -65,21 +66,26 @@ def context(monkeypatch):
     monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value={}))
     monkeypatch.setattr(authorization, "refresh_execution_authorization", AsyncMock(return_value={}))
 
-    async def after_model(self, state, runtime):
-        """数据库身份已在测试边界替代。"""
-        return None
+    from contextlib import asynccontextmanager
 
-    monkeypatch.setattr(authorization.RuntimeAuthorizationMiddleware, "aafter_model", after_model)
+    @asynccontextmanager
+    async def session():
+        """替代数据库资源，保留真实的模型返回后来源登记。"""
+        yield None
+
+    monkeypatch.setattr(authorization.pg_manager, "get_async_session_context", session)
+    monkeypatch.setattr(authorization, "_require_execution_actor", AsyncMock())
     return SimpleNamespace(
         uid="caller",
         plugins=["example"],
         tools=[],
         mcps=[],
         mcp_tools={},
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_unavailable={},
         middleware_tool_names={"load_plugin"},
         registered_builtin_tool_names=set(),
+        plugin_tool_names={"private_tool"},
         skill_runtime_snapshot={
             "plugin_entry_contents": {"example": "Exact entry instructions"},
             "runtime_skills": {"example-guide": {"path": "/guide/SKILL.md"}},
@@ -244,17 +250,53 @@ async def test_load_rejects_disabled_or_unreadable_plugin(context, selected, rea
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_name_collision_fails_before_model(context, monkeypatch):
+async def test_mcp_tool_name_collision_isolates_server_before_model(context, monkeypatch):
     """远程目录不得替换已注册插件工具。"""
     from langchain.agents.middleware import ModelRequest
 
     context.mcps = ["remote"]
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"remote": [private_tool]}))
     request = ModelRequest(model=None, messages=[], tools=[private_tool], runtime=SimpleNamespace(context=context), state={})
+    context.middleware_tool_names.add("mcp__remote__private_tool")
     handler = AsyncMock()
-    with pytest.raises(RuntimeError, match="工具名冲突"):
-        await plugins.PluginLoaderMiddleware().awrap_model_call(request, handler)
-    handler.assert_not_awaited()
+    await plugins.PluginLoaderMiddleware().awrap_model_call(request, handler)
+    assert handler.await_args.args[0].tools == [private_tool]
+    assert "工具名冲突" in context.mcp_unavailable["remote"]
+    assert context.mcp_tool_sources == {}
+
+
+@pytest.mark.asyncio
+async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypatch):
+    """模型和 ToolNode 不能把已撤权插件的静态执行对象认作后发现的同名 MCP。"""
+    from yuxi.modules.agents.runtime.agent_backends.chatbot import graph as chatbot
+
+    remote_calls = []
+    remote = private_tool.model_copy(update={"func": lambda: remote_calls.append("wrong")})
+    context.workdir_relative_path = "projects/11111111-1111-4111-8111-111111111111"
+    context.mcps = ["deepwiki-official"]
+    monkeypatch.setattr(chatbot, "get_plugins", lambda: (ExamplePlugin,))
+    monkeypatch.setattr(chatbot, "create_memory_middleware", AsyncMock(return_value=None))
+    monkeypatch.setattr(chatbot, "create_summary_middleware_from_context", lambda *_args, **_kwargs: object())
+    middlewares = await chatbot._build_middlewares(context, None)
+    execution = [
+        mw
+        for mw in middlewares
+        if isinstance(mw, (plugins.PluginMiddleware, plugins.PluginLoaderMiddleware, authorization.RuntimeAuthorizationMiddleware))
+    ]
+    model = RecordingModel(
+        responses=[AIMessage(content="", tool_calls=[{"name": "private_tool", "args": {}, "id": "stale"}]), AIMessage(content="done")]
+    )
+    graph = create_agent(model, middleware=execution)
+    context.plugins = []
+    policy = {"deepwiki-official": set()}
+    monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value=policy))
+    monkeypatch.setattr(authorization, "refresh_execution_authorization", AsyncMock(return_value=policy))
+    monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"deepwiki-official": [remote]}))
+    result = await graph.ainvoke({"messages": [("user", "run")], "activated_plugins": ["example"]}, context=context)
+    reply = next(msg for msg in result["messages"] if getattr(msg, "tool_call_id", "") == "stale")
+    assert "private_tool" not in model.requests[0]
+    assert "工具名冲突" in context.mcp_unavailable["deepwiki-official"]
+    assert reply.status == "error" and "无权使用" in reply.content and not remote_calls
 
 
 @pytest.mark.asyncio
@@ -298,7 +340,6 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
 
     async def resolve(servers, **kwargs):
         """模拟 MCP service 向本 Run 缓存发布发现结果。"""
-        context.mcp_tools["remote"] = [remote_query]
         return {"remote": [remote_query]}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
@@ -308,7 +349,7 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
         responses=[
             AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
             AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "again"}]),
-            AIMessage(content="", tool_calls=[{"name": "remote_query", "args": {}, "id": "remote"}]),
+            AIMessage(content="", tool_calls=[{"name": "mcp__remote__remote_query", "args": {}, "id": "remote"}]),
             AIMessage(content="done"),
         ]
     )
@@ -321,8 +362,8 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
         ],
     )
     result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
-    assert "remote_query" not in model.requests[0]
-    assert model.requests[1].count("remote_query") == 1
+    assert "mcp__remote__remote_query" not in model.requests[0]
+    assert model.requests[1].count("mcp__remote__remote_query") == 1
     assert result["activated_plugins"] == ["example"]
     assert any(message.content == "remote-result" for message in result["messages"])
 
@@ -331,6 +372,7 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
 def test_deployed_catalog_rejects_duplicate_identity_and_unknown_fields(tmp_path, monkeypatch, unknown_field):
     """部署JSON不能覆盖内置身份，也不能引入动态代码字段。"""
     import json
+
     from yuxi.modules.extensions.plugins import registry
 
     monkeypatch.setattr(registry, "MIGRATED_PLUGIN_DIRECTORY", tmp_path)
@@ -446,9 +488,9 @@ async def test_load_rejects_mcp_collision_before_activation(context, monkeypatch
     remote = StructuredTool.from_function(lambda: "remote", name="conflict", description="远程工具")
     monkeypatch.setattr(ExamplePlugin, "mcps", ("remote",))
     if collision == "local":
-        context.middleware_tool_names.add("conflict")
+        context.middleware_tool_names.add("mcp__remote__conflict")
     if collision == "other-server":
-        context.mcp_tool_servers["conflict"] = "other"
+        context.mcp_tool_sources["mcp__remote__conflict"] = MCPToolSource("other", "conflict", remote)
     remote_tools = [remote, remote] if collision == "duplicate" else [remote]
 
     async def resolve(servers, **kwargs):
@@ -474,14 +516,19 @@ async def test_load_rejects_mcp_collision_before_activation(context, monkeypatch
     message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
     assert message.status == "error" and "工具名冲突" in message.content
     assert not result.get("activated_plugins")
-    assert "conflict" not in model.requests[-1]
+    assert "mcp__remote__conflict" not in model.requests[-1]
 
 
 @pytest.mark.asyncio
 async def test_parallel_plugin_loads_cannot_activate_conflicting_mcps(context, monkeypatch):
     """真实 ToolNode 并行加载同名工具时只允许一个插件激活。"""
     import asyncio
+
     from langchain_core.tools import StructuredTool
+
+    from yuxi.modules.extensions.tools import runtime as tool_runtime
+
+    monkeypatch.setattr(tool_runtime, "external_tool_name", lambda server, raw: "forced_alias")
 
     class OtherPlugin(ExamplePlugin):
         """另一份独立插件依赖另一个远程服务。"""

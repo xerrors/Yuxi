@@ -54,7 +54,7 @@ async def _authorized_model_call(monkeypatch, middleware, request, handler, *, m
     context.mcps = getattr(context, "mcps", [])
     context.middleware_tool_names = {"read_file"}
     context.registered_builtin_tool_names = {
-        tool.name for tool in request.tools if tool.name not in context.mcp_tool_servers and tool.name != "read_file"
+        tool.name for tool in request.tools if tool.name not in context.mcp_tool_sources and tool.name != "read_file"
     }
     monkeypatch.setattr(authorization, "refresh_execution_authorization", AsyncMock(return_value=mcp_policy or {}))
 
@@ -122,7 +122,7 @@ async def test_preloaded_skill_injects_full_instructions_once_and_hides_lazy_rea
     context = SimpleNamespace(
         tools=[],
         mcps=[],
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_tools={},
         skill_runtime_snapshot={
             "capability_limited": False,
@@ -177,7 +177,7 @@ async def test_base_tools_are_registered_once_without_configuration_or_skill(run
         run_id=run_id,
         tools=[],
         mcps=[],
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_tools={},
         skill_runtime_snapshot={
             "capability_limited": False,
@@ -203,7 +203,7 @@ async def test_skill_disclosure_does_not_grant_tools(monkeypatch):
     context = SimpleNamespace(
         tools=[],
         mcps=[],
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_tools={},
         skill_runtime_snapshot={
             "capability_limited": False,
@@ -235,6 +235,7 @@ async def test_skill_disclosure_does_not_grant_tools(monkeypatch):
 async def test_improvement_tool_without_run_rejects_untraceable_write():
     """工具可被注册，但缺少真实执行归属时明确拒绝保存。"""
     from langchain_core.tools import ToolException
+
     from yuxi.modules.extensions.tools.builtin.mark_for_improvement import mark_for_improvement
 
     runtime = SimpleNamespace(context=SimpleNamespace(run_id=None), tool_call_id="call-test")

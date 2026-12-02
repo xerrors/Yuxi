@@ -51,9 +51,7 @@ async def test_remote_runtime_rejects_process_fields_before_client(monkeypatch, 
     monkeypatch.setattr(runtime, "MultiServerMCPClient", unexpected_client)
     config = {"transport": "streamable_http", "url": "https://example.com/mcp", field: value}
     with pytest.raises(ValueError, match="进程字段"):
-        await runtime.get_mcp_client({"example": config})
-    with pytest.raises(ValueError, match="进程字段"):
-        await runtime.get_mcp_tools("example", config)
+        await runtime.load_mcp_tools("example", config)
 
 
 def test_only_shared_mcp_can_be_selected_directly():

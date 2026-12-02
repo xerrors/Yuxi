@@ -15,6 +15,7 @@ from pydantic import Field
 from yuxi.modules.agents.runtime.middlewares import plugins
 from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
 from yuxi.modules.agents.runtime.middlewares.tool_error_guard import ToolErrorGuardMiddleware
+from yuxi.modules.extensions.mcp.names import MCPToolSource
 from yuxi.modules.extensions.plugins.abridge.plugin import AbridgePlugin
 from yuxi.modules.extensions.plugins.registry import get_plugin, get_plugin_skill_directories
 from yuxi.shared.errors import PermissionDeniedError
@@ -29,10 +30,11 @@ def context():
         plugins=["abridge"],
         mcps=[],
         mcp_tools={},
-        mcp_tool_servers={},
+        mcp_tool_sources={},
         mcp_unavailable={},
         middleware_tool_names={"load_plugin"},
         registered_builtin_tool_names=set(),
+        plugin_tool_names=set(),
         skill_runtime_snapshot={
             "plugin_entry_contents": {"abridge": entry.read_text(encoding="utf-8")},
             "runtime_skills": {
@@ -89,7 +91,6 @@ async def test_load_abridge_discloses_entry_then_injects_device_prompt(context, 
         """替代外部 MCP 发现，保留真实插件加载与模型请求。"""
         if "abridge" not in servers:
             return {}
-        context.mcp_tools["abridge"] = [device_observe]
         return {"abridge": [device_observe]}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
@@ -148,7 +149,7 @@ async def test_revoked_execution_during_first_plugin_load_stops_graph(monkeypatc
 async def test_abridge_does_not_inject_prompt_after_current_access_is_lost(context, disabled_by):
     """历史激活或已缓存设备目录不能替代当前选择与配套 Skill 权限。"""
     state = {"activated_plugins": ["abridge"]}
-    context.mcp_tool_servers = {"device_observe": "abridge"}
+    context.mcp_tool_sources = {"device_observe": MCPToolSource("abridge", "device_observe", None)}
     if disabled_by == "not-activated":
         state = {}
     elif disabled_by == "selection":

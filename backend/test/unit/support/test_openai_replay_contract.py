@@ -167,12 +167,14 @@ def test_replay_requires_imported_mcp_tool_in_creation_flow():
         "stream": True,
         "messages": [
             {"role": "system", "content": "# 对话组件"},
-            {"role": "user", "content": "DETERMINISTIC_AGENT_E2E_OK DETERMINISTIC_CREATE_MCP"},
+            {"role": "user", "content": "DETERMINISTIC_AGENT_E2E_OK DETERMINISTIC_CREATE_MCP:mcp__fixture__effect_probe"},
         ],
         "tools": [{"type": "function", "function": {"name": "present_artifacts"}}],
     }
     assert validate_request("Bearer ci-replay-key", body) == "creation_mcp_tool_missing"
     body["tools"].append({"type": "function", "function": {"name": "effect_probe"}})
+    assert validate_request("Bearer ci-replay-key", body) == "creation_mcp_tool_missing"
+    body["tools"].append({"type": "function", "function": {"name": "mcp__fixture__effect_probe"}})
     assert validate_request("Bearer ci-replay-key", body) is None
 
 

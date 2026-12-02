@@ -8,6 +8,7 @@ from typing import Any, Literal, get_origin, get_type_hints
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.tool_approval import DEFAULT_TOOL_APPROVAL_MODE
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.extensions.mcp.names import MCPToolSource
 from yuxi.modules.extensions.skills.resolved import SkillRuntimeSnapshot
 from yuxi.modules.system.options import system_options
 from yuxi.modules.workspace.filesystem import Workspace
@@ -206,9 +207,10 @@ class BaseContext:
     )
 
     skill_runtime_snapshot: SkillRuntimeSnapshot | None = field(default=None, repr=False, metadata={"configurable": False, "hide": True})
-    mcp_tool_servers: dict[str, str] | None = field(default=None, repr=False, metadata={"configurable": False, "hide": True})
+    mcp_tool_sources: dict[str, MCPToolSource] | None = field(default=None, repr=False, metadata={"configurable": False, "hide": True})
     registered_builtin_tool_names: set[str] | None = field(default=None, repr=False, metadata={"configurable": False, "hide": True})
     middleware_tool_names: set[str] = field(default_factory=set, repr=False, metadata={"configurable": False, "hide": True})
+    plugin_tool_names: set[str] = field(default_factory=set, repr=False, metadata={"configurable": False, "hide": True})
     mcp_tools: dict[str, list[Any]] = field(default_factory=dict, repr=False, metadata={"configurable": False, "hide": True})
     _runtime_prepared: bool = field(default=False, repr=False, metadata={"configurable": False, "hide": True})
     _resource_selections: dict[str, ResourceSelection] | None = field(

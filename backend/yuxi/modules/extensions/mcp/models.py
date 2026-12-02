@@ -102,8 +102,6 @@ class MCPServer(Base):
             config["timeout"] = self.timeout
         if self.sse_read_timeout is not None:
             config["sse_read_timeout"] = self.sse_read_timeout
-        if self.disabled_tools:
-            config["disabled_tools"] = self.disabled_tools
         return config
 
 

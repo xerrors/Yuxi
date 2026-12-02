@@ -179,6 +179,10 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 默认执行环境由 Container runner 提供，Run 结束后清理容器并保留工作文件。选择 Cube 时，节点准备与 Workspace、Skills 共享目录要求见[沙盒配置与运维](./sandbox-operations.md)。
 
+### 切换 MCP 工具命名版本
+
+工具命名切换不修改表结构、历史消息或个人凭据，不需要数据迁移。新版拒绝执行缺少逐调用来源记录的旧等待调用，并返回工具错误供模型重新选择；已完成对话可在原线程续聊。回滚前须关闭提交入口、暂停定时触发，用当前版本完成或正常取消所有未结束的 Turn，再停止全部 API 和 worker 切换镜像；旧版不识别来源记录，不能安全恢复新版等待点。
+
 ### 会话状态迁移
 
 对 business 5 / knowledge 2 的库，在消费者停机时用目标 API 镜像补齐会话状态投影列。

@@ -49,11 +49,11 @@ async def test_dependency_failure_fields_reach_shipping_file_log(monkeypatch, tm
                     cache_module.ModelCache().get_all_specs()
             else:
                 client = SimpleNamespace(get_tools=AsyncMock(side_effect=ConnectionError("fixture-credential-must-not-appear")))
-                monkeypatch.setattr(mcp_runtime, "get_mcp_client", AsyncMock(return_value=client))
+                monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", lambda _: client)
                 with pytest.raises(RuntimeError, match="MCP.*失败"):
-                    await mcp_runtime.get_mcp_tools(
+                    await mcp_runtime.load_mcp_tools(
                         "fixture-unavailable",
-                        {"transport": "streamable_http", "url": "https://example.com/mcp"},
+                        {"transport": "streamable_http", "url": "https://example.com/mcp", "auth": None},
                     )
 
             logging_module.logger.complete()

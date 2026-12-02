@@ -457,7 +457,10 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
 
             # MCP SDK 单独发送 initialized 通知，期间发生的执行撤权也必须到达调用者。
             upstream_mode = "revoke-after-mcp-initialize"
-            for call in (lambda: resolve_runtime_mcp_tools(["abridge"], uid=uid, context=context), lambda: tools["abridge"][0].ainvoke({})):
+            for call in (
+                lambda: resolve_runtime_mcp_tools(["abridge"], uid=uid, context=context),
+                lambda: tools["abridge"][0].ainvoke({}),
+            ):
                 before = sent.count(("abridge-delegation", uid))
                 with pytest.raises(PermissionDeniedError, match="Key 不可用"):
                     try:

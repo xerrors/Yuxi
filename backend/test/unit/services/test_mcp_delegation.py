@@ -39,17 +39,17 @@ async def test_auth_signs_every_request_and_preserves_empty_scope(monkeypatch):
 
 
 async def test_common_loader_preserves_sdk_auth_and_metadata(monkeypatch):
-    """内部服务只提供认证；目录加载、过滤和工具身份仍由普通 loader 负责。"""
+    """内部服务只提供认证；完整目录和工具身份仍由普通 loader 负责。"""
     auth = client.KnowledgeMCPAuth("u", [])
     tools = [SimpleNamespace(name="query_kb", metadata=None), SimpleNamespace(name="disabled", metadata=None)]
     capture = {}
 
-    async def get_client(configs):
+    def get_client(configs):
         capture.update(configs)
         return SimpleNamespace(get_tools=AsyncMock(return_value=tools))
 
-    monkeypatch.setattr(runtime, "get_mcp_client", get_client)
-    result = await runtime.get_mcp_tools("knowledge", {"transport": "streamable_http", "url": "http://api/mcp", "auth": auth}, ["disabled"])
-    assert result == [tools[0]]
+    monkeypatch.setattr(runtime, "MultiServerMCPClient", get_client)
+    result = await runtime.load_mcp_tools("knowledge", {"transport": "streamable_http", "url": "http://api/mcp", "auth": auth})
+    assert result == tools
     assert result[0].metadata["id"] == "mcp__knowledge__queryKb"
     assert capture["knowledge"]["auth"] is auth

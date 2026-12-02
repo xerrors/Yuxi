@@ -66,7 +66,7 @@ async def test_tool_boundary_rechecks_current_caller_and_retains_history(actors,
             },
         )
         assert created.status_code == 200, created.text
-        replay["action"].update(name="effect_probe", arguments={})
+        replay["action"].update(name=f"mcp__{mcp_slug}__effect_probe", arguments={})
     else:
         replay["action"].update(
             name="write_file",

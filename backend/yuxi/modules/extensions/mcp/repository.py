@@ -24,15 +24,13 @@ async def get_all_mcp_servers(db: AsyncSession, *, direct_only: bool = False) ->
     return list(result.scalars().all())
 
 
-async def list_enabled_mcp_servers(db: AsyncSession, *, names: list[str] | None = None, direct_only: bool = False) -> list[MCPServer]:
+async def list_enabled_mcp_servers(db: AsyncSession, *, direct_only: bool = False) -> list[MCPServer]:
     """按服务开关和受支持传输读取配置目录。"""
     from yuxi.modules.extensions.mcp.runtime import SUPPORTED_TRANSPORTS
 
     stmt = select(MCPServer).where(
         _published(direct_only=direct_only), MCPServer.enabled == 1, MCPServer.transport.in_(SUPPORTED_TRANSPORTS)
     )
-    if names is not None:
-        stmt = stmt.where(MCPServer.slug.in_(names))
     return list((await db.scalars(stmt)).all())
 
 

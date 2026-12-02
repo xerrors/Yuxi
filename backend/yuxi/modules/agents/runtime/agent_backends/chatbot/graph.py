@@ -92,6 +92,9 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
     names = [tool.name for middleware in middlewares for tool in getattr(middleware, "tools", [])]
     if len(names) != len(set(names)):
         raise RuntimeError("插件与平台中间件工具名冲突")
+    context.plugin_tool_names = {
+        tool.name for middleware in middlewares if isinstance(middleware, PluginMiddleware) for tool in middleware.tools
+    }
     context.middleware_tool_names = {
         tool.name for middleware in middlewares if not isinstance(middleware, PluginMiddleware) for tool in getattr(middleware, "tools", [])
     }
@@ -122,13 +125,12 @@ class ChatbotAgent(BaseAgent):
                 max_retries=0,
                 metadata={"yuxi_session_model": True},
             )
+            middlewares = await _build_middlewares(context, backend)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
-            middlewares = await _build_middlewares(context, backend)
         for tool in tools:
-            if any(tool.name == owned.name for middleware in middlewares for owned in getattr(middleware, "tools", [])):
-                source = context.mcp_tool_servers.get(tool.name, "local")
-                raise RuntimeError(f"工具名冲突：{source} 的 {tool.name} 与中间件工具同名")
+            if tool.name in context.middleware_tool_names or tool.name in context.plugin_tool_names:
+                raise RuntimeError(f"工具名冲突：本地工具 {tool.name} 与中间件工具同名")
         return create_agent(
             model=model,
             tools=tools,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -126,7 +127,7 @@ async def test_ensure_builtin_mcp_servers_preserves_user_slug(monkeypatch, mcp_s
     assert server.url == "https://example.com/mcp"
     assert server.enabled == 1
     assert not mcp_service.is_builtin_mcp_server(server)
-    assert await mcp_service.get_enabled_mcp_servers(names=[slug], db=mcp_session) == [server]
+    assert server in await mcp_service.get_enabled_mcp_servers(db=mcp_session)
 
 
 async def test_ensure_builtin_mcp_servers_does_not_migrate_unsupported_transport(monkeypatch, mcp_session):
@@ -298,80 +299,24 @@ async def test_update_unsupported_transport_requires_remote_url(mcp_session):
 async def test_each_independent_discovery_reads_current_remote_tools(monkeypatch):
     """相同配置的新发现也读取远端目录，不依赖进程缓存失效。"""
     tools = [SimpleNamespace(name="first", metadata={})]
-    monkeypatch.setattr(mcp_runtime, "get_mcp_client", AsyncMock(side_effect=lambda _: _FakeClient(list(tools))))
+    monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", lambda _: _FakeClient(list(tools)))
     config = {"transport": "streamable_http", "url": "https://example.com/mcp"}
-    first = await mcp_runtime.get_mcp_tools("demo", config)
+    config["auth"] = None
+    first = await mcp_runtime.load_mcp_tools("demo", config)
     tools[:] = [SimpleNamespace(name="second", metadata={})]
-    second = await mcp_runtime.get_mcp_tools("demo", config)
+    second = await mcp_runtime.load_mcp_tools("demo", config)
+    assert first[0].handle_tool_error is True
     assert [tool.name for tool in first] == ["first"]
     assert [tool.name for tool in second] == ["second"]
 
 
-async def test_get_mcp_tools_sets_handle_tool_error(monkeypatch):
-
-    config = {"transport": "streamable_http", "url": "demo-tool", "disabled_tools": []}
-    server = SimpleNamespace(
-        slug="demo",
-        auth_mode="headers",
-        disabled_tools=[],
-        code_owned=False,
-        to_mcp_config=lambda: config,
-    )
-
-    async def fake_get_enabled_mcp_servers(*, names=None, db=None):
-        del names, db
-        return [server]
-
-    async def fake_get_mcp_client(server_configs):
-        tool = SimpleNamespace(name="demo_tool", metadata={})
-        return _FakeClient([tool])
-
-    monkeypatch.setattr(mcp_service, "get_enabled_mcp_servers", fake_get_enabled_mcp_servers)
-    monkeypatch.setattr(mcp_runtime, "get_mcp_client", fake_get_mcp_client)
-
-    tools = await mcp_service.get_mcp_tools("demo")
-    assert len(tools) == 1
-    assert tools[0].handle_tool_error is True
-
-
-@pytest.mark.parametrize("transport", ["stdio", "websocket", None])
-async def test_client_rejects_unsupported_transport_before_adapter(monkeypatch, transport):
-    """直接客户端入口不能绕过远程传输限制。"""
-
-    def forbidden_client(*_args, **_kwargs):
-        pytest.fail("unsupported transport reached MCP adapter")
-
-    monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", forbidden_client)
-    with pytest.raises(ValueError, match="仅支持 sse 或 streamable_http"):
-        await mcp_runtime.get_mcp_client({"deepwiki-official": {"transport": transport}})
-
-
-async def test_additional_unsupported_config_is_rejected_before_discovery(monkeypatch):
-    """直传配置也不能绕过传输校验。"""
-    forbidden = AsyncMock(side_effect=AssertionError("unsupported transport reached discovery"))
-    monkeypatch.setattr(mcp_runtime, "get_mcp_client", forbidden)
-    with pytest.raises(ValueError, match="仅支持 sse 或 streamable_http"):
-        await mcp_service.get_mcp_tools("deepwiki-official", additional_servers={"deepwiki-official": {"transport": "websocket"}})
-
-
-async def test_shared_get_mcp_tools_rejects_carried_auth(monkeypatch):
-    """共享 headers 入口不允许调用方自带 auth 静默跳过出站策略。"""
-    forbidden = AsyncMock(side_effect=AssertionError("carried auth reached discovery"))
-    monkeypatch.setattr(mcp_service, "load_mcp_tools", forbidden)
-    carried = {"transport": "streamable_http", "url": "demo", "auth": object()}
-    with pytest.raises(ValueError, match="auth"):
-        await mcp_service.get_mcp_tools("demo", additional_servers={"demo": carried})
-
-
-async def test_shared_get_mcp_tools_rejects_delegation_mode(monkeypatch):
-    """共享工具发现拒绝需要可信运行上下文的平台委托。"""
-
-    async def fake_get_enabled_mcp_servers(*, names, db=None):
-        return [MCPServer(slug="knowledge", transport="streamable_http", url="k", auth_mode="delegation", enabled=1)]
-
-    monkeypatch.setattr(mcp_service, "get_enabled_mcp_servers", fake_get_enabled_mcp_servers)
-    with pytest.raises(ValueError, match="平台委托"):
-        await mcp_service.get_mcp_tools("knowledge")
+async def test_adapter_requires_an_explicit_outbound_policy(monkeypatch):
+    """缺少出站策略时不得创建客户端或取得可执行工具。"""
+    client = AsyncMock()
+    monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", client)
+    with pytest.raises(ValueError, match="缺少出站认证策略"):
+        await mcp_runtime.load_mcp_tools("demo", {"transport": "streamable_http", "url": "https://example.com/mcp"})
+    client.assert_not_called()
 
 
 async def test_get_all_mcp_tools_connects_disabled_server(monkeypatch, mcp_session):
@@ -404,7 +349,7 @@ async def test_get_all_mcp_tools_connects_disabled_server(monkeypatch, mcp_sessi
     assert inspect.await_args.kwargs["uid"] == "admin"
     from yuxi.modules.extensions.mcp.repository import list_enabled_mcp_servers
 
-    assert await list_enabled_mcp_servers(mcp_session, names=["offline"]) == []
+    assert await list_enabled_mcp_servers(mcp_session) == []
 
 
 async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
@@ -444,7 +389,7 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
     state = {"connection": connection}
 
     async def policy(_db, slug, uid):
-        assert (slug, uid) == ("notes", "admin")
+        assert (slug, uid) == (server.slug, "admin")
         return user, server
 
     async def lookup(_db, server_id, user_id, lock=False, create=False):
@@ -457,13 +402,13 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
     db = SimpleNamespace(commit=AsyncMock())
     oauth = MCPOAuthService(db)
     with pytest.raises(ResourceNotFoundError, match="已停用"):
-        await oauth.require_runtime_policy("notes", "admin", None, revision)
-    header, value, generation = await oauth.static_credentials("notes", "admin", expected_revision=revision, catalog=True)
+        await oauth.require_runtime_policy(server.slug, "admin", None, revision)
+    header, value, generation = await oauth.static_credentials(server.slug, "admin", expected_revision=revision, catalog=True)
     assert (header, value, generation, server.enabled) == ("Authorization", "Bearer token-value", 2, 0)
 
     state["connection"] = None
     with pytest.raises(StateConflictError, match="个人凭证"):
-        await oauth.static_credentials("notes", "admin", expected_revision=revision, catalog=True)
+        await oauth.static_credentials(server.slug, "admin", expected_revision=revision, catalog=True)
     assert server.enabled == 0
 
     server.auth_mode = "oauth"
@@ -475,9 +420,9 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
         generation=3,
         expires_at=None,
     )
-    assert await oauth.access_token("notes", "admin", expected_revision=revision, catalog=True) == "oauth-token"
+    assert await oauth.access_token(server.slug, "admin", expected_revision=revision, catalog=True) == "oauth-token"
     with pytest.raises(ResourceNotFoundError, match="已停用"):
-        await oauth.access_token("notes", "admin", expected_revision=revision)
+        await oauth.access_token(server.slug, "admin", expected_revision=revision)
 
     monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(db))
     server.auth_mode = "bearer"
@@ -491,12 +436,12 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
             body["params"] = {"name": "ask"}
         return httpx.Request("POST", server.url, content=json.dumps(body).encode())
 
-    catalog_auth = PersonalMCPAuth("notes", "admin", revision, auth_mode="bearer", url=server.url, management=True)
+    catalog_auth = PersonalMCPAuth(server.slug, "admin", revision, auth_mode="bearer", url=server.url, management=True)
     listed = await anext(catalog_auth.async_auth_flow(request("tools/list")))
     assert listed.headers["authorization"] == "Bearer token-value"
     with pytest.raises(ResourceNotFoundError, match="已停用"):
         await anext(catalog_auth.async_auth_flow(request("tools/call")))
-    runtime_auth = PersonalMCPAuth("notes", "admin", revision, auth_mode="bearer", url=server.url)
+    runtime_auth = PersonalMCPAuth(server.slug, "admin", revision, auth_mode="bearer", url=server.url)
     with pytest.raises(ResourceNotFoundError, match="已停用"):
         await anext(runtime_auth.async_auth_flow(request("tools/list")))
 
@@ -508,8 +453,8 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
             assert self.auth.management is True
             return [SimpleNamespace(name="ask", metadata=None)]
 
-    monkeypatch.setattr("yuxi.modules.extensions.mcp.oauth_runtime.MultiServerMCPClient", CatalogClient)
-    discovered = await personal_mcp_tools(server, "admin", include_disabled=True, management=True)
+    monkeypatch.setattr("yuxi.modules.extensions.mcp.runtime.MultiServerMCPClient", CatalogClient)
+    discovered = await personal_mcp_tools(server, "admin", management=True)
     assert [tool.name for tool in discovered] == ["ask"] and server.enabled == 0
     tools = await mcp_service.inspect_mcp_server_tools(server, uid="admin")
     assert [tool.name for tool in tools] == ["ask"]
@@ -521,7 +466,7 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
         async def get_tools(self):
             raise ConnectionError("remote down")
 
-    monkeypatch.setattr("yuxi.modules.extensions.mcp.oauth_runtime.MultiServerMCPClient", DownClient)
+    monkeypatch.setattr("yuxi.modules.extensions.mcp.runtime.MultiServerMCPClient", DownClient)
     with pytest.raises(ConnectionError, match="remote down"):
         await mcp_service.inspect_mcp_server_tools(server, uid="admin")
     assert server.enabled == 0
@@ -649,10 +594,10 @@ async def test_runtime_connection_failure_remains_explicit(monkeypatch, phase):
 
     monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", client)
     with pytest.raises(RuntimeError, match="MCP.*demo.*失败") as caught:
-        await mcp_runtime.get_mcp_tools("demo", {"transport": "streamable_http", "url": "https://example.com/mcp"})
+        await mcp_runtime.load_mcp_tools("demo", {"transport": "streamable_http", "url": "https://example.com/mcp", "auth": None})
     assert caught.value.__cause__ is failure
     monkeypatch.setattr(mcp_runtime, "MultiServerMCPClient", lambda _: _FakeClient([]))
-    assert await mcp_runtime.get_mcp_tools("demo", {"transport": "streamable_http", "url": "https://example.com/mcp"}) == []
+    assert await mcp_runtime.load_mcp_tools("demo", {"transport": "streamable_http", "url": "https://example.com/mcp", "auth": None}) == []
 
 
 @pytest.mark.parametrize("auth_mode", ["oauth", "headers"])
@@ -685,7 +630,7 @@ async def test_runtime_isolates_failed_mcp_and_retains_healthy_tools(monkeypatch
         return [tool]
 
     monkeypatch.setattr(mcp_service, "personal_mcp_tools", load)
-    monkeypatch.setattr(mcp_service, "get_mcp_tools", load)
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", load)
     unavailable, run_tools = {}, {}
     logs = []
     sink = mcp_service.logger.add(lambda message: logs.append(str(message)))
@@ -697,8 +642,8 @@ async def test_runtime_isolates_failed_mcp_and_retains_healthy_tools(monkeypatch
         mcp_service.logger.remove(sink)
     assert "secret" not in "".join(logs)
     assert "server=broken" in "".join(logs) and "reason=" in "".join(logs)
-    assert result == {"healthy": [tool]}
-    assert run_tools == {"healthy": [tool]}
+    assert set(result) == {"healthy"} and result["healthy"] == [tool]
+    assert run_tools == result
     assert set(unavailable) == ({"unconnected"} if failure_kind == "unreachable" else {"broken", "unconnected"})
     assert "secret" not in str(unavailable) and "TaskGroup" not in str(unavailable)
     assert "扩展页面" in unavailable["unconnected"]
@@ -707,16 +652,65 @@ async def test_runtime_isolates_failed_mcp_and_retains_healthy_tools(monkeypatch
         broken = servers.pop("broken")
         await mcp_service.resolve_runtime_mcp_tools(["broken", "healthy"], uid="user", run_tools=run_tools, unavailable=unavailable)
         servers["broken"] = broken
-        run_tools["broken"] = [tool]
+        run_tools["broken"] = run_tools["healthy"]
         recovered = await mcp_service.resolve_runtime_mcp_tools(
             ["broken", "healthy"], uid="user", run_tools=run_tools, unavailable=unavailable
         )
-        assert recovered == {"healthy": [tool]}
+        assert recovered == result
         assert "加密密钥" in unavailable["broken"]
     elif failure_kind in {"wrong_key", "nested", "mixed"}:
         assert "重新连接" in unavailable["broken"]
     else:
         assert "reason=服务连接或调用失败" in "".join(logs)
+
+
+@pytest.mark.parametrize("names", [[], ["ask", "hidden"], ["ask", "hidden", "hidden"]])
+async def test_runtime_caches_raw_tools_once_and_rechecks_filtering(monkeypatch, names):
+    """并行发现只缓存原始列表，空目录复用，停用重复名仍使整服务不可用。"""
+    from yuxi.modules.extensions.mcp import repository
+
+    server = MCPServer(
+        slug="demo", auth_mode="headers", transport="streamable_http", url="https://example.com/mcp", disabled_tools=["hidden"]
+    )
+    tools = [SimpleNamespace(name=name) for name in names]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def load(*_args, **_kwargs):
+        """暂停真实发现边界，令同服务调用竞争同一发现锁。"""
+        started.set()
+        await release.wait()
+        return tools
+
+    discovery = AsyncMock(side_effect=load)
+    monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(None))
+    monkeypatch.setattr(repository, "active_mcp_user", AsyncMock(return_value=SimpleNamespace(id=1)))
+    monkeypatch.setattr(mcp_service, "available_mcp_servers", AsyncMock(return_value={"demo": server}))
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", discovery)
+    cache, locks, unavailable = {}, {}, {}
+
+    async def resolve():
+        """共用同一 Run 的缓存和锁，每次读取当前工具开关。"""
+        return await mcp_service.resolve_runtime_mcp_tools(
+            ["demo"], uid="user", run_tools=cache, discovery_locks=locks, unavailable=unavailable
+        )
+
+    pending = asyncio.gather(resolve(), resolve())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+    finally:
+        release.set()
+    left, right = await pending
+    if len(set(names)) != len(names):
+        assert left == right == cache == {}
+        assert "重复" in unavailable["demo"]
+        assert await resolve() == {}
+    else:
+        assert left == right == {"demo": [tool for tool in tools if tool.name != "hidden"]}
+        assert cache["demo"] is tools
+        assert [tool.name for tool in cache["demo"]] == names
+        server.disabled_tools = []
+        assert await resolve() == {"demo": tools}
+    discovery.assert_awaited_once()
 
 
 async def test_runtime_does_not_swallow_identity_or_database_failure(monkeypatch):
@@ -797,14 +791,14 @@ async def test_deployment_switch_keeps_builtin_identity_and_admin_intent(monkeyp
     await mcp_session.refresh(server)
     assert server.enabled == 1 and server.disabled_tools == ["query_kb"]
     assert mcp_service.is_builtin_mcp_server(server)
-    assert not await mcp_service.get_enabled_mcp_servers(names=["knowledge"], db=mcp_session)
+    assert server not in await mcp_service.get_enabled_mcp_servers(db=mcp_session)
     with pytest.raises(ValueError, match="当前部署不可用"):
         await mcp_service.inspect_mcp_server_tools(server, uid="viewer")
     with pytest.raises(PermissionError, match="系统内置"):
         await mcp_service.delete_mcp_server(mcp_session, server.slug)
     monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
     await mcp_service.ensure_builtin_mcp_servers_in_db()
-    assert await mcp_service.get_enabled_mcp_servers(names=["knowledge"], db=mcp_session) == [server]
+    assert server in await mcp_service.get_enabled_mcp_servers(db=mcp_session)
     server.enabled = 0
     await mcp_session.commit()
     await mcp_service.ensure_builtin_mcp_servers_in_db()

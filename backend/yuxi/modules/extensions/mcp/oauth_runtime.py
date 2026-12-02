@@ -3,12 +3,11 @@
 import json
 
 import httpx
-from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.extensions.mcp.oauth_config import STATIC_AUTH_MODES, config_revision
 from yuxi.modules.extensions.mcp.oauth_service import MCPOAuthService
-from yuxi.modules.extensions.mcp.runtime import to_camel_case
+from yuxi.modules.extensions.mcp.runtime import load_mcp_tools
 from yuxi.shared.errors import StateConflictError
 
 
@@ -60,19 +59,12 @@ class PersonalMCPAuth(httpx.Auth):
             raise StateConflictError("连接器服务方权限不足，请检查个人账号权限", code="mcp_remote_forbidden")
 
 
-async def personal_mcp_tools(server, uid, *, include_disabled=False, management=False):
+async def personal_mcp_tools(server, uid, *, management=False):
     """个人工具绑定可信用户与配置修订，传给 adapter 的配置不含凭据。"""
     if not uid:
         raise StateConflictError("连接器个人授权缺少运行用户身份")
     config = server.to_mcp_config()
-    config.pop("disabled_tools", None)
     config["auth"] = PersonalMCPAuth(
         server.slug, uid, config_revision(server), auth_mode=server.auth_mode, url=server.url, management=management
     )
-    tools = await MultiServerMCPClient({server.slug: config}).get_tools()
-    for tool in tools:
-        if tool.metadata is None:
-            tool.metadata = {}
-        tool.metadata["id"] = f"mcp__{to_camel_case(server.slug)}__{to_camel_case(tool.name)}"
-        tool.handle_tool_error = True
-    return tools if include_disabled else [tool for tool in tools if tool.name not in (server.disabled_tools or [])]
+    return await load_mcp_tools(server.slug, config, redact_errors=False)
