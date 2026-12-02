@@ -458,6 +458,37 @@ def test_unconfirmed_command_stop_never_returns_successful_timeout(manager, monk
         assert engine.removed == ["cid1"]
 
 
+@pytest.mark.parametrize("exit_code", [7, 124])
+def test_observed_exec_eof_is_not_timed_out_by_delayed_inspect(manager, monkeypatch, exit_code):
+    """Docker 流在期限内结束时，后续 inspect 的延迟不改变真实退出。"""
+    value, engine, _ = manager
+    monkeypatch.setattr(engine, "create_exec", lambda *_args, **_kwargs: "exec-1", raising=False)
+    monkeypatch.setattr(engine, "start_exec", lambda *_args, **_kwargs: (b"done", False), raising=False)
+
+    def delayed_inspect(_exec_id):
+        """模拟 Docker 执行结束后控制端迟报退出码。"""
+        time.sleep(1.1)
+        return exit_code
+
+    monkeypatch.setattr(engine, "inspect_exec", delayed_inspect, raising=False)
+    result = value.execute(
+        uid="one",
+        run_id="run-1",
+        owner="worker:1",
+        command_id="cmd",
+        command=f"exit {exit_code}",
+        cwd="/home/user",
+        workdir="projects/demo",
+        timeout_seconds=1,
+        output_budget=1024,
+        stdin_b64=None,
+        python=False,
+        envs={},
+        observe_progress=True,
+    )
+    assert result == {"output": "done", "exit_code": exit_code, "truncated": False, "status": "exited"}
+
+
 def test_container_cwd_rejects_traversal(manager):
     """容器 cwd 不接受词法越界或对象 URL。"""
     value, _, _ = manager

@@ -259,7 +259,7 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
             run_id=run_id,
             owner="integration-owner",
             command_id=command_id,
-            command="sleep 30; echo late",
+            command="printf 'started'; sleep 30; echo late",
             cwd="/home/user",
             workdir="projects/demo",
             timeout_seconds=60,
@@ -267,15 +267,24 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
             stdin_b64=None,
             python=False,
             envs={},
+            observe_progress=True,
         )
 
     thread = threading.Thread(target=lambda: context.run(long_running))
     thread.start()
-    time.sleep(1)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        progress = value.exec_progress(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id)
+        if progress["output"]:
+            break
+        time.sleep(0.05)
+    assert progress == {"status": "running", "output": "started", "truncated": False}
     assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is True
     thread.join(10)
     assert thread.is_alive() is False
     assert result["value"]["exit_code"] in {137, 143}
+    assert result["value"]["status"] == "cancelled"
+    assert result["value"]["output"] == "started"
     assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": True}
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": False, "reason": "not_found"}

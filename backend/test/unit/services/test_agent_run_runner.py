@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock
 import pytest
 from arq.worker import RetryJob
 
-import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.bootstrap.worker as worker_bootstrap
 import yuxi.modules.agents.services.event_writer as event_writer
 import yuxi.modules.agents.services.leases as leases
+import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.modules.agents.services.runner as runner
 from yuxi.modules.agents.services.execution import RunExecutionResult
 
@@ -20,6 +20,12 @@ from yuxi.modules.agents.services.execution import RunExecutionResult
 def api_key_derivation_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-that-is-at-least-32-chars")
     monkeypatch.setenv("API_KEY_DERIVATION_SECRET", "test-api-key-derivation-secret-32-chars")
+
+
+@pytest.fixture(autouse=True)
+def no_prior_shell_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟没有历史命令许可的普通 Run；重试拒绝由真实 worker E2E 验证。"""
+    monkeypatch.setattr(runner.ToolMessageAuditRepository, "has_shell_execution_claim", AsyncMock(return_value=False))
 
 
 class _RaisingAsyncIter:

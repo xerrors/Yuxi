@@ -18,6 +18,7 @@ import httpx
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult, append_output_tail
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_env, sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter, Environment
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
@@ -226,10 +227,11 @@ class CubeSandboxProvider:
         output_budget: int | None = None,
         python: bool = False,
         workdir: str | None = None,
+        observation: CommandObservation | None = None,
     ):
         """流式运行独立进程组，取消不依赖 Python 线程终止。"""
         cancelled = cancelled or threading.Event()
-        command_id = uuid.uuid4().hex
+        command_id = observation.id if observation else uuid.uuid4().hex
         with self.repository.user_lock(uid) as connection:
             environment = self._ensure(connection, uid)
             generation = self.repository.environment(connection, uid)["generation"]
@@ -238,6 +240,7 @@ class CubeSandboxProvider:
         output = bytearray()
         truncated = False
         stopped = False
+        timed_out = False
         pgid = None
         finished = threading.Event()
 
@@ -251,9 +254,11 @@ class CubeSandboxProvider:
 
         def watch():
             """同时响应超时和协程取消，命令流阻塞也能发送终止信号。"""
+            nonlocal timed_out
             deadline = time.monotonic() + timeout
             while not finished.wait(0.1):
-                if cancelled.is_set() or time.monotonic() >= deadline:
+                timed_out = not cancelled.is_set() and time.monotonic() >= deadline
+                if cancelled.is_set() or timed_out:
                     stop()
                     return
 
@@ -271,22 +276,34 @@ class CubeSandboxProvider:
                 if "start" in event:
                     pgid = int(event["start"]["pid"])
                     self.repository.command_started(command_id, pgid)
+                    if observation:
+                        observation.update(CommandResult("running"))
                 if cancelled.is_set():
                     return output.decode("utf-8", errors="replace"), 143, truncated
                 data = event.get("data", {})
                 for channel in ("stdout", "stderr"):
                     if channel in data:
                         raw = base64.b64decode(data[channel], validate=True)
+                        if observation:
+                            truncated |= append_output_tail(output, raw, budget)
+                            continue
                         remaining = max(0, budget - len(output))
                         output.extend(raw[:remaining])
                         truncated |= len(raw) > remaining
+                if observation and data:
+                    observation.update(CommandResult("running", output.decode("utf-8", errors="replace"), truncated=truncated))
                 if "end" in event:
                     exit_code = int(event["end"]["exitCode"])
+                    # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
+                    finished.set()
+                    watcher.join()
                     # shell 终态不保证普通后台子进程退出，明确收尾同一组。
                     self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
                     stopped = True
             if not stopped:
                 raise RuntimeError("命令未取得可靠终态")
+            if observation and not cancelled.is_set():
+                observation.update(CommandResult("exited", output.decode("utf-8", errors="replace"), exit_code, truncated))
             return output.decode("utf-8", errors="replace"), exit_code, truncated
         finally:
             finished.set()
@@ -299,6 +316,18 @@ class CubeSandboxProvider:
                     self.repository.mark_cleanup(uid, command_id)
             if stopped:
                 self.repository.finish_command(uid, command_id)
+            if observation and stopped and cancelled.is_set():
+                status = "timed_out" if timed_out else "cancelled"
+                observation.update(CommandResult(status, output.decode("utf-8", errors="replace"), truncated=truncated))
+
+    def observe_command(self, uid: str, observation: CommandObservation) -> CommandResult:
+        """通过当前 Run lease 读取同一次远端流的最近快照。"""
+        owner = sandbox_run_owner.get()
+        if owner is None:
+            raise StateConflictError("读取命令需要活动 Run")
+        with self.repository.connect() as connection:
+            self.repository.require_run_owner(connection, uid, *owner)
+        return observation.snapshot()
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:
         """确认指定 Run 的命令已停止，保留用户 VM 和其他 Run 的命令。"""

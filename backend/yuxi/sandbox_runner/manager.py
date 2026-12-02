@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 from yuxi.infrastructure.filesystem import open_directory_fd
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES
 from yuxi.modules.workspace.paths import normalize_workdir_path, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, normalize_runtime_path
 from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mutation
@@ -321,6 +322,7 @@ class ContainerManager:
         stdin_b64: str | None,
         python: bool,
         envs: dict[str, str],
+        observe_progress: bool = False,
     ) -> dict:
         """确保容器后执行命令，返回合并输出、退出码与截断。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
@@ -357,8 +359,23 @@ class ContainerManager:
                 "timed_out": False,
                 "exec_id": None,
                 "started": False,
+                "progress": None,
             }
         timer = None
+
+        def observe(output: bytearray, truncated: bool) -> None:
+            """只保留 Docker 流已有的有界缓冲，供归属核验后读取。"""
+            with self._exec_lock:
+                if entry := self._execs.get(key):
+                    entry["progress"] = (output, truncated)
+
+        def result(output: str, exit_code: int, truncated: bool, status: str) -> dict:
+            """同步内部消费者继续使用原有结果契约。"""
+            payload = {"output": output, "exit_code": exit_code, "truncated": truncated}
+            if observe_progress:
+                payload["status"] = status
+            return payload
+
         try:
             if stdin_local is not None and stdin_data is not None:
                 with workspace_mutation(uid, data_root=self.local_data_root):
@@ -381,11 +398,12 @@ class ContainerManager:
                 else:
                     cancel_before_start = True
             if cancel_before_start:
-                return {"output": "", "exit_code": 143, "truncated": False}
+                return result("", 143, False, "cancelled")
             with self._exec_lock:
                 entry = self._execs.get(key)
                 if entry is not None:
                     entry["started"] = True
+            deadline = time.monotonic() + timeout_seconds
             timer = threading.Timer(timeout_seconds, self._timeout, args=(run_id, command_id))
             timer.daemon = True
             timer.start()
@@ -395,8 +413,13 @@ class ContainerManager:
                     exec_id,
                     read_timeout=timeout_seconds + 30,
                     output_budget=output_budget,
-                    deadline=time.monotonic() + timeout_seconds + 5,
+                    deadline=deadline + 5,
+                    observe=observe if observe_progress else None,
                 )
+                stream_finished_at = time.monotonic()
+                if observe_progress:
+                    # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
+                    timer.cancel()
                 exit_code = self.engine.inspect_exec(exec_id)
             except ExecDeadlineExceeded as exc:
                 if not self._cancel_until_ack(run_id, command_id):
@@ -406,7 +429,7 @@ class ContainerManager:
                     entry = self._execs.get(key)
                     if entry is not None:
                         entry["timed_out"] = True
-                return {"output": exc.output.decode("utf-8", errors="replace"), "exit_code": 124, "truncated": exc.truncated}
+                return result(exc.output.decode("utf-8", errors="replace"), 124, exc.truncated, "timed_out")
             except Exception as exc:
                 with self._exec_lock:
                     entry = self._execs.get(key) or {}
@@ -416,15 +439,23 @@ class ContainerManager:
                     self.engine.remove_container(container_id)
                     raise SandboxError("命令停止未确认，已销毁本 Run 容器；同 Run 的其他命令也会失败") from exc
                 if timed_out or cancelled:
-                    return {"output": "", "exit_code": 124 if timed_out else 137, "truncated": False}
+                    partial, truncated = entry.get("progress") or (b"", False)
+                    return result(
+                        partial.decode("utf-8", errors="replace"),
+                        124 if timed_out else 137,
+                        truncated,
+                        "timed_out" if timed_out else "cancelled",
+                    )
                 raise self._translate_error(exc) from exc
             with self._exec_lock:
-                timed_out = bool((self._execs.get(key) or {}).get("timed_out"))
-            return {
-                "output": output.decode("utf-8", errors="replace"),
-                "exit_code": 124 if timed_out else exit_code,
-                "truncated": truncated,
-            }
+                entry = self._execs.get(key) or {}
+                timed_out = bool(entry.get("timed_out"))
+                cancelled = bool(entry.get("cancel") and entry["cancel"].is_set())
+            status = "timed_out" if timed_out else "cancelled" if cancelled else "exited"
+            if status == "exited" and exit_code == 124 and stream_finished_at >= deadline:
+                # 来宾的 124 与 shell 自己的 124 共用退出码，未观察到 timer 时无法区分超时。
+                status = "unknown"
+            return result(output.decode("utf-8", errors="replace"), 124 if timed_out else exit_code, truncated, status)
         finally:
             if timer is not None:
                 timer.cancel()
@@ -433,6 +464,25 @@ class ContainerManager:
             if stdin_local is not None:
                 with workspace_cleanup(uid, data_root=self.local_data_root):
                     self._delete_stdin_file(stdin_local)
+
+    def exec_progress(self, *, uid: str, run_id: str, owner: str, command_id: str) -> dict:
+        """只允许活动 attempt 读取自己发起的执行流。"""
+        self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=None)
+        self._validate_identifier(command_id, "command_id")
+        self._validate_run_owner(uid, run_id, owner)
+        with self._exec_lock:
+            entry = self._execs.get((run_id, command_id))
+            if entry is not None and (entry["uid"] != uid or entry["owner"] != owner):
+                raise SandboxConflictError("命令不属于当前 Run attempt")
+            progress = entry["progress"] if entry else None
+            if progress is None:
+                return {"status": "starting", "output": "", "truncated": False}
+            output, truncated = progress
+            return {
+                "status": "running",
+                "output": output[:MODEL_COMMAND_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+                "truncated": truncated or len(output) > MODEL_COMMAND_OUTPUT_BYTES,
+            }
 
     def cancel_exec(self, *, uid: str, run_id: str, owner: str, command_id: str, raise_on_failure: bool = True) -> bool:
         """只杀掉带本次执行标识的容器内进程组。"""

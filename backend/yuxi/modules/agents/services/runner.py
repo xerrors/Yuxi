@@ -29,6 +29,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
+from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.services.checkpoint_state import get_agent_state_view
 from yuxi.modules.agents.services.event_writer import (
@@ -543,9 +544,11 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
     thread_id = run.thread_id
     user = None
     from yuxi.modules.agents.runtime.sandbox import sandbox_run_env, sandbox_run_owner
+    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands, run_commands
 
     sandbox_owner_token = sandbox_run_owner.set((run_id, worker_id))
     sandbox_env_token = sandbox_run_env.set(None)
+    command_token = run_commands.set(None)
     run_ctx = RunContext(run_id=run_id, worker_id=worker_id, uid=uid)
     writer = PublicEventWriter(
         run_id=run_id,
@@ -560,6 +563,13 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
 
         # 准入拒绝共用出口；结算自身失败仍交给外层的取消与重试策略。
         try:
+            # 在当前租约内读持久许可，避免准入前的 Run 快照漏掉刚结束的旧 attempt。
+            async with pg_manager.get_async_session_context() as db:
+                if await ToolMessageAuditRepository(db).has_shell_execution_claim(run_id):
+                    raise RunAdmissionRejected(
+                        "sandbox_command_replay_blocked",
+                        "前一次执行已登记沙盒命令。为避免重复执行，本次运行已停止；如果没有工具终态，命令结果无法确认。",
+                    )
             if not isinstance(run.input_payload, dict):
                 raise RunAdmissionRejected("invalid_input_payload", "run input_payload 必须是对象")
             payload = run.input_payload
@@ -641,6 +651,16 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             raise asyncio.CancelledError(f"run {run_id} cancelled after manifest recorded")
 
         context = prepared_execution.context
+        run_commands.set(
+            RunCommands(
+                run_id=run_id,
+                worker_id=worker_id,
+                thread_id=thread_id,
+                uid=uid,
+                app_id=run.app_id,
+                workdir=context.workdir_relative_path,
+            )
+        )
         meta = {
             "run_id": run_id,
             "turn_id": turn_id,
@@ -829,6 +849,9 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             worker_id=worker_id,
         )
     finally:
+        if commands := run_commands.get():
+            commands.stop()
+        run_commands.reset(command_token)
         sandbox_run_env.reset(sandbox_env_token)
         sandbox_run_owner.reset(sandbox_owner_token)
         await run_ctx.close()

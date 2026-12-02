@@ -15,6 +15,14 @@ Steer 在原事务中提交旧 Run 的 yielded 状态及新 pending Run，提交
 
 Container 模式的部署、挂载、资源限制和能力差异见[Container 沙盒](../advanced/container-sandbox.md)。以下“用户 VM”段落描述 Cube 后端。
 
+## 同一 Run 内的长命令
+
+模型通过 `execute` 启动命令。约 10 秒内取得终态时，工具直接返回结果。窗口结束时，尚未完成的命令以 `starting` 或 `running` 交回模型控制权，并附上命令 ID、最近 16 KiB 的已读输出和截断标记。模型可以调用其他工具，随后用新的 `wait_command` 调用领取同一命令的结果。每次等待都有软窗口，原命令仍受独立硬超时和 Run 生命周期约束。
+
+`exited` 附真实退出码，`timed_out`、`cancelled` 与 `unknown` 表达平台超时、确认取消及结果无法确认。Container 从 Docker 执行流读取进度，Cube 从 envd 执行流读取。句柄只能在原用户、APP、Workdir 和 Run attempt 中使用；工具审计先提交首次执行记录，再允许启动。重放缺少原执行时交付 `unknown`。Worker 重试遇到已登记的命令时停止重跑整段 Run，并保留已有结果。文件操作与 Skill CLI 继续同步等待终态。
+
+同一 Run 有待领取命令时，模型生成的正文不会发布到 SSE 或公开历史。模型尝试直接结束或暂停 Run 时，运行图要求使用新的 `wait_command` 调用；模型无法发出有效调用时，Run 失败并执行原有清理。等待命令随 Run 停止，断线只影响事件订阅。具体取舍见[同一 Run 内等待沙盒长命令](../develop-guides/decisions/implemented/2026-12-03-same-run-command.md)。
+
 ## Cube 用户 VM
 
 每个用户固定一个持久 Cube VM。所有 Agent 对话共用普通账号 `user` 的软件、Home 和配置，自然并发执行；项目的 cwd、Run 结果、协作身份和执行名额仍分别管理。Agent 没有 sudo 权限，平台控制凭据不进入 VM 的环境变量或模型上下文。
@@ -34,7 +42,7 @@ Container 模式的部署、挂载、资源限制和能力差异见[Container �
 
 个人空间可删除对话的工作目录或其上级目录。删除文件后，Project 绑定和对话消息仍可读取。会话打开时检查绑定路径，目录缺失或不可访问时停用发送和恢复执行，并显示原因。后端在执行入口校验同一绑定，托管目录只在新建隐式 Project 时创建。同一路径恢复有效目录后，重新打开原对话即可继续。打开个人空间会初始化默认 `agents/` 目录。直接绑定该路径的 Project 也按路径恢复规则处理。
 
-`runtime/sandbox/backend.py` 保持现有文件和 execute 工具返回协议。`modules/workspace/runtime_files.py` 将共享路径交给宿主文件边界，拒绝 symlink 越界；其他路径通过固定普通账号的受追踪进程访问。Cube v0.7.3 的 HTTP 文件接口不能证明普通用户权限，因此不使用该接口；读写、编辑和搜索均由 VM 内核执行权限边界。模型不能指定执行账号。
+`runtime/sandbox/backend.py` 提供文件操作和同步执行接口。`modules/workspace/runtime_files.py` 将共享路径交给宿主文件边界，拒绝 symlink 越界；其他路径通过固定普通账号的受追踪进程访问。Cube v0.7.3 的 HTTP 文件接口不能证明普通用户权限，因此不使用该接口；读写、编辑和搜索均由 VM 内核执行权限边界。模型不能指定执行账号。
 
 共享 Workspace 是用户工作文件，不是 Home 的备份。成果登记、预览和下载继续读取 Workspace 的最新文件；Home 中的成果需要先复制到 Workspace。个人 Skills 位于 Workspace 的 `agents/skills`，共享投影只包含用户获授权的来源。管理页远程 Skill CLI 在操作者 VM 的请求专属目录中运行，宿主安装边界校验发布文件，只清理该请求目录。
 

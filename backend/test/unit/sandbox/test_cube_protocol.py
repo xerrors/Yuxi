@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -18,6 +19,7 @@ from cubesandbox import Sandbox
 
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
 from yuxi.modules.agents.runtime.sandbox import cube_provider
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube import _CANCEL_SCRIPT, MAX_FRAME_BYTES, CubeAdapter, Environment, connect_events
 from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
@@ -558,6 +560,38 @@ def test_cube_status_keeps_recovery_distinct_from_a_read_failure(persisted_state
     status = CubeSandboxProvider(adapter=SimpleNamespace(state=unavailable), repository=repository).status("uid")
     assert status["state"] == "failed"
     assert status["rebuild_required"] is requires_rebuild
+
+
+def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monkeypatch):
+    """envd 已返回退出后，收尾跨过硬期限也保留已观察到的退出码。"""
+    observation = CommandObservation("command")
+    environment = Environment("vm", "", "")
+    repo = SimpleNamespace(
+        user_lock=lambda uid: nullcontext(),
+        environment=lambda connection, uid: {"generation": 1},
+        command_started=lambda command_id, pgid: None,
+        finish_command=lambda uid, command_id: None,
+    )
+
+    def cancel(_environment, _pgid, _execution_id, *, terminal_confirmed):
+        assert terminal_confirmed
+        time.sleep(1.15)
+
+    adapter = SimpleNamespace(
+        stream=lambda *_args, **_kwargs: iter(
+            [{"start": {"pid": 12}}, {"data": {"stderr": base64.b64encode(b"failure")}}, {"end": {"exitCode": 7}}]
+        ),
+        cancel=cancel,
+    )
+    provider = CubeSandboxProvider(adapter=adapter, repository=repo)
+    monkeypatch.setattr(provider, "_ensure", lambda connection, uid: environment)
+    monkeypatch.setattr(provider, "_add_command", lambda *_: None)
+    assert provider.execute("/uid", "exit 7", "/home/user", 1, observation.cancelled, python=True, observation=observation) == (
+        "failure",
+        7,
+        False,
+    )
+    assert observation.snapshot() == CommandResult("exited", "failure", 7)
 
 
 def _run_cancel_script(env: dict) -> subprocess.CompletedProcess:

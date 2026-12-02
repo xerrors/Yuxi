@@ -28,6 +28,8 @@ from deepagents.backends.sandbox import MAX_BINARY_BYTES, BaseSandbox
 from deepagents.backends.utils import _get_file_type
 
 from yuxi.infrastructure.filesystem import await_io
+from yuxi.infrastructure.observability.logging import logger
+from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, CommandObservation, CommandResult
 from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
 from yuxi.modules.workspace.runtime_files import MAX_FILE_BYTES, RuntimeFiles
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, normalize_runtime_path, runtime_workdir_path
@@ -278,6 +280,32 @@ class UserSandboxBackend(BaseSandbox):
             if not task.cancelled():
                 task.exception()
             raise
+
+    def execute_model_command(self, command: str, timeout: int | None, observation: CommandObservation) -> CommandResult:
+        """为模型调用执行一次命令并保留执行器状态，内部调用继续使用 ExecuteResponse。"""
+        seconds = self._command_timeout_seconds if timeout is None else timeout
+        cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH
+        try:
+            self._provider.execute(
+                self._uid,
+                command,
+                cwd,
+                seconds,
+                observation.cancelled,
+                workdir=self._workdir_path,
+                output_budget=MODEL_COMMAND_OUTPUT_BYTES,
+                observation=observation,
+            )
+        except Exception as exc:
+            logger.warning("Model command result could not be confirmed: error_type={}", type(exc).__name__)
+        last = observation.snapshot()
+        if last.status in {"starting", "running"}:
+            return CommandResult("unknown", last.output, truncated=last.truncated)
+        return last
+
+    def observe_model_command(self, observation: CommandObservation) -> CommandResult:
+        """通过当前沙盒 provider 读取同一次模型命令的有界进度。"""
+        return self._provider.observe_command(self._uid, observation)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """批量上传保留逐项结果，大小与路径校验失败如实回传原因。"""

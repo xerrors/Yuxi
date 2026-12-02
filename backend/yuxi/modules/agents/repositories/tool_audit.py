@@ -126,6 +126,45 @@ class ToolMessageAuditRepository:
 
         return message, True
 
+    async def has_shell_execution_claim(self, run_id: str) -> bool:
+        """检测上一个 attempt 可能已开始的模型命令。"""
+        return (
+            await self.db.scalar(
+                select(Message.id)
+                .where(
+                    Message.run_id == run_id,
+                    Message.message_type == TOOL_AUDIT_MESSAGE_TYPE,
+                    Message.extra_metadata["sandbox_command_id"].as_string().is_not(None),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    async def claim_shell_execution(self, audit: Message, *, created: bool, command_id: str) -> tuple[str, bool]:
+        """将首次启动许可和工具开始事实一起提交，跨 attempt 或 resume 保留重放标记。"""
+        current = (audit.extra_metadata or {}).get("sandbox_command_id")
+        if current:
+            return current, False
+
+        previous = await self.db.scalar(
+            select(Message)
+            .where(
+                Message.turn_id == audit.turn_id,
+                Message.session_record_id == audit.session_record_id,
+                Message.message_type == TOOL_AUDIT_MESSAGE_TYPE,
+                Message.operation_id == audit.operation_id,
+                Message.id != audit.id,
+                Message.started_at.is_not(None),
+                Message.extra_metadata["tool_name"].as_string() == "execute",
+                Message.extra_metadata["source_model_message_id"].as_integer() == audit.extra_metadata["source_model_message_id"],
+            )
+            .limit(1)
+        )
+        identity = (previous.extra_metadata.get("sandbox_command_id") if previous else None) or command_id
+        audit.extra_metadata = {**audit.extra_metadata, "sandbox_command_id": identity}
+        return identity, created and previous is None
+
     async def complete(
         self,
         *,

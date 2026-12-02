@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import httpx
+
+from yuxi.modules.agents.runtime.sandbox.command_result import append_output_tail
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 EXEC_STREAM_STDOUT = 1
@@ -144,6 +146,7 @@ class DockerEngine:
         read_timeout: float,
         output_budget: int,
         deadline: float | None = None,
+        observe: Callable[[bytearray, bool], None] | None = None,
     ) -> tuple[bytes, bool]:
         """读取 stdout/stderr 合并流；超预算继续排空，超过墙钟期限显式失败。"""
         output = bytearray()
@@ -158,16 +161,23 @@ class DockerEngine:
             ) as response,
         ):
             self._check(response)
+            if observe is not None:
+                observe(output, truncated)
             for chunk in response.iter_raw():
                 # 先查期限再消费帧：超期时立即携带已收输出中断流。
                 if deadline is not None and time.monotonic() >= deadline:
                     raise ExecDeadlineExceeded(bytes(output), truncated)
                 for payload in decoder.feed(chunk):
+                    if observe is not None:
+                        truncated |= append_output_tail(output, payload, output_budget)
+                        continue
                     remaining = max(0, output_budget - len(output))
                     if remaining:
                         output.extend(payload[:remaining])
                     if len(payload) > remaining:
                         truncated = True
+                if observe is not None:
+                    observe(output, truncated)
         decoder.finish()
         return bytes(output), truncated
 

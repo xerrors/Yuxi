@@ -6,12 +6,12 @@ import pytest
 from langchain_core.messages import ToolMessage
 from sqlalchemy import select
 
-from test.integration.services.agent_input_fixtures import start_input_run
 from test.integration.services.agent_input_fixtures import sessions as sessions
+from test.integration.services.agent_input_fixtures import start_input_run
 from yuxi.modules.agents.models.messages import TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
 from yuxi.modules.agents.services.message_audits import serialize_tool_audit
+from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
 from yuxi.modules.agents.services.openai_events import OpenAIEventAdapter
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -219,3 +219,67 @@ async def test_checkpoint_tool_error_reconcile_saves_public_items(sessions):
         model = await oracle.scalar(select(Message).where(Message.run_id == run.id, Message.operation_id == "model"))
         assert model.extra_metadata["public_items"]["call:first"]["status"] == "failed"
         assert model.extra_metadata["public_items"]["call:waiting"]["status"] == "in_progress"
+
+
+async def test_shell_claim_reuses_persisted_admission_on_resume(sessions):
+    """跨 Run 重放同一模型声明时，持久许可只允许第一次启动。"""
+    from yuxi.modules.agents.repositories.runs import AgentRunRepository
+    from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
+    from yuxi.modules.agents.services.run_lifecycle import complete_run_runtime_cleanup
+
+    run = await start_input_run(sessions)
+    recorder = RunMessageRecorder(run_id=run.id, thread_id=run.thread_id, worker_id="owner")
+    timestamp = datetime.now(UTC)
+    args = {"command": "printf once"}
+    for sequence, data in enumerate(
+        [
+            {"event": "message-start", "id": "model"},
+            {"event": "content-block-finish", "content": {"type": "tool_call", "id": "shell", "name": "execute", "args": args}},
+            {"event": "message-finish"},
+        ]
+    ):
+        await recorder.consume(
+            {
+                "seq": sequence,
+                "method": "messages",
+                "params": {"timestamp": timestamp.timestamp() * 1000, "namespace": [], "data": (data, {"run_id": "model"})},
+            }
+        )
+    start = {
+        "thread_id": run.thread_id,
+        "tool_call_id": "shell",
+        "tool_name": "execute",
+        "tool_input": args,
+        "sequence": 3,
+        "started_at": timestamp,
+    }
+    async with sessions() as db:
+        tools = ToolMessageAuditRepository(db)
+        audit, created = await tools.start(run_id=run.id, worker_id="owner", **start)
+        assert await tools.claim_shell_execution(audit, created=created, command_id="original") == ("original", True)
+        runs = AgentRunRepository(db)
+        interrupted, finished = await runs.set_terminal_status(run.id, status="interrupted", worker_id="owner")
+        assert finished
+        resumed = await runs.create_run(
+            run_id="resume-shell",
+            thread_id=run.thread_id,
+            uid=run.uid,
+            agent_slug=run.agent_slug,
+            turn_id=run.turn_id,
+            session_record_id=run.session_record_id,
+            resume_from_run_id=run.id,
+            run_type="resume",
+            input_payload={},
+        )
+        await db.commit()
+    assert await complete_run_runtime_cleanup(interrupted)
+    async with sessions() as db:
+        _, acquired = await AgentRunRepository(db).mark_running(resumed.id, worker_id="new-owner", lease_seconds=60)
+        assert acquired
+        tools = ToolMessageAuditRepository(db)
+        audit, created = await tools.start(run_id=resumed.id, worker_id="new-owner", **start)
+        assert await tools.claim_shell_execution(audit, created=created, command_id="replacement") == ("original", False)
+        await db.commit()
+    async with sessions() as oracle:
+        rows = list((await oracle.scalars(select(Message).where(Message.operation_id == "shell"))).all())
+        assert {row.run_id: row.extra_metadata["sandbox_command_id"] for row in rows} == {run.id: "original", resumed.id: "original"}
