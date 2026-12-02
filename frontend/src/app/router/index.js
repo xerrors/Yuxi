@@ -1,7 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import BlankLayout from '@/app/layouts/BlankLayout.vue'
-import { useUserStore } from '@/modules/identity/model/user'
-import { sanitizeRedirect } from '@/modules/identity/model/oidcAutoStart'
+import { readDemoLoginLink, sanitizeRedirect, useUserStore } from '@/modules/identity'
 import { message } from 'ant-design-vue'
 
 const AppLayout = () => import('@/app/layouts/AppLayout.vue')
@@ -18,6 +17,16 @@ const sessionRouteProps = (route) => ({
   agentId: typeof route.query.agent_id === 'string' ? route.query.agent_id : '',
   projectId: typeof route.query.project_id === 'string' ? route.query.project_id : ''
 })
+
+// createWebHistory 会保存初始地址，先取走 fragment，避免凭据进入路由与导航历史。
+let demoLogin = typeof window === 'undefined' ? null : readDemoLoginLink(window)
+
+/** 只把凭据交给首次挂载的登录页。 */
+function takeDemoLogin() {
+  const login = demoLogin
+  demoLogin = null
+  return login
+}
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -39,6 +48,7 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: () => import('../../pages/LoginView.vue'),
+      props: { takeDemoLogin },
       meta: { requiresAuth: false }
     },
     {
@@ -188,6 +198,7 @@ function redirectGuest(to) {
 
 // 按标签迁移已发布的管理链接，并保留标签之外的定位信息。
 router.beforeEach((to) => {
+  if (to.name !== 'login') demoLogin = null
   const { tab } = to.query
   if (to.name === 'AgentManageComp' && (tab === 'providers' || tab === 'integration')) {
     return { name: 'SystemManage', query: to.query, hash: to.hash }
@@ -227,7 +238,7 @@ router.beforeResolve(async (to) => {
   }
 
   // 如果用户已登录但访问登录页，按 redirect 参数跳转
-  if (to.path === '/login' && userStore.isLoggedIn) {
+  if (to.path === '/login' && userStore.isLoggedIn && !demoLogin) {
     return sanitizeRedirect(to.query.redirect)
   }
 

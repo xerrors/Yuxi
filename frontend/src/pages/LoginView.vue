@@ -319,6 +319,8 @@ import { useThemeStore } from '@/shared/model/theme'
 import loginArtwork from '@/assets/login-great-wall.webp'
 import darkLoginArtwork from '@/assets/login-great-wall-dark.webp'
 
+const props = defineProps({ takeDemoLogin: Function })
+const prefill = props.takeDemoLogin?.()
 const router = useRouter()
 const route = useRoute()
 const userStore = useUserStore()
@@ -373,8 +375,8 @@ const lockCountdown = ref(null)
 
 // 登录表单
 const loginForm = reactive({
-  loginId: '', // 支持uid或phone_number登录
-  password: ''
+  loginId: prefill?.loginId ?? '',
+  password: prefill?.password ?? ''
 })
 
 // 管理员初始化表单
@@ -657,7 +659,7 @@ const checkServerHealth = async () => {
 // 组件挂载时
 onMounted(async () => {
   // 如果已登录，按 redirect 参数跳转（不固定跳首页）
-  if (userStore.isLoggedIn) {
+  if (userStore.isLoggedIn && !prefill) {
     router.push(sanitizeRedirect(route.query.redirect))
     return
   }
