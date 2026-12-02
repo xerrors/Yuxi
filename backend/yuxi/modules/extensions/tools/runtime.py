@@ -78,7 +78,7 @@ def register_mcp_tools(context, loaded, *, require_all=False):
 def _bind_mcp_catalog(server, discovered, local_names, registered, pending):
     """校验单个服务并构造模型视图，保留 adapter 已绑定的协议调用。"""
     catalog = {}
-    for tool in discovered.tools:
+    for tool in discovered:
         raw_name = tool.name
         name = raw_name if server in BUILTIN_MCP_SERVERS else external_tool_name(server, raw_name)
         source = pending.get(name) or registered.get(name)
@@ -92,5 +92,5 @@ def _bind_mcp_catalog(server, discovered, local_names, registered, pending):
             if name.startswith("mcp___"):
                 description = f"{server} / {raw_name}\n{description}"
             tool = tool.model_copy(update={"name": name, "description": description})
-        catalog[name] = MCPToolSource(server, raw_name, tool, discovered.revision)
+        catalog[name] = MCPToolSource(server, raw_name, tool)
     return catalog

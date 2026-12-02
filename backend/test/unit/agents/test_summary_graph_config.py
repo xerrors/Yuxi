@@ -7,7 +7,6 @@ import pytest
 
 from yuxi.modules.agents.runtime.agent_backends.chatbot import graph as chatbot_graph
 from yuxi.modules.agents.runtime.middlewares import summary as summary_module
-from yuxi.modules.extensions.mcp.names import MCPToolCatalog
 
 
 def _context(summary_threshold: int = 123) -> SimpleNamespace:
@@ -160,9 +159,7 @@ async def test_graph_namespaces_mcp_tools_alongside_middleware(monkeypatch, tool
     context.mcps = ["remote"]
     context.tools = []
     remote = StructuredTool.from_function(lambda: "remote", name=tool_name, description="远端测试工具")
-    monkeypatch.setattr(
-        mcp_service, "resolve_runtime_mcp_tools", AsyncMock(return_value={"remote": MCPToolCatalog("test-revision", [remote])})
-    )
+    monkeypatch.setattr(mcp_service, "resolve_runtime_mcp_tools", AsyncMock(return_value={"remote": [remote]}))
     monkeypatch.setattr(chatbot_graph, "sync_agent_context_skills", AsyncMock())
     monkeypatch.setattr(chatbot_graph, "create_agent_composite_backend", lambda _context: object())
     monkeypatch.setattr(chatbot_graph, "load_chat_model", lambda **_kwargs: object())

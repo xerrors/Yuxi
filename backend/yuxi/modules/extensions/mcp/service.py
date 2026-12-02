@@ -1,11 +1,10 @@
 """远程 MCP 配置与工具入口：工具按运行装配，个人 OAuth 绑定真实运行用户。"""
 
 import asyncio
-import hashlib
-import json
 from typing import Any
 
 import httpx
+from langchain_core.tools import BaseTool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +12,6 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.extensions.mcp.builtin import BUILTIN_MCP_SERVERS
 from yuxi.modules.extensions.mcp.config import MCPDelegationContextError, RemoteMCPConfig, normalize_mcp_manifest_entry
 from yuxi.modules.extensions.mcp.models import MCPServer
-from yuxi.modules.extensions.mcp.names import MCPToolCatalog
 from yuxi.modules.extensions.mcp.oauth_config import PERSONAL_AUTH_MODES, config_revision, configure_mcp_auth
 from yuxi.modules.extensions.mcp.oauth_runtime import personal_mcp_tools
 from yuxi.modules.extensions.mcp.repository import (
@@ -307,11 +305,11 @@ async def resolve_runtime_mcp_tools(
     server_slugs: list[str],
     *,
     uid: str | None,
-    run_tools: dict[str, MCPToolCatalog] | None = None,
+    run_tools: dict[str, list[BaseTool]] | None = None,
     discovery_locks: dict[str, asyncio.Lock] | None = None,
     unavailable: dict[str, str] | None = None,
     context=None,
-) -> dict[str, MCPToolCatalog]:
+) -> dict[str, list[BaseTool]]:
     """按本人当前权限读取工具，本 Run 的目录由调用方独占持有，不跨运行或用户复用。"""
     from yuxi.infrastructure.postgres.manager import pg_manager
     from yuxi.modules.extensions.mcp.repository import active_mcp_user
@@ -337,7 +335,6 @@ async def resolve_runtime_mcp_tools(
     async def load(server):
         """隔离单服务发现故障，日志和提示只包含安全原因。"""
         try:
-            revision = f"{server.id}:{config_revision(server)}"
             if server.auth_mode in PERSONAL_AUTH_MODES:
                 tools = await personal_mcp_tools(server, uid)
             else:
@@ -345,13 +342,10 @@ async def resolve_runtime_mcp_tools(
                 if server.auth_mode == "delegation":
                     config.pop("headers", None)
                     config.update(await _delegation_connection(server, uid=uid, context=context))
-                    # 委托插件可覆盖清单中的地址；等待点还需绑定本次发现实际使用的端点和受众。
-                    target = [config["transport"], config["url"], config.get("headers"), config.get("delegation_resource")]
-                    revision += ":" + hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
                 else:
                     config["auth"] = SharedMCPAuth(server, config, uid=uid)
                 tools = await load_mcp_tools(server.slug, config)
-            return MCPToolCatalog(revision, tools)
+            return tools
         except Exception as exc:
             reason, permanent = runtime_mcp_failure(exc)
             if permanent:
@@ -373,22 +367,19 @@ async def resolve_runtime_mcp_tools(
         async with locks.setdefault(slug, asyncio.Lock()):
             if slug in run_tools or slug in unavailable:
                 return
-            catalog = await load(server)
-            if catalog is None:
+            tools = await load(server)
+            if tools is None:
                 return
-            if len({tool.name for tool in catalog.tools}) != len(catalog.tools):
+            if len({tool.name for tool in tools}) != len(tools):
                 unavailable[slug] = "工具目录重复声明同名工具，请检查连接器目录"
                 return
-            run_tools[slug] = catalog
+            run_tools[slug] = tools
 
     await asyncio.gather(*(discover(server) for slug, server in servers.items() if slug not in run_tools and slug not in unavailable))
     enabled = {}
     for slug, server in servers.items():
         if slug in run_tools and slug not in unavailable:
-            catalog = run_tools[slug]
-            enabled[slug] = MCPToolCatalog(
-                catalog.revision, [tool for tool in catalog.tools if tool.name not in (server.disabled_tools or [])]
-            )
+            enabled[slug] = [tool for tool in run_tools[slug] if tool.name not in (server.disabled_tools or [])]
     return enabled
 
 

@@ -43,13 +43,12 @@ class RuntimeAuthorizationMiddleware(AgentMiddleware):
         """模型返回后、审批或工具路由前复查账号与 Agent。"""
         async with pg_manager.get_async_session_context() as db:
             await _require_execution_actor(runtime.context, db=db)
-        # 审批后可能更换 Run；在等待点之前固定本批次实际选中的 MCP 来源。
+        # 恢复可能跳过模型节点；本地调用也登记，区分无来源证明的旧等待点。
         sources = runtime.context.mcp_tool_sources or {}
         pending = {}
         for call in getattr(state["messages"][-1], "tool_calls", ()):
             source = sources.get(call["name"])
-            if source is not None:
-                pending[call["id"]] = source.identity
+            pending[call["id"]] = source.identity if source else None
         return {"warnings": capability_warnings(runtime.context), "pending_mcp_calls": pending}
 
     async def awrap_model_call(self, request, handler):
@@ -67,8 +66,11 @@ class RuntimeAuthorizationMiddleware(AgentMiddleware):
         if not tool_allowed(context, name, request.state, mcp_policy):
             return ToolMessage(content="能力受限：当前调用者无权使用该工具。", tool_call_id=request.tool_call["id"], status="error")
         source = context.mcp_tool_sources.get(name)
-        expected = request.state.get("pending_mcp_calls", {}).get(request.tool_call["id"])
-        if expected != (source.identity if source else None):
+        pending = request.state.get("pending_mcp_calls", {})
+        call_id = request.tool_call["id"]
+        if call_id not in pending:
+            return ToolMessage(content="能力受限：调用缺少来源记录，请重新选择工具。", tool_call_id=call_id, status="error")
+        if pending[call_id] != (source.identity if source else None):
             return ToolMessage(content="能力受限：工具来源已改变，请重新选择工具。", tool_call_id=request.tool_call["id"], status="error")
         if source is None:
             return await handler(request)

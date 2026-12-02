@@ -201,7 +201,7 @@ async def runtime_tools(context, *, selection="all"):
     """从正式运行入口取目录，业务预期由真实 HTTP 返回值独立证明。"""
     runtime = SimpleNamespace(uid=context.reader.uid, knowledges=selection, run_id="independent-run")
     loaded = await service.resolve_runtime_mcp_tools(["knowledge"], uid=context.reader.uid, context=runtime)
-    return loaded["knowledge"].tools if "knowledge" in loaded else []
+    return loaded["knowledge"] if "knowledge" in loaded else []
 
 
 async def update_server(context, **values):
@@ -227,7 +227,7 @@ async def test_withdrawn_plugin_mcp_hides_persisted_row_and_revokes_cached_tool(
     async with context.sessions() as db:
         await service.toggle_tool_enabled(db, slug, "search_file")
     loaded = await service.resolve_runtime_mcp_tools([slug], uid=context.reader.uid)
-    tool = next(tool for tool in loaded[slug].tools if tool.name == "list_kbs")
+    tool = next(tool for tool in loaded[slug] if tool.name == "list_kbs")
     assert list_ids(await tool.ainvoke({})) == ["delegation-kb"]
 
     monkeypatch.delitem(service.BUILTIN_MCP_SERVERS, slug)
@@ -288,11 +288,11 @@ async def test_cached_catalog_recovers_tool_enabled_in_same_run(isolated_mcp):
     await update_server(context, disabled_tools=["list_kbs"])
     cache = {}
     before = await service.resolve_runtime_mcp_tools(["knowledge"], uid=context.reader.uid, run_tools=cache, context=context.runtime)
-    assert "list_kbs" not in {tool.name for tool in before["knowledge"].tools}
+    assert "list_kbs" not in {tool.name for tool in before["knowledge"]}
     await update_server(context, disabled_tools=[])
     after = await service.resolve_runtime_mcp_tools(["knowledge"], uid=context.reader.uid, run_tools=cache, context=context.runtime)
-    assert "list_kbs" in {tool.name for tool in after["knowledge"].tools}, "同 Run 重新启用后工具仍从缓存永久消失"
-    restored = next(tool for tool in after["knowledge"].tools if tool.name == "list_kbs")
+    assert "list_kbs" in {tool.name for tool in after["knowledge"]}, "同 Run 重新启用后工具仍从缓存永久消失"
+    restored = next(tool for tool in after["knowledge"] if tool.name == "list_kbs")
     assert list_ids(await restored.ainvoke({})) == ["delegation-kb"]
 
 

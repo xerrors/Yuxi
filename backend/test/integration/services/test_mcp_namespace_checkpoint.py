@@ -16,7 +16,9 @@ from test.support.postgres import postgres_dsn
 from test.unit.middlewares.test_plugins_middleware import RecordingModel
 from yuxi.modules.agents.runtime.base import BaseAgent
 from yuxi.modules.agents.runtime.context import BaseContext
+from yuxi.modules.agents.runtime.middlewares import authorization
 from yuxi.modules.agents.runtime.state import BaseState
+from yuxi.modules.extensions.mcp.names import MCPToolSource
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
@@ -45,6 +47,22 @@ async def open_saver():
             await admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
+@pytest.fixture
+def authorize(monkeypatch):
+    """替换业务身份查询，工具来源校验和持久检查点使用生产实现。"""
+    from unittest.mock import AsyncMock
+
+    @asynccontextmanager
+    async def session():
+        """提供无需业务表的身份查询边界。"""
+        yield None
+
+    monkeypatch.setattr(authorization.pg_manager, "get_async_session_context", session)
+    monkeypatch.setattr(authorization, "_require_execution_actor", AsyncMock())
+    monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value={"remote": set()}))
+    monkeypatch.setattr(authorization, "refresh_execution_authorization", AsyncMock(return_value={"remote": set()}))
+
+
 def model_call(name, call_id):
     """生成给定名称与调用 ID 的确定性模型响应。"""
     return AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": call_id}])
@@ -63,9 +81,9 @@ class CheckpointAgent(BaseAgent):
 
 
 @pytest.mark.parametrize("waiting", [False, True])
-async def test_legacy_checkpoint_history_continues_and_pending_call_cannot_rebind(open_saver, waiting):
-    """旧格式已完成结果可续聊，同名待执行调用不能恢复到新目录中的本地工具。"""
-    ctx = BaseContext(uid="test", thread_id="legacy")
+async def test_legacy_checkpoint_history_continues_and_pending_call_cannot_rebind(open_saver, authorize, waiting):
+    """旧调用缺少来源记录时返回工具错误，模型重选后续聊且不执行同名本地工具。"""
+    ctx = BaseContext(uid="test", thread_id="legacy", tools=["edit_file"], mcps=["remote"], skill_runtime_snapshot={})
     config = {"configurable": {"thread_id": ctx.thread_id, "uid": ctx.uid}}
     effects = []
     alias = "mcp__remote__edit_file"
@@ -90,32 +108,44 @@ async def test_legacy_checkpoint_history_continues_and_pending_call_cannot_rebin
     async with open_saver() as saver:
         local = StructuredTool.from_function(lambda: effects.append("local"), name="edit_file", description="本地文件工具")
         remote = StructuredTool.from_function(lambda: "new-result", name=alias, description="远端工具")
+        ctx.registered_builtin_tool_names = {"edit_file"}
+        ctx.mcp_tool_sources = {alias: MCPToolSource("remote", "edit_file", remote)}
         graph = create_agent(
             RecordingModel(responses=[model_call(alias, "new-call"), AIMessage(content="new-done")]),
             state_schema=BaseState,
             checkpointer=saver,
             tools=[local, remote],
+            middleware=[authorization.RuntimeAuthorizationMiddleware()],
         )
         agent = CheckpointAgent(graph)
         if waiting:
-            with pytest.raises(ValueError, match="命名版本不兼容"):
-                _ = [event async for event in agent.stream_resume_with_state(Command(resume=True), context=ctx, turn_id="old-turn")]
-            assert effects == [] and (await graph.aget_state(config)).next
+            _ = [event async for event in agent.stream_resume_with_state(Command(resume=True), context=ctx)]
         else:
             assert effects == ["legacy"]
-        _ = [event async for event in agent.stream_messages_with_state([("user", "continue")], context=ctx, turn_id="new-turn")]
+            _ = [event async for event in agent.stream_messages_with_state([("user", "continue")], context=ctx)]
         saved = await graph.aget_state(config)
-        assert saved.values["mcp_namespace_turn_id"] == "new-turn" and not saved.next
+        assert not saved.next and saved.values["pending_mcp_calls"] == {}
         results = {message.tool_call_id: message for message in saved.values["messages"] if isinstance(message, ToolMessage)}
-        if not waiting:
+        if waiting:
+            assert results["old-call"].status == "error" and "缺少来源记录" in results["old-call"].content
+        else:
             assert (results["old-call"].name, results["old-call"].content) == ("edit_file", "old-remote-result")
         assert (results["new-call"].name, results["new-call"].content) == (alias, "new-result")
         assert "local" not in effects
 
 
-async def test_current_waitpoint_requires_its_own_turn_and_resumes(open_saver):
-    """新命名下普通等待可恢复，相邻 Turn 的标记不能授权这次恢复。"""
-    ctx = BaseContext(uid="test", thread_id="current")
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_current_waitpoint_requires_its_own_call_record_and_resumes(open_saver, authorize, recorded):
+    """本地等待可恢复，但其他调用的记录不能授权缺少来源证明的调用。"""
+    ctx = BaseContext(
+        uid="test",
+        thread_id="current",
+        tools=["ask"],
+        registered_builtin_tool_names={"ask"},
+        mcp_tool_sources={},
+        skill_runtime_snapshot={},
+    )
+    config = {"configurable": {"thread_id": ctx.thread_id, "uid": ctx.uid}}
     effects = []
 
     def prompt():
@@ -129,40 +159,27 @@ async def test_current_waitpoint_requires_its_own_turn_and_resumes(open_saver):
             RecordingModel(responses=[model_call("ask", "ask")]),
             state_schema=BaseState,
             tools=[StructuredTool.from_function(prompt, name="ask")],
+            middleware=[authorization.RuntimeAuthorizationMiddleware()],
             checkpointer=saver,
         )
-        _ = [event async for event in CheckpointAgent(graph).stream_messages_with_state(["hi"], context=ctx, turn_id="current-turn")]
+        _ = [event async for event in CheckpointAgent(graph).stream_messages_with_state(["hi"], context=ctx)]
+        assert (await graph.aget_state(config)).values["pending_mcp_calls"] == {"ask": None}
+        if not recorded:
+            await graph.aupdate_state(config, {"pending_mcp_calls": {"other-call": None}})
     async with open_saver() as saver:
         graph = create_agent(
             RecordingModel(responses=[AIMessage(content="answered")]),
             state_schema=BaseState,
             tools=[StructuredTool.from_function(prompt, name="ask")],
+            middleware=[authorization.RuntimeAuthorizationMiddleware()],
             checkpointer=saver,
         )
-        agent = CheckpointAgent(graph)
-        with pytest.raises(ValueError, match="命名版本不兼容"):
-            _ = [event async for event in agent.stream_resume_with_state(Command(resume="wrong"), context=ctx, turn_id="other-turn")]
-        _ = [event async for event in agent.stream_resume_with_state(Command(resume="right"), context=ctx, turn_id="current-turn")]
-        assert effects == ["right"]
-
-
-async def test_cutover_blocks_any_open_turn_including_waiting_without_running_workers():
-    """执行发布脚本本身，检查旧版回滚依赖的停写门槛。"""
-    from pathlib import Path
-
-    from psycopg.errors import RaiseException
-
-    script = Path(__file__).resolve().parents[4] / "scripts/check-mcp-namespace-cutover.sql"
-    if not script.exists() and not (script.parents[1] / "AGENTS.md").exists():
-        pytest.skip("仅挂载后端的容器没有仓库根目录，发布脚本在宿主集成测试执行")
-    check = script.read_text()
-    async with await AsyncConnection.connect(postgres_dsn(), autocommit=True) as db:
-        await db.execute("CREATE TEMP TABLE agent_turns (status text NOT NULL)")
-        await db.execute("INSERT INTO agent_turns VALUES ('completed'), ('failed'), ('cancelled')")
-        await db.execute(check)
-        for status in ("running", "waiting", "cancelling"):
-            await db.execute("INSERT INTO agent_turns VALUES (%s)", (status,))
-            with pytest.raises(RaiseException, match="仍有未结束的 Turn"):
-                await db.execute(check)
-            await db.execute("DELETE FROM agent_turns WHERE status=%s", (status,))
-        await db.execute(check)
+        _ = [event async for event in CheckpointAgent(graph).stream_resume_with_state(Command(resume="right"), context=ctx)]
+        saved = await graph.aget_state(config)
+        assert not saved.next
+        result = next(message for message in saved.values["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "ask")
+        assert effects == (["right"] if recorded else [])
+        if recorded:
+            assert result.status == "success" and result.content == "right"
+        else:
+            assert result.status == "error" and "缺少来源记录" in result.content

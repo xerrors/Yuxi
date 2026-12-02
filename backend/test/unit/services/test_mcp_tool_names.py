@@ -6,7 +6,7 @@ import pytest
 from langchain_core.tools import StructuredTool
 
 from yuxi.modules.agents.runtime.context import BaseContext
-from yuxi.modules.extensions.mcp.names import MCPToolCatalog, external_tool_name
+from yuxi.modules.extensions.mcp.names import external_tool_name
 from yuxi.modules.extensions.tools import runtime
 
 
@@ -43,13 +43,13 @@ def test_collision_preserves_entire_healthy_catalog_and_repeated_registration(mo
     other = StructuredTool.from_function(lambda: "other", name="a b", description="other")
     independent = StructuredTool.from_function(lambda: "independent", name="safe", description="ok")
     monkeypatch.setattr(runtime, "external_tool_name", lambda server, raw: "mcp___0123" if raw != "safe" else "safe_name")
-    bound = runtime.register_mcp_tools(context, {"one": MCPToolCatalog("one", [first]), "two": MCPToolCatalog("two", [independent, other])})
+    bound = runtime.register_mcp_tools(context, {"one": [first], "two": [independent, other]})
     assert set(context.mcp_unavailable) == {"two"}
     assert set(bound) == {"one"} and set(context.mcp_tool_sources) == {"mcp___0123"}
     actual = bound["one"][0]
     assert actual.invoke({}) == "first" and first.name == "a.b"
     assert "one / a.b" in actual.description
-    assert runtime.register_mcp_tools(context, {"one": MCPToolCatalog("one", [first])})["one"][0] is actual
+    assert runtime.register_mcp_tools(context, {"one": [first]})["one"][0] is actual
 
 
 def test_failed_multi_server_activation_keeps_independent_plugin_available():
@@ -58,13 +58,10 @@ def test_failed_multi_server_activation_keeps_independent_plugin_available():
     alias = "mcp__team-a__edit_file"
     external = StructuredTool.from_function(lambda: "external", name="edit_file", description="外部编辑")
     builtin = StructuredTool.from_function(lambda: "builtin", name=alias, description="内置服务")
-    builtin_catalog = MCPToolCatalog("builtin-revision", [builtin])
     with pytest.raises(ValueError, match="工具名冲突"):
-        runtime.register_mcp_tools(
-            context, {"team-a": MCPToolCatalog("external-revision", [external]), "deepwiki-official": builtin_catalog}, require_all=True
-        )
+        runtime.register_mcp_tools(context, {"team-a": [external], "deepwiki-official": [builtin]}, require_all=True)
     assert context.mcp_tool_sources == {}
     assert context.mcp_unavailable == {}
-    selected = runtime.register_mcp_tools(context, {"deepwiki-official": builtin_catalog}, require_all=True)
+    selected = runtime.register_mcp_tools(context, {"deepwiki-official": [builtin]}, require_all=True)
     assert selected["deepwiki-official"][0].invoke({}) == "builtin"
     assert context.mcp_tool_sources[alias].server == "deepwiki-official"

@@ -408,7 +408,6 @@ async def stream_agent_execution(
         if model_request_recorder is not None:
             callbacks.append(model_request_recorder)
         kwargs = {
-            "turn_id": meta["turn_id"],
             "context": context,
             "metadata": langfuse_run.metadata,
             "tags": langfuse_run.tags,

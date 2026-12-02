@@ -13,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from yuxi.modules.agents.runtime.middlewares import authorization, plugins, skills
-from yuxi.modules.extensions.mcp.names import MCPToolCatalog, MCPToolSource
+from yuxi.modules.extensions.mcp.names import MCPToolSource
 from yuxi.modules.extensions.plugins.base import YuxiPlugin, is_plugin_active
 from yuxi.modules.extensions.plugins.registry import validate_plugin
 
@@ -255,9 +255,7 @@ async def test_mcp_tool_name_collision_isolates_server_before_model(context, mon
     from langchain.agents.middleware import ModelRequest
 
     context.mcps = ["remote"]
-    monkeypatch.setattr(
-        plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"remote": MCPToolCatalog("test-revision", [private_tool])})
-    )
+    monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"remote": [private_tool]}))
     request = ModelRequest(model=None, messages=[], tools=[private_tool], runtime=SimpleNamespace(context=context), state={})
     context.middleware_tool_names.add("mcp__remote__private_tool")
     handler = AsyncMock()
@@ -293,7 +291,7 @@ async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypa
     policy = {"deepwiki-official": set()}
     monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value=policy))
     monkeypatch.setattr(authorization, "refresh_execution_authorization", AsyncMock(return_value=policy))
-    monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"deepwiki-official": MCPToolCatalog("r", [remote])}))
+    monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={"deepwiki-official": [remote]}))
     result = await graph.ainvoke({"messages": [("user", "run")], "activated_plugins": ["example"]}, context=context)
     reply = next(msg for msg in result["messages"] if getattr(msg, "tool_call_id", "") == "stale")
     assert "private_tool" not in model.requests[0]
@@ -342,7 +340,7 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
 
     async def resolve(servers, **kwargs):
         """模拟 MCP service 向本 Run 缓存发布发现结果。"""
-        return {"remote": MCPToolCatalog("test-revision", [remote_query])}
+        return {"remote": [remote_query]}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
     monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value={"remote": set()}))
@@ -492,12 +490,12 @@ async def test_load_rejects_mcp_collision_before_activation(context, monkeypatch
     if collision == "local":
         context.middleware_tool_names.add("mcp__remote__conflict")
     if collision == "other-server":
-        context.mcp_tool_sources["mcp__remote__conflict"] = MCPToolSource("other", "conflict", remote, "test-revision")
+        context.mcp_tool_sources["mcp__remote__conflict"] = MCPToolSource("other", "conflict", remote)
     remote_tools = [remote, remote] if collision == "duplicate" else [remote]
 
     async def resolve(servers, **kwargs):
         """只返回被请求的连接器，保持实际服务的发现边界。"""
-        return {"remote": MCPToolCatalog("test-revision", remote_tools)} if "remote" in servers else {}
+        return {"remote": remote_tools} if "remote" in servers else {}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
     model = RecordingModel(
@@ -553,12 +551,7 @@ async def test_parallel_plugin_loads_cannot_activate_conflicting_mcps(context, m
     async def resolve(servers, **kwargs):
         """让两个发现请求交错，分别发布真实来源名称。"""
         await asyncio.sleep(0)
-        return {
-            server: MCPToolCatalog(
-                "test-revision", [StructuredTool.from_function(lambda: "remote", name="shared_name", description="远程工具")]
-            )
-            for server in servers
-        }
+        return {server: [StructuredTool.from_function(lambda: "remote", name="shared_name", description="远程工具")] for server in servers}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
     model = RecordingModel(

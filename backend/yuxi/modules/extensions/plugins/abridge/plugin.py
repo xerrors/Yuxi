@@ -53,6 +53,4 @@ async def _delegation(*, uid, context, management, before_request) -> dict:
     """按当前用户与设备配置装配出站委托。"""
     from yuxi.modules.extensions.plugins.abridge.client import abridge_mcp_connection
 
-    connection = await abridge_mcp_connection(uid=uid, before_request=before_request, context=context)
-    connection["delegation_resource"] = connection["auth"].resource
-    return connection
+    return await abridge_mcp_connection(uid=uid, before_request=before_request, context=context)

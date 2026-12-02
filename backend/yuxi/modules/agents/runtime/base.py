@@ -7,7 +7,6 @@ from typing import Any
 
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.stream.transformers import CustomTransformer
-from langgraph.types import Command
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.context import DEFAULT_MAX_EXECUTION_STEPS, BaseContext, resolve_agent_resource_options
@@ -90,7 +89,6 @@ class BaseAgent(ABC):
         graph_input,
         *,
         context: BaseContext,
-        turn_id: str | None = None,
         callbacks=None,
         metadata=None,
         tags=None,
@@ -117,15 +115,6 @@ class BaseAgent(ABC):
             input_config["tags"] = list(tags)
         if run_name:
             input_config["run_name"] = run_name
-
-        # 旧检查点只有工具名。恢复会跳过模型节点，必须在任何工具处理器之前核对命名契约。
-        if "mcp_namespace_turn_id" in getattr(graph, "channels", ()):
-            if isinstance(graph_input, Command):
-                saved = await graph.aget_state(input_config)
-                if not turn_id or saved.values.get("mcp_namespace_turn_id") != turn_id:
-                    raise ValueError("等待中的调用与当前工具命名版本不兼容，请重新发送请求")
-            elif turn_id:
-                graph_input = {**graph_input, "mcp_namespace_turn_id": turn_id}
 
         context.steer_before_model = False
         async with await graph.astream_events(

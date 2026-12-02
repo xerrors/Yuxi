@@ -165,7 +165,7 @@ async def runtime_mcp_servers(db, slugs, user_id):
     ).all()
 
 
-async def runtime_mcp_policy(db, server_id, uid):
+async def runtime_mcp_policy(db, slug, uid):
     """同一语句读取有效调用者和最新服务策略，不读取个人凭据。"""
     from yuxi.modules.identity.models import User
 
@@ -173,7 +173,7 @@ async def runtime_mcp_policy(db, server_id, uid):
         await db.execute(
             select(User, MCPServer)
             .select_from(User)
-            .outerjoin(MCPServer, (MCPServer.id == server_id) & _published())
+            .outerjoin(MCPServer, (MCPServer.slug == slug) & _published())
             .where(User.uid == uid, User.is_deleted == 0)
             .execution_options(populate_existing=True)
         )

@@ -181,15 +181,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 ### 切换 MCP 工具命名版本
 
-从外部 MCP 使用原名的部署切换到模型别名，或从别名版本回滚时，关闭外部提交入口并暂停定时触发。在原版本完成工作，或通过正常取消入口结束仍在等待审批、回答或协作的 Turn。停止该实例的所有 API 和 worker 后，在业务库运行只读检查。使用 Compose 内置 PostgreSQL 时，在包含新版本检查脚本的源码目录执行：
-
-```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml exec -T postgres \
-  sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-  < scripts/check-mcp-namespace-cutover.sql
-```
-
-命令成功且消费者保持停机时才切换镜像。失败时保留原版本，完成或取消剩余工作后重新停机检查。只查看运行中的 worker 作业会漏掉等待中的 Turn。采用 MCP 命名通道的图会拒绝恢复缺少本 Turn 命名标记的旧等待点；旧版无法识别该标记，回滚依赖上述停写检查。已完成对话可在原线程续聊，历史工具名及调用 ID 保留。
+工具命名切换不修改表结构、历史消息或个人凭据，不需要数据迁移。新版拒绝执行缺少逐调用来源记录的旧等待调用，并返回工具错误供模型重新选择；已完成对话可在原线程续聊。回滚前须关闭提交入口、暂停定时触发，用当前版本完成或正常取消所有未结束的 Turn，再停止全部 API 和 worker 切换镜像；旧版不识别来源记录，不能安全恢复新版等待点。
 
 ### 会话状态迁移
 

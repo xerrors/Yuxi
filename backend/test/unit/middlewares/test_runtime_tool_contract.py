@@ -18,7 +18,7 @@ def context():
         mcps=["server"],
         registered_builtin_tool_names={"local", "gated"},
         middleware_tool_names={"read_file"},
-        mcp_tool_sources={"remote": MCPToolSource("server", "remote", None, "test-revision")},
+        mcp_tool_sources={"remote": MCPToolSource("server", "remote", None)},
         skill_runtime_snapshot={"effective_skills": [], "preloaded_skills": [], "runtime_skills": {}},
     )
 

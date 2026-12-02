@@ -8,7 +8,7 @@ from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.runtime.middlewares.authorization import tool_allowed
 from yuxi.modules.extensions.mcp.names import MCPToolSource
 
-PENDING_REMOTE_CALLS = {"call": {"server": "remote", "raw_name": "remote_tool", "revision": "test-revision"}}
+PENDING_REMOTE_CALLS = {"call": {"server": "remote", "raw_name": "remote_tool"}}
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def context(monkeypatch):
         tools=[],
         mcps=[],
         registered_builtin_tool_names=set(),
-        mcp_tool_sources={"remote_tool": MCPToolSource("remote", "remote_tool", None, "test-revision")},
+        mcp_tool_sources={"remote_tool": MCPToolSource("remote", "remote_tool", None)},
         skill_runtime_snapshot={
             "plugin_entry_contents": {"skill": "instructions"},
             "effective_skills": ["skill"],
@@ -95,7 +95,7 @@ def test_abridge_direct_selection_cannot_bypass_plugin_activation():
     context = BaseContext(
         mcps=["abridge"],
         plugins=["abridge"],
-        mcp_tool_sources={"devices_list": MCPToolSource("abridge", "devices_list", None, "test-revision")},
+        mcp_tool_sources={"devices_list": MCPToolSource("abridge", "devices_list", None)},
         registered_builtin_tool_names=set(),
         skill_runtime_snapshot={
             "plugin_entry_contents": {"abridge": "device instructions"},
@@ -120,7 +120,7 @@ def test_base_tool_is_allowed_without_configuration_skill_or_run(context, mcp_po
     """基础工具使用统一白名单，不依赖配置、Skill 或 Run 是否存在。"""
     context.registered_builtin_tool_names.add(name)
     assert tool_allowed(context, name, {}, mcp_policy)
-    context.mcp_tool_sources[name] = MCPToolSource("remote", name, None, "test-revision")
+    context.mcp_tool_sources[name] = MCPToolSource("remote", name, None)
     assert not tool_allowed(context, name, {}, mcp_policy)
 
 
@@ -691,3 +691,81 @@ async def test_mcp_permission_error_is_not_converted_to_tool_failure(monkeypatch
         await ToolErrorGuardMiddleware().awrap_tool_call(request, authorized)
     assert caught.value.__cause__ is failure
     assert context.mcp_unavailable == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["missing", "other-call", "server", "raw-name", "local-to-mcp", "mcp-to-local", "same"])
+async def test_tool_call_requires_its_recorded_source(monkeypatch, context, change):
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import ToolMessage
+
+    from yuxi.modules.agents.runtime.middlewares import authorization
+
+    context.mcps = ["remote"]
+    context.tools = ["remote_tool"]
+    context.registered_builtin_tool_names.add("remote_tool")
+    monkeypatch.setattr(authorization, "_refresh_execution_resources", AsyncMock(return_value={"remote": set()}))
+    expected = dict(PENDING_REMOTE_CALLS["call"])
+    pending = {"call": expected}
+    if change == "missing":
+        pending = {}
+    elif change == "other-call":
+        pending = {"other": expected}
+    elif change == "server":
+        expected["server"] = "other"
+    elif change == "raw-name":
+        expected["raw_name"] = "other_tool"
+    elif change == "local-to-mcp":
+        pending["call"] = None
+    elif change == "mcp-to-local":
+        context.mcp_tool_sources = {}
+    request = SimpleNamespace(
+        runtime=SimpleNamespace(context=context),
+        state={"pending_mcp_calls": pending},
+        tool_call={"name": "remote_tool", "id": "call"},
+    )
+    handler = AsyncMock(return_value=ToolMessage(content="correct-source", tool_call_id="call"))
+    result = await authorization.RuntimeAuthorizationMiddleware().awrap_tool_call(request, handler)
+    if change == "same":
+        assert result.status == "success" and result.content == "correct-source"
+    else:
+        assert result.status == "error"
+        assert ("缺少来源记录" if change in {"missing", "other-call"} else "来源已改变") in result.content
+        handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_after_model_replaces_batch_and_records_local_calls(monkeypatch, context):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import AIMessage
+
+    from yuxi.modules.agents.runtime.middlewares import authorization
+
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    monkeypatch.setattr(authorization.pg_manager, "get_async_session_context", session)
+    monkeypatch.setattr(authorization, "_require_execution_actor", AsyncMock())
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "remote_tool", "id": "remote", "args": {}},
+                    {"name": "read_file", "id": "local", "args": {}},
+                ],
+            )
+        ],
+        "pending_mcp_calls": {"old": None},
+    }
+    middleware = authorization.RuntimeAuthorizationMiddleware()
+    runtime = SimpleNamespace(context=context)
+    update = await middleware.aafter_model(state, runtime)
+    assert update["pending_mcp_calls"] == {"remote": {"server": "remote", "raw_name": "remote_tool"}, "local": None}
+    state.update(update)
+    state["messages"] = [AIMessage(content="done")]
+    assert (await middleware.aafter_model(state, runtime))["pending_mcp_calls"] == {}

@@ -14,15 +14,6 @@ class MCPToolIdentity(TypedDict):
 
     server: str
     raw_name: str
-    revision: str
-
-
-@dataclass(frozen=True, slots=True)
-class MCPToolCatalog:
-    """保存发现时的连接修订及与该连接绑定的原始工具。"""
-
-    revision: str
-    tools: list[BaseTool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +23,11 @@ class MCPToolSource:
     server: str
     raw_name: str
     tool: BaseTool
-    revision: str
 
     @property
     def identity(self) -> MCPToolIdentity:
         """提取可持久化并跨 Run 核对的协议身份。"""
-        return {"server": self.server, "raw_name": self.raw_name, "revision": self.revision}
+        return {"server": self.server, "raw_name": self.raw_name}
 
 
 def external_tool_name(slug: str, raw_name: str) -> str:

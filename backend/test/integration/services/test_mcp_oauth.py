@@ -268,7 +268,6 @@ async def scenario(monkeypatch):
                 )
             )
             await db.commit()
-            fixture_id = await db.scalar(select(MCPServer.id).where(MCPServer.slug == "fixture"))
             headers = {
                 user.uid: {"Authorization": "Bearer " + AuthUtils.create_access_token({"sub": str(user.id), "auth_method": "password"})}
                 for user in users
@@ -292,7 +291,6 @@ async def scenario(monkeypatch):
                 "app": app,
                 "db": factory,
                 "schema": schema,
-                "server_id": fixture_id,
                 "headers": headers,
                 "codes": codes,
                 "identities": identities,
@@ -342,10 +340,10 @@ async def test_personal_tools_use_own_identity_and_old_tool_stops_after_disconne
     alice_context, bob_context = BaseContext(uid="alice"), BaseContext(uid="bob")
     assert alice_context.mcp_tools is not bob_context.mcp_tools
     assert (await finish(scenario, await begin(scenario))).status_code == 200
-    alice = (await resolve_runtime_mcp_tools(["fixture"], uid=alice_context.uid, run_tools=alice_context.mcp_tools))["fixture"].tools[0]
+    alice = (await resolve_runtime_mcp_tools(["fixture"], uid=alice_context.uid, run_tools=alice_context.mcp_tools))["fixture"][0]
     assert "alice" in str(await alice.ainvoke({}))
     assert (await finish(scenario, await begin(scenario, "bob"), "bob")).status_code == 200
-    bob = (await resolve_runtime_mcp_tools(["fixture"], uid=bob_context.uid, run_tools=bob_context.mcp_tools))["fixture"].tools[0]
+    bob = (await resolve_runtime_mcp_tools(["fixture"], uid=bob_context.uid, run_tools=bob_context.mcp_tools))["fixture"][0]
     assert "bob" in str(await bob.ainvoke({}))
     assert "alice" in str(await alice.ainvoke({}))
     assert scenario["current"]["register_count"] == 1
@@ -408,7 +406,7 @@ async def test_concurrent_refresh_rotates_once_and_disconnect_wins(scenario):
     async def access():
         """每个 worker 使用独立数据库事务。"""
         async with scenario["db"]() as db:
-            return await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+            return await MCPOAuthService(db).access_token("fixture", "alice")
 
     left, right = await asyncio.gather(access(), access())
     assert left == right and scenario["current"]["refresh_count"] == 1
@@ -444,7 +442,7 @@ async def test_invalid_refresh_and_changed_config_require_reconnect(scenario):
     scenario["current"]["invalid_grant"] = True
     async with scenario["db"]() as db:
         with pytest.raises(StateConflictError):
-            await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+            await MCPOAuthService(db).access_token("fixture", "alice")
     async with scenario["db"]() as db:
         assert (await db.scalar(select(MCPConnection))).status == "reconnect_required"
     scenario["current"]["invalid_grant"] = False
@@ -455,14 +453,14 @@ async def test_invalid_refresh_and_changed_config_require_reconnect(scenario):
         await db.commit()
     async with scenario["db"]() as db:
         with pytest.raises(StateConflictError):
-            await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+            await MCPOAuthService(db).access_token("fixture", "alice")
 
 
 @pytest.mark.parametrize("user", ["alice", "admin"])
 async def test_platform_accounts_can_authorize_an_independent_resource_identity(scenario, user):
     """无企业绑定的本地用户可授权不同资源账号，连接仍仅属于当前平台用户。"""
     assert (await finish(scenario, await begin(scenario, user, subject="resource-employee"), user)).status_code == 200
-    tool = (await resolve_runtime_mcp_tools(["fixture"], uid=user))["fixture"].tools[0]
+    tool = (await resolve_runtime_mcp_tools(["fixture"], uid=user))["fixture"][0]
     assert "resource-employee" in str(await tool.ainvoke({}))
     async with scenario["db"]() as db:
         rows = (await db.scalars(select(MCPConnection))).all()
@@ -471,14 +469,14 @@ async def test_platform_accounts_can_authorize_an_independent_resource_identity(
         assert rows[0].status == "connected"
     async with scenario["db"]() as db:
         with pytest.raises(StateConflictError, match="连接"):
-            await MCPOAuthService(db).access_token(scenario["server_id"], "bob")
+            await MCPOAuthService(db).access_token("fixture", "bob")
 
 
 @pytest.mark.parametrize("mutation", ["user_deleted", "server_disabled", "tool_disabled", "old_revision"])
 async def test_existing_tool_rechecks_current_authorization_at_executor(scenario, mutation):
     """保留已装配工具后改变事实，旧对象不能绕过调用边界。"""
     assert (await finish(scenario, await begin(scenario))).status_code == 200
-    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     async with scenario["db"]() as db:
         server = await db.scalar(select(MCPServer))
         if mutation == "user_deleted":
@@ -551,14 +549,14 @@ async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenar
     async def refresh():
         """首个 worker 持有连接锁，阻塞在真实 token HTTP 请求。"""
         async with scenario["db"]() as db:
-            return await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+            return await MCPOAuthService(db).access_token("fixture", "alice")
 
     refreshing = asyncio.create_task(refresh())
     await asyncio.wait_for(scenario["current"]["refresh_started"].wait(), 5)
 
     async def call_tool():
         """直接发送实际 tools/call，避免 SDK 的前置 initialize 掩盖等待竞态。"""
-        auth = PersonalMCPAuth(scenario["server_id"], "alice", revision)
+        auth = PersonalMCPAuth("fixture", "alice", revision)
         async with httpx.AsyncClient(auth=auth, trust_env=False) as http:
             return await http.post(
                 scenario["root"] + "/mcp",
@@ -587,7 +585,7 @@ async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenar
 async def test_remote_revocation_marks_reconnect_without_restoring_shared_credentials(scenario):
     """远端拒绝 access token 后，页面状态持久变成需要重连。"""
     assert (await finish(scenario, await begin(scenario))).status_code == 200
-    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     scenario["current"]["reject_access"] = True
     with pytest.raises(Exception):
         await tool.ainvoke({})
@@ -614,7 +612,7 @@ async def test_disconnect_cancels_connect_already_waiting_for_discovery(scenario
 async def test_old_401_cannot_clear_a_newly_connected_token(scenario):
     """旧 HTTP 请求晚到的 401 不得撤销已完成的新授权。"""
     assert (await finish(scenario, await begin(scenario))).status_code == 200
-    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     async with scenario["db"]() as db:
         old = decrypt((await db.scalar(select(MCPConnection))).credentials)["access_token"]
     scenario["current"]["delayed_reject_token"] = old
@@ -756,7 +754,7 @@ async def test_runtime_availability_is_personal_and_disconnected_does_not_load_t
     loaded = await resolve_runtime_mcp_tools(["fixture"], uid="bob")
     assert loaded == {}
     loaded = await resolve_runtime_mcp_tools(["fixture"], uid="alice")
-    assert len(loaded["fixture"].tools) == 1
+    assert len(loaded["fixture"]) == 1
     await scenario["http"].delete("/api/system/mcp-servers/fixture/connection", headers=scenario["headers"]["alice"])
     loaded = await resolve_runtime_mcp_tools(["fixture"], uid="alice")
     assert loaded == {}
@@ -850,7 +848,7 @@ async def test_normal_access_uses_three_reads_without_remote_refresh(scenario):
 
         event.listen(engine, "before_cursor_execute", observe)
         try:
-            assert await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+            assert await MCPOAuthService(db).access_token("fixture", "alice")
         finally:
             event.remove(engine, "before_cursor_execute", observe)
         assert len(selects) == 3
@@ -876,7 +874,7 @@ async def test_config_roundtrip_cannot_restore_credentials_or_pending_authorizat
     if phase == "connected":
         async with scenario["db"]() as db:
             with pytest.raises(StateConflictError, match="连接"):
-                await MCPOAuthService(db).access_token(scenario["server_id"], "alice")
+                await MCPOAuthService(db).access_token("fixture", "alice")
     elif phase == "callback":
         assert "mcp_oauth_error" in await finish(scenario, params)
     else:
@@ -980,7 +978,7 @@ async def test_shared_tool_cannot_survive_switch_to_personal_oauth(scenario):
         },
     )
     assert response.status_code == 200
-    old = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    old = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     assert "alice" in str(await old.ainvoke({}))
     response = await http.put(
         "/api/system/mcp-servers/fixture",
@@ -999,7 +997,7 @@ async def test_shared_tool_cannot_survive_switch_to_personal_oauth(scenario):
         with pytest.raises((StateConflictError, ExceptionGroup)):
             await old.ainvoke({})
         assert scenario["current"]["tool_call_count"] == calls
-    personal = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    personal = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     assert "alice" in str(await personal.ainvoke({}))
 
 
@@ -1034,10 +1032,10 @@ async def test_management_reads_current_tools_without_refresh(scenario, auth_mod
 
     scenario["current"]["tool_names"] = ["old_attendance"]
     loaded = await resolve_runtime_mcp_tools(["fixture"], uid="admin")
-    assert [tool.name for tool in loaded["fixture"].tools] == ["old_attendance"]
+    assert [tool.name for tool in loaded["fixture"]] == ["old_attendance"]
     scenario["current"]["tool_names"] = ["new_attendance"]
     tools = await resolve_runtime_mcp_tools(["fixture"], uid="admin")
-    assert [tool.name for tool in tools["fixture"].tools] == ["new_attendance"]
+    assert [tool.name for tool in tools["fixture"]] == ["new_attendance"]
     response = await scenario["http"].get(path, headers=scenario["headers"]["admin"])
     assert response.status_code == 200, response.text
     assert [tool["name"] for tool in response.json()["data"]] == ["new_attendance"]
@@ -1088,7 +1086,7 @@ async def test_personal_discovery_reads_server_configuration_once(scenario, entr
     event.listen(engine, "before_cursor_execute", observe)
     try:
         if entry == "runtime":
-            tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools
+            tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"]
         else:
             tools = await get_all_mcp_tools("fixture", uid="alice")
     finally:
@@ -1211,29 +1209,29 @@ async def test_run_directory_reuses_empty_results_and_rechecks_current_tool_poli
     scenario["current"]["tool_names"] = []
     run_tools = {}
     for _ in range(3):
-        assert (await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=run_tools))["fixture"].tools == []
+        assert (await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=run_tools))["fixture"] == []
     assert scenario["current"]["tool_list_count"] == 1
     scenario["current"]["tool_names"] = ["my_attendance"]
     next_run_tools = {}
     loaded = await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=next_run_tools)
-    assert [tool.name for tool in loaded["fixture"].tools] == ["my_attendance"]
+    assert [tool.name for tool in loaded["fixture"]] == ["my_attendance"]
     async with scenario["db"]() as db:
         server = await db.scalar(select(MCPServer).where(MCPServer.slug == "fixture"))
         server.disabled_tools = ["my_attendance"]
         await db.commit()
-    assert (await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=next_run_tools))["fixture"].tools == []
+    assert (await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=next_run_tools))["fixture"] == []
     async with scenario["db"]() as db:
         server = await db.scalar(select(MCPServer).where(MCPServer.slug == "fixture"))
         server.disabled_tools = []
         await db.commit()
     enabled = await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=next_run_tools)
-    assert enabled["fixture"].tools[0] is loaded["fixture"].tools[0]
+    assert enabled["fixture"][0] is loaded["fixture"][0]
     assert scenario["current"]["tool_list_count"] == 2
     response = await scenario["http"].delete("/api/system/mcp-servers/fixture/connection", headers=scenario["headers"]["alice"])
     assert response.status_code == 200
     assert await resolve_runtime_mcp_tools(["fixture"], uid="alice", run_tools=next_run_tools) == {}
     with pytest.raises(Exception, match="连接|ExceptionGroup|TaskGroup"):
-        await loaded["fixture"].tools[0].ainvoke({})
+        await loaded["fixture"][0].ainvoke({})
     assert scenario["current"].get("tool_call_count", 0) == 0
 
 
@@ -1326,8 +1324,8 @@ async def test_personal_static_credentials_use_own_identity_and_revoke_old_tools
     assert (await http.post(base + "/fixture/test", headers=headers["admin"])).status_code == 502
     assert len(current.get("received_credentials", [])) == received
     assert (await http.post(base + "/fixture/test", headers=headers["alice"])).status_code == 200
-    alice_tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools
-    bob_tools = (await resolve_runtime_mcp_tools(["fixture"], uid="bob"))["fixture"].tools
+    alice_tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"]
+    bob_tools = (await resolve_runtime_mcp_tools(["fixture"], uid="bob"))["fixture"]
     assert "alice" in str(await alice_tools[0].ainvoke({}))
     assert "bob" in str(await bob_tools[0].ainvoke({}))
     response = await http.put(
@@ -1340,7 +1338,7 @@ async def test_personal_static_credentials_use_own_identity_and_revoke_old_tools
     )
     assert response.status_code == 200
     async with scenario["db"]() as db:
-        await MCPOAuthService(db).reject_credentials(scenario["server_id"], "alice", alice_generation)
+        await MCPOAuthService(db).reject_credentials("fixture", "alice", alice_generation)
     assert "alice-new" in str(await alice_tools[0].ainvoke({}))
     assert current["refresh_count"] == 0 and current["register_count"] == 0
 
@@ -1433,7 +1431,7 @@ async def test_static_401_revokes_only_current_connection_and_other_origins_are_
         base + "/connection", headers=headers["alice"], json={"secret": "fixture-invalid-key", "config_revision": revision}
     )
     assert saved.status_code == 200
-    auth = PersonalMCPAuth(scenario["server_id"], "alice", revision, auth_mode="bearer", url=scenario["root"] + "/mcp")
+    auth = PersonalMCPAuth("fixture", "alice", revision, auth_mode="bearer", url=scenario["root"] + "/mcp")
     async with httpx.AsyncClient(auth=auth, trust_env=False) as client:
         with pytest.raises(StateConflictError, match="来源"):
             await client.post(scenario["root"].replace("127.0.0.1", "localhost") + "/mcp", json={})
@@ -1491,7 +1489,7 @@ async def test_explicit_anonymous_mode_does_not_require_a_personal_connection(sc
     response = await http.put("/api/system/mcp-servers/fixture", headers=headers["admin"], json={"auth_mode": "none", "headers": {}})
     assert response.status_code == 200
     scenario["identities"][""] = "anonymous-result"
-    tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools
+    tools = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"]
     assert "anonymous-result" in str(await tools[0].ainvoke({}))
     assert set(scenario["current"]["received_credentials"]) == {""}
     async with scenario["db"]() as db:
@@ -1614,8 +1612,11 @@ async def test_approval_resume_rebinds_dynamic_tool_under_current_policy(scenari
     await graph.ainvoke({"messages": [("user", "run")], "activated_plugins": ["report"]}, config, context=context)
     assert (await graph.aget_state(config)).interrupts and not scenario["current"].get("tool_call_count")
     expected = (await graph.aget_state(config)).values["pending_mcp_calls"]
-    assert expected.keys() == {"remote", "parallel"} and expected["remote"] == expected["parallel"]
-    assert (expected["remote"]["server"], expected["remote"]["raw_name"]) == ("fixture", "my_attendance")
+    assert expected == {
+        "remote": {"server": "fixture", "raw_name": "my_attendance"},
+        "parallel": {"server": "fixture", "raw_name": "my_attendance"},
+        "local": None,
+    }
     if change == "updated_url":
         (await http.put(server_path, headers=admin, json={"url": scenario["root"] + "/other-mcp"})).raise_for_status()
     elif change == "recreated":
@@ -1654,21 +1655,27 @@ async def test_approval_resume_rebinds_dynamic_tool_under_current_policy(scenari
     result = await graph.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), config, context=context)
     messages = {m.tool_call_id: m for m in result["messages"] if isinstance(m, ToolMessage)}
     assert messages["local"].content == "approved"
+    allowed = change in {"unchanged", "updated_url", "recreated"}
     for call_id in ("remote", "parallel"):
-        assert messages[call_id].status == ("success" if change == "unchanged" else "error")
-        expected_text = {"unchanged": "alice", "disabled": "无权使用"}.get(change, "来源已改变")
+        assert messages[call_id].status == ("success" if allowed else "error")
+        expected_text = {
+            "unchanged": "alice",
+            "updated_url": "shared-owner",
+            "recreated": "shared-owner",
+            "disabled": "无权使用",
+            "replaced": "来源已改变",
+        }[change]
         assert expected_text in str(messages[call_id].content)
-    assert scenario["current"].get("tool_call_count", 0) == (2 if change == "unchanged" else 0)
-    if change == "unchanged":
+    assert scenario["current"].get("tool_call_count", 0) == (2 if allowed else 0)
+    if allowed:
         # 一次装配发现，另外两次 tools/list 是 SDK 对两个 tools/call 结果的校验。
-        assert scenario["current"]["listed_paths"] == ["/mcp"] * 3
-    elif change == "updated_url":
-        assert scenario["current"]["listed_paths"] == ["/other-mcp"]
+        path = "/other-mcp" if change == "updated_url" else "/mcp"
+        assert scenario["current"]["listed_paths"] == [path] * 3
 
 
 @pytest.mark.parametrize("mode", ["headers", "bearer", "oauth"])
-async def test_discovered_tool_cannot_use_recreated_server_in_same_run(scenario, mode):
-    """同一 Run 的旧 adapter 不能使用同 slug 新记录的权限或凭据。"""
+async def test_discovered_tool_uses_current_same_slug_policy_after_recreation(scenario, mode):
+    """同 slug 重建后按当前策略和本人连接执行，不绑定数据库记录 ID。"""
     base = "/api/system/mcp-servers/fixture"
     http, admin = scenario["http"], scenario["headers"]["admin"]
     config = {"url": scenario["root"] + "/mcp", "auth_mode": mode, "headers": {}}
@@ -1698,7 +1705,7 @@ async def test_discovered_tool_cannot_use_recreated_server_in_same_run(scenario,
 
     (await http.put(base, headers=admin, json=config)).raise_for_status()
     await connect()
-    old = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
+    old = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
     (await http.delete(base, headers=admin)).raise_for_status()
     (
         await http.post(
@@ -1713,19 +1720,17 @@ async def test_discovered_tool_cannot_use_recreated_server_in_same_run(scenario,
         )
     ).raise_for_status()
     await connect()
-    with pytest.raises(ExceptionGroup) as stale:
-        await old.ainvoke({})
-    reason = "配置已改变" if mode == "headers" else "不存在或已停用"
-    assert stale.value.subgroup(lambda exc: reason in str(exc)) is not None
-    assert scenario["current"].get("tool_call_count", 0) == 0
-    fresh = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"].tools[0]
-    await fresh.ainvoke({})
+    expected_identity = "shared" if mode == "headers" else "alice"
+    assert expected_identity in str(await old.ainvoke({}))
     assert scenario["current"]["tool_call_count"] == 1
+    fresh = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
+    assert expected_identity in str(await fresh.ainvoke({}))
+    assert scenario["current"]["tool_call_count"] == 2
 
 
 @pytest.mark.parametrize("change", ["service_origin", "public_origin"])
-async def test_approval_resume_pins_abridge_delegation_target(scenario, report_plugin, approval_graph, monkeypatch, change):
-    """两端提供相同工具时，审批期间更换实际目的地或委托受众都不能转移旧调用。"""
+async def test_approval_resume_rediscovers_current_abridge_delegation_target(scenario, report_plugin, approval_graph, monkeypatch, change):
+    """审批恢复按同服务与协议原名重新发现，委托使用当前地址和公开受众。"""
     from unittest.mock import AsyncMock
 
     from langchain_core.messages import AIMessage, ToolMessage
@@ -1772,6 +1777,9 @@ async def test_approval_resume_pins_abridge_delegation_target(scenario, report_p
         result = await graph.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), config, context=context)
         replies = {msg.tool_call_id: msg for msg in result["messages"] if isinstance(msg, ToolMessage)}
         assert replies["local"].content == "approved"
-        assert replies["bridge"].status == "error" and "来源已改变" in replies["bridge"].content
-        assert scenario["current"]["discovery_origins"] == [scenario["root"], other if change == "service_origin" else scenario["root"]]
-        assert scenario["current"].get("tool_call_count", 0) == 0
+        assert replies["bridge"].status == "success" and "alice" in str(replies["bridge"].content)
+        target = other if change == "service_origin" else scenario["root"]
+        assert scenario["current"]["discovery_origins"] == [scenario["root"], target, target]
+        assert scenario["current"]["tool_call_count"] == 1
+        audience = other if change == "public_origin" else scenario["root"]
+        assert abridge.issue_abridge_delegation.await_args.args == ("alice", audience + "/mcp")

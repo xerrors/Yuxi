@@ -25,8 +25,7 @@ class RuntimeWarning(TypedDict):
 class BaseState(AgentState):
     """Shared state fields for Yuxi agents."""
 
-    mcp_namespace_turn_id: NotRequired[str]
-    pending_mcp_calls: NotRequired[dict[str, MCPToolIdentity]]
+    pending_mcp_calls: NotRequired[dict[str, MCPToolIdentity | None]]
     artifacts: Annotated[list[str], merge_artifacts]
     warnings: list[RuntimeWarning]
 

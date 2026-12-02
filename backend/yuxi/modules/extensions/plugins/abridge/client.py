@@ -26,7 +26,6 @@ class AbridgeAuth(httpx.Auth):
         """固定可信的运行身份及出站地址。"""
         self.uid = uid
         self.settings = settings
-        self.resource = settings.public_origin + "/mcp"
         self.before_request = before_request
         self.scope = context.actor_scope if context is not None else None
         self.run_id = context.run_id if context is not None else None
@@ -53,7 +52,7 @@ class AbridgeAuth(httpx.Auth):
             raise PermissionDeniedError("aBridge 缺少匹配的执行身份")
         if scope is None or scope.app_id is None:
             try:
-                return await issue_abridge_delegation(self.uid, self.resource)
+                return await issue_abridge_delegation(self.uid, settings.public_origin + "/mcp")
             except ProviderError as exc:
                 if exc.status != 403:
                     raise

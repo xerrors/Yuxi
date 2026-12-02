@@ -16,9 +16,9 @@ class PersonalMCPAuth(httpx.Auth):
 
     requires_request_body = True
 
-    def __init__(self, server_id, uid, revision, *, auth_mode="oauth", url=None, management=False):
+    def __init__(self, slug, uid, revision, *, auth_mode="oauth", url=None, management=False):
         """绑定服务来源与个人身份，每次请求重新取得凭证。"""
-        self.server_id, self.uid, self.revision = server_id, uid, revision
+        self.slug, self.uid, self.revision = slug, uid, revision
         self.auth_mode = auth_mode
         self.management = management
         endpoint = httpx.URL(url) if url else None
@@ -39,11 +39,11 @@ class PersonalMCPAuth(httpx.Auth):
             service = MCPOAuthService(db)
             if self.auth_mode in STATIC_AUTH_MODES:
                 header, value, generation = await service.static_credentials(
-                    self.server_id, self.uid, tool_name=tool_name, expected_revision=self.revision, catalog=catalog
+                    self.slug, self.uid, tool_name=tool_name, expected_revision=self.revision, catalog=catalog
                 )
             else:
                 token = await service.access_token(
-                    self.server_id, self.uid, tool_name=tool_name, expected_revision=self.revision, catalog=catalog
+                    self.slug, self.uid, tool_name=tool_name, expected_revision=self.revision, catalog=catalog
                 )
                 header, value = "Authorization", "Bearer " + token
         request.headers[header] = value
@@ -51,9 +51,9 @@ class PersonalMCPAuth(httpx.Auth):
         if response.status_code == 401:
             async with pg_manager.get_async_session_context() as db:
                 if self.auth_mode in STATIC_AUTH_MODES:
-                    await MCPOAuthService(db).reject_credentials(self.server_id, self.uid, generation)
+                    await MCPOAuthService(db).reject_credentials(self.slug, self.uid, generation)
                 else:
-                    await MCPOAuthService(db).reject_access_token(self.server_id, self.uid, token)
+                    await MCPOAuthService(db).reject_access_token(self.slug, self.uid, token)
             raise StateConflictError("连接器拒绝了个人授权，请重新连接", code="mcp_reconnect_required")
         if response.status_code == 403:
             raise StateConflictError("连接器服务方权限不足，请检查个人账号权限", code="mcp_remote_forbidden")
@@ -65,6 +65,6 @@ async def personal_mcp_tools(server, uid, *, management=False):
         raise StateConflictError("连接器个人授权缺少运行用户身份")
     config = server.to_mcp_config()
     config["auth"] = PersonalMCPAuth(
-        server.id, uid, config_revision(server), auth_mode=server.auth_mode, url=server.url, management=management
+        server.slug, uid, config_revision(server), auth_mode=server.auth_mode, url=server.url, management=management
     )
     return await load_mcp_tools(server.slug, config, redact_errors=False)

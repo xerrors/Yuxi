@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -387,8 +388,8 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
     )
     state = {"connection": connection}
 
-    async def policy(_db, server_id, uid):
-        assert (server_id, uid) == (server.id, "admin")
+    async def policy(_db, slug, uid):
+        assert (slug, uid) == (server.slug, "admin")
         return user, server
 
     async def lookup(_db, server_id, user_id, lock=False, create=False):
@@ -401,13 +402,13 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
     db = SimpleNamespace(commit=AsyncMock())
     oauth = MCPOAuthService(db)
     with pytest.raises(ResourceNotFoundError, match="已停用"):
-        await oauth.require_runtime_policy(server.id, "admin", None, revision)
-    header, value, generation = await oauth.static_credentials(server.id, "admin", expected_revision=revision, catalog=True)
+        await oauth.require_runtime_policy(server.slug, "admin", None, revision)
+    header, value, generation = await oauth.static_credentials(server.slug, "admin", expected_revision=revision, catalog=True)
     assert (header, value, generation, server.enabled) == ("Authorization", "Bearer token-value", 2, 0)
 
     state["connection"] = None
     with pytest.raises(StateConflictError, match="个人凭证"):
-        await oauth.static_credentials(server.id, "admin", expected_revision=revision, catalog=True)
+        await oauth.static_credentials(server.slug, "admin", expected_revision=revision, catalog=True)
     assert server.enabled == 0
 
     server.auth_mode = "oauth"
@@ -419,9 +420,9 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
         generation=3,
         expires_at=None,
     )
-    assert await oauth.access_token(server.id, "admin", expected_revision=revision, catalog=True) == "oauth-token"
+    assert await oauth.access_token(server.slug, "admin", expected_revision=revision, catalog=True) == "oauth-token"
     with pytest.raises(ResourceNotFoundError, match="已停用"):
-        await oauth.access_token(server.id, "admin", expected_revision=revision)
+        await oauth.access_token(server.slug, "admin", expected_revision=revision)
 
     monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(db))
     server.auth_mode = "bearer"
@@ -435,12 +436,12 @@ async def test_disabled_personal_catalog_reads_own_credentials(monkeypatch):
             body["params"] = {"name": "ask"}
         return httpx.Request("POST", server.url, content=json.dumps(body).encode())
 
-    catalog_auth = PersonalMCPAuth(server.id, "admin", revision, auth_mode="bearer", url=server.url, management=True)
+    catalog_auth = PersonalMCPAuth(server.slug, "admin", revision, auth_mode="bearer", url=server.url, management=True)
     listed = await anext(catalog_auth.async_auth_flow(request("tools/list")))
     assert listed.headers["authorization"] == "Bearer token-value"
     with pytest.raises(ResourceNotFoundError, match="已停用"):
         await anext(catalog_auth.async_auth_flow(request("tools/call")))
-    runtime_auth = PersonalMCPAuth(server.id, "admin", revision, auth_mode="bearer", url=server.url)
+    runtime_auth = PersonalMCPAuth(server.slug, "admin", revision, auth_mode="bearer", url=server.url)
     with pytest.raises(ResourceNotFoundError, match="已停用"):
         await anext(runtime_auth.async_auth_flow(request("tools/list")))
 
@@ -641,7 +642,7 @@ async def test_runtime_isolates_failed_mcp_and_retains_healthy_tools(monkeypatch
         mcp_service.logger.remove(sink)
     assert "secret" not in "".join(logs)
     assert "server=broken" in "".join(logs) and "reason=" in "".join(logs)
-    assert set(result) == {"healthy"} and result["healthy"].tools == [tool]
+    assert set(result) == {"healthy"} and result["healthy"] == [tool]
     assert run_tools == result
     assert set(unavailable) == ({"unconnected"} if failure_kind == "unreachable" else {"broken", "unconnected"})
     assert "secret" not in str(unavailable) and "TaskGroup" not in str(unavailable)
@@ -661,6 +662,55 @@ async def test_runtime_isolates_failed_mcp_and_retains_healthy_tools(monkeypatch
         assert "重新连接" in unavailable["broken"]
     else:
         assert "reason=服务连接或调用失败" in "".join(logs)
+
+
+@pytest.mark.parametrize("names", [[], ["ask", "hidden"], ["ask", "hidden", "hidden"]])
+async def test_runtime_caches_raw_tools_once_and_rechecks_filtering(monkeypatch, names):
+    """并行发现只缓存原始列表，空目录复用，停用重复名仍使整服务不可用。"""
+    from yuxi.modules.extensions.mcp import repository
+
+    server = MCPServer(
+        slug="demo", auth_mode="headers", transport="streamable_http", url="https://example.com/mcp", disabled_tools=["hidden"]
+    )
+    tools = [SimpleNamespace(name=name) for name in names]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def load(*_args, **_kwargs):
+        """暂停真实发现边界，令同服务调用竞争同一发现锁。"""
+        started.set()
+        await release.wait()
+        return tools
+
+    discovery = AsyncMock(side_effect=load)
+    monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(None))
+    monkeypatch.setattr(repository, "active_mcp_user", AsyncMock(return_value=SimpleNamespace(id=1)))
+    monkeypatch.setattr(mcp_service, "available_mcp_servers", AsyncMock(return_value={"demo": server}))
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", discovery)
+    cache, locks, unavailable = {}, {}, {}
+
+    async def resolve():
+        """共用同一 Run 的缓存和锁，每次读取当前工具开关。"""
+        return await mcp_service.resolve_runtime_mcp_tools(
+            ["demo"], uid="user", run_tools=cache, discovery_locks=locks, unavailable=unavailable
+        )
+
+    pending = asyncio.gather(resolve(), resolve())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+    finally:
+        release.set()
+    left, right = await pending
+    if len(set(names)) != len(names):
+        assert left == right == cache == {}
+        assert "重复" in unavailable["demo"]
+        assert await resolve() == {}
+    else:
+        assert left == right == {"demo": [tool for tool in tools if tool.name != "hidden"]}
+        assert cache["demo"] is tools
+        assert [tool.name for tool in cache["demo"]] == names
+        server.disabled_tools = []
+        assert await resolve() == {"demo": tools}
+    discovery.assert_awaited_once()
 
 
 async def test_runtime_does_not_swallow_identity_or_database_failure(monkeypatch):

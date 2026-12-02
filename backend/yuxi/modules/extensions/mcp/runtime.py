@@ -48,7 +48,7 @@ class SharedMCPAuth(httpx.Auth):
 
     def __init__(self, server, config, *, uid):
         """绑定共享工具装配时捕获的连接字段。"""
-        self.server_id, self.auth_mode = server.id, server.auth_mode
+        self.slug, self.auth_mode = server.slug, server.auth_mode
         self.uid = uid
         self.endpoint = (config.get("transport"), config.get("url"), dict(config.get("headers") or {}))
 
@@ -64,7 +64,7 @@ class SharedMCPAuth(httpx.Auth):
         from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 
         async with pg_manager.get_async_session_context() as db:
-            policy = await runtime_mcp_policy(db, self.server_id, self.uid)
+            policy = await runtime_mcp_policy(db, self.slug, self.uid)
             if policy is None or policy[0].is_login_locked():
                 raise PermissionDeniedError("MCP 用户不可用")
             server = policy[1]
@@ -84,8 +84,7 @@ async def load_mcp_tools(server_slug: str, server_config: dict[str, Any], *, red
     if "auth" not in server_config:
         raise ValueError("MCP 发现缺少出站认证策略")
     try:
-        client_config = {key: value for key, value in server_config.items() if key != "delegation_resource"}
-        client = MultiServerMCPClient({server_slug: client_config})  # pyright: ignore[reportArgumentType]
+        client = MultiServerMCPClient({server_slug: server_config})  # pyright: ignore[reportArgumentType]
         tools = await client.get_tools()
         for tool in tools:
             if tool.metadata is None:
