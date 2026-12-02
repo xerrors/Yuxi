@@ -14,12 +14,15 @@ import hashlib
 from types import SimpleNamespace
 
 import pytest
-from langchain.agents.middleware.types import ToolCallRequest
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware.types import ModelRequest, ToolCallRequest
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 
 from yuxi.modules.agents.runtime.middlewares import ToolErrorGuardMiddleware
+from yuxi.modules.agents.runtime.middlewares.model_input import ImageInputCompatibilityMiddleware
 from yuxi.modules.agents.runtime.middlewares.tool_media import SAVED_MEDIA_KEY, ToolMediaPersistMiddleware, create_tool_media_middleware
+from yuxi.modules.extensions.tools.builtin.ocr_parse_file import ocr_parse_file
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
 
@@ -89,7 +92,8 @@ async def test_persists_image_block_and_annotates_path(middleware):
     assert isinstance(result, ToolMessage)
     digest = hashlib.sha256(b"fake-png-bytes").hexdigest()[:16]
     path = f"{_MEDIA_DIR}/computer_observe-{digest}.png"
-    assert (user_workspace_dir("media-user") / "projects/p1/outputs/tool_media" / f"computer_observe-{digest}.png").read_bytes() == b"fake-png-bytes"
+    saved_file = user_workspace_dir("media-user") / "projects/p1/outputs/tool_media" / f"computer_observe-{digest}.png"
+    assert saved_file.read_bytes() == b"fake-png-bytes"
     # image 块保留供模型视觉使用，末尾追加路径注记。
     assert result.content[0] == {"type": "text", "text": '{"status":"executed"}'}
     assert result.content[1] == {"type": "image", "base64": _PNG_B64, "mime_type": "image/png"}
@@ -107,6 +111,82 @@ async def test_sync_wrap_persists_image_block(middleware):
     result = middleware.wrap_tool_call(_request(), lambda _request: message)
     assert SAVED_MEDIA_KEY in result.additional_kwargs
     assert result.content[-1]["text"].startswith("[Tool result images saved to sandbox]")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("name", ["computer_observe", "read_file"])
+async def test_persisted_image_uses_source_or_saved_path_for_ocr(middleware, name, asynchronous):
+    """工具截图使用落盘路径；read_file 已知的源路径仍优先。"""
+    image = _image_message().model_copy(update={"name": name})
+    source_path = f"{WORKSPACE_PATH}/projects/p1/input.png"
+    if name == "read_file":
+        image.additional_kwargs["read_file_path"] = source_path
+    result = await _persist(middleware, _request(name=name), image)
+    [record] = result.additional_kwargs[SAVED_MEDIA_KEY]
+    expected = source_path if name == "read_file" else record["path"]
+    request = ModelRequest(model=SimpleNamespace(), messages=[result], tools=[ocr_parse_file])
+
+    def reject(_request):
+        """模拟文本模型拒绝有效的图片输入。"""
+        raise ValueError("This model does not support image input")
+
+    async def async_reject(request):
+        """通过异步模型入口返回相同的拒图结果。"""
+        return reject(request)
+
+    bridge = ImageInputCompatibilityMiddleware()
+    response = await bridge.awrap_model_call(request, async_reject) if asynchronous else bridge.wrap_model_call(request, reject)
+    [call] = response.result[0].tool_calls
+    assert (call["name"], call["args"]) == ("ocr_parse_file", {"file_path": expected})
+
+
+@pytest.mark.parametrize("bridge_images", [False, True])
+async def test_partial_ocr_of_saved_images_only_resends_remaining_image(middleware, bridge_images):
+    """同一工具结果中仅第一张图请求过 OCR 时，模型和下次回退都只收到第二张图。"""
+    image = _image_message()
+    image.content.append({"type": "image", "base64": _JPG_B64, "mime_type": "image/jpeg"})
+    result = await _persist(middleware, _request(), image)
+    first, second = result.additional_kwargs[SAVED_MEDIA_KEY]
+    history = [
+        result,
+        AIMessage(content="", tool_calls=[{"name": "ocr_parse_file", "args": {"file_path": first["path"]}, "id": "ocr-1"}]),
+        ToolMessage(content="first screenshot text", tool_call_id="ocr-1"),
+    ]
+    model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://example.com/v1") if bridge_images else SimpleNamespace()
+
+    def reject(request):
+        """从原生和桥接视图分别核对模型实际收到的图片。"""
+        images = []
+        for message in request.messages:
+            images.extend(block["base64"] for block in message.content_blocks if block["type"] == "image")
+        assert images == [_JPG_B64]
+        raise ValueError("This model does not support image input")
+
+    request = ModelRequest(model=model, messages=history, tools=[ocr_parse_file])
+    response = ImageInputCompatibilityMiddleware().wrap_model_call(request, reject)
+    [call] = response.result[0].tool_calls
+    assert (call["name"], call["args"]) == ("ocr_parse_file", {"file_path": second["path"]})
+    assert [b["base64"] for b in result.content_blocks if b["type"] == "image"] == [_PNG_B64, _JPG_B64]
+
+
+async def test_ocr_ignores_saved_records_without_a_matching_image_path():
+    """旧消息缺少有效落盘记录时保留图片，并提示没有可供 OCR 的路径。"""
+    message = _image_message()
+    message.additional_kwargs[SAVED_MEDIA_KEY] = [
+        {"index": 0, "path": "/text-block.png"},
+        {"index": 2, "path": "/missing-block.png"},
+        {"index": 1, "path": None},
+    ]
+
+    def reject(request):
+        """确认提供方仍收到原工具结果。"""
+        assert request.messages[0] is message
+        raise ValueError("This model does not support image input")
+
+    request = ModelRequest(model=SimpleNamespace(), messages=[message], tools=[ocr_parse_file])
+    response = ImageInputCompatibilityMiddleware().wrap_model_call(request, reject)
+    assert response.result[0].tool_calls == []
+    assert "没有可供 OCR" in response.result[0].content
 
 
 async def test_rebuilds_command_result_in_place(middleware):

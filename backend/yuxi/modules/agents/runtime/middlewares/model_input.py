@@ -8,7 +8,9 @@ from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, Mod
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
-_TOOL_IMAGE_USER_TEXT = "Images returned by read_file are attached below. Inspect them when answering."
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
+
+_TOOL_IMAGE_USER_TEXT = "Images returned by tools are attached below. Inspect them when answering."
 _IMAGE_ERROR_TERMS = ("image", "vision", "multimodal", "multi-modal")
 _REJECTION_TERMS = (
     "does not support",
@@ -84,12 +86,15 @@ def _prepare_tool_images(request: ModelRequest) -> tuple[ModelRequest, list[str]
             bridged_messages.append(message)
             continue
 
-        image_blocks = [block for block in message.content_blocks if block.get("type") == "image"]
+        image_path = message.additional_kwargs.get("read_file_path")
+        if not isinstance(image_path, str) or not image_path:
+            message = _prepare_saved_images_for_ocr(message, index, latest_ocr_call_by_path, image_paths)
+        blocks = message.content_blocks
+        image_blocks = [block for block in blocks if block.get("type") == "image"]
         if not image_blocks:
             bridged_messages.append(message)
             continue
 
-        image_path = message.additional_kwargs.get("read_file_path")
         ocr_fallback_requested = isinstance(image_path, str) and latest_ocr_call_by_path.get(image_path, -1) > index
         if isinstance(image_path, str) and image_path and not ocr_fallback_requested:
             image_paths.setdefault(image_path, None)
@@ -98,15 +103,13 @@ def _prepare_tool_images(request: ModelRequest) -> tuple[ModelRequest, list[str]
             continue
         if not ocr_fallback_requested:
             pending_images.extend(image_blocks)
-        text = "\n".join(
-            block["text"] for block in message.content_blocks if block.get("type") == "text" and isinstance(block.get("text"), str)
-        )
+        text = "\n".join(block["text"] for block in blocks if block.get("type") == "text" and isinstance(block.get("text"), str))
         bridged_messages.append(
             message.model_copy(
                 update={
                     "content": text
                     or (
-                        f"read_file returned {len(image_blocks)} image(s). "
+                        f"{message.name or 'Tool'} returned {len(image_blocks)} image(s). "
                         + (
                             "OCR fallback was requested for this image."
                             if ocr_fallback_requested
@@ -121,6 +124,34 @@ def _prepare_tool_images(request: ModelRequest) -> tuple[ModelRequest, list[str]
     if bridged_messages == request.messages:
         return request, list(image_paths)
     return request.override(messages=bridged_messages), list(image_paths)
+
+
+def _prepare_saved_images_for_ocr(
+    message: ToolMessage, index: int, latest_ocr_call_by_path: dict[str, int], image_paths: dict[str, None]
+) -> ToolMessage:
+    """按落盘时的原始块位置收集 OCR 路径，仅从模型视图移除已请求的图。"""
+    records = message.additional_kwargs.get(SAVED_MEDIA_KEY)
+    if not isinstance(records, list) or not isinstance(message.content, list):
+        return message
+
+    processed = set()
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        position, path = record.get("index"), record.get("path")
+        if type(position) is not int or not 0 <= position < len(message.content) or not isinstance(path, str) or not path:
+            continue
+        block = message.content[position]
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        if latest_ocr_call_by_path.get(path, -1) > index:
+            processed.add(position)
+        else:
+            image_paths.setdefault(path, None)
+
+    if not processed:
+        return message
+    return message.model_copy(update={"content": [block for pos, block in enumerate(message.content) if pos not in processed]})
 
 
 def _ocr_tool_enabled(request: ModelRequest) -> bool:
