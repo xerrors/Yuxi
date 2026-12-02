@@ -9,13 +9,11 @@ import threading
 import time
 from dataclasses import replace
 from datetime import timedelta
-
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
-from yuxi.shared.datetime import utc_now
 from pathlib import Path
 
 import pytest
 
+from yuxi.modules.agents.repositories.sandbox import SandboxRepository
 from yuxi.sandbox_runner.engine import EngineError, ExecDeadlineExceeded
 from yuxi.sandbox_runner.manager import (
     ContainerManager,
@@ -25,6 +23,7 @@ from yuxi.sandbox_runner.manager import (
     SandboxValidationError,
 )
 from yuxi.sandbox_runner.settings import RunnerSettings
+from yuxi.shared.datetime import utc_now
 
 
 class FakeEngine:
@@ -463,7 +462,13 @@ def test_observed_exec_eof_is_not_timed_out_by_delayed_inspect(manager, monkeypa
     """Docker 流在期限内结束时，后续 inspect 的延迟不改变真实退出。"""
     value, engine, _ = manager
     monkeypatch.setattr(engine, "create_exec", lambda *_args, **_kwargs: "exec-1", raising=False)
-    monkeypatch.setattr(engine, "start_exec", lambda *_args, **_kwargs: (b"done", False), raising=False)
+
+    def attach(_exec_id, *, observe, **_kwargs):
+        """交付真实输出帧后结束附加流。"""
+        observe(b"done")
+        return b"done", False
+
+    monkeypatch.setattr(engine, "start_exec", attach, raising=False)
 
     def delayed_inspect(_exec_id):
         """模拟 Docker 执行结束后控制端迟报退出码。"""
@@ -486,7 +491,14 @@ def test_observed_exec_eof_is_not_timed_out_by_delayed_inspect(manager, monkeypa
         envs={},
         observe_progress=True,
     )
-    assert result == {"output": "done", "exit_code": exit_code, "truncated": False, "status": "exited"}
+    assert result == {
+        "output": "done",
+        "exit_code": exit_code,
+        "truncated": False,
+        "status": "exited",
+        "output_tail": "done",
+        "tail_truncated": False,
+    }
 
 
 def test_container_cwd_rejects_traversal(manager):

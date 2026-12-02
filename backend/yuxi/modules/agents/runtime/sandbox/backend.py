@@ -29,7 +29,7 @@ from deepagents.backends.utils import _get_file_type
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, CommandObservation, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult
 from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
 from yuxi.modules.workspace.runtime_files import MAX_FILE_BYTES, RuntimeFiles
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, normalize_runtime_path, runtime_workdir_path
@@ -293,7 +293,6 @@ class UserSandboxBackend(BaseSandbox):
                 seconds,
                 observation.cancelled,
                 workdir=self._workdir_path,
-                output_budget=MODEL_COMMAND_OUTPUT_BYTES,
                 observation=observation,
             )
         except Exception as exc:

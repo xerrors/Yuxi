@@ -13,6 +13,7 @@ from langchain.agents.middleware.types import ExtendedModelResponse, ModelReques
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
 
+from yuxi.modules.agents.runtime.middlewares.command_tools import COMMAND_PROTOCOL_RESULT
 from yuxi.modules.agents.runtime.middlewares.summary import YuxiSummarizationMiddleware, create_summary_middleware
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
 from yuxi.modules.workspace.runtime_paths import workdir_runtime_paths
@@ -347,6 +348,18 @@ async def test_compact_messages_writes_large_tool_result_and_limits_preview(
         assert len(sanitized[2].content) < len(tool_content)
     else:
         assert tool_content not in formatted
+
+
+@pytest.mark.asyncio
+async def test_compact_messages_preserves_structured_command_result() -> None:
+    """近期命令状态与尾部留在同一条 JSON ToolMessage。"""
+    command = ToolMessage(
+        content=json.dumps({"command_id": "owned-command", "status": "running", "output": "x" * 2048}),
+        tool_call_id="command",
+        name="execute",
+        additional_kwargs={COMMAND_PROTOCOL_RESULT: True},
+    )
+    assert await _compact_messages([command], _scoped_backend(), token_limit=100) == [command]
 
 
 @pytest.mark.unit
@@ -975,6 +988,46 @@ async def test_awrap_model_call_falls_back_to_summary_on_overflow(
     assert "messages" not in result.command.update
     assert calls == 2
     assert [event["status"] for event in compression_events] == ["started", "completed"]
+
+
+@pytest.mark.unit
+async def test_model_overflow_clips_command_output_and_keeps_protocol(compression_events) -> None:
+    """服务端溢出恢复可压缩日志，模型仍可识别原命令及其终态。"""
+    middleware, large_result = _make_compressing_middleware(_MemoryBackend())
+    middleware._trigger_tokens = 100_000
+    messages = _compressing_messages(large_result)
+    terminal = {
+        "command_id": "owned-command",
+        "status": "exited",
+        "exit_code": 7,
+        "output": "x" * 16_000 + "actual failure",
+        "truncated": False,
+    }
+    messages.extend(
+        [
+            AIMessage(content="", tool_calls=[{"id": "command", "name": "wait_command", "args": {"command_id": "owned-command"}}]),
+            ToolMessage(
+                content=json.dumps(terminal),
+                tool_call_id="command",
+                name="wait_command",
+                additional_kwargs={COMMAND_PROTOCOL_RESULT: True},
+            ),
+        ]
+    )
+    observed = []
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        """首轮报告溢出，恢复后记录模型真正收到的文本。"""
+        observed.append(request.messages[-1].content)
+        if len(observed) == 1:
+            raise ContextOverflowError("test context overflow")
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    await middleware.awrap_model_call(_model_request(messages), handler)
+    assert json.loads(observed[0]) == terminal
+    expected = {**terminal, "output": terminal["output"][-512:], "truncated": True}
+    assert json.loads(observed[1]) == expected
+    assert json.loads(messages[-1].content) == terminal
 
 
 @pytest.mark.unit

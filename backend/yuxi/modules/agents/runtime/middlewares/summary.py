@@ -32,6 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
+from yuxi.modules.agents.runtime.middlewares.command_tools import COMMAND_PROTOCOL_RESULT
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
@@ -159,10 +160,18 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 token_counter=self.token_counter,
                 large_tool_results_prefix=self._large_tool_results_prefix,
             )
-            preserved_messages = [
-                _reindex_saved_media(original, clipped) if original is not clipped and isinstance(original, ToolMessage) else clipped
-                for original, clipped in zip(preserved_messages, clipped_messages, strict=True)
-            ]
+            for index, (source, clipped) in enumerate(zip(preserved_messages, clipped_messages, strict=True)):
+                if source is clipped or not isinstance(source, ToolMessage):
+                    continue
+                if source.additional_kwargs.get(COMMAND_PROTOCOL_RESULT):
+                    # 溢出降级可再次裁剪输出，命令 ID 与终态仍按原协议交付。
+                    command = json.loads(source.content)
+                    command["output"] = command["output"][-512:]
+                    command["truncated"] = True
+                    clipped_messages[index] = clipped.model_copy(update={"content": json.dumps(command, ensure_ascii=False)})
+                else:
+                    clipped_messages[index] = _reindex_saved_media(source, clipped)
+            preserved_messages = clipped_messages
         file_path = new_event["file_path"]
         response = await handler(request.override(messages=[*new_messages, *preserved_messages]))
         return ExtendedModelResponse(
@@ -196,7 +205,8 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 updated = _truncate_ai_tool_call_args(message, max_length=self.tool_arg_max_length)
             elif (
                 isinstance(message, ToolMessage)
-                and getattr(message, "additional_kwargs", {}).get(_TOOL_RESULT_SAVED_MARKER) is not True
+                and message.additional_kwargs.get(_TOOL_RESULT_SAVED_MARKER) is not True
+                and message.additional_kwargs.get(COMMAND_PROTOCOL_RESULT) is not True
                 and _should_offload_tool_message(message, self.tool_result_offload_token_limit)
             ):
                 updated = await _replace_tool_message_content(

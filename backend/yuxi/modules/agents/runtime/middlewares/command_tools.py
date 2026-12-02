@@ -1,7 +1,6 @@
 """模型短等命令工具与最终正文发布约束。"""
 
 import json
-from dataclasses import asdict
 from typing import Annotated
 
 from langchain.agents.middleware import AgentMiddleware
@@ -16,6 +15,7 @@ from yuxi.modules.agents.runtime.sandbox.run_commands import DEFERRED_COMMAND_TO
 
 # 这些工具会让当前 Run 交出执行权，并触发同 Run 命令清理。
 WAIT_COMMAND_TOOL_NAME = "wait_command"
+COMMAND_PROTOCOL_RESULT = "yuxi_command_protocol_result"
 _INTERRUPT_TOOLS = frozenset({"ask_user_question", "wait_inputs", "wait_sessions"})
 
 
@@ -129,10 +129,26 @@ class ModelCommandMiddleware(AgentMiddleware):
 
 def _message(name: str, call_id: str, command_id: str, result: CommandResult) -> ToolMessage:
     """输出命令状态与工具协议身份，保留终态退出码的结构化 artifact。"""
-    value = {"command_id": command_id, **asdict(result)}
+    artifact = {"exit_code": result.exit_code} if result.exit_code is not None else None
+    if name == "execute" and result.status == "exited":
+        # 快命令继续交给文件系统中间件处理原始正文和大结果卸载。
+        status = "succeeded" if result.exit_code == 0 else "failed"
+        content = f"{result.output}\n[Command {status} with exit code {result.exit_code}]"
+        if result.truncated:
+            content += "\n[Output was truncated due to size limits]"
+        return ToolMessage(name=name, tool_call_id=call_id, content=content, artifact=artifact)
+
+    value = {
+        "command_id": command_id,
+        "status": result.status,
+        "output": result.output if result.output_tail is None else result.output_tail,
+        "exit_code": result.exit_code,
+        "truncated": result.truncated if result.output_tail is None else result.tail_truncated,
+    }
     return ToolMessage(
         name=name,
         tool_call_id=call_id,
         content=json.dumps(value, ensure_ascii=False),
-        artifact={"exit_code": result.exit_code} if result.exit_code is not None else None,
+        artifact=artifact,
+        additional_kwargs={COMMAND_PROTOCOL_RESULT: True},
     )

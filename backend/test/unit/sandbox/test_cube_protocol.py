@@ -591,7 +591,7 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
         7,
         False,
     )
-    assert observation.snapshot() == CommandResult("exited", "failure", 7)
+    assert observation.snapshot() == CommandResult("exited", "failure", 7, output_tail="failure")
 
 
 def _run_cancel_script(env: dict) -> subprocess.CompletedProcess:

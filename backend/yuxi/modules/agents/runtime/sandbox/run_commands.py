@@ -119,7 +119,7 @@ class RunCommands:
         progress = observation.snapshot()
         if progress.status in {"starting", "running"}:
             return progress
-        return CommandResult("running", progress.output, truncated=progress.truncated)
+        return CommandResult("running", progress.output_tail or "", truncated=progress.tail_truncated)
 
 
 run_commands: ContextVar[RunCommands | None] = ContextVar("run_commands", default=None)

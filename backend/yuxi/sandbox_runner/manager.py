@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 from yuxi.infrastructure.filesystem import open_directory_fd
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
-from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES
+from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, append_output_tail
 from yuxi.modules.workspace.paths import normalize_workdir_path, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, normalize_runtime_path
 from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mutation
@@ -362,18 +362,23 @@ class ContainerManager:
                 "progress": None,
             }
         timer = None
+        tail = bytearray()
+        tail_limit = min(output_budget, MODEL_COMMAND_OUTPUT_BYTES)
+        tail_truncated = False
 
-        def observe(output: bytearray, truncated: bool) -> None:
-            """只保留 Docker 流已有的有界缓冲，供归属核验后读取。"""
+        def observe(payload: bytes) -> None:
+            """收集独立的有界尾部，原同步输出继续保留前缀。"""
+            nonlocal tail_truncated
             with self._exec_lock:
+                tail_truncated |= append_output_tail(tail, payload, tail_limit)
                 if entry := self._execs.get(key):
-                    entry["progress"] = (output, truncated)
+                    entry["progress"] = (tail, tail_truncated)
 
         def result(output: str, exit_code: int, truncated: bool, status: str) -> dict:
             """同步内部消费者继续使用原有结果契约。"""
             payload = {"output": output, "exit_code": exit_code, "truncated": truncated}
             if observe_progress:
-                payload["status"] = status
+                payload.update(status=status, output_tail=tail.decode("utf-8", errors="replace"), tail_truncated=tail_truncated)
             return payload
 
         try:
@@ -480,8 +485,8 @@ class ContainerManager:
             output, truncated = progress
             return {
                 "status": "running",
-                "output": output[:MODEL_COMMAND_OUTPUT_BYTES].decode("utf-8", errors="replace"),
-                "truncated": truncated or len(output) > MODEL_COMMAND_OUTPUT_BYTES,
+                "output": output.decode("utf-8", errors="replace"),
+                "truncated": truncated,
             }
 
     def cancel_exec(self, *, uid: str, run_id: str, owner: str, command_id: str, raise_on_failure: bool = True) -> bool:

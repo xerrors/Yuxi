@@ -364,7 +364,12 @@ class ContainerSandboxProvider:
             status = payload.get("status")
             if status not in {"exited", "timed_out", "cancelled", "unknown"}:
                 raise UpstreamError("容器执行服务返回了无效命令状态")
-            observation.update(CommandResult(status, output, exit_code if status == "exited" else None, truncated))
+            output_tail, tail_truncated = payload.get("output_tail"), payload.get("tail_truncated")
+            if not isinstance(output_tail, str) or not isinstance(tail_truncated, bool) or len(output_tail) > MODEL_COMMAND_OUTPUT_BYTES:
+                raise UpstreamError("容器执行服务返回了无效命令尾部")
+            observation.update(
+                CommandResult(status, output, exit_code if status == "exited" else None, truncated, output_tail, tail_truncated)
+            )
         if cancelled.is_set():
             return output, 143, truncated
         return output, exit_code, truncated

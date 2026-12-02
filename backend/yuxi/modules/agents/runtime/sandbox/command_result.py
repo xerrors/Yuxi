@@ -17,6 +17,8 @@ class CommandResult:
     output: str = ""
     exit_code: int | None = None
     truncated: bool = False
+    output_tail: str | None = None
+    tail_truncated: bool = False
 
 
 class CommandObservation:

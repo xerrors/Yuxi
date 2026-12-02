@@ -18,7 +18,12 @@ import httpx
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult, append_output_tail
+from yuxi.modules.agents.runtime.sandbox.command_result import (
+    MODEL_COMMAND_OUTPUT_BYTES,
+    CommandObservation,
+    CommandResult,
+    append_output_tail,
+)
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_env, sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter, Environment
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
@@ -239,6 +244,9 @@ class CubeSandboxProvider:
         budget = output_budget if output_budget is not None else get_int_env("SANDBOX_MAX_OUTPUT_BYTES", 262144)
         output = bytearray()
         truncated = False
+        tail = bytearray()
+        tail_limit = min(budget, MODEL_COMMAND_OUTPUT_BYTES)
+        tail_truncated = False
         stopped = False
         timed_out = False
         pgid = None
@@ -285,13 +293,18 @@ class CubeSandboxProvider:
                     if channel in data:
                         raw = base64.b64decode(data[channel], validate=True)
                         if observation:
-                            truncated |= append_output_tail(output, raw, budget)
-                            continue
+                            tail_truncated |= append_output_tail(tail, raw, tail_limit)
                         remaining = max(0, budget - len(output))
                         output.extend(raw[:remaining])
                         truncated |= len(raw) > remaining
                 if observation and data:
-                    observation.update(CommandResult("running", output.decode("utf-8", errors="replace"), truncated=truncated))
+                    observation.update(
+                        CommandResult(
+                            "running",
+                            tail.decode("utf-8", errors="replace"),
+                            truncated=tail_truncated,
+                        )
+                    )
                 if "end" in event:
                     exit_code = int(event["end"]["exitCode"])
                     # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
@@ -303,7 +316,16 @@ class CubeSandboxProvider:
             if not stopped:
                 raise RuntimeError("命令未取得可靠终态")
             if observation and not cancelled.is_set():
-                observation.update(CommandResult("exited", output.decode("utf-8", errors="replace"), exit_code, truncated))
+                observation.update(
+                    CommandResult(
+                        "exited",
+                        output.decode("utf-8", errors="replace"),
+                        exit_code,
+                        truncated,
+                        tail.decode("utf-8", errors="replace"),
+                        tail_truncated,
+                    )
+                )
             return output.decode("utf-8", errors="replace"), exit_code, truncated
         finally:
             finished.set()
@@ -318,7 +340,15 @@ class CubeSandboxProvider:
                 self.repository.finish_command(uid, command_id)
             if observation and stopped and cancelled.is_set():
                 status = "timed_out" if timed_out else "cancelled"
-                observation.update(CommandResult(status, output.decode("utf-8", errors="replace"), truncated=truncated))
+                observation.update(
+                    CommandResult(
+                        status,
+                        output.decode("utf-8", errors="replace"),
+                        truncated=truncated,
+                        output_tail=tail.decode("utf-8", errors="replace"),
+                        tail_truncated=tail_truncated,
+                    )
+                )
 
     def observe_command(self, uid: str, observation: CommandObservation) -> CommandResult:
         """通过当前 Run lease 读取同一次远端流的最近快照。"""

@@ -38,7 +38,9 @@ DONE = "CONTAINER_E2E_DONE"
 DRAFT = "测试通过"
 FAILURE = "LONG_COMMAND_TEST_FAILED"
 LONG_INPUT = "LONG_COMMAND_E2E"
-LONG_COMMAND = f"printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 16; printf '{FAILURE}\\n' >&2; exit 7"
+LONG_COMMAND = (
+    f"printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 16; printf 'x%.0s' {{1..20000}}; printf '{FAILURE}\\n' >&2; exit 7"
+)
 TIMEOUT_INPUT = "LONG_COMMAND_TIMEOUT_E2E"
 TIMEOUT_COMMAND = "printf 'before-timeout'; sleep 20; touch timed-out-too-late.txt"
 CANCEL_INPUT = "LONG_COMMAND_CANCEL_E2E"
@@ -148,7 +150,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 DEFERRED_INPUT: (LONG_COMMAND, 45),
                 TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
                 CANCEL_INPUT: (CANCEL_COMMAND, 45),
-                EXIT_124_INPUT: ("printf 'x%.0s' {1..20000}; printf 'ordinary-exit'; exit 124", 12),
+                EXIT_124_INPUT: ("printf 'ordinary-exit'; exit 124", 12),
             }
             command, timeout = commands[scenario]
             return self._tool(payload, "execute", {"command": command, "timeout": timeout})
@@ -160,12 +162,10 @@ class ReplayHandler(BaseHTTPRequestHandler):
         if scenario == TIMEOUT_INPUT and last.get("tool_call_id") == turn.independent_call_id:
             assert "agents" in last["content"], last
             return self._tool(payload, "wait_command", {"command_id": turn.command_id})
-        result = json.loads(last["content"])
         if scenario == EXIT_124_INPUT:
-            assert result["status"] == "exited" and result["exit_code"] == 124
-            assert result["truncated"] and len(result["output"]) == 16 * 1024
-            assert result["output"].endswith("ordinary-exit")
+            assert last["content"] == "ordinary-exit\n[Command failed with exit code 124]", last
             return self._stream(payload, [{"role": "assistant", "content": "命令自行退出 124"}], "stop")
+        result = json.loads(last["content"])
         if scenario == CANCEL_INPUT:
             assert result["status"] == "running" and "before-cancel" in result["output"], result
             turn.started.set()
@@ -202,7 +202,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
             assert result["status"] == "timed_out" and result["exit_code"] is None and "before-timeout" in result["output"], result
             final = "命令达到硬超时"
         else:
-            assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
+            assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"]
+            assert result["truncated"] and len(result["output"]) == 16 * 1024
             if len(tool_messages) == 2 and scenario == LONG_INPUT:
                 return self._tool(payload, "wait_command", {"command_id": turn.command_id})
             final = f"测试失败，退出码 7，{FAILURE}"

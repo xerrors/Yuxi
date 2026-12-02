@@ -285,6 +285,29 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
     assert result["value"]["exit_code"] in {137, 143}
     assert result["value"]["status"] == "cancelled"
     assert result["value"]["output"] == "started"
+    bounded = value.execute(
+        uid="one",
+        run_id=run_id,
+        owner="integration-owner",
+        command_id=uuid.uuid4().hex,
+        command="printf prefix-middle-tail",
+        cwd="/home/user",
+        workdir="projects/demo",
+        timeout_seconds=5,
+        output_budget=6,
+        stdin_b64=None,
+        python=False,
+        envs={},
+        observe_progress=True,
+    )
+    assert bounded == {
+        "output": "prefix",
+        "output_tail": "e-tail",
+        "exit_code": 0,
+        "status": "exited",
+        "truncated": True,
+        "tail_truncated": True,
+    }
     assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": True}
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": False, "reason": "not_found"}
