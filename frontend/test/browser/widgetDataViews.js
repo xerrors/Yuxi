@@ -61,6 +61,11 @@ async (page) => {
       )
       const school = {type:'Chart',kind:'bar',label:'各学段时长（年）',columns:['学段','年数'],data:[['小学',6],['初中',3],['高中',3],['大学本科',4]]}
       cards.push(school,{...school,kind:'donut',label:'学段占比'})
+      cards.push({
+        type: 'Chart', kind: 'funnel', label: '最矮漏斗的 60 个阶段', height: 180,
+        columns: ['阶段', '数量'],
+        data: Array.from({length: 60}, (_, i) => [`阶段 ${i + 1}`, 60 - i])
+      })
       const host = document.createElement('div')
       host.style.cssText='position:fixed;inset:0;z-index:10000;overflow:auto;background:var(--color-bg-container);padding:16px'
       host.id='widget-data-probe'
@@ -76,12 +81,19 @@ async (page) => {
     const root=page.locator('#widget-data-probe')
     const figures=root.locator('figure')
     await root.locator('[data-case="27"] .widget-chart-canvas svg path').first().waitFor({state:'attached'})
-    if (await figures.count() !== 28) throw new Error('未渲染全部图表')
+    if (await figures.count() !== 29) throw new Error('未渲染全部图表')
     await root.getByText('12,345,678',{exact:true}).waitFor()
     await root.getByText('所有权重均为 0', {exact:false}).waitFor()
     await root.getByText('暂无图表数据',{exact:true}).waitFor()
     await root.getByRole('alert').filter({hasText:'结束日期必须晚于开始日期'}).waitFor()
     await root.locator('.widget-badge').filter({hasText:'失败'}).waitFor()
+    const funnel = root.getByRole('figure', { name: '最矮漏斗的 60 个阶段', exact: true })
+    await funnel.locator('svg path').first().waitFor({ state: 'attached' })
+    const stages = await funnel.locator('svg path').evaluateAll(paths => paths
+      .filter(path => path.getAttribute('fill') !== 'none')
+      .map(path => { const { y, height } = path.getBBox(); return { y, height } }))
+    if (stages.length !== 60 || stages.some(stage => stage.height < 2 || stage.y + stage.height > 180))
+      throw new Error('最矮漏斗应在画布内画出全部阶段')
     const school = root.getByRole('figure',{name:'各学段时长（年）',exact:true})
     await school.locator('svg path').first().waitFor({state:'attached'})
     const heights = await school.locator('svg path').evaluateAll(paths =>
@@ -192,7 +204,7 @@ async (page) => {
     await page.waitForFunction(()=>document.querySelector('#widget-data-probe [data-case="22"] svg').clientWidth<600)
     await gallery.screenshot({path:'/tmp/yuxi-widget-charts-light.png'})
     if(errors.length) throw new Error(errors.join('\n'))
-    return {charts:23,themes:2,meters:6}
+    return {charts:24,themes:2,meters:6}
   } finally {
     await page.evaluate(saved => {
       const p=window.widgetDataProbe

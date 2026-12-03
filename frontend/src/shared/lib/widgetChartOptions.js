@@ -69,7 +69,10 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
           }
         ]
       }
-    case 'funnel':
+    case 'funnel': {
+      const edge = 8
+      const plotHeight = (node.height || 240) - 2 * edge
+      const gap = Math.min(3, plotHeight / Math.max(1, data.length) / 4)
       return {
         series: [
           {
@@ -77,9 +80,9 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
             sort: 'none',
             left: '7%',
             width: '60%',
-            top: 8,
-            bottom: 8,
-            gap: 3,
+            top: edge,
+            bottom: edge,
+            gap,
             max: Math.max(...data.map((row) => row[1])) || 1,
             label: {
               position: 'right',
@@ -94,6 +97,7 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
           }
         ]
       }
+    }
     case 'scatter':
     case 'bubble': {
       const max = Math.max(...data.map((row) => row[2] || 0)) || 1

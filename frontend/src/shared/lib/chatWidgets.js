@@ -94,7 +94,10 @@ export function parseWidget(source) {
   function visit(node, depth, inActionItem = false, form = null) {
     if (++count > MAX_NODES || depth > MAX_DEPTH)
       throw new Error('组件树超过 100 个节点或 8 层深度')
-    const allowed = Object.hasOwn(properties, node?.type) ? properties[node.type] : null
+    const type = node?.type
+    const allowed = typeof type === 'string' && Object.hasOwn(properties, type)
+      ? properties[type]
+      : null
     if (!allowed || Object.keys(node).some((key) => key !== 'type' && !allowed.includes(key))) {
       throw new Error('组件类型或属性不受支持')
     }

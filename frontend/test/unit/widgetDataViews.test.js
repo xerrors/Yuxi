@@ -43,6 +43,7 @@ for (const [node, why] of [
   [{ ...table, data: [['A']] }, /列数/],
   [{ ...table, data: [['A', {}]] }, /得分/],
   [{ ...pie, series: [] }, /属性/],
+  [{ ...pie, type: ['Chart'] }, /组件类型/],
   [{ ...pie, kind: ['pie'] }, /kind/],
   [{ ...pie, kind: 'unknown' }, /kind/],
   [{ ...pie, data: [['a', -1]] }, /数量/],
@@ -188,4 +189,13 @@ test('小数权重用实际最大值投影，零流量不参与桑基布局', ()
   const { data, links } = dataChartOption(parse(flow), {}, []).series[0]
   assert.deepEqual(data, [{ name: 'C' }, { name: 'D' }])
   assert.deepEqual(links, [{ source: 'C', target: 'D', value: 3 }])
+})
+
+test('最矮漏斗仍为 60 个阶段保留可绘制高度', () => {
+  const data = Array.from({ length: 60 }, (_, index) => [`阶段 ${index + 1}`, 60 - index])
+  const node = parse({ ...chart('funnel', ['阶段', '数量'], data), height: 180 })
+  const [series] = dataChartOption(node, {}, ['#111']).series
+  const availableHeight = node.height - series.top - series.bottom
+  const stageHeight = (availableHeight - (data.length - 1) * series.gap) / data.length
+  assert.ok(stageHeight >= 2)
 })
