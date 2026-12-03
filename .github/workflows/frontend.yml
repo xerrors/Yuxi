@@ -8,6 +8,7 @@ on:
     branches: [main, 'develop/**']
     paths:
       - 'frontend/**'
+      - 'backend/yuxi/modules/extensions/skills/builtin/chat-widgets/**'
       - '.github/workflows/frontend.yml'
 
 permissions:
