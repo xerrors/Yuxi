@@ -1,60 +1,70 @@
 <template>
   <figure class="widget-chart" :aria-label="node.label">
+    <figcaption v-if="!hideTitle" class="widget-chart-title">{{ node.label }}</figcaption>
     <template v-if="node.data.length">
-      <div v-if="node.showLegend !== false" class="widget-chart-legend" aria-label="图例">
+      <div
+        v-if="categorySeries && node.showLegend !== false"
+        class="widget-chart-legend"
+        aria-label="图例"
+      >
         <button
-          v-for="(series, index) in node.series"
-          :key="series.dataKey"
+          v-for="(name, index) in node.columns.slice(1)"
+          :key="index"
           type="button"
-          :aria-pressed="!hiddenSeries.includes(series.dataKey)"
+          :aria-pressed="!hiddenSeries.includes(index)"
           :disabled="disabled"
-          @click="toggleSeries(series.dataKey)"
+          @click="toggleSeries(index)"
         >
           <span
             class="widget-chart-swatch"
-            :style="{ background: colors[index] }"
+            :style="{ background: colors[index % colors.length] }"
             aria-hidden="true"
           ></span
-          >{{ series.label || series.dataKey }}
+          >{{ name }}
         </button>
       </div>
-      <div
-        ref="canvas"
-        class="widget-chart-canvas"
-        :style="{ height: `${node.height || 240}px` }"
-        role="img"
-        :aria-label="`${node.label}，可展开查看数据`"
-      ></div>
-      <p v-if="hiddenSeries.length === node.series.length" class="widget-chart-empty" role="status">
+      <p v-if="zeroWeights" class="widget-chart-empty" role="status">
+        所有权重均为 0，可展开查看原始数据。
+      </p>
+      <div v-else :class="{ 'widget-parts': isParts, 'widget-pie': node.kind === 'pie' }">
+        <div class="widget-plot">
+          <div
+            ref="canvas"
+            class="widget-chart-canvas"
+            :style="{ height: `${node.height || 240}px` }"
+            role="img"
+            :aria-label="`${node.label}，可展开查看数据`"
+          ></div>
+          <div
+            v-if="node.kind === 'donut'"
+            class="donut-total"
+            :style="{ maxWidth: (node.height || 240) * 0.5 + 'px', '--digits': totalText.length }"
+          >
+            <strong>{{ totalText }}</strong
+            ><small :title="node.columns[1] + '合计'">{{ node.columns[1] }}合计</small>
+          </div>
+        </div>
+        <ul v-if="isParts" class="parts-legend" aria-label="图例">
+          <li v-for="([name, value], i) in node.data" :key="i">
+            <span
+              class="widget-chart-swatch"
+              :style="{ background: colors[i % colors.length] }"
+            ></span>
+            <span>{{ name }}</span
+            ><strong>{{ total ? percent.format(value / total) : '—' }}</strong>
+          </li>
+        </ul>
+      </div>
+      <p
+        v-if="categorySeries && hiddenSeries.length === node.columns.length - 1"
+        class="widget-chart-empty"
+        role="status"
+      >
         已隐藏所有系列，点击图例恢复。
       </p>
       <details class="widget-chart-data">
         <summary>查看图表数据</summary>
-        <div class="widget-chart-table-scroll">
-          <table>
-            <caption>
-              {{
-                node.label
-              }}
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">类别</th>
-                <th v-for="series in node.series" :key="series.dataKey" scope="col">
-                  {{ series.label || series.dataKey }}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, index) in node.data" :key="index">
-                <th scope="row">{{ row[node.xAxis] }}</th>
-                <td v-for="series in node.series" :key="series.dataKey">
-                  {{ row[series.dataKey] }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <WidgetDataView :node="table" />
       </details>
     </template>
     <p v-else class="widget-chart-empty" role="status">暂无图表数据</p>
@@ -62,33 +72,114 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
-import { init, use } from 'echarts/core'
-import { BarChart, LineChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent } from 'echarts/components'
+import { computed, ref, watch } from 'vue'
+import WidgetDataView from './WidgetDataView.vue'
+import { categorySeriesKinds } from '@/shared/lib/widgetDataViews'
+import { dataChartOption } from '@/shared/lib/widgetChartOptions'
+import { init, registerMap, use } from 'echarts/core'
+import {
+  BarChart,
+  LineChart,
+  PieChart,
+  ScatterChart,
+  RadarChart,
+  HeatmapChart,
+  BoxplotChart,
+  FunnelChart,
+  TreemapChart,
+  SunburstChart,
+  SankeyChart,
+  CustomChart,
+  CandlestickChart,
+  ParallelChart
+} from 'echarts/charts'
+import {
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  VisualMapComponent,
+  GeoComponent,
+  ParallelComponent
+} from 'echarts/components'
+import worldLand from '@/shared/assets/world-land.json'
 import { SVGRenderer } from 'echarts/renderers'
 import { useThemeStore } from '@/shared/model/theme'
 
-use([BarChart, LineChart, GridComponent, TooltipComponent, SVGRenderer])
-const props = defineProps({ node: { type: Object, required: true }, disabled: Boolean })
+use([
+  BarChart,
+  LineChart,
+  PieChart,
+  ScatterChart,
+  RadarChart,
+  HeatmapChart,
+  BoxplotChart,
+  FunnelChart,
+  TreemapChart,
+  SunburstChart,
+  SankeyChart,
+  CustomChart,
+  CandlestickChart,
+  ParallelChart,
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  VisualMapComponent,
+  GeoComponent,
+  ParallelComponent,
+  SVGRenderer
+])
+// Natural Earth 1:110m land（公共领域），离线底图仅绘制陆地轮廓。
+registerMap('widget-world', worldLand)
+const props = defineProps({
+  node: { type: Object, required: true },
+  disabled: Boolean,
+  hideTitle: Boolean
+})
 const theme = useThemeStore()
 const canvas = ref(null)
 const colors = ref([])
 const hiddenSeries = ref([])
 let chart
-let observer
+const isParts = computed(() => ['pie', 'donut'].includes(props.node.kind))
+const total = computed(() => props.node.data.reduce((sum, row) => sum + row[1], 0))
+const formatted = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 15 })
+const totalText = computed(() => formatted.format(total.value))
+const zeroWeights = computed(
+  () =>
+    ['pie', 'donut', 'funnel', 'treemap', 'sunburst', 'sankey', 'bubble'].includes(
+      props.node.kind
+    ) && props.node.data.every((row) => row.at(-1) === 0)
+)
+const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
+const categorySeries = computed(() => categorySeriesKinds.includes(props.node.kind))
+const table = computed(() => ({
+  type: 'Table', label: props.node.label, columns: props.node.columns, data: props.node.data
+}))
 
-onMounted(() => {
-  if (!canvas.value) return
-  observer = new ResizeObserver(drawChart)
-  observer.observe(canvas.value)
-  drawChart()
-})
+watch(
+  canvas,
+  (element, _, cleanup) => {
+    if (!element) return
+    const observer = new ResizeObserver(drawChart)
+    observer.observe(element)
+    drawChart()
+    cleanup(() => {
+      observer.disconnect()
+      chart?.dispose()
+      chart = undefined
+    })
+  },
+  { flush: 'post' }
+)
+watch(
+  () => props.node,
+  () => {
+    hiddenSeries.value = []
+    drawChart()
+  },
+  { flush: 'post' }
+)
 watch(() => theme.isDark, drawChart, { flush: 'post' })
-onBeforeUnmount(() => {
-  observer?.disconnect()
-  chart?.dispose()
-})
 
 /** 只切换当前图表的查看状态，不发出业务动作。 */
 function toggleSeries(key) {
@@ -103,54 +194,33 @@ function drawChart() {
   if (!canvas.value?.clientWidth) return
   const css = getComputedStyle(canvas.value)
   const color = (name) => css.getPropertyValue(name).trim()
-  colors.value = ['--main-700', '--second-700', '--color-info-900'].map(color)
+  const ink = {
+    text: color('--gray-900'),
+    muted: color('--widget-muted'),
+    surface: color('--widget-surface'),
+    border: color('--widget-border'),
+    accent: color('--main-700'),
+    tint: color('--main-50')
+  }
+  colors.value = Array.from({ length: 10 }, (_, i) => color(`--chart-palette-${i + 1}`))
   chart ||= init(canvas.value, null, { renderer: 'svg' })
   chart.resize()
+  const { tooltip, ...plot } = dataChartOption(props.node, ink, colors.value, hiddenSeries.value)
   chart.setOption(
     {
       animation: false,
       color: colors.value,
-      grid: { left: 0, right: 8, top: 16, bottom: 8 },
+      textStyle: { color: ink.text, fontFamily: css.fontFamily },
       tooltip: {
-        trigger: 'axis',
+        ...tooltip,
+        trigger: categorySeries.value ? 'axis' : 'item',
         renderMode: 'richText',
         confine: true,
         backgroundColor: color('--widget-surface'),
         borderColor: color('--widget-border'),
         textStyle: { color: color('--gray-900') }
       },
-      xAxis: {
-        type: 'category',
-        data: props.node.data.map((row) => row[props.node.xAxis]),
-        axisLine: { lineStyle: { color: color('--widget-border') } },
-        axisTick: { show: false },
-        axisLabel: {
-          color: color('--widget-muted'),
-          fontSize: 11,
-          width: 52,
-          overflow: 'truncate',
-          hideOverlap: true
-        }
-      },
-      yAxis: {
-        type: 'value',
-        min: props.node.yAxisMin,
-        axisLabel: { color: color('--widget-muted'), fontSize: 11 },
-        splitNumber: 4,
-        splitLine: { lineStyle: { color: color('--widget-border'), type: 'dashed' } }
-      },
-      series: props.node.series.map((series) => ({
-        type: series.type,
-        name: series.label || series.dataKey,
-        data: hiddenSeries.value.includes(series.dataKey)
-          ? []
-          : props.node.data.map((row) => row[series.dataKey]),
-        barMaxWidth: 28,
-        itemStyle: { borderRadius: series.type === 'bar' ? [4, 4, 0, 0] : 0 },
-        symbolSize: 6,
-        lineStyle: { width: 2.5 },
-        emphasis: { focus: 'series' }
-      }))
+      ...plot
     },
     true
   )
@@ -162,6 +232,10 @@ function drawChart() {
   margin: 0;
   width: 100%;
   min-width: 0;
+  .widget-chart-title {
+    margin-bottom: 8px;
+    font-weight: 600;
+  }
   .widget-chart-legend {
     display: flex;
     flex-wrap: wrap;
@@ -207,33 +281,106 @@ function drawChart() {
     margin: 8px 0;
   }
   .widget-chart-data {
-    margin-top: 8px;
+    border-top: 1px solid var(--widget-border);
+    margin-top: 12px;
+    padding-top: 4px;
     font-size: 12px;
     color: var(--widget-muted);
   }
   .widget-chart-data summary {
     cursor: pointer;
+    width: fit-content;
+    padding: 5px 2px;
   }
-  .widget-chart-table-scroll {
-    max-height: 240px;
-    overflow: auto;
+  .widget-chart-data summary:hover {
+    color: var(--gray-900);
   }
-  table {
-    width: 100%;
-    margin: 8px 0 0;
-    border-collapse: collapse;
-    font-size: 12px;
+  .widget-chart-data summary:focus-visible {
+    outline: 2px solid var(--main-700);
+    outline-offset: 2px;
   }
-  th,
-  td {
-    padding: 6px 8px;
-    text-align: start;
-    border-bottom: 1px solid var(--widget-border);
+  .widget-parts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 24px;
+    align-items: center;
+    justify-content: center;
+  }
+  .widget-plot {
+    position: relative;
+    min-width: 0;
+  }
+  .widget-parts .widget-plot {
+    flex: 1 1 210px;
+    max-width: 340px;
+  }
+  .donut-total {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 48%;
+    container-type: inline-size;
+    height: fit-content;
+    text-align: center;
+    pointer-events: none;
+    line-height: 1.25;
+  }
+  .donut-total strong,
+  .donut-total small {
+    display: block;
+  }
+  .donut-total strong {
+    font-size: clamp(9px, calc(150cqi / var(--digits)), 32px);
+    letter-spacing: -0.025em;
+    font-variant-numeric: tabular-nums;
+  }
+  .donut-total small {
     white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    margin-top: 3px;
+    color: var(--widget-muted);
   }
-  caption {
-    text-align: start;
-    padding: 8px;
+  .parts-legend {
+    flex: 1 1 170px;
+    max-width: 240px;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+  }
+  .widget-pie {
+    flex-direction: column;
+  }
+  .widget-pie .widget-plot {
+    width: 100%;
+    max-width: none;
+    flex: none;
+  }
+  .widget-pie .parts-legend {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 2px 16px;
+    flex: none;
+    max-width: 100%;
+  }
+  .widget-pie .parts-legend li {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .parts-legend .widget-chart-swatch {
+    border-radius: 50%;
+  }
+  .parts-legend li {
+    display: grid;
+    grid-template-columns: 10px 1fr auto;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 0;
+  }
+  .parts-legend strong {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
   }
 }
 </style>

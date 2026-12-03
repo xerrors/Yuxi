@@ -8,6 +8,7 @@ on:
     branches: [main, 'develop/**']
     paths:
       - 'frontend/**'
+      - 'backend/yuxi/modules/extensions/skills/builtin/chat-widgets/**'
       - '.github/workflows/frontend.yml'
 
 permissions:
@@ -36,5 +37,7 @@ jobs:
         run: pnpm run lint:check
       - name: Unit tests
         run: pnpm run test:unit
+      - name: Validate built-in chat-widgets Skill examples
+        run: node --test test/contracts/widgetSkillExamples.contract.js
       - name: Production build
         run: pnpm run build

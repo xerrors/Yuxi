@@ -20,12 +20,12 @@ async (page) => {
       const list = { type: 'ListView', children: [{ type: 'ListViewItem', children: [text('任务说明'), { type: 'Badge', label: '完成', color: 'success' }] }] }
       const form = { type: 'Form', onSubmitAction: { type: 'send_message', payload: { text: '继续' } }, children: [{ type: 'Input', name: 'city', label: '城市' }, { type: 'Button', label: '提交', submit: true }] }
       const trend = {
-        type: 'Chart', label: '每日 star 总数', xAxis: 'date', height: 260,
-        series: [{ type: 'line', dataKey: 'stars', label: 'star 总数' }],
-        data: [7711, 7720, 7727, 7732, 7737, 7740, 7753].map((stars, index) => ({ date: `11-${22 + index}`, stars }))
+        type: 'Chart', label: '每日 star 总数', kind: 'line', height: 260,
+        columns: ['日期', 'star 总数'],
+        data: [7711, 7720, 7727, 7732, 7737, 7740, 7753].map((stars, index) => [`11-${22 + index}`, stars])
       }
       const cases = {
-        chart: card([{ type: 'Chart', label: '每周订单', xAxis: 'week', series: [{ type: 'bar', dataKey: 'orders', label: '订单' }], data: [{ week: '周一', orders: 12 }, { week: '周二', orders: 20 }] }]),
+        chart: card([{ type: 'Chart', label: '每周订单', kind: 'bar', columns: ['日期','订单'], data: [['周一',12],['周二',20]] }]),
         trend: card([trend, { ...trend, label: '指定纵轴起点的 star 总数', yAxisMin: 7700 }], 'full'),
         nested: card([card([text('默认子卡片')]), card([text('小卡片')], 'sm'), card([text('大卡片')], 'lg'), list], 'full'),
         rootList: list,

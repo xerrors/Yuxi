@@ -28,6 +28,8 @@ def select_checks(paths: list[str]) -> dict[str, bool]:
 
     for path in paths:
         if path.startswith("backend/"):
+            if path.startswith("backend/yuxi/modules/extensions/skills/builtin/chat-widgets/"):
+                selected["frontend"] = True
             for check in ("backend", "ruff", "service"):
                 selected[check] = True
             if not path.startswith("backend/test/unit/"):

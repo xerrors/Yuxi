@@ -4,6 +4,8 @@
 类型：bug-fix
 Owner：frontend/src/shared/lib/chatWidgets.js
 
+字段引用输入格式已由[统一行列协议](./2026-12-03-widget-data-views.md)取代。下文保留当时的决定。
+
 ## 问题
 
 Chart 的 xAxis 容易被理解为坐标轴类型，而实际协议要求它引用每条 data 记录中的字符串列。模型修改数据列名却保留模板值时会产生无效图表；聚合错误提示又把字段不匹配描述为最多 60 行，掩盖实际原因。

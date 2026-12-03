@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { parseWidget } from '../../src/shared/lib/chatWidgets.js'
+import { dataChartOption } from '../../src/shared/lib/widgetChartOptions.js'
+
+const parse = (node) => parseWidget(JSON.stringify({ type: 'Card', children: [node] })).children[0]
+const chart = (kind, columns, data) => ({ type: 'Chart', label: '样本', kind, columns, data })
+const pie = chart('pie', ['状态', '数量'], [['完成', 3]])
+const table = { type: 'Table', label: '指标', columns: ['模型', '得分'], data: [['A', 0]] }
+const metric = { type: 'Metric', label: '延迟', value: '1.24 s', change: '−18.6%', trend: [2, 1] }
+const progress = { type: 'Progress', label: '存储', value: 20, max: 80, unit: 'GB', rank: 1 }
+const timeline = { type: 'Timeline', items: [{ label: '接收', time: '10:00' }] }
+
+for (const node of [
+  pie,
+  table,
+  metric,
+  progress,
+  timeline,
+  { ...pie, data: [] },
+  { ...metric, trend: [-1, -1] }
+]) {
+  test(`${node.type} 保留原始值 ${JSON.stringify(node.data ?? node.trend ?? '')}`, () => {
+    assert.deepEqual(parse(node), node)
+  })
+}
+
+for (const [node, why] of [
+  [{ ...metric, value: null }, /value|数值/],
+  [{ ...metric, change: 9 }, /change/],
+  [{ ...metric, trend: [1] }, /trend/],
+  [{ ...metric, trend: [0, '1'] }, /trend/],
+  [{ ...progress, max: 0 }, /max/],
+  [{ ...progress, value: 81 }, /max/],
+  [{ ...progress, rank: -1 }, /rank/],
+  [{ ...progress, unit: 1 }, /unit/],
+  [{ ...timeline, items: Array(61).fill({ label: '开始' }) }, /60/],
+  [{ ...timeline, items: [{ label: '', time: '9:00' }] }, /事件/],
+  [{ ...timeline, items: [{ label: '跳转', href: '/' }] }, /事件/],
+  [{ ...table, label: '' }, /label/],
+  [{ ...table, columns: [] }, /列标题/],
+  [{ ...table, data: Array(61).fill(['A', 0]) }, /60/],
+  [{ ...table, data: [['A']] }, /列数/],
+  [{ ...table, data: [['A', {}]] }, /得分/],
+  [{ ...pie, series: [] }, /属性/],
+  [{ ...pie, type: ['Chart'] }, /组件类型/],
+  [{ ...pie, kind: ['pie'] }, /kind/],
+  [{ ...pie, kind: 'unknown' }, /kind/],
+  [{ ...pie, data: [['a', -1]] }, /数量/],
+  [chart('scatter', ['成本', '得分'], [['0.5', 91]]), /成本/],
+  [chart('radar', ['模型', '速度'], [['A', 1]]), /列数/],
+  [chart('gantt', ['任务', '开始', '结束'], [['A', '2026-02-30', '2026-03-05']]), /开始/],
+  [chart('gantt', ['任务', '开始', '结束'], [['A', '2026-03-02', '2026-03-01']]), /结束日期/],
+  [chart('map', ['地点', '经度', '纬度'], [['A', 181, 30]]), /经度/],
+  [chart('map', ['地点', '经度', '纬度'], [['A', 20, 91]]), /纬度/],
+  [chart('boxplot', ['组', '下须', 'Q1', 'Q2', 'Q3', '上须'], [['A', 0, 5, 4, 6, 8]]), /五数/],
+  [chart('candlestick', ['日', '开', '收', '低', '高'], [['一', 30, 25, 26, 35]]), /开收盘/],
+  [
+    chart(
+      'histogram',
+      ['下', '上', '频数'],
+      [
+        [0, 5, 3],
+        [4, 8, 3]
+      ]
+    ),
+    /重叠/
+  ],
+  [chart('histogram', ['下', '上', '频数'], [[0, 5, 3.5]]), /频数/],
+  [
+    chart(
+      'sankey',
+      ['起', '止', '量'],
+      [
+        ['A', 'B', 3],
+        ['B', 'C', 2],
+        ['C', 'A', 1]
+      ]
+    ),
+    /环路/
+  ]
+]) {
+  test(`${node.type} 拒绝 ${JSON.stringify(node).slice(0, 140)}`, () => {
+    assert.throws(() => parse(node), why)
+  })
+}
+
+test('同量纲雷达轴共用量程，单个对象也能看出各维度差异', () => {
+  const node = chart('radar', ['模型', '推理', '速度', '知识'], [['A', 60, 80, 90]])
+  const { radar } = dataChartOption(parse(node), {}, [])
+  assert.deepEqual(
+    radar.indicator.map(({ min, max }) => [min, max]),
+    [
+      [0, 90],
+      [0, 90],
+      [0, 90]
+    ]
+  )
+})
+
+test('分箱面积反映频数，不等宽时按宽度换算；瀑布保留负增量', () => {
+  const bins = chart(
+    'histogram',
+    ['下', '上', '频数'],
+    [
+      [0, 10, 20],
+      [10, 30, 20]
+    ]
+  )
+  assert.deepEqual(dataChartOption(parse(bins), {}, []).series[0].data, [
+    [0, 10, 0, 2],
+    [10, 30, 0, 1]
+  ])
+  const changes = chart(
+    'waterfall',
+    ['阶段', '增量'],
+    [
+      ['收入', 100],
+      ['支出', -20],
+      ['其他', 15]
+    ]
+  )
+  assert.deepEqual(
+    dataChartOption(parse(changes), {}, []).series[0].data.map((r) => r.slice(2)),
+    [
+      [0, 100],
+      [100, 80],
+      [80, 95]
+    ]
+  )
+})
+
+test('热力图同一位置只接受一个值，坐标中可含分隔符', () => {
+  const node = chart(
+    'heatmap',
+    ['月', '组', '值'],
+    [
+      ['A,B', 'C', 1],
+      ['A', 'B,C', 2]
+    ]
+  )
+  assert.deepEqual(parse(node), node)
+  node.data.push(['A,B', 'C', 3])
+  assert.throws(() => parse(node), /位置重复/)
+})
+
+test('堆叠下限包含零和同组负值之和', () => {
+  for (const type of ['stackedArea', 'stackedBar']) {
+    const node = {
+      type: 'Chart',
+      label: '净变化',
+      kind: type,
+      columns: ['日期','A','B'],
+      data: [['一',-6,-7]],
+      yAxisMin: -8
+    }
+    assert.throws(() => parse(node), /堆叠底部 -13/)
+    assert.deepEqual(parse({ ...node, yAxisMin: -13 }).data, node.data)
+  }
+})
+
+test('小数权重用实际最大值投影，零流量不参与桑基布局', () => {
+  const bubble = chart(
+    'bubble',
+    ['x', 'y', '权重'],
+    [
+      [1, 1, 0.001],
+      [2, 2, 0.002]
+    ]
+  )
+  assert.equal(dataChartOption(parse(bubble), {}, []).series[0].symbolSize(bubble.data[1]), 36)
+  const funnel = chart(
+    'funnel',
+    ['阶段', '占比'],
+    [
+      ['A', 0.002],
+      ['B', 0.001]
+    ]
+  )
+  assert.equal(dataChartOption(parse(funnel), {}, []).series[0].max, 0.002)
+  const flow = chart(
+    'sankey',
+    ['起', '止', '流量'],
+    [
+      ['A', 'B', 0],
+      ['C', 'D', 3]
+    ]
+  )
+  const { data, links } = dataChartOption(parse(flow), {}, []).series[0]
+  assert.deepEqual(data, [{ name: 'C' }, { name: 'D' }])
+  assert.deepEqual(links, [{ source: 'C', target: 'D', value: 3 }])
+})
+
+test('最矮漏斗仍为 60 个阶段保留可绘制高度', () => {
+  const data = Array.from({ length: 60 }, (_, index) => [`阶段 ${index + 1}`, 60 - index])
+  const node = parse({ ...chart('funnel', ['阶段', '数量'], data), height: 180 })
+  const [series] = dataChartOption(node, {}, ['#111']).series
+  const availableHeight = node.height - series.top - series.bottom
+  const stageHeight = (availableHeight - (data.length - 1) * series.gap) / data.length
+  assert.ok(stageHeight >= 2)
+})

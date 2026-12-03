@@ -117,13 +117,20 @@
         :node="child"
         :disabled="disabled"
         :thumbnail="node.type === 'ImageGroup' || thumbnail"
+        :hide-chart-title="child.type === 'Chart' && chartHeading === child.label"
         :previewable="previewable"
         @preview="previewImage($event, index)"
         @action="emit('action', $event)"
       />
     </template>
   </component>
-  <WidgetChart v-else-if="node.type === 'Chart'" :node="node" :disabled="disabled" />
+  <WidgetChart
+    v-else-if="node.type === 'Chart'"
+    :node="node"
+    :disabled="disabled"
+    :hide-title="hideChartTitle"
+  />
+  <WidgetDataView v-else-if="Object.hasOwn(dataViewProperties, node.type)" :node="node" />
   <WidgetImage
     v-else-if="node.type === 'Image'"
     :node="node"
@@ -164,6 +171,8 @@
 import { computed, ref } from 'vue'
 import { BookOpen, FileText, Lightbulb, Info, Check, Plus, Search, ChevronRight } from '@lucide/vue'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
+import WidgetDataView from './WidgetDataView.vue'
+import { dataViewProperties } from '@/shared/lib/widgetDataViews'
 import WidgetImage from '@/shared/ui/WidgetImage.vue'
 import { widgetFormMessage } from '@/shared/lib/chatWidgets'
 defineOptions({
@@ -173,11 +182,15 @@ const props = defineProps({
   node: { type: Object, required: true },
   disabled: Boolean,
   thumbnail: Boolean,
+  hideChartTitle: Boolean,
   previewable: { type: Boolean, default: true }
 })
 const emit = defineEmits(['action', 'preview'])
 const fieldValue = ref(props.node.defaultValue || '')
 const formError = ref('')
+const chartHeading = computed(() =>
+  props.node.children?.find((child) => child.type === 'Title')?.value
+)
 const containers = {
   Card: 'section',
   Row: 'div',
