@@ -10,6 +10,8 @@ import { createTestServer } from '../helpers/createTestServer.js'
 async function mountLayout(t, discovery = async () => ({ capabilities: { features: { knowledge: true } } })) {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  const visibility = new EventTarget()
+  visibility.visibilityState = 'visible'
   const server = await createTestServer({
     server: { middlewareMode: true, hmr: false },
     appType: 'custom'
@@ -21,6 +23,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     app?.unmount()
     disposePinia(pinia)
     await server.close()
+    delete globalThis.document
     delete globalThis.window
     delete globalThis.localStorage
   })
@@ -70,10 +73,11 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
   })
   const interval = t.mock.method(globalThis, 'setInterval', () => 123)
   const clear = t.mock.method(globalThis, 'clearInterval', () => {})
+  globalThis.document = visibility
   app.mount({})
   await Promise.resolve()
   await setImmediate()
-  return { calls, requests, interval, clear, unmount() { app.unmount(); app = null } }
+  return { calls, requests, interval, clear, visibility, unmount() { app.unmount(); app = null } }
 }
 
 test('布局导航不等待品牌或知识库，卸载后清理状态同步计时器', async (t) => {
@@ -99,12 +103,43 @@ test('知识库关闭或能力未明确开启时跳过布局管理列表，普�
   }
 })
 
-test('能力发现失败时跳过布局知识库管理列表，导航和配置仍完成加载', async (t) => {
-  const h = await mountLayout(t, async () => { throw new Error('discovery unavailable') })
+test('能力发现暂时失败后，可见页面重试并加载知识库一次', async (t) => {
+  let attempts = 0
+  const retry = Promise.withResolvers()
+  const h = await mountLayout(t, async () => {
+    if (++attempts === 1) throw new Error('discovery unavailable')
+    return retry.promise
+  })
   assert.equal(h.calls.includes('loadKnowledgeBases'), false)
-  assert.ok(h.calls.includes('loadThreads'))
-  assert.ok(h.calls.includes('loadProjects'))
-  assert.ok(h.calls.includes('refreshConfig'))
+  for (const method of ['loadThreads', 'loadProjects', 'refreshConfig']) assert.ok(h.calls.includes(method))
+  const tick = h.interval.mock.calls[0].arguments[0]
+  h.visibility.visibilityState = 'hidden'
+  tick()
+  assert.equal(attempts, 1)
+  h.visibility.visibilityState = 'visible'
+  h.visibility.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(attempts, 2, '返回页面时立即重试')
+  tick()
+  assert.equal(attempts, 2, '页面恢复与定时刷新共用在途请求')
+  retry.resolve({ capabilities: { features: { knowledge: true } } })
+  await setImmediate()
+  assert.equal(h.calls.filter(method => method === 'loadKnowledgeBases').length, 1)
+  tick()
+  assert.equal(attempts, 2, '发现成功后停止重试')
+})
+
+test('留在可见页面时，导航刷新也能恢复能力发现', async (t) => {
+  let attempts = 0
+  const h = await mountLayout(t, async () => {
+    if (++attempts === 1) throw new Error('discovery unavailable')
+    return { capabilities: { features: { knowledge: true } } }
+  })
+  const tick = h.interval.mock.calls[0].arguments[0]
+  assert.equal(attempts, 1)
+  tick()
+  await setImmediate()
+  assert.equal(attempts, 2)
+  assert.equal(h.calls.filter(method => method === 'loadKnowledgeBases').length, 1)
 })
 
 test('能力发现仍在等待时，导航不被阻塞且尚不读取布局管理列表', async (t) => {
