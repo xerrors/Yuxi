@@ -377,13 +377,24 @@ async def test_worker_preserves_selection_and_completes_after_knowledge_error(e2
                             "knowledges": selection,
                             "mcps": [],
                             "skills": [],
-                            "plugins": ["knowledge-base"],
+                            "plugins": ["knowledge-base"] if knowledge_deployed else [],
                             "preload_skills": [],
                         }
                     },
                 },
             )
             assert created.status_code == 200, created.text
+            if not knowledge_deployed:
+                # 模拟停用前已保存的定义；新配置在停用时不能再选择知识插件。
+                conn = await asyncpg.connect(postgres_dsn())
+                try:
+                    await conn.execute(
+                        "UPDATE agents SET config_json = jsonb_set(config_json::jsonb, '{context,plugins}', $1::jsonb) WHERE slug=$2",
+                        json.dumps(["knowledge-base"]),
+                        slug,
+                    )
+                finally:
+                    await conn.close()
             response = await e2e_client.post(
                 "/api/v1/agents/sessions",
                 headers={**e2e_headers, "Idempotency-Key": suffix},
@@ -402,7 +413,7 @@ async def test_worker_preserves_selection_and_completes_after_knowledge_error(e2
             assert all(("query_kb" in names) is knowledge_deployed for names in advertised[1:]), advertised
             assert len(observed) == 2, observed
             if not knowledge_deployed:
-                assert "插件未激活" in observed[0], observed
+                assert "插件未启用，不能加载" in observed[0], observed
             expected_error = "Knowledge tool failed (404)" if knowledge_deployed else "能力受限：当前调用者无权使用该工具。"
             assert expected_error in observed[1], observed
             conn = await asyncpg.connect(postgres_dsn())
@@ -425,6 +436,7 @@ async def test_worker_preserves_selection_and_completes_after_knowledge_error(e2
             finally:
                 await conn.close()
             assert json.loads(snapshot)["knowledges"] == selection
+            assert json.loads(snapshot)["plugins"] == ["knowledge-base"]
             assert (run["status"], run["turn_id"], run["output_run_id"]) == ("completed", turn_id, accepted["run_id"])
             assert "KNOWLEDGE_FAILURE_HANDLED" in run["output_content"]
             loads = [audit for audit in audits if audit["operation_id"] == "call-load-knowledge"]

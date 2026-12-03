@@ -459,13 +459,13 @@ async def resolve_agent_resource_options(
         servers = await get_enabled_mcp_servers(db=db, direct_only=True)
         options["mcps"] = [_resource_option(server.slug, server.name, server.description) for server in servers]
     if "plugins" in fields_to_load:
-        from yuxi.modules.extensions.plugins.registry import get_plugins
+        from yuxi.modules.extensions.plugins.registry import get_deployment_enabled_plugins
         from yuxi.modules.extensions.skills.access import user_can_access_skill
         from yuxi.modules.extensions.skills.repository import SkillRepository
 
         options["plugins"] = []
         repository = SkillRepository(db)
-        for plugin in get_plugins():
+        for plugin in get_deployment_enabled_plugins():
             entry = await repository.get_by_slug(plugin.entry_skill)
             if (
                 entry is None

@@ -5,6 +5,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from yuxi.bootstrap.capabilities import knowledge_enabled
 from yuxi.modules.extensions.mcp.config import BuiltinMCP
 from yuxi.modules.extensions.plugins.abridge.plugin import AbridgePlugin
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
@@ -105,6 +106,14 @@ def get_plugins() -> tuple[type[YuxiPlugin], ...]:
         seen_ids.add(plugin.plugin_id)
         seen_entries.add(plugin.entry_skill)
     return tuple(plugins)
+
+
+def get_deployment_enabled_plugins() -> tuple[type[YuxiPlugin], ...]:
+    """列出部署允许使用的插件，注册目录仍可解析历史配置。"""
+    plugins = get_plugins()
+    if knowledge_enabled():
+        return plugins
+    return tuple(plugin for plugin in plugins if plugin.plugin_id != KnowledgePlugin.plugin_id)
 
 
 def get_plugin(plugin_id: str) -> type[YuxiPlugin]:
