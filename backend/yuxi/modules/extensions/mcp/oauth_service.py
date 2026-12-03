@@ -173,6 +173,8 @@ class MCPOAuthService:
         await self.db.commit()
         if denied or not code:
             raise PermissionDeniedError("连接器授权已取消")
+        if payload.get("redirect_uri") != redirect_uri():
+            raise StateConflictError("连接器回调地址已改变，请重新连接")
         connection = await get_mcp_connection_by_id(self.db, connection_id)
         if not connection:
             raise StateConflictError("连接器连接已移除")

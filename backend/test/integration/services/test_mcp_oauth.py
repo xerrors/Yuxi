@@ -83,6 +83,7 @@ async def scenario(monkeypatch):
     current = {
         "refresh_count": 0,
         "register_count": 0,
+        "token_request_count": 0,
         "refresh_started": asyncio.Event(),
         "refresh_release": asyncio.Event(),
         "discovery_started": asyncio.Event(),
@@ -136,6 +137,7 @@ async def scenario(monkeypatch):
     @app.post("/token")
     async def token(request: Request):
         """真实授权码校验与一次性刷新令牌轮换。"""
+        current["token_request_count"] += 1
         form = await request.form()
         assert form["resource"] == resource and form["client_id"] == "fixture-client"
         if form["grant_type"] == "authorization_code":
@@ -331,6 +333,62 @@ async def finish(scenario, params, user="alice"):
         "/api/system/mcp-servers/oauth/complete", json={"result": query["mcp_oauth_result"][0]}, headers=scenario["headers"][user]
     )
     return result
+
+
+@pytest.mark.parametrize("entry", ["start", "callback_policy_change", "callback_origin_change"])
+async def test_oauth_applies_current_callback_policy_before_token_exchange(scenario, monkeypatch, entry):
+    """生产拒绝 HTTP 回调，部署来源改变后旧事务也不能兑换授权码。"""
+    monkeypatch.setenv("YUXI_ENV", "test")
+    if entry != "start":
+        params = await begin(scenario)
+    monkeypatch.setenv("YUXI_ENV", "production")
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", scenario["root"])
+
+    if entry == "callback_origin_change":
+        monkeypatch.setenv("YUXI_PUBLIC_URL", "https://platform.example")
+    if entry != "start":
+        assert await finish(scenario, params) == {"tab": ["mcp"], "mcp_oauth_error": ["authorization_failed"]}
+    else:
+        response = await scenario["http"].post("/api/system/mcp-servers/fixture/connection", headers=scenario["headers"]["alice"])
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == "mcp_oauth_callback_https_required"
+        assert scenario["current"]["register_count"] == 0
+    assert scenario["current"]["token_request_count"] == 0
+
+    async with scenario["db"]() as db:
+        connection = await db.scalar(select(MCPConnection))
+        assert connection is None or connection.credentials is None
+        assert await db.scalar(select(MCPOAuthAttempt)) is None
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_http_oauth_issuer_returns_safe_policy_error_without_saving(scenario, monkeypatch, method):
+    """创建和编辑都保留 Issuer 的脱敏原因，拒绝后不写入配置。"""
+    monkeypatch.delenv("MCP_HTTP_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("MCP_OAUTH_LAB_HTTP_ORIGINS", raising=False)
+    monkeypatch.delenv("MCP_ALLOW_INSECURE_HTTP", raising=False)
+    base = "/api/system/mcp-servers"
+    body = {
+        "auth_mode": "oauth",
+        "url": "https://mcp.example/mcp",
+        "oauth_config": {"issuer_url": "http://issuer.example", "client_id": "fixture", "client_secret": "private-test-secret"},
+    }
+    if method == "POST":
+        body.update(slug="new-oauth", name="OAuth fixture", transport="streamable_http")
+    else:
+        base += "/fixture"
+    response = await scenario["http"].request(method, base, json=body, headers=scenario["headers"]["admin"])
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert isinstance(detail, dict) and detail["code"] == "mcp_https_required"
+    assert "OAuth Issuer" in detail["message"] and "HTTPS" in detail["message"]
+    assert "issuer.example" not in response.text and "private-test-secret" not in response.text
+
+    async with scenario["db"]() as db:
+        servers = list(await db.scalars(select(MCPServer)))
+        assert len(servers) == 1 and servers[0].slug == "fixture"
+        assert servers[0].url == scenario["root"] + "/mcp"
+        assert servers[0].oauth_config["issuer_url"] == scenario["root"] + "/issuer"
 
 
 async def test_personal_tools_use_own_identity_and_old_tool_stops_after_disconnect(scenario):

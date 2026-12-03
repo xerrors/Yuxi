@@ -31,7 +31,10 @@ class MCPOAuthConfig(BaseModel):
     @model_validator(mode="after")
     def validate_registration(self):
         """静态注册必须提供客户端标识。"""
-        validate_url(self.issuer_url)
+        try:
+            validate_mcp_url(self.issuer_url)
+        except InvalidOperationError as exc:
+            raise InvalidOperationError(f"OAuth Issuer 地址校验失败：{exc.message}", code=exc.code) from exc
         if urlsplit(self.issuer_url).query:
             raise ValueError("OAuth issuer 不得包含查询参数")
         if self.registration == "static" and not self.client_id:
@@ -89,7 +92,7 @@ def configure_mcp_auth(server, auth_mode: str, oauth_config: dict | None, api_ke
 
 
 def validate_url(value: str, *, origins: set[str] | None = None) -> str:
-    """OAuth 复用传输策略，保留模型验证与协议调用的 ValueError 契约。"""
+    """OAuth 协议适配复用传输策略，保留 ValueError 契约。"""
     try:
         return validate_mcp_url(value, origins=origins)
     except InvalidOperationError as exc:
@@ -104,9 +107,11 @@ def origin(value: str) -> str:
 
 def redirect_uri() -> str:
     """公开站点地址由部署固定，回调路径由代码固定。"""
-    value = get_public_url() + "/api/system/mcp-servers/oauth/callback"
-    validate_url(value)
-    return value
+    try:
+        public_url = get_public_url()
+    except ValueError as exc:
+        raise InvalidOperationError("OAuth 回调要求有效的公开站点来源，请检查 YUXI_PUBLIC_URL。", code="mcp_invalid_url") from exc
+    return validate_mcp_url(public_url + "/api/system/mcp-servers/oauth/callback", oauth_callback=True)
 
 
 def cipher() -> Fernet:

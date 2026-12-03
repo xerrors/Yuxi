@@ -83,7 +83,7 @@ def test_development_http_preserves_oauth_origin_and_callback_boundaries(monkeyp
     with pytest.raises(ValueError, match="来源"):
         validate_url("http://other.example/token", origins={"http://sso.example"})
     monkeypatch.setenv("YUXI_PUBLIC_URL", "http://platform.example/evil")
-    with pytest.raises(ValueError):
+    with pytest.raises(InvalidOperationError, match="YUXI_PUBLIC_URL"):
         redirect_uri()
     with pytest.raises(ValueError):
         MCPOAuthConfig(issuer_url="http://sso.example/issuer?unexpected=1", client_id="fixture")
@@ -180,7 +180,7 @@ def test_oauth_url_boundary_rejects_untrusted_urls(monkeypatch, url):
     monkeypatch.delenv("MCP_OAUTH_LAB_HTTP_ORIGINS", raising=False)
     with pytest.raises(ValueError):
         validate_url(url)
-    with pytest.raises(ValueError):
+    with pytest.raises(InvalidOperationError, match="OAuth Issuer"):
         MCPOAuthConfig(issuer_url=url, client_id="fixture")
 
 
@@ -191,7 +191,7 @@ def test_lab_http_allowance_is_exact_origin_and_callback_is_fixed(monkeypatch):
     with pytest.raises(ValueError):
         validate_url("http://sso.example:39092/issuer")
     monkeypatch.setenv("YUXI_PUBLIC_URL", "https://platform.example/evil")
-    with pytest.raises(ValueError):
+    with pytest.raises(InvalidOperationError, match="YUXI_PUBLIC_URL"):
         redirect_uri()
     monkeypatch.setenv("YUXI_PUBLIC_URL", "https://platform.example/")
     assert redirect_uri() == "https://platform.example/api/system/mcp-servers/oauth/callback"
@@ -255,6 +255,25 @@ def test_production_rejects_http_even_when_lab_origins_are_present(monkeypatch, 
     monkeypatch.setenv("MCP_OAUTH_LAB_HTTP_ORIGINS", "http://sso.example")
     with pytest.raises(ValueError):
         validate_url("http://sso.example/issuer")
+
+
+def test_oauth_http_callback_requires_explicit_lab_origin(monkeypatch):
+    """开发出站开关只作用于连接器，回调仍要求明确登记站点。"""
+    public_url = "http://platform.example"
+    monkeypatch.setenv("YUXI_ENV", "development")
+    monkeypatch.setenv("YUXI_PUBLIC_URL", public_url)
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", public_url)
+    with pytest.raises(InvalidOperationError) as error:
+        redirect_uri()
+    assert error.value.code == "mcp_oauth_callback_https_required"
+
+    monkeypatch.setenv("MCP_OAUTH_LAB_HTTP_ORIGINS", public_url + ":8080")
+    with pytest.raises(InvalidOperationError, match="OAuth 回调要求"):
+        redirect_uri()
+
+    monkeypatch.setenv("MCP_OAUTH_LAB_HTTP_ORIGINS", public_url)
+    assert redirect_uri() == public_url + "/api/system/mcp-servers/oauth/callback"
 
 
 def test_nullable_api_key_header_preserves_existing_oauth_revision():

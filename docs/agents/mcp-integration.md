@@ -74,7 +74,7 @@ Content-Type: application/json
 - 隔离开发环境可同时设置 `YUXI_ENV=development` 与 `MCP_ALLOW_INSECURE_HTTP=true`，直接允许 HTTP，不必逐个登记来源。`dev`、`test` 也支持此开关；环境名称本身不会开启 HTTP，生产环境忽略此开关。
 - 特殊内网部署（包括生产）可通过 `MCP_HTTP_ALLOWED_ORIGINS` 显式登记准确来源，例如 `http://mcp.internal:8080`；多个来源用逗号分隔，不含路径，也不支持通配符。
 - HTTP 会明文传输凭据，仅应在可信隔离网络使用。API 与 worker 必须使用相同配置；修改 `.env` 后重新创建对应容器，普通重启不会更新容器环境变量。运行时同样检查策略，撤销例外后旧连接也不能继续明文发送凭据。
-- OAuth 的地址也复用此传输策略，但来源绑定、Issuer、回调与 PKCE 校验不变。既有 `MCP_OAUTH_LAB_HTTP_ORIGINS` 仍仅作为非生产实验来源列表。
+- OAuth 资源与授权服务器地址使用同一出站策略，并继续校验 Issuer、端点来源与 PKCE。平台 OAuth 回调使用 `YUXI_PUBLIC_URL`，生产要求 HTTPS。非生产环境如需 HTTP 回调，须在 `MCP_OAUTH_LAB_HTTP_ORIGINS` 精确登记公开站点来源。
 - `none` 或 `headers` 模式且没有自定义请求头的服务允许 HTTP，包括旧版本默认保存为 `headers` 的空请求头连接，无需迁移。自定义请求头可能含凭据，因此非空时采用上述限制；个人认证模式即使公共请求头为空仍要求 HTTPS 或显式例外。内置平台委托连接由部署拥有，不受外部连接器开关控制。
 
 用户打开 连接器卡片，填写服务方提供的原始值并保存。页面显示“已配置”。点击“测试连接”才执行本人的工具发现，零个工具也是合法结果。保存不自动测试，测试不执行业务工具。已保存秘密不回填。右侧按钮组的下拉菜单提供替换和清除，替换时打开空输入框，取消保留原值。Token 不填写 `Bearer ` 前缀，API Key 不额外添加前缀。
@@ -106,7 +106,7 @@ Yuxi 的所有个人 OAuth MCP 共用发现、客户端注册、授权码、PKCE
 | scope challenge | scope 由管理员填写；尚未完整解析 challenge scope 和运行时 insufficient_scope，不自动扩大权限 |
 | 客户端注册 | 支持静态预注册及 DCR；尚未内置 CIMD 文档托管。静态示例不要求所有服务支持动态注册 |
 | 信任策略 | 固定 Issuer、端点同源和禁止重定向是平台额外限制，可能拒绝其他合规服务的部署拓扑 |
-| 传输 | 默认要求 HTTPS；显式 HTTP 例外见[配置个人 Token 或 API Key](#配置个人-token-或-api-key)，回调仍必须使用部署固定的公开站点来源 |
+| 传输 | 默认要求 HTTPS，出站与平台回调的例外见[配置个人 Token 或 API Key](#配置个人-token-或-api-key) |
 
 因此不能将“同一授权逻辑”理解为“任意 OAuth MCP 都已兼容”。
 
