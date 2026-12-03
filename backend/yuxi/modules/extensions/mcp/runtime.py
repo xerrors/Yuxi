@@ -65,7 +65,7 @@ class SharedMCPAuth(httpx.Auth):
         from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 
         if self.auth_mode != "delegation":
-            validate_mcp_url(str(request.url), require_https=self.auth_mode != "none" or bool(self.endpoint[2]))
+            validate_mcp_url(str(request.url), require_https=self.auth_mode not in {"none", "headers"} or bool(self.endpoint[2]))
         async with pg_manager.get_async_session_context() as db:
             policy = await runtime_mcp_policy(db, self.slug, self.uid)
             if policy is None or policy[0].is_login_locked():

@@ -460,7 +460,7 @@ async def inspect_mcp_server_tools(server: MCPServer, *, uid: str | None = None)
         config.pop("headers", None)
         config.update(await _delegation_connection(server, uid=uid, management=True))
     else:
-        validate_mcp_url(config["url"], require_https=server.auth_mode != "none" or bool(config.get("headers")))
+        validate_mcp_url(config["url"], require_https=server.auth_mode not in {"none", "headers"} or bool(config.get("headers")))
     return await load_mcp_tools(server.slug, config)
 
 

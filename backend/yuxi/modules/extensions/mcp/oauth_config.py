@@ -68,7 +68,7 @@ def configure_mcp_auth(server, auth_mode: str, oauth_config: dict | None, api_ke
         api_key_header = None
     server.auth_mode = auth_mode
     server.api_key_header = api_key_header
-    validate_mcp_url(server.url, require_https=auth_mode != "none" or bool(server.headers))
+    validate_mcp_url(server.url, require_https=auth_mode not in {"none", "headers"} or bool(server.headers))
     reserved_headers = {"authorization"}
     if api_key_header:
         reserved_headers.add(api_key_header.lower())

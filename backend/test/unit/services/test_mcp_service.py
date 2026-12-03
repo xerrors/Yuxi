@@ -579,6 +579,39 @@ async def test_http_policy_revocation_blocks_requests_before_credentials_or_netw
         await flow.aclose()
 
 
+@pytest.mark.parametrize("headers", [None, {}])
+async def test_legacy_headerless_http_survives_management_and_runtime(monkeypatch, headers):
+    from yuxi.modules.extensions.mcp import repository
+    from yuxi.shared.errors import InvalidOperationError
+
+    monkeypatch.setenv("YUXI_ENV", "production")
+    for key in ("MCP_ALLOW_INSECURE_HTTP", "MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
+    server = MCPServer(
+        slug="legacy-headerless", auth_mode="headers", url="http://mcp.internal/mcp",
+        transport="streamable_http", headers=headers, enabled=1,
+    )
+    load = AsyncMock(return_value=[])
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", load)
+    assert await mcp_service.inspect_mcp_server_tools(server) == []
+    load.assert_awaited_once()
+    monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(None))
+    monkeypatch.setattr(repository, "runtime_mcp_policy", AsyncMock(return_value=(SimpleNamespace(is_login_locked=lambda: False), server)))
+    auth = mcp_runtime.SharedMCPAuth(server, server.to_mcp_config(), uid="fixture")
+    request = httpx.Request("GET", server.url)
+    flow = auth.async_auth_flow(request)
+    try:
+        assert await anext(flow) is request
+    finally:
+        await flow.aclose()
+    server.headers = {"X-Custom-Secret": "fixture"}
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        await mcp_service.inspect_mcp_server_tools(server)
+    auth = mcp_runtime.SharedMCPAuth(server, server.to_mcp_config(), uid="fixture")
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        await auth.validate_request(request)
+
+
 async def test_management_inspection_cannot_bypass_http_policy(monkeypatch):
     """共享管理检查同样拒绝旧 HTTP 配置，不能绕过运行时边界。"""
     from yuxi.shared.errors import InvalidOperationError

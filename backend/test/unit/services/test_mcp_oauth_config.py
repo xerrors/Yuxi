@@ -89,13 +89,17 @@ def test_development_http_preserves_oauth_origin_and_callback_boundaries(monkeyp
         MCPOAuthConfig(issuer_url="http://sso.example/issuer?unexpected=1", client_id="fixture")
 
 
-def test_http_without_authentication_and_headers_is_allowed():
-    """无凭据公开服务允许 HTTP；任意自定义头均保守视为可能包含凭据。"""
-    server = SimpleNamespace(url="http://mcp.internal/mcp", headers={}, api_key_header=None)
-    configure_mcp_auth(server, "none", None)
+@pytest.mark.parametrize("mode", ["none", "headers"])
+@pytest.mark.parametrize("headers", [None, {}])
+def test_http_without_authentication_and_headers_is_allowed(monkeypatch, mode, headers):
+    """旧默认 headers 模式无凭据时无需迁移；新增任何请求头后仍须 HTTPS。"""
+    monkeypatch.setenv("YUXI_ENV", "production")
+    server = SimpleNamespace(url="http://mcp.internal/mcp", headers=headers, api_key_header=None)
+    configure_mcp_auth(server, mode, None)
+    assert server.auth_mode == mode
     server.headers = {"X-Custom-Secret": "private-fixture"}
     with pytest.raises(InvalidOperationError, match="HTTPS"):
-        configure_mcp_auth(server, "none", None)
+        configure_mcp_auth(server, mode, None)
 
 
 @pytest.mark.parametrize("setting", ["MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"])
