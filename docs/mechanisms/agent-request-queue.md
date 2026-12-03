@@ -16,6 +16,8 @@ Thread B：独立领取自己的优先队头
 
 Message 是消费后的执行投影：`source_input_id + input_position` 唯一标识原始消息位置，`received_at` 保留接收时间，`created_at` 表示进入执行投影的时间。消费事务生成 Message，再把每个 Input 的全部附件绑定到该 Input 最后一条用户 Message；正文、逐消息元信息和提交级附件引用继续保留。附件复合外键保证 Message 来自同一 Input。取消的未消费输入没有 Message。正式历史、搜索和模型记忆只读取 Message；队列预览读取 Input 原文。已消费证明输入进入执行记录，模型实际读取内容由调用审计证明。
 
+执行器只读取本批正式 Message 关联的附件，在对应消息中追加文件名与路径提示，不修改持久正文。多个 Input 合批时，每份附件仍跟随自己的 Input 末条用户 Message；历史附件不重新追加到后续输入，所有 Backend 遵循同一规则。文件继续通过授权入口读取。
+
 ## follow-up 与 steer
 
 两种提交均形成独立持久 Input。`follow_up` 按接收顺序逐条 FIFO 领取；`steer` 优先于 follow-up，同类按原接收序号排序，领取连续附件就绪前缀，遇到未就绪输入立即停止。合批只发生在消费事务中，后到的输入留给下一次消费，不额外等待聚合时间。

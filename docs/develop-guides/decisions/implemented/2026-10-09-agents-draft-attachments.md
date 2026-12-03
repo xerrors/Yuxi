@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/services/attachments.py
 
 上传为草稿、发送时绑定输入和写入 Workdir、私有 OCR 与共享文件语义继续生效。附件事实 Owner、行锁、准备/派发编排与来源清理由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有，替代本决定的 manifest、Input payload 准备字段和 Session/Message 附件副本。公开参数、限制与示例由[Public API](../../../advanced/agents-public-api.md#图片与文件附件)维护。
 
-执行服务仅把本次 Input 与此前已消费 Input 的附件列入模型上下文。真实 Workdir 继续共享，相同 Project 的运行可通过文件工具发现后来提交的文件；Input 关联不构成文件隔离。取消排队不自动删除正式文件。Web、CLI、Demo 直接发送文件 id 与完整图片 data URL；Web 在首次 Input 接收成功后才进入会话路由，接收拒绝保留 composer 的文字、图片和 draft。
+执行服务按[提交级附件归属](2026-10-10-input-attachment-simplification.md)把文件名与路径补到所属 Input 的正式消息，不把历史附件重挂到后续输入。真实 Workdir 继续共享，相同 Project 的运行可通过文件工具发现后来提交的文件；Input 关联不构成文件隔离。取消排队不自动删除正式文件。Web、CLI、Demo 直接发送文件 id 与完整图片 data URL；Web 在首次 Input 接收成功后才进入会话路由，接收拒绝保留 composer 的文字、图片和 draft。
 
 ## 替代方案
 
