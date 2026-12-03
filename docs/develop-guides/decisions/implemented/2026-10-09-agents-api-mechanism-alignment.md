@@ -50,7 +50,7 @@ Items 分页在完整用户、APP、Session 作用域内执行。游标以稳定
 
 本节面向附件 API、输入接收用例和三端维护者，目标是让“准备文件”和“正式交给 Agent”具有明确边界。范围包含 draft 上传、消息附件提交、Workdir 文件及私有预处理；通用文件管理平台、完整 Environment API 和自动知识库索引不在范围内。
 
-当前事实由 [附件服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/attachments.py)、[输入接收服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/inputs.py)和[执行服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/execution.py)拥有：上传返回隔离 draft 的 file 资源，产品私有预解析管理派生目录；添加不创建 Session 或 Workdir，发送时持久化 Input 来源，再准备授权 Workdir 文件。模型上下文只列本次和此前已消费的来源。[附件弹窗](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/AttachmentTmpUploadModal.vue)直接保留上传资源，不调用独立 confirm。接口限制由[公开 API](../../../advanced/agents-public-api.md#图片与文件附件)维护，实现与证据见[附件提交决定](2026-10-09-agents-draft-attachments.md)。
+当前事实由 [附件服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/attachments.py)、[输入接收服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/inputs.py)和[执行服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/execution.py)拥有：上传返回隔离 draft 的 file 资源，产品私有预解析管理派生目录；添加不创建 Session 或 Workdir，发送时持久化 Input 来源，再准备授权 Workdir 文件。模型输入按所属 Input 的正式消息补充附件提示，不把历史附件重挂到后续输入。[附件弹窗](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/AttachmentTmpUploadModal.vue)直接保留上传资源，不调用独立 confirm。接口限制由[公开 API](../../../advanced/agents-public-api.md#图片与文件附件)维护，实现与证据见[附件提交决定](2026-10-09-agents-draft-attachments.md)。
 
 [OpenAI Agents 文件机制](https://developers.openai.com/api/docs/guides/agents-api/environments/files)区分 Files API 文件与运行环境内的文件：创建 Session 时通过 environment.files 提供 file_id 或内联内容及目标 path；环境连接后通过 Environment Files API 添加文件；自托管环境使用自身文件接口或挂载文件系统。借鉴文件引用与运行目录分离的设计，Yuxi 保留真实 Workdir。发送前保持 draft 是本决定的产品选择，官方机制不要求文件必须随消息提交；不为路径兼容新增没有独立职责的 Environment 包装。
 
@@ -65,7 +65,7 @@ Items 分页在完整用户、APP、Session 作用域内执行。游标以稳定
 
 附件提交沿用输入的幂等接收语义：响应丢失后重试定位同一 Input 和同一份落盘结果，不能重复生成文件。草稿无效、越权或过期时拒绝提交；写入失败不得启动依赖该附件的 Run。数据库、对象存储与 Workdir 不共享事务，实现必须在接收用例中闭合文件准备、持久关联、失败清理及崩溃恢复；文件就绪且 owning transaction 提交后才能派发。验收覆盖接收前失败可重试、已接收后响应丢失可恢复，不能用前端回滚代替后端事实，也不能把单个数据库事务描述为跨存储原子提交。
 
-发送后落盘遵循共享 Workdir 语义：正在使用相同 Workdir 的 Agent 可以通过文件工具发现新文件；Input 关联用于提交归属，不构成文件隔离。模型附件上下文明确区分本次消费输入的附件与此前已消费的历史附件，不把后续排队输入的附件提前描述成本轮提交。延迟到 Input 消费时才落盘能缩小提前可见窗口，但会增加发送完成与文件可用之间的状态，本决定选择发送时落盘并公开共享语义。
+发送后落盘遵循共享 Workdir 语义：正在使用相同 Workdir 的 Agent 可以通过文件工具发现新文件；Input 关联用于提交归属，不构成文件隔离。模型附件提示跟随所属 Input 的正式消息，不把历史或后续排队输入的附件描述成本轮提交；归属由[提交级附件决定](2026-10-10-input-attachment-simplification.md)拥有。延迟到 Input 消费时才落盘能缩小提前可见窗口，但会增加发送完成与文件可用之间的状态，本决定选择发送时落盘并公开共享语义。
 
 Public 保留 draft 上传与随消息提交文件的能力；独立 OCR 预解析从 Public 路由及契约移出，产品内手动解析由私有 API 承担。私有化遵循产品内部认证边界和文件归属校验，不能只隐藏 OpenAPI。Public 上传和消息参数不再要求调用者选择解析引擎或传递 parsed_object_name；内部预解析产物由服务端随 draft 引用管理。[ocr_parse_file 工具](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/tools/builtin/ocr_parse_file.py)继续调用公共解析服务，按运行时授权读取文件，将结果写入 Workdir 的 outputs/ocr，并返回路径和短预览。移除直接 Public OCR API 不影响配置了该工具的 Agent 执行解析任务。
 
