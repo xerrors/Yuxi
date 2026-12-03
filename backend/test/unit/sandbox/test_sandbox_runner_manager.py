@@ -125,6 +125,7 @@ def run_owner(monkeypatch):
         "runtime_cleanup_pending": False,
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: False)
     return row
 
 
@@ -472,6 +473,7 @@ def test_observed_exec_eof_is_not_timed_out_by_delayed_inspect(manager, monkeypa
 
     def delayed_inspect(_exec_id):
         """模拟 Docker 执行结束后控制端迟报退出码。"""
+        assert not value.cancel_exec(uid="one", run_id="run-1", owner="worker:1", command_id="cmd")
         time.sleep(1.1)
         return exit_code
 

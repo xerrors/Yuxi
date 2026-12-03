@@ -130,7 +130,7 @@ class UserSandboxBackend(BaseSandbox):
         self._workdir_path = workdir_path
         self._files = RuntimeFiles(self._uid, workdir_path=workdir_path)
         self._provider = get_sandbox_provider()
-        self._command_timeout_seconds = int(os.environ.get("SANDBOX_EXEC_TIMEOUT_SECONDS", "180"))
+        self.command_timeout_seconds = int(os.environ.get("SANDBOX_EXEC_TIMEOUT_SECONDS", "180"))
 
     @property
     def id(self) -> str:
@@ -283,7 +283,7 @@ class UserSandboxBackend(BaseSandbox):
 
     def execute_model_command(self, command: str, timeout: int | None, observation: CommandObservation) -> CommandResult:
         """为模型调用执行一次命令并保留执行器状态，内部调用继续使用 ExecuteResponse。"""
-        seconds = self._command_timeout_seconds if timeout is None else timeout
+        seconds = self.command_timeout_seconds if timeout is None else timeout
         cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH
         try:
             self._provider.execute(
@@ -408,7 +408,7 @@ class UserSandboxBackend(BaseSandbox):
         try:
             if not isinstance(command, str):
                 raise ValueError("command must be text")
-            seconds = timeout if timeout is not None else self._command_timeout_seconds
+            seconds = timeout if timeout is not None else self.command_timeout_seconds
             if seconds <= 0:
                 raise ValueError("timeout must be positive")
             cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH

@@ -32,25 +32,16 @@ from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
 from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
 from yuxi.modules.models.chat import (
-    ChatAnthropicAdapter,
-    ChatCompletionsAdapter,
-    ChatGeminiAdapter,
     load_chat_model,
     resolve_chat_model_spec,
 )
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
-async def _build_middlewares(context, backend, *, cleanup_model=None, model=None):
+async def _build_middlewares(context, backend, *, cleanup_model=None):
     """构建中间件列表"""
     commands = run_commands.get()
-    model_commands = (
-        commands is not None
-        and isinstance(model, (ChatCompletionsAdapter, ChatAnthropicAdapter, ChatGeminiAdapter))
-        and (model.metadata or {}).get("yuxi_provider_id") != "deepseek"
-        and not str((model.metadata or {}).get("yuxi_model_id") or "").lower().split("/")[-1].startswith("deepseek-")
-        and not (isinstance(model, ChatAnthropicAdapter) and (model.thinking or {}).get("type") in {"enabled", "adaptive"})
-    )
+    model_commands = commands is not None and backend is not None
     if model_commands:
         commands.enabled = True
     middlewares = [
@@ -105,8 +96,7 @@ async def _build_middlewares(context, backend, *, cleanup_model=None, model=None
     # after_model 按逆序执行，授权必须先于审批产生等待点。
     middlewares.append(RuntimeAuthorizationMiddleware())
     if model_commands:
-        approval_tools = frozenset(approval_middleware.interrupt_on) if approval_middleware else frozenset()
-        middlewares.append(ModelCommandMiddleware(commands, backend.default, approval_tools=approval_tools))
+        middlewares.append(ModelCommandMiddleware(commands, backend.default))
     # 图片回退读取授权过滤后的工具集，保持与实际模型请求一致。
     middlewares.append(ImageInputCompatibilityMiddleware())
     # 统计经过授权和图片转换后实际交给 provider 的请求。
@@ -147,7 +137,7 @@ class ChatbotAgent(BaseAgent):
                 max_retries=0,
                 metadata={"yuxi_session_model": True},
             )
-            middlewares = await _build_middlewares(context, backend, model=model)
+            middlewares = await _build_middlewares(context, backend)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
         for tool in tools:

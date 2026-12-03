@@ -237,10 +237,15 @@ class CubeSandboxProvider:
         """流式运行独立进程组，取消不依赖 Python 线程终止。"""
         cancelled = cancelled or threading.Event()
         command_id = observation.id if observation else uuid.uuid4().hex
+        owner = sandbox_run_owner.get()
+        claimed_id = observation.id if owner and observation else None
+        if claimed_id and self.repository.claim_model_launch(uid, *owner, claimed_id, command, timeout):
+            observation.update(CommandResult("cancelled"))
+            return "", 143, False
         with self.repository.user_lock(uid) as connection:
-            environment = self._ensure(connection, uid)
+            environment = self._ensure(connection, uid, claimed_id=claimed_id)
             generation = self.repository.environment(connection, uid)["generation"]
-            self._add_command(connection, uid, generation, command_id, "file" if python else "process", timeout + 60)
+            self._add_command(connection, uid, generation, command_id, "file" if python else "process", timeout + 60, claimed_id=claimed_id)
         budget = output_budget if output_budget is not None else get_int_env("SANDBOX_MAX_OUTPUT_BYTES", 262144)
         output = bytearray()
         truncated = False
@@ -248,6 +253,7 @@ class CubeSandboxProvider:
         tail_limit = min(budget, MODEL_COMMAND_OUTPUT_BYTES)
         tail_truncated = False
         stopped = False
+        exited_naturally = False
         timed_out = False
         pgid = None
         finished = threading.Event()
@@ -310,12 +316,13 @@ class CubeSandboxProvider:
                     # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
                     finished.set()
                     watcher.join()
+                    exited_naturally = not cancelled.is_set()
                     # shell 终态不保证普通后台子进程退出，明确收尾同一组。
                     self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
                     stopped = True
             if not stopped:
                 raise RuntimeError("命令未取得可靠终态")
-            if observation and not cancelled.is_set():
+            if observation and exited_naturally:
                 observation.update(
                     CommandResult(
                         "exited",
@@ -338,7 +345,7 @@ class CubeSandboxProvider:
                     self.repository.mark_cleanup(uid, command_id)
             if stopped:
                 self.repository.finish_command(uid, command_id)
-            if observation and stopped and cancelled.is_set():
+            if observation and stopped and cancelled.is_set() and not exited_naturally:
                 status = "timed_out" if timed_out else "cancelled"
                 observation.update(
                     CommandResult(
@@ -356,7 +363,7 @@ class CubeSandboxProvider:
         if owner is None:
             raise StateConflictError("读取命令需要活动 Run")
         with self.repository.connect() as connection:
-            self.repository.require_run_owner(connection, uid, *owner)
+            self.repository.require_run_owner(connection, uid, *owner, model_command_id=observation.id)
         return observation.snapshot()
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:
@@ -397,17 +404,17 @@ class CubeSandboxProvider:
         if failures:
             raise UpstreamError(f"环境维护未完成：{len(failures)} 项，请核对执行节点")
 
-    def _ensure(self, connection, uid: str) -> Environment:
+    def _ensure(self, connection, uid: str, *, claimed_id=None) -> Environment:
         """在用户锁内核对已登记实例，只对首次使用执行创建。"""
         row = self.repository.environment(connection, uid)
         if row is None:
-            return self._create(connection, uid, generation=1)
+            return self._create(connection, uid, generation=1, claimed_id=claimed_id)
         if row["state"] not in {"running", "paused"}:
             raise StateConflictError("环境操作未完成或已失败，请核对后在设置中显式重建", code="sandbox_unavailable")
         environment = self._reference(row)
         try:
             state = self.adapter.state(environment).lower()
-            self._require_run_owner(connection, uid)
+            self._require_run_owner(connection, uid, claimed_id=claimed_id)
             if state not in {"running", "paused"}:
                 raise RuntimeError("Cube 实例未就绪")
             needs_marker = state == "paused" or row["state"] == "paused"
@@ -425,7 +432,7 @@ class CubeSandboxProvider:
             self._failed(connection, row, exc)
             raise UpstreamError("原用户环境无法恢复；不会自动创建空环境") from exc
 
-    def _create(self, connection, uid: str, *, generation: int) -> Environment:
+    def _create(self, connection, uid: str, *, generation: int, claimed_id=None) -> Environment:
         """先持久化操作身份，再创建并在初始化前保存实例引用。"""
         safe_uid = workspace_uid_dirname(uid)
         ensure_user_workspace(uid)
@@ -450,7 +457,7 @@ class CubeSandboxProvider:
             error=None,
         )
         with workspace_mutation(uid):
-            self._require_run_owner(connection, uid)
+            self._require_run_owner(connection, uid, claimed_id=claimed_id)
             self.repository.save_environment(connection, row)
 
             def created(reference):
@@ -472,12 +479,12 @@ class CubeSandboxProvider:
                 self._failed(connection, row, exc)
                 raise UpstreamError("运行环境创建失败，请联系管理员检查 Cube 节点后重建环境", code="sandbox_create_failed") from exc
 
-    def _require_run_owner(self, connection, uid: str) -> None:
+    def _require_run_owner(self, connection, uid: str, *, claimed_id=None) -> None:
         """调用来自 Worker 时复核可信 Run 上下文，独立用户操作沿用其授权入口。"""
         if owner := sandbox_run_owner.get():
-            self.repository.require_run_owner(connection, uid, *owner)
+            self.repository.require_run_owner(connection, uid, *owner, model_command_id=claimed_id)
 
-    def _add_command(self, connection, uid, generation, command_id, kind, timeout):
+    def _add_command(self, connection, uid, generation, command_id, kind, timeout, *, claimed_id=None):
         """可信上下文决定 Run/attempt，独立 Skill 操作仍登记占用。"""
         owner = sandbox_run_owner.get()
         self.repository.add_command(
@@ -491,6 +498,7 @@ class CubeSandboxProvider:
                 kind=kind,
                 deadline=utc_now() + timedelta(seconds=timeout),
             ),
+            model_command_id=claimed_id,
         )
 
     def _cleanup_command(self, command: dict) -> None:

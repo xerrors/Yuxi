@@ -7,7 +7,6 @@ from typing import Any
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.public_items import PublicItemRepository
-from yuxi.modules.agents.runtime.sandbox.run_commands import DEFERRED_COMMAND_TOOLS_METADATA, PENDING_COMMAND_MODEL_METADATA
 from yuxi.modules.agents.services.public_items import serialize_public_items
 from yuxi.shared.hashing import hash_id
 
@@ -105,8 +104,6 @@ class OpenAIEventAdapter:
                 "item": None,
                 "blocks": {},
                 "reasoning": {},
-                "withhold_text": metadata.get(PENDING_COMMAND_MODEL_METADATA) is True,
-                "deferred_tools": frozenset(metadata.get(DEFERRED_COMMAND_TOOLS_METADATA) or ()),
             }
             return []
         model = self.models.get(key)
@@ -114,8 +111,6 @@ class OpenAIEventAdapter:
             raise ValueError("模型内容块缺少相同来源的 message-start")
         index = message.get("index", 0)
         block = message.get("content") or message.get("delta") or {}
-        if model["withhold_text"] and block.get("type") != "tool_call":
-            return []
         if kind == "content-block-start":
             # tool_call 的参数由上游 finish 一次给出，不制造参数增量。
             if block.get("type") == "text":
@@ -161,7 +156,7 @@ class OpenAIEventAdapter:
                 model["item"]["yuxi"]["reasoning"] = dict(model["reasoning"])
                 model["item"] = await self._save(model["operation_id"], "assistant", "message", model["item"])
                 events.append(self._content_event("reasoning.done", event, model, index, extension=True, text=text))
-            elif block_type == "tool_call" and block["name"] not in model["deferred_tools"]:
+            elif block_type == "tool_call":
                 call_id = str(block["id"])
                 item = await self._save(
                     model["operation_id"],

@@ -46,6 +46,7 @@ def run_owner(monkeypatch):
         "runtime_cleanup_pending": False,
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: False)
     return row
 
 

@@ -25,6 +25,7 @@ from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mu
 from yuxi.sandbox_runner.engine import DockerEngine, EngineError, ExecDeadlineExceeded
 from yuxi.sandbox_runner.settings import RunnerSettings
 from yuxi.shared.datetime import utc_now
+from yuxi.shared.errors import StateConflictError
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -203,11 +204,13 @@ class ContainerManager:
             "max_containers": self.settings.max_containers,
         }
 
-    def create(self, *, uid: str, run_id: str, owner: str, workdir: str | None) -> dict:
+    def create(self, *, uid: str, run_id: str, owner: str, workdir: str | None, claimed_id: str | None = None) -> dict:
         """幂等确保 Run 容器运行，返回容器标识与标签。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
         with self._run_lock(run_id):
-            self._validate_run_owner(uid, run_id, owner)
+            row = self.repository.run_owner(run_id)
+            if not (claimed_id and row and row["uid"] == uid and claimed_id in row.get("background_ids", ())):
+                self._validate_run_owner(row, uid, owner)
             existing = self._inspect_existing(run_id)
             if existing is not None:
                 self._assert_labels(existing, uid=uid, run_id=run_id, owner=owner, workdir=normalized)
@@ -332,7 +335,23 @@ class ContainerManager:
         if stdin_data is not None and normalized is None:
             raise SandboxValidationError("stdin 需要已绑定的 Workdir 挂载")
         trusted_env = self._trusted_env(envs, command_id=command_id, run_id=run_id, uid=uid)
-        container = self.create(uid=uid, run_id=run_id, owner=owner, workdir=normalized)
+        if observe_progress:
+            try:
+                stop = self.repository.claim_model_launch(uid, run_id, owner, command_id, command, timeout_seconds)
+            except StateConflictError as exc:
+                raise SandboxConflictError(str(exc)) from exc
+            if stop:
+                return {
+                    "status": "cancelled",
+                    "output": "",
+                    "exit_code": 143,
+                    "truncated": False,
+                    "output_tail": "",
+                    "tail_truncated": False,
+                }
+        container = self.create(
+            uid=uid, run_id=run_id, owner=owner, workdir=normalized, claimed_id=command_id if observe_progress else None
+        )
         container_id = container["id"]
         safe_uid = workspace_uid_dirname(uid)
         local_workdir = None
@@ -422,6 +441,9 @@ class ContainerManager:
                     observe=observe if observe_progress else None,
                 )
                 stream_finished_at = time.monotonic()
+                with self._exec_lock:
+                    # 输出流已结束，稍后抵达的停止请求不能改写 Docker 退出事实。
+                    self._execs[key]["stream_finished"] = True
                 if observe_progress:
                     # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
                     timer.cancel()
@@ -474,14 +496,17 @@ class ContainerManager:
         """只允许活动 attempt 读取自己发起的执行流。"""
         self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=None)
         self._validate_identifier(command_id, "command_id")
-        self._validate_run_owner(uid, run_id, owner)
+        row = self.repository.run_owner(run_id)
         with self._exec_lock:
             entry = self._execs.get((run_id, command_id))
             if entry is not None and (entry["uid"] != uid or entry["owner"] != owner):
                 raise SandboxConflictError("命令不属于当前 Run attempt")
+            retained = entry is not None and row and row["uid"] == uid and command_id in row.get("background_ids", ())
+            if not retained:
+                self._validate_run_owner(row, uid, owner)
             progress = entry["progress"] if entry else None
             if progress is None:
-                return {"status": "starting", "output": "", "truncated": False}
+                return {"status": "running" if entry and entry["started"] else "starting", "output": "", "truncated": False}
             output, truncated = progress
             return {
                 "status": "running",
@@ -497,6 +522,8 @@ class ContainerManager:
                 return False
             if entry["uid"] != uid or entry["owner"] != owner:
                 raise SandboxConflictError("命令不属于当前 Run attempt")
+            if entry.get("stream_finished"):
+                return False
             entry["cancel"].set()
             container_id = entry["container_id"]
             exec_id = entry["exec_id"]
@@ -538,6 +565,9 @@ class ContainerManager:
                 raise SandboxConflictError("容器标签与请求用户不匹配")
             if owner and labels.get("yuxi.owner") != owner:
                 return {"deleted": False, "reason": "owner_mismatch"}
+            row = self.repository.run_owner(run_id)
+            if row and row.get("background_ids"):
+                return {"deleted": False, "reason": "background_command"}
             self._cleanup_stdin_dir(labels, run_id)
             self.engine.remove_container(info["Id"])
             return {"deleted": True}
@@ -711,10 +741,10 @@ class ContainerManager:
             },
         }
 
-    def _validate_run_owner(self, uid: str, run_id: str, owner: str) -> None:
+    @staticmethod
+    def _validate_run_owner(row, uid: str, owner: str) -> None:
         """在创建锁内核对持久归属，拒绝清理后才到达的旧执行请求。"""
         # 清理已提交 Run 状态后才取同一创建锁；这里不能再取 PG 行锁，否则与清理互等。
-        row = self.repository.run_owner(run_id)
         if row is None or str(row["uid"]) != uid:
             raise SandboxConflictError("Run 与用户环境不匹配")
         if row["status"] != "running" or row["worker_id"] != owner or row["runtime_cleanup_pending"]:
@@ -875,7 +905,7 @@ class ContainerManager:
         """timer 线程标记超时并尽力取消，主执行流负责返回 124。"""
         with self._exec_lock:
             entry = self._execs.get((run_id, command_id))
-            if entry is None:
+            if entry is None or entry.get("stream_finished"):
                 return
             entry["timed_out"] = True
         self._cancel_until_ack(run_id, command_id)

@@ -127,7 +127,7 @@ def get_plugin(plugin_id: str) -> type[YuxiPlugin]:
 @lru_cache(maxsize=1)
 def _platform_tool_names() -> set[str]:
     """从工具所属中间件读取名称，包含当前会话未开启的可选能力。"""
-    from yuxi.modules.agents.runtime.middlewares.command_tools import WAIT_COMMAND_TOOL_NAME
+    from yuxi.modules.agents.runtime.middlewares.command_tools import LIST_COMMANDS_TOOL_NAME, WAIT_COMMAND_TOOL_NAME
     from yuxi.modules.agents.runtime.middlewares.cooperation import CooperationMiddleware
     from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
     from yuxi.modules.agents.runtime.middlewares.memory import YuxiMemoryMiddleware
@@ -139,4 +139,4 @@ def _platform_tool_names() -> set[str]:
         YuxiMemoryMiddleware(""),
         PluginLoaderMiddleware(),
     )
-    return {tool.name for middleware in middlewares for tool in middleware.tools} | {WAIT_COMMAND_TOOL_NAME}
+    return {tool.name for middleware in middlewares for tool in middleware.tools} | {LIST_COMMANDS_TOOL_NAME, WAIT_COMMAND_TOOL_NAME}

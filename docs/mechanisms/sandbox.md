@@ -7,21 +7,21 @@
 | 值 | 执行 Owner | 生命周期 | 隔离定位 |
 |---|---|---|---|
 | `cube` | 每用户一个持久 Cube VM | 跨 Run 复用，空闲休眠，显式重建 | Linux/KVM，强隔离 |
-| `container`（默认） | 独立 `sandbox-runner`，每 Run 一个临时容器 | 首次 `execute` 创建，Run 终态/取消/失败时销毁 | 普通 Docker/Podman，单租户或可信代码 |
+| `container`（默认） | 独立 `sandbox-runner`，每 Run 一个临时容器 | 首次 `execute` 创建，Run 交还且无后台执行时回收 | 普通 Docker/Podman，单租户或可信代码 |
 
-两种后端复用 Agent 工具入口、Workspace 虚拟路径、审批、审计和 Run lease。每个 Run 终态（包括 yielded）都登记 `runtime_cleanup_pending`。统一的 `cleanup_run` 确认资源释放后才清除责任。Cube 清理所属命令并保留用户 VM，container 删除所属 Run 容器。清理失败由现有恢复循环重试。
+两种后端复用 Agent 工具入口、Workspace 虚拟路径、审批、审计和 Run lease。每个 Run 终态（包括 yielded）都登记 `runtime_cleanup_pending`。统一的 `cleanup_run` 确认资源释放后才清除责任。已交给对话的命令独立结算。Cube 保留用户 VM；Container 有后台执行时保留容器，最后一条退出后回收。清理失败由现有恢复循环重试。
 
 Steer 在原事务中提交旧 Run 的 yielded 状态及新 pending Run，提交后先清理旧环境再投递接续。即使周期补投提前到达，Run 领取边界也拒绝同 Thread 尚有清理责任的首次执行；清理恢复后由 pending 补投接续，不丢失已消费输入。
 
 Container 模式的部署、挂载、资源限制和能力差异见[Container 沙盒](../advanced/container-sandbox.md)。以下“用户 VM”段落描述 Cube 后端。
 
-## 同一 Run 内的长命令
+## 对话后台命令
 
-模型通过 `execute` 启动命令。约 10 秒内观察到命令退出时，工具沿用同步正文与大输出卸载规则，直接返回终态。窗口结束时，尚未完成的命令以 `starting` 或 `running` 交回模型控制权，并附上命令 ID、最近最多 16 KiB 原始字节的已读输出和截断标记。模型可以调用其他工具，随后用新的 `wait_command` 调用领取同一命令的结果。每次等待都有软窗口，原命令仍受独立硬超时和 Run 生命周期约束。
+模型的 `execute` 首次等待 30 秒。期间退出的命令直接返回真实退出码，沿用原有大输出卸载。仍在运行的命令把编号及最近最多 16 KiB 输出交给模型；所属对话保留原执行，助手可以正常结束本轮。硬超时使用启动时传入的 `timeout` 或部署默认值。
 
-`exited` 附真实退出码，`timed_out`、`cancelled` 与 `unknown` 表达平台超时、确认取消及结果无法确认。Container 从 Docker 执行流读取进度，Cube 从 envd 执行流读取。句柄只能在原用户、APP、Workdir 和 Run attempt 中使用；工具审计先提交首次执行记录，再允许启动。重放缺少原执行时交付 `unknown`。Worker 重试遇到已登记的命令时停止重跑整段 Run，并保留已有结果。文件操作与 Skill CLI 继续同步等待终态。
+在同一对话里，`list_commands` 立即返回运行状态与最近结果，`wait_command` 按编号等待原执行。命令结束时执行器记录退出码或停止结局，轮次结束和关闭页面均无需模型领取。运行中的提示可展开 State 查看命令；停止按钮只针对选中命令，确认后显示已停止。无法确认原执行时显示结果未知。不同对话即使共用项目目录，也分别管理自己的命令。
 
-同一 Run 有待领取命令时，模型生成的正文不会发布到 SSE 或公开历史。模型尝试直接结束或暂停 Run 时，运行图要求使用新的 `wait_command` 调用；模型无法发出有效调用时，Run 失败并执行原有清理。等待命令随 Run 停止，断线只影响事件订阅。具体取舍见[同一 Run 内等待沙盒长命令](../develop-guides/decisions/implemented/2026-12-03-same-run-command.md)。
+Container 在有后台命令时保留来源容器，新 Run 使用自己的容器；Cube 在用户 VM 内保留具体进程组。输出由原执行写入同一份对话命令记录。详见[对话后台命令决定](../develop-guides/decisions/implemented/2026-12-03-session-commands.md)。
 
 ## Cube 用户 VM
 

@@ -6,8 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db, require_product_user
 from yuxi.api.routers.public_v1.agents.schemas import SessionResponse
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.inputs import create_thread, thread_id_for_creation
+from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.services.threads import get_session_resource, get_thread_model_metrics
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.services.bindings import resolve_authorized_workdir
@@ -62,3 +64,21 @@ async def check_thread_workdir(thread_id: str, user: User = Depends(require_prod
 async def read_thread_model_metrics(thread_id: str, user: User = Depends(require_product_user), db: AsyncSession = Depends(get_db)):
     """返回已授权会话的模型流采样统计。"""
     return await get_thread_model_metrics(db=db, scope=ActorScope(uid=str(user.uid), app_id=None), thread_id=thread_id)
+
+
+@router.get("/{thread_id}/commands")
+async def list_background_commands(thread_id: str, user: User = Depends(require_product_user), db: AsyncSession = Depends(get_db)):
+    """为 State 面板读取当前 Web 对话的后台命令。"""
+    uid = str(user.uid)
+    await require_thread(thread_id=thread_id, scope=ActorScope(uid=uid, app_id=None), db=db)
+    return await SessionCommandRepository(db).list(uid, None, thread_id)
+
+
+@router.post("/{thread_id}/commands/{command_id}/stop")
+async def stop_background_command(
+    thread_id: str, command_id: str, user: User = Depends(require_product_user), db: AsyncSession = Depends(get_db)
+):
+    """登记单个后台进程组的停止意图。"""
+    uid = str(user.uid)
+    await require_thread(thread_id=thread_id, scope=ActorScope(uid=uid, app_id=None), db=db)
+    return await SessionCommandRepository(db).get(uid, None, thread_id, command_id, stop=True)

@@ -658,7 +658,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                 thread_id=thread_id,
                 uid=uid,
                 app_id=run.app_id,
-                workdir=context.workdir_relative_path,
             )
         )
         meta = {

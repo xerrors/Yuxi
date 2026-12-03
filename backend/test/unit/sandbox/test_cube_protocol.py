@@ -575,6 +575,7 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
 
     def cancel(_environment, _pgid, _execution_id, *, terminal_confirmed):
         assert terminal_confirmed
+        observation.cancelled.set()
         time.sleep(1.15)
 
     adapter = SimpleNamespace(
@@ -584,8 +585,8 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
         cancel=cancel,
     )
     provider = CubeSandboxProvider(adapter=adapter, repository=repo)
-    monkeypatch.setattr(provider, "_ensure", lambda connection, uid: environment)
-    monkeypatch.setattr(provider, "_add_command", lambda *_: None)
+    monkeypatch.setattr(provider, "_ensure", lambda connection, uid, **kwargs: environment)
+    monkeypatch.setattr(provider, "_add_command", lambda *args, **kwargs: None)
     assert provider.execute("/uid", "exit 7", "/home/user", 1, observation.cancelled, python=True, observation=observation) == (
         "failure",
         7,

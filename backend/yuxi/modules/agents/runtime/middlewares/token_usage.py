@@ -23,7 +23,6 @@ from langchain_core.messages.ai import UsageMetadata, add_usage
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.types import Command
 
-from yuxi.modules.agents.runtime.sandbox.run_commands import PENDING_COMMAND_MODEL_METADATA
 from yuxi.modules.models.providers.builtin import USAGE_UNTRUSTED_PROVIDER_IDS
 from yuxi.modules.models.providers.cache import model_cache
 
@@ -161,11 +160,10 @@ class TokenUsageMiddleware(AgentMiddleware[TokenUsageState]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ExtendedModelResponse:
         response = await handler(request)
-        snapshot = self._build_snapshot(request, response)
-        if (request.model.metadata or {}).get(PENDING_COMMAND_MODEL_METADATA):
-            # 命令门可能替换本次模型回复，保留先前请求的实际用量。
-            request.state["token_usage"] = snapshot
-        return ExtendedModelResponse(model_response=response, command=Command(update={"token_usage": snapshot}))
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(update={"token_usage": self._build_snapshot(request, response)}),
+        )
 
     def _build_snapshot(self, request: ModelRequest, response: ModelResponse) -> TokenUsagePayload:
         """根据单次模型请求与响应构建完整用量快照。"""

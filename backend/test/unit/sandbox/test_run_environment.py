@@ -30,8 +30,8 @@ def provider(monkeypatch):
     repository = SimpleNamespace(user_lock=user_lock, environment=lambda *args: {"generation": 1}, finish_command=lambda *args: None)
     adapter = SimpleNamespace(stream=stream, cancel=lambda *args, **kwargs: None)
     value = CubeSandboxProvider(adapter=adapter, repository=repository)
-    monkeypatch.setattr(value, "_ensure", lambda *args: Environment("fixture", "", ""))
-    monkeypatch.setattr(value, "_add_command", lambda *args: None)
+    monkeypatch.setattr(value, "_ensure", lambda *args, claimed_id=None: Environment("fixture", "", ""))
+    monkeypatch.setattr(value, "_add_command", lambda *args, claimed_id=None: None)
     return value
 
 

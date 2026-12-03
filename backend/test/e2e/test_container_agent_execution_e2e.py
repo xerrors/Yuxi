@@ -22,8 +22,6 @@ from test.e2e.conftest import E2E_BASE_URL, E2E_PASSWORD, E2E_USERNAME
 from test.e2e.e2e_helpers import archive_public_thread, output_text
 from test.support.postgres import postgres_dsn
 from test.support.public_api import delete_agent
-from test.support.public_events import read_events
-from yuxi.modules.agents.services.transport import get_redis_client
 
 pytestmark = [pytest.mark.self_managed_resources, pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.timeout(240)]
 
@@ -35,17 +33,17 @@ COMMAND = (
 DONE = "CONTAINER_E2E_DONE"
 
 
-DRAFT = "测试通过"
+READ_INPUT = "READ_ORIGINAL_COMMAND_E2E"
 FAILURE = "LONG_COMMAND_TEST_FAILED"
 LONG_INPUT = "LONG_COMMAND_E2E"
 LONG_COMMAND = (
-    f"printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 16; printf 'x%.0s' {{1..20000}}; printf '{FAILURE}\\n' >&2; exit 7"
+    f"printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 55; printf 'x%.0s' {{1..20000}}; printf '{FAILURE}\\n' >&2; exit 7"
 )
+BACKGROUND_TIMEOUT = "BACKGROUND_HARD_TIMEOUT_E2E"
 TIMEOUT_INPUT = "LONG_COMMAND_TIMEOUT_E2E"
 TIMEOUT_COMMAND = "printf 'before-timeout'; sleep 20; touch timed-out-too-late.txt"
 CANCEL_INPUT = "LONG_COMMAND_CANCEL_E2E"
-CANCEL_COMMAND = "printf 'before-cancel'; printf 'once\\n' >> cancel-started.txt; sleep 30; touch cancelled-too-late.txt"
-DEFERRED_INPUT = "LONG_COMMAND_DEFER_E2E"
+CANCEL_COMMAND = "printf 'before-cancel'; printf 'once\\n' >> cancel-started.txt; sleep 100; touch cancelled-too-late.txt"
 BATCH_INPUT = "LONG_COMMAND_BATCH_E2E"
 APPROVAL_INPUT = "LONG_COMMAND_APPROVAL_E2E"
 DENIED_INPUT = "LONG_COMMAND_DENIED_E2E"
@@ -59,32 +57,31 @@ class ReplayHandler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = payload.get("messages") or []
         tool_names = {item.get("function", {}).get("name") for item in payload.get("tools") or [] if isinstance(item, dict)}
-        user_text = ""
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                content = message.get("content")
-                user_text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-                break
-        last_user = max((index for index, message in enumerate(messages) if message.get("role") == "user"), default=-1)
-        tool_messages = [message for message in messages[last_user + 1 :] if message.get("role") == "tool"]
-        scenario = next(
-            (
-                marker
-                for marker in (
-                    LONG_INPUT,
-                    TIMEOUT_INPUT,
-                    CANCEL_INPUT,
-                    DEFERRED_INPUT,
-                    BATCH_INPUT,
-                    APPROVAL_INPUT,
-                    DENIED_INPUT,
-                    EXIT_124_INPUT,
-                )
-                if marker in user_text
-            ),
-            None,
+        markers = (
+            READ_INPUT,
+            LONG_INPUT,
+            TIMEOUT_INPUT,
+            BACKGROUND_TIMEOUT,
+            CANCEL_INPUT,
+            BATCH_INPUT,
+            APPROVAL_INPUT,
+            DENIED_INPUT,
+            EXIT_124_INPUT,
+            MARKER,
         )
-        if tool_names and scenario:
+        # 相邻轮之间框架可能追加上下文消息；以实际提交的测试输入定位本轮工具结果。
+        user_text, scenario, tool_messages = "", None, []
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.get("role") != "user":
+                continue
+            value = message.get("content")
+            user_text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            scenario = next((marker for marker in markers if marker in user_text), None)
+            if scenario:
+                tool_messages = [m for m in messages[index + 1 :] if m.get("role") == "tool"]
+                break
+        if tool_names and scenario and scenario != MARKER:
             try:
                 self._commands(payload, scenario, tool_messages)
             except AssertionError as exc:
@@ -118,12 +115,15 @@ class ReplayHandler(BaseHTTPRequestHandler):
         self._stream(payload, [delta], finish)
 
     def _commands(self, payload, scenario, tool_messages):
-        """依据真实 ToolMessage 重放下一步，收取结果前故意流出错误结论。"""
+        """依据真实工具回执选择下一步，支持本轮结束后再查询。"""
         turn = self.server
         if not tool_messages:
             if scenario == DENIED_INPUT:
                 return self._tool(payload, "wait_command", {"command_id": turn.command_id})
-            if scenario in {BATCH_INPUT, APPROVAL_INPUT}:
+            if scenario == READ_INPUT:
+                assert "list_commands" in {t["function"]["name"] for t in payload["tools"]}
+                return self._tool(payload, "list_commands", {})
+            if scenario in {BATCH_INPUT, APPROVAL_INPUT, LONG_INPUT}:
                 tools = (
                     [
                         ("execute", {"command": "printf 'should-not-start' > parallel-interrupt.txt"}),
@@ -135,6 +135,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
                         ("execute", {"command": "printf 'rejected' > rejected.txt"}),
                     ]
                 )
+                if scenario == LONG_INPUT:
+                    tools = [("execute", {"command": cmd, "timeout": 120}) for cmd in (LONG_COMMAND, CANCEL_COMMAND)]
                 calls = [
                     {
                         "index": index,
@@ -146,10 +148,9 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 ]
                 return self._stream(payload, [{"role": "assistant", "tool_calls": calls}], "tool_calls")
             commands = {
-                LONG_INPUT: (LONG_COMMAND, 45),
-                DEFERRED_INPUT: (LONG_COMMAND, 45),
                 TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
-                CANCEL_INPUT: (CANCEL_COMMAND, 45),
+                BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 80"), 38),
+                CANCEL_INPUT: (CANCEL_COMMAND, 90),
                 EXIT_124_INPUT: ("printf 'ordinary-exit'; exit 124", 12),
             }
             command, timeout = commands[scenario]
@@ -157,57 +158,38 @@ class ReplayHandler(BaseHTTPRequestHandler):
 
         last = tool_messages[-1]
         if scenario == DENIED_INPUT:
-            assert "unavailable in this Run attempt" in last["content"], last
-            return self._stream(payload, [{"role": "assistant", "content": "其它 Run 的命令不可读取"}], "stop")
-        if scenario == TIMEOUT_INPUT and last.get("tool_call_id") == turn.independent_call_id:
-            assert "agents" in last["content"], last
-            return self._tool(payload, "wait_command", {"command_id": turn.command_id})
+            assert "unavailable in this conversation" in last["content"], last
+            return self._stream(payload, [{"role": "assistant", "content": "其他对话的命令不可读取"}], "stop")
         if scenario == EXIT_124_INPUT:
             assert last["content"] == "ordinary-exit\n[Command failed with exit code 124]", last
             return self._stream(payload, [{"role": "assistant", "content": "命令自行退出 124"}], "stop")
+        if scenario == APPROVAL_INPUT:
+            return self._stream(payload, [{"role": "assistant", "content": "已处理审批"}], "stop")
         result = json.loads(last["content"])
+        if scenario == READ_INPUT and isinstance(result, list):
+            original = next(item for item in result if item["command"] == LONG_COMMAND)
+            return self._tool(payload, "wait_command", {"command_id": original["command_id"]})
         if scenario == CANCEL_INPUT:
             assert result["status"] == "running" and "before-cancel" in result["output"], result
             turn.started.set()
-            if not turn.release.wait(45):
+            if not turn.release.wait(55):
                 raise AssertionError("取消测试没有释放模型请求")
-            return self._stream(payload, [{"role": "assistant", "content": DRAFT}], "stop")
-        if result["status"] in {"running", "starting"}:
-            turn.command_id = result["command_id"]
-            if payload.get("tool_choice"):
-                assert payload["tool_choice"] == {"type": "function", "function": {"name": "wait_command"}}, payload["tool_choice"]
-                assert [tool["function"]["name"] for tool in payload["tools"]] == ["wait_command"]
-                assert turn.command_id in payload["messages"][0]["content"]
-                turn.forced.set()
-                if scenario == LONG_INPUT:
-                    assert turn.release.wait(45), "测试没有释放强制领取请求"
-                return self._tool(payload, "wait_command", {"command_id": turn.command_id})
-            if scenario == DEFERRED_INPUT:
-                assert "ask_user_question" not in {tool["function"]["name"] for tool in payload["tools"]}
-                return self._tool(
-                    payload,
-                    "ask_user_question",
-                    {"questions": [{"question": "测试通过，可以交付吗？"}]},
-                )
-            if scenario == LONG_INPUT:
-                assert result["status"] == "running" and "started" in result["output"], result
-                return self._stream(payload, [{"role": "assistant", "content": "测试"}, {"content": "通过"}], "stop", draft=True)
-            if scenario == TIMEOUT_INPUT and len(tool_messages) == 1:
-                turn.independent_call_id = f"call-independent-{uuid.uuid4().hex}"
-                return self._tool(payload, "ls", {"path": "/home/user/workspace"}, call_id=turn.independent_call_id)
-            return self._tool(payload, "wait_command", {"command_id": turn.command_id})
-        assert len(tool_messages) >= 2 and result["command_id"] == turn.command_id, tool_messages
-        assert len({msg["tool_call_id"] for msg in tool_messages}) == len(tool_messages)
-        if scenario == TIMEOUT_INPUT:
+            return self._stream(payload, [{"role": "assistant", "content": "已受理"}], "stop")
+        if scenario == LONG_INPUT:
+            outputs = [json.loads(msg["content"]) for msg in tool_messages]
+            assert len(outputs) == 2 and all(item["status"] == "running" for item in outputs), outputs
+            turn.command_id = next(item["command_id"] for item in outputs if item["output"].startswith("started"))
+            return self._stream(payload, [{"role": "assistant", "content": "测试还在后台运行"}], "stop")
+        if scenario == BACKGROUND_TIMEOUT and result["status"] in {"running", "starting"}:
+            assert len(tool_messages) == 1, "wait returned without a terminal result"
+            return self._tool(payload, "wait_command", {"command_id": result["command_id"]})
+        if scenario in {BACKGROUND_TIMEOUT, TIMEOUT_INPUT}:
             assert result["status"] == "timed_out" and result["exit_code"] is None and "before-timeout" in result["output"], result
-            final = "命令达到硬超时"
-        else:
-            assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"]
-            assert result["truncated"] and len(result["output"]) == 16 * 1024
-            if len(tool_messages) == 2 and scenario == LONG_INPUT:
-                return self._tool(payload, "wait_command", {"command_id": turn.command_id})
-            final = f"测试失败，退出码 7，{FAILURE}"
-        self._stream(payload, [{"role": "assistant", "content": final}], "stop")
+            return self._stream(payload, [{"role": "assistant", "content": "命令达到硬超时"}], "stop")
+        assert scenario == READ_INPUT and result["command_id"] == turn.command_id
+        assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
+        assert result["truncated"] and len(result["output"]) == 16 * 1024
+        self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
 
     def _tool(self, payload, name, arguments, *, call_id=None):
         """发送 OpenAI 原生 function tool call。"""
@@ -219,7 +201,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
         }
         self._stream(payload, [{"role": "assistant", "tool_calls": [call]}], "tool_calls")
 
-    def _stream(self, payload, deltas, finish, *, draft=False):
+    def _stream(self, payload, deltas, finish):
         """实际发送 SSE chunks，可从测试端观测并暂停误报流。"""
         common = {
             "id": "chatcmpl-container-e2e",
@@ -242,11 +224,9 @@ class ReplayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(sum(map(len, chunks))))
         self.end_headers()
         try:
-            for index, chunk in enumerate(chunks):
+            for chunk in chunks:
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                if draft and index == len(deltas) - 1:
-                    self.server.started.set()
         except (BrokenPipeError, ConnectionResetError):
             # 取消测试主动关闭模型流。
             return
@@ -261,9 +241,7 @@ def replay_server():
     server = ThreadingHTTPServer(("0.0.0.0", 0), ReplayHandler)
     server.handoff = False
     server.started = threading.Event()
-    server.forced = threading.Event()
     server.command_id = None
-    server.independent_call_id = None
     server.failure = None
     server.release = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -475,139 +453,76 @@ async def viewer_file(client, headers, thread_id, name):
     return await client.get("/api/viewer/filesystem/file", headers=headers, params={"thread_id": thread_id, "path": f"/{name}"})
 
 
-async def test_long_command_suppresses_streamed_draft_until_original_result(container_agent):
-    """错误的流式 final 留在审计，公开答复依据同一命令的非零退出。"""
+async def test_background_commands_continue_after_turn_and_stop_individually(container_agent, standard_user):
+    """第一轮正常结束，下一轮领取真实退出码，手动停止只作用于同对话的指定进程。"""
     client, headers, slug, replay = container_agent
+    started = asyncio.get_running_loop().time()
     consumed = await start_turn(client, headers, slug, LONG_INPUT)
-    thread_id, turn_id, run_id = consumed["thread_id"], consumed["turn_id"], consumed["run_id"]
-    events_url = f"/api/v1/agents/sessions/{thread_id}/events"
-    items_url = f"/api/v1/agents/sessions/{thread_id}/turns/{turn_id}/items?order=asc&limit=100"
-    running = asyncio.get_running_loop().create_future()
-
-    async def collect(stream_headers):
-        """持续读到真实 Turn 终态，保存可重连的 running cursor。"""
-        events = []
-        async with asyncio.timeout(80), client.stream("GET", events_url, headers=stream_headers) as response:
-            assert response.status_code == 200, await response.aread()
-            async for cursor, event in read_events(response):
-                events.append(event)
-                if event["type"] == "agent.session.turn.item.done":
-                    item = event["item"]
-                    if item["type"] == "function_call_output" and item.get("output") and not running.done():
-                        result = json.loads(item["output"])
-                        assert result["status"] == "running" and "started" in result["output"]
-                        running.set_result((cursor, item["call_id"], result["command_id"]))
-                if event["type"] in {"agent.session.turn.completed", "agent.session.turn.failed", "agent.session.turn.cancelled"}:
-                    return events
-        pytest.fail("SSE 未返回 Turn 终态")
-
-    live = asyncio.create_task(collect(headers))
+    thread_id, turn_id = consumed["thread_id"], consumed["turn_id"]
+    commands_url = f"/api/agent/threads/{thread_id}/commands"
     try:
-        async with asyncio.timeout(40):
-            cursor, execute_id, command_id = await running
-            assert await asyncio.to_thread(replay.started.wait, 20), "未实际发送错误的正文增量"
-            assert await asyncio.to_thread(replay.forced.wait, 15), replay.failure
-        active = await client.get(items_url, headers=headers)
-        assert active.status_code == 200, active.text
-        assert not output_text(active.json()["data"]), active.text
-        assert any(item["type"] == "function_call_output" and item["call_id"] == execute_id for item in active.json()["data"])
-
-        pg = await asyncpg.connect(postgres_dsn())
-        try:
-            audit_draft = await pg.fetchval(
-                "SELECT content FROM messages WHERE run_id=$1 AND message_type='model_audit' AND content=$2", run_id, DRAFT
-            )
-            assert audit_draft == DRAFT
-            owner = await pg.fetchrow("SELECT uid, worker_id FROM agent_runs WHERE id=$1 AND status='running'", run_id)
-            assert owner is not None
-        finally:
-            await pg.close()
-        async with httpx.AsyncClient(base_url=os.environ["SANDBOX_RUNNER_URL"], trust_env=False) as runner:
-            progress_url = f"/v1/runs/{run_id}/exec/{command_id}"
-            runner_headers = {"Authorization": "Bearer " + os.environ["SANDBOX_RUNNER_TOKEN"]}
-            for scope in ({"uid": owner["uid"], "owner": "other-attempt"}, {"uid": "another-user", "owner": owner["worker_id"]}):
-                denied = await runner.get(progress_url, params=scope, headers=runner_headers)
-                assert denied.status_code == 409 and "started" not in denied.text, denied.text
-
-        replay.release.set()
-        live_events, reconnected = await asyncio.gather(live, collect({**headers, "Last-Event-ID": cursor}))
-        for events in (live_events, reconnected):
-            assert events[-1]["type"] == "agent.session.turn.completed", replay.failure
-            assert DRAFT not in json.dumps(events, ensure_ascii=False)
-            streamed_body = "".join(event["delta"] for event in events if event["type"] == "agent.session.turn.output_text.delta")
-            assert streamed_body == f"测试失败，退出码 7，{FAILURE}"
-            results = [
-                event["item"]
-                for event in events
-                if event["type"] == "agent.session.turn.item.done" and event["item"]["type"] == "function_call_output"
-            ]
-            assert any(item["call_id"] != execute_id and FAILURE in item["output"] for item in results)
-
-        turn = await wait_terminal(client, headers, thread_id, turn_id)
-        assert turn["yuxi"]["result_run_id"] == run_id
-        assert output_text(turn["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
-        history = await client.get(items_url, headers=headers)
-        assert history.status_code == 200 and DRAFT not in history.text, history.text
-        redis = await get_redis_client()
-        await redis.delete(f"run:events:v2:{run_id}")
-        async with (
-            asyncio.timeout(10),
-            client.stream("GET", events_url, headers={**headers, "Last-Event-ID": cursor}) as response,
-        ):
-            async for _, event in read_events(response):
-                if event["type"] == "yuxi.session.resync":
-                    assert event["reason"] == "run_events_expired"
-                    snapshot = await client.get(items_url, headers=headers)
-                    assert output_text(snapshot.json()["data"]) == f"测试失败，退出码 7，{FAILURE}"
-                    assert DRAFT not in snapshot.text
-                    break
-            else:
-                pytest.fail("Redis 增量过期后未通知回读快照")
-
-        pg = await asyncpg.connect(postgres_dsn())
-        try:
-            rows = await pg.fetch(
-                """
-                SELECT operation_id, extra_metadata->>'tool_name' AS name, extra_metadata->>'sandbox_command_id' AS claim,
-                       extra_metadata->'output'->>'content' AS result,
-                       EXTRACT(EPOCH FROM finished_at-started_at) AS seconds
-                FROM messages WHERE run_id=$1 AND message_type='tool_audit' ORDER BY sequence
-                """,
-                run_id,
-            )
-            assert [row["name"] for row in rows] == ["execute", "wait_command", "wait_command"]
-            assert rows[0]["operation_id"] == execute_id and rows[0]["claim"] == command_id
-            assert len({row["operation_id"] for row in rows}) == 3
-            first, *terminal = [json.loads(row["result"]) for row in rows]
-            assert first["status"] == "running" and 9 <= rows[0]["seconds"] < 15
-            assert terminal[0] == terminal[1]
-            assert terminal[0]["status"] == "exited" and terminal[0]["exit_code"] == 7
-            assert {result["command_id"] for result in (first, *terminal)} == {command_id}
-            assert await pg.fetchval("SELECT token_usage->>'model_call_count' FROM agent_runs WHERE id=$1", run_id) == "5"
-        finally:
-            await pg.close()
-
-        once = await viewer_file(client, headers, thread_id, "once.txt")
-        assert once.status_code == 200 and once.json()["content"] == "once\n", once.text
-        await wait_no_container(client, headers)
+        first = await wait_terminal(client, headers, thread_id, turn_id)
+        assert first["status"] == "completed", replay.failure or first
+        assert output_text(first["yuxi"]["output"]) == "测试还在后台运行"
+        assert asyncio.get_running_loop().time() - started >= 30
+        listing = await client.get(commands_url, headers=headers)
+        assert listing.status_code == 200, listing.text
+        commands = {item["command"]: item for item in listing.json()}
+        assert {cmd["status"] for cmd in commands.values()} == {"running"}
+        original = commands[LONG_COMMAND]["command_id"]
+        victim = commands[CANCEL_COMMAND]["command_id"]
+        assert original == replay.command_id
+        stranger = standard_user["headers"]
+        assert (await client.get(commands_url, headers=stranger)).status_code == 404
+        assert (await client.post(f"{commands_url}/{original}/stop", headers=stranger)).status_code == 404
+        archived = await client.post(f"/api/v1/agents/sessions/{thread_id}/archive", headers=headers)
+        assert archived.status_code == 409, archived.text
         other = await start_turn(client, headers, slug, DENIED_INPUT)
         try:
-            other_turn = await wait_terminal(client, headers, other["thread_id"], other["turn_id"])
-            assert other_turn["status"] == "completed", replay.failure or other_turn
-            assert output_text(other_turn["yuxi"]["output"]) == "其它 Run 的命令不可读取"
+            other_id = other["thread_id"]
+            denied = await wait_terminal(client, headers, other_id, other["turn_id"])
+            assert output_text(denied["yuxi"]["output"]) == "其他对话的命令不可读取"
+            rejected = await client.post(f"/api/agent/threads/{other_id}/commands/{victim}/stop", headers=headers)
+            assert rejected.status_code == 404
         finally:
             await archive_public_thread(client, headers, other["thread_id"], turn_id=other["turn_id"])
+        stop = await client.post(f"{commands_url}/{victim}/stop", headers=headers)
+        assert stop.status_code == 200 and stop.json()["stop_requested"], stop.text
+        response = await client.post(
+            f"/api/v1/agents/sessions/{thread_id}/events",
+            headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
+            json={
+                "events": [
+                    {
+                        "type": "agent.session.input.message",
+                        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": READ_INPUT}]}],
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 202, response.text
+        later = await wait_input(client, headers, response.json())
+        assert later["run_id"] != consumed["run_id"]
+        answered = await wait_terminal(client, headers, thread_id, later["turn_id"])
+        assert answered["status"] == "completed", replay.failure or answered
+        assert output_text(answered["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
+        final = {item["command_id"]: item for item in (await client.get(commands_url, headers=headers)).json()}
+        assert final[original]["exit_code"] == 7
+        assert final[victim]["status"] == "cancelled", final[victim]
+        assert (await viewer_file(client, headers, thread_id, "once.txt")).json()["content"] == "once\n"
+        assert (await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")).status_code == 404
+        await wait_no_container(client, headers)
     finally:
-        replay.release.set()
-        if not live.done():
-            live.cancel()
-            await asyncio.gather(live, return_exceptions=True)
         await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
 
 
 @pytest.mark.parametrize(
     ("scenario", "text", "absent"),
-    [(TIMEOUT_INPUT, "命令达到硬超时", "timed-out-too-late.txt"), (EXIT_124_INPUT, "命令自行退出 124", None)],
+    [
+        (BACKGROUND_TIMEOUT, "命令达到硬超时", "timed-out-too-late.txt"),
+        (TIMEOUT_INPUT, "命令达到硬超时", "timed-out-too-late.txt"),
+        (EXIT_124_INPUT, "命令自行退出 124", None),
+    ],
 )
 async def test_execute_distinguishes_hard_timeout_from_shell_exit_124(container_agent, scenario, text, absent):
     """真实硬超时保留已收到的输出，用户命令的退出码 124 保持实际退出。"""
@@ -632,7 +547,7 @@ async def test_cancel_cleans_command_after_execute_returned_running(container_ag
     consumed = await start_turn(client, headers, slug, CANCEL_INPUT)
     thread_id, turn_id = consumed["thread_id"], consumed["turn_id"]
     try:
-        assert await asyncio.to_thread(replay.started.wait, 40), replay.failure
+        assert await asyncio.to_thread(replay.started.wait, 70), replay.failure
         response = await client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
@@ -650,22 +565,6 @@ async def test_cancel_cleans_command_after_execute_returned_running(container_ag
         await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
 
 
-async def test_pending_command_defers_a_model_requested_interrupt(container_agent):
-    """无视工具列表的模型也不能在待领取时让 Run 进入用户等待。"""
-    client, headers, slug, replay = container_agent
-    consumed = await start_turn(client, headers, slug, DEFERRED_INPUT)
-    thread_id, turn_id = consumed["thread_id"], consumed["turn_id"]
-    try:
-        turn = await wait_terminal(client, headers, thread_id, turn_id)
-        assert replay.forced.is_set(), replay.failure
-        assert turn["status"] == "completed", replay.failure or turn
-        assert output_text(turn["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
-        history = await client.get(f"/api/v1/agents/sessions/{thread_id}/turns/{turn_id}/items", headers=headers)
-        assert history.status_code == 200 and "ask_user_question" not in history.text, history.text
-    finally:
-        await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
-
-
 async def test_retried_worker_does_not_replay_a_claimed_model_command(container_agent):
     """在持久许可与文件写入已发生时，真实接手 worker 拒绝重新执行同段输入。"""
     from yuxi.infrastructure.postgres.models import load_models
@@ -677,7 +576,7 @@ async def test_retried_worker_does_not_replay_a_claimed_model_command(container_
     consumed = await start_turn(client, headers, slug, CANCEL_INPUT)
     thread_id, turn_id, run_id = consumed["thread_id"], consumed["turn_id"], consumed["run_id"]
     try:
-        assert await asyncio.to_thread(replay.started.wait, 40), replay.failure
+        assert await asyncio.to_thread(replay.started.wait, 70), replay.failure
         pg = await asyncpg.connect(postgres_dsn())
         try:
             owner = await pg.fetchval("SELECT worker_id FROM agent_runs WHERE id=$1 AND status='running'", run_id)
