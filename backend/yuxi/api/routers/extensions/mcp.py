@@ -24,7 +24,7 @@ from yuxi.modules.extensions.mcp.service import (
     update_mcp_server,
 )
 from yuxi.modules.identity.models import User
-from yuxi.shared.errors import DomainError
+from yuxi.shared.errors import DomainError, InvalidOperationError
 
 mcp = APIRouter(prefix="/system/mcp-servers", tags=["mcp"])
 mcp.include_router(oauth_router)
@@ -156,7 +156,7 @@ async def create_mcp_server_route(
         return {"success": True, "data": serialize_mcp_server(server)}
     except ValueError:
         raise HTTPException(status_code=400, detail="连接器配置无效，请检查地址、认证方式和必填字段")
-    except HTTPException:
+    except (HTTPException, DomainError):
         raise
     except Exception as e:
         logger.error(f"Failed to create MCP server: {e}")
@@ -210,7 +210,7 @@ async def update_mcp_server_route(
             api_key_header=request.api_key_header,
         )
         return {"success": True, "data": serialize_mcp_server(server)}
-    except HTTPException:
+    except (HTTPException, DomainError):
         raise
     except MCPServerNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -267,7 +267,7 @@ async def test_mcp_server(
                 "message": f"连接成功，共发现 {len(tools)} 个工具",
                 "tool_count": len(tools),
             }
-        except HTTPException:
+        except (HTTPException, InvalidOperationError):
             raise
         except Exception as exc:
             detail = "连接器连接失败，请检查服务地址、凭据和网络后重试"

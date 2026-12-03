@@ -422,6 +422,30 @@ test('知识库 URL 导入保留业务拒绝原因，额外响应字段不进入
   })
 })
 
+test('连接器 HTTP 策略拒绝保留明确提示，创建与编辑一致', async () => {
+  await withServer(async (server) => {
+    const { configureApiAuth } = await server.ssrLoadModule('/src/apis/auth_context.js')
+    configureApiAuth({ getToken: () => 'fixture-token', isAdmin: () => true })
+    const { mcpApi } = await server.ssrLoadModule('/src/apis/mcp_api.js')
+    const detail = {
+      code: 'mcp_https_required', message: '连接器认证要求 HTTPS；隔离开发环境可显式开启 MCP_ALLOW_INSECURE_HTTP',
+      context: { secret: 'private-mcp-diagnostic' }
+    }
+    globalThis.fetch = async () => new Response(JSON.stringify({ detail }), {
+      status: 400, headers: { 'content-type': 'application/json' }
+    })
+    for (const request of [() => mcpApi.createMcpServer({}), () => mcpApi.updateMcpServer('fixture', {})]) {
+      await assert.rejects(request, (error) => {
+        assert.equal(error.status, 400)
+        assert.equal(error.message, detail.message)
+        assert.deepEqual(error.response.data.detail, { code: detail.code, message: detail.message })
+        assert.equal(JSON.stringify(error).includes('private-mcp-diagnostic'), false)
+        return true
+      })
+    }
+  })
+})
+
 test('错误文案解析保留脱敏字符串、冲突提示和默认文案', async () => {
   await withServer(async (server) => {
     const { resolveApiErrorMessage } = await server.ssrLoadModule('/src/apis/base.js')
