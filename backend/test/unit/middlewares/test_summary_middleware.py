@@ -12,7 +12,9 @@ from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
+
 from yuxi.modules.agents.runtime.middlewares.summary import YuxiSummarizationMiddleware, create_summary_middleware
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
 from yuxi.modules.workspace.runtime_paths import workdir_runtime_paths
 
 WORKDIR_PATH = "/home/user/workspace/projects/11111111-1111-4111-8111-111111111111"
@@ -1053,6 +1055,53 @@ async def test_compaction_preserves_and_archives_multimodal_content(tmp_path) ->
     assert compacted.tool_call_id == message.tool_call_id
     assert compacted.artifact == message.artifact
     assert message.content == original
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("overflow", [False, True], ids=["large-tool-result", "overflow-tail"])
+async def test_compaction_keeps_saved_paths_on_their_original_images(tmp_path, overflow: bool) -> None:
+    """压缩合并多个文本块后，落盘路径仍只指向对应的截图。"""
+    blocks = [
+        {"type": "text", "text": "第一段" * 3000},
+        {"type": "text", "text": "第二段"},
+        {"type": "image", "base64": "YQ==", "mime_type": "image/png"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/unsaved.png"}},
+        {"type": "image", "base64": "Yg==", "mime_type": "image/png"},
+    ]
+    saved = [
+        {"index": 2, "path": f"{WORKDIR_PATH}/outputs/tool_media/first.png", "mime_type": "image/png"},
+        {"index": 4, "path": f"{WORKDIR_PATH}/outputs/tool_media/second.png", "mime_type": "image/png"},
+    ]
+    message = ToolMessage(content=blocks, tool_call_id="screenshot", additional_kwargs={SAVED_MEDIA_KEY: saved})
+
+    backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    if overflow:
+        middleware, _ = _make_compressing_middleware(backend)
+        middleware._trigger_tokens = 100_000
+        middleware.tool_result_offload_token_limit = None
+        history = [HumanMessage("第一轮"), AIMessage("已完成"), HumanMessage("第二轮")]
+        call = AIMessage("", tool_calls=[{"name": "observe", "id": "screenshot", "args": {}}])
+        attempts = []
+
+        async def handler(request):
+            """首次模拟 provider 溢出，记录重试时实际发送的截图消息。"""
+            attempts.append(request.messages[-1])
+            if len(attempts) == 1:
+                raise ContextOverflowError("context overflow")
+            return ModelResponse(result=[AIMessage("ok")])
+
+        await middleware.awrap_model_call(_model_request([*history, call, message]), handler)
+        _, compacted = attempts
+    else:
+        [compacted] = await _compact_messages([message], backend, token_limit=1)
+
+    records = compacted.additional_kwargs[SAVED_MEDIA_KEY]
+    assert [record["index"] for record in records] == [1, 3]
+    assert [(record["path"], compacted.content[record["index"]]) for record in records] == [
+        (saved[0]["path"], blocks[2]),
+        (saved[1]["path"], blocks[4]),
+    ]
+    assert [record["index"] for record in message.additional_kwargs[SAVED_MEDIA_KEY]] == [2, 4]
 
 
 @pytest.mark.unit

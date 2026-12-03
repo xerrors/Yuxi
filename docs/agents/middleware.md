@@ -33,7 +33,7 @@
 | 11 | `NetworkRetryMiddleware` | 网络错误按预算、其他可重试模型错误按次数重试，耗尽后抛出异常 |
 | 12 | 工具审批 middleware | 默认模式下审批 Project 外的文件写入和命令执行；当前 Project 内的写/编辑自动放行 |
 | 13 | `RuntimeAuthorizationMiddleware` | 准备模型输入时刷新资源，实际请求前同步投影；返回时先于审批复查身份 |
-| 14 | `ImageInputCompatibilityMiddleware` | 桥接工具读取图片与模型输入格式；必要时回退 OCR |
+| 14 | `ImageInputCompatibilityMiddleware` | 桥接工具图片。模型拒绝图片且已启用 OCR 时，使用读取的原文件或工具已保存的截图进行识别 |
 | 15 | `TokenUsageMiddleware` | 记录授权和图片转换后的近似上下文及主模型实际用量 |
 
 模型重试耗尽后，异常进入 Run 失败通道，持久化 `failed` 状态与错误原因；已有部分输出保留错误元数据。

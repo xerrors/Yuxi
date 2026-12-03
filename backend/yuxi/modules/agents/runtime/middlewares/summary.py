@@ -32,6 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
 _APPROX_CHARS_PER_TOKEN = 4
@@ -150,7 +151,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             request.state, effective_messages, compacted_messages, cutoff_index
         )
         if overflow_triggered:
-            preserved_messages, _ = await _aclip_overflow_tail(
+            clipped_messages, _ = await _aclip_overflow_tail(
                 preserved_messages,
                 self._backend,
                 keep=self._lc_helper.keep,
@@ -158,6 +159,10 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 token_counter=self.token_counter,
                 large_tool_results_prefix=self._large_tool_results_prefix,
             )
+            preserved_messages = [
+                _reindex_saved_media(original, clipped) if original is not clipped and isinstance(original, ToolMessage) else clipped
+                for original, clipped in zip(preserved_messages, clipped_messages, strict=True)
+            ]
         file_path = new_event["file_path"]
         response = await handler(request.override(messages=[*new_messages, *preserved_messages]))
         return ExtendedModelResponse(
@@ -472,7 +477,28 @@ async def _replace_tool_message_content(
     if isinstance(message.content, list):
         non_text = [block for block in message.content if isinstance(block, dict) and block.get("type") not in {"text", "output_text"}]
         preview_content = [{"type": "text", "text": preview_content}, *non_text]
-    return message.model_copy(update={"content": preview_content, "additional_kwargs": additional_kwargs})
+    compacted = message.model_copy(update={"content": preview_content, "additional_kwargs": additional_kwargs})
+    return _reindex_saved_media(message, compacted)
+
+
+def _reindex_saved_media(original: ToolMessage, compacted: ToolMessage) -> ToolMessage:
+    """两种压缩都保持图片顺序；按该顺序将原始落盘记录移到压缩后的块位置。"""
+    saved = original.additional_kwargs.get(SAVED_MEDIA_KEY)
+    if not isinstance(saved, list) or not saved or not isinstance(original.content, list):
+        return compacted
+    old_images = [i for i, block in enumerate(original.content_blocks) if block["type"] == "image"]
+    new_images = [i for i, block in enumerate(compacted.content_blocks) if block["type"] == "image"]
+    positions = dict(zip(old_images, new_images, strict=False))
+    remapped = []
+    for record in saved:
+        index = record.get("index") if isinstance(record, dict) else None
+        if type(index) is int and index in positions:
+            block = original.content[index]
+            if isinstance(block, dict) and block.get("type") == "image":
+                remapped.append({**record, "index": positions[index]})
+    if remapped == saved:
+        return compacted
+    return compacted.model_copy(update={"additional_kwargs": {**compacted.additional_kwargs, SAVED_MEDIA_KEY: remapped}})
 
 
 def _generic_tool_result_preview(text: str, max_chars: int) -> str:
