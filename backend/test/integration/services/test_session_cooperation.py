@@ -2643,13 +2643,16 @@ async def test_root_creation_inherits_project_and_replays_without_duplicate_work
         assert {item["session_id"] for item in listing["sessions"]} == {root_id, target.thread_id}
         assert (await service.require_target(origin, "/root")).thread_id == root_id
         assert (await service.get_result(input_id=created["input_id"]))["session_id"] == target.thread_id
-        await service.send_message(target=target.thread_id, content="CROSS_TREE_NOTE", call_id="new-root-note")
+        # 三个上游调用 ID 只在末位不同，定位请求不能截断该差异。
+        call_prefix = "c" * 127
+        note = await service.send_message(target=target.thread_id, content="CROSS_TREE_NOTE", call_id=call_prefix + "m")
+        assert await service.send_message(target=target.thread_id, content="CROSS_TREE_NOTE", call_id=call_prefix + "m") == note
         await db.commit()
         events = await CooperationRepository(db).mailbox(target)
-        assert any(event.content == "CROSS_TREE_NOTE" and event.sender_thread_id == root_id for event in events)
-        extra = await service.submit_input(target=target.thread_id, description="NEXT_WORK", call_id="new-root-next")
+        assert [event.sender_thread_id for event in events if event.content == "CROSS_TREE_NOTE"] == [root_id]
+        extra = await service.submit_input(target=target.thread_id, description="NEXT_WORK", call_id=call_prefix + "s")
         assert extra["input_id"] != created["input_id"] and extra["status"] == "queued"
-        await service.cancel_turn(target=target.thread_id, turn_id=created["turn_id"], call_id="cancel-new-root")
+        await service.cancel_turn(target=target.thread_id, turn_id=created["turn_id"], call_id=call_prefix + "c")
     async with factory() as db:
         assert (await db.get(AgentTurn, created["turn_id"])).status == "cancelled"
 

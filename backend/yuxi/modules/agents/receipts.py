@@ -2,7 +2,14 @@
 
 from yuxi.modules.agents.models.inputs import AgentInputReceipt
 from yuxi.shared.errors import InvalidInputError, StateConflictError
-from yuxi.shared.hashing import json_intent_hash
+from yuxi.shared.hashing import hashstr, json_intent_hash
+
+
+def tool_idempotency_key(key: str, *, max_length: int = 128) -> str:
+    """保留历史工具键；超出持久列宽时对含作用域的完整键取摘要。"""
+    if len(key) <= max_length:
+        return key
+    return f"tool-sha256:{hashstr(key)}"
 
 
 def require_idempotency_key(key: str) -> None:

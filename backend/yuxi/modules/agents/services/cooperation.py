@@ -17,7 +17,7 @@ from yuxi.modules.agents.input_messages import build_chat_input_message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay
+from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay, tool_idempotency_key
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
@@ -151,7 +151,7 @@ class SessionCooperationService:
         event = await self.repo.append(
             sender=caller,
             recipient=member,
-            key=f"message:{run.turn_id}:{call_id}",
+            key=tool_idempotency_key(f"message:{run.turn_id}:{call_id}"),
             kind="message",
             content=content,
             run_id=run.id,
@@ -233,7 +233,7 @@ class SessionCooperationService:
             raise ResourceNotFoundError("Turn 不存在")
         # 双向取消按相同 Run 顺序领取，避免各持来源 Run 后等待对方。
         run = await self._lock_source_run(target_turn.current_run_id)
-        key = f"cooperation:{run.turn_id}:{call_id}"
+        key = tool_idempotency_key(f"cooperation:{run.turn_id}:{call_id}")
         await self.repo.lock_tool_receipt(run, member, key)
         return await cancel_turn(
             db=self.db,
@@ -328,7 +328,7 @@ class SessionCooperationService:
 
         run = await self._lock_source_run()
 
-        key = f"cooperation:{run.turn_id}:{call_id}"
+        key = tool_idempotency_key(f"cooperation:{run.turn_id}:{call_id}")
         intent = str(uuid.uuid5(uuid.NAMESPACE_URL, description))
         existing = await self.repo.lock_tool_receipt(run, target, key)
         if existing is not None:
