@@ -33,7 +33,7 @@
             :class="{ active: statePanelOpen }"
             title="查看状态"
             :aria-expanded="statePanelOpen"
-            aria-controls="agent-state-panel"
+            :aria-controls="statePanelId"
             @click.stop="toggleStatePanel"
           >
             <Gauge size="16" class="nav-btn-icon" />
@@ -104,10 +104,13 @@
             <template #context-usage>
               <ContextUsageRing
                 v-if="showStateEntry"
+                ref="contextUsageRingRef"
+                :panel-id="statePanelId"
+                :expanded="statePanelOpen"
                 :used-tokens="contextUsageSummary.usedTokens"
                 :limit-tokens="contextUsageSummary.limitTokens"
                 :ratio="contextUsageSummary.ratio"
-                @click="toggleStatePanel"
+                @click="openUsagePanel"
               />
             </template>
             <template #input-actions-left="scope">
@@ -121,7 +124,7 @@
       </div>
 
       <div
-        id="agent-state-panel"
+        :id="statePanelId"
         ref="statePanelRef"
         :inert="!statePanelOpen"
         :aria-hidden="!statePanelOpen"
@@ -170,7 +173,7 @@
             />
 
             <section v-if="statePanelOpen && currentChatId" class="state-section model-metrics">
-              <h3 class="state-section-title">会话模型统计</h3>
+              <h3 ref="modelMetricsHeadingRef" class="state-section-title" tabindex="-1">会话模型统计</h3>
               <p v-if="modelMetricsError" role="status">统计暂不可用，可刷新重试。</p>
               <p v-else-if="!modelMetrics" role="status">正在读取统计…</p>
               <dl v-else>
@@ -365,6 +368,7 @@
               type="button"
               title="主对话状态"
               aria-label="主对话状态"
+              :aria-controls="statePanelId"
               :aria-expanded="statePanelOpen"
               @click="toggleStatePanel"
             >
@@ -504,7 +508,10 @@ const localUIState = reactive({
   chatContentWidth: typeof window !== 'undefined' ? window.innerWidth : 0
 })
 
+const statePanelId = `agent-state-panel-${getCurrentInstance().uid}`
 const statePanelOpen = ref(false)
+const contextUsageRingRef = ref(null)
+const modelMetricsHeadingRef = ref(null)
 const workspaceChatRef = ref(null)
 const mainStateTriggerRef = ref(null)
 const panelStateTriggerRef = ref(null)
@@ -559,7 +566,7 @@ useOutsidePointerdown(
       statePanelOpen.value = open
     }
   }),
-  [statePanelRef, mainStateTriggerRef, panelStateTriggerRef]
+  [statePanelRef, mainStateTriggerRef, panelStateTriggerRef, computed(() => contextUsageRingRef.value?.trigger)]
 )
 
 /** 状态面板靠右显示，保留顶部工具栏和输入区的操作空间。 */
@@ -596,6 +603,13 @@ const stateTriggerRef = computed(() =>
   isAgentPanelMaximized.value ? panelStateTriggerRef.value : mainStateTriggerRef.value
 )
 const currentAgentState = computed(() => currentThreadState.value?.agentState || null)
+watch(currentAgentState, () => {
+  const heading = modelMetricsHeadingRef.value
+  // 首次状态回读可能在统计标题上方插入内容，保持当前键盘位置可见。
+  if (statePanelOpen.value && heading && heading === document.activeElement) {
+    heading.scrollIntoView({ block: 'start' })
+  }
+}, { flush: 'post' })
 const currentThreadAttachments = computed(() => mainThread.value?.attachments || [])
 const isStreaming = computed(() => Boolean(currentThreadState.value?.isStreaming))
 const currentTokenUsage = computed(() => {
@@ -1020,6 +1034,14 @@ const toggleStatePanel = async () => {
   if (nextOpen && currentChatId.value && !currentAgentState.value) {
     await handleAgentStateRefresh()
   }
+}
+
+async function openUsagePanel() {
+  if (!statePanelOpen.value) void toggleStatePanel()
+  await nextTick()
+  const heading = modelMetricsHeadingRef.value
+  heading?.focus({ preventScroll: true })
+  heading?.scrollIntoView({ block: 'start' })
 }
 
 function closeFilePanel(restoreFocus = false) {
