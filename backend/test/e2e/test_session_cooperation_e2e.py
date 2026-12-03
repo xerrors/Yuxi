@@ -477,13 +477,16 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
     conn = await asyncpg.connect(postgres_dsn())
     root_id = root_turn = gate_file = workdir = None
 
-    async def event(thread_id, payload):
+    async def event(thread_id, payload, *, already_dequeued_ok=False):
         """通过真实公开入口提交独立输入或控制。"""
         result = await e2e_client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
             json={"events": [payload]},
         )
+        # 清理时，worker 可能已领取从队列快照中读到的输入；归档仍会等待执行收敛。
+        if already_dequeued_ok and result.status_code == 409 and result.json() == {"detail": "Input 已被领取或取消"}:
+            return None
         assert result.status_code == 202, result.text
         return result.json()
 
@@ -629,6 +632,7 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
                         await event(
                             member["session_id"],
                             {"type": "yuxi.session.input.cancel_input", "input_id": pending["input_id"]},
+                            already_dequeued_ok=True,
                         )
                     try:
                         await archive_public_thread(e2e_client, e2e_headers, member["session_id"], turn_id=member["turn_id"])
