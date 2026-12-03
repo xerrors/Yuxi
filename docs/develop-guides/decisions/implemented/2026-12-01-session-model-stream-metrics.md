@@ -29,7 +29,3 @@ Run 首响和模型审计耗时各自服务现有时间线，二者缺少计算�
 ## 验证
 
 固定时钟测试断言单次调用的时点和独立样本。LangGraph 与 PostgreSQL 回归用例让两次调用先后完成流审计，随后首次调用失败、第二次成功、下游节点失败，重读两条审计只找到第二次的样本。合成 OpenAI 兼容流经实际 worker 和 PostgreSQL 验证加权聚合、已发布的最终消息、旧审计缺样与跨用户拒绝。Anthropic 和 Gemini 的合成流用于核对适配器采样。真实供应商端点、OpenAI Responses 协议和私有多媒体帧未实测。
-
-![会话状态面板显示两个调用的平均首 token 延迟和输出速度](../assets/session-model-metrics/measured.png)
-
-![会话状态面板的两项指标均显示暂无样本](../assets/session-model-metrics/empty.png)
