@@ -4,6 +4,8 @@ import { categorySeriesKinds } from './widgetDataViews.js'
 export function dataChartOption(node, ink, colors, hiddenSeries = []) {
   const { kind, columns, data } = node
   const labels = data.map((row) => row[0])
+  const chartInset = 8
+  const plotHeight = (node.height || 240) - 2 * chartInset
   const category = {
     type: 'category',
     axisLabel: { hideOverlap: true, width: 70, overflow: 'truncate' }
@@ -70,8 +72,6 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
         ]
       }
     case 'funnel': {
-      const edge = 8
-      const plotHeight = (node.height || 240) - 2 * edge
       const gap = Math.min(3, plotHeight / Math.max(1, data.length) / 4)
       return {
         series: [
@@ -80,8 +80,8 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
             sort: 'none',
             left: '7%',
             width: '60%',
-            top: edge,
-            bottom: edge,
+            top: chartInset,
+            bottom: chartInset,
             gap,
             max: Math.max(...data.map((row) => row[1])) || 1,
             label: {
@@ -276,8 +276,10 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
             draggable: false,
             left: 4,
             right: '18%',
-            top: 8,
-            bottom: 8,
+            top: chartInset,
+            bottom: chartInset,
+            // 间距最多使用绘图区的四分之一，给流量比例保留高度。
+            nodeGap: Math.min(8, plotHeight / Math.max(1, names.length) / 4),
             label: { color: ink.text, width: 74, overflow: 'truncate' },
             data: names.map((name) => ({ name })),
             links: flows.map(([source, target, value]) => ({ source, target, value })),
