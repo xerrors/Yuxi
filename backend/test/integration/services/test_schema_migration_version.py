@@ -150,6 +150,31 @@ async def test_same_business_version_without_recent_files_is_rejected(business):
         await _drop_isolated_schema(schema, admin, engine)
 
 
+@pytest.mark.parametrize(
+    ("business", "knowledge", "reason"),
+    [(8, 2, "迁移需要 business 9 或 10"), (9, 1, "迁移需要 business 9 或 10"), (10, 2, "session_commands is missing")],
+)
+async def test_session_command_migration_rejects_wrong_source_or_incomplete_target(business, knowledge, reason):
+    """前置工作区完好时，拒绝错误版本或缺少命令表的目标版本，并保留现场。"""
+    from yuxi.migrations.session_commands import upgrade_session_commands
+
+    schema, admin, engine, manager = await _create_isolated_manager("pytest_command_migration_gate")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", business)
+        await record_schema_version(manager, "knowledge", knowledge)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE session_commands"))
+        with pytest.raises(RuntimeError, match=reason):
+            await upgrade_session_commands(manager)
+        assert await get_schema_versions(manager) == {"business": business, "knowledge": knowledge}
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('session_commands')")) is None
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
 async def test_schema_migration_lock_serializes_real_postgres_sessions() -> None:
     """两个 migrator 竞争同一 advisory lock 时只允许一个进入临界区。"""
     engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
