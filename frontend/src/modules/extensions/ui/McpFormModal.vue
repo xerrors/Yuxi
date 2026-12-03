@@ -54,6 +54,9 @@
           </a-select>
         </a-form-item>
       </div>
+      <p v-if="form.url.trim().toLowerCase().startsWith('http:')" class="form-hint" role="note">
+        HTTP 会明文传输凭据。个人凭证与共享请求头遵循相同策略：默认要求 HTTPS；隔离开发环境需由管理员显式开启 MCP_ALLOW_INSECURE_HTTP，特殊内网部署需配置 MCP_HTTP_ALLOWED_ORIGINS。
+      </p>
       <a-form-item label="接入方式" html-for="mcp-oauth-auth-mode" required>
         <a-select id="mcp-oauth-auth-mode" v-model:value="form.auth_mode" placeholder="请选择接入方式">
           <a-select-option value="none">无需认证</a-select-option>

@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -12,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from yuxi.infrastructure.crypto import get_encryption_cipher
 from yuxi.infrastructure.runtime_settings import get_public_url
-from yuxi.shared.errors import StateConflictError
+from yuxi.modules.extensions.mcp.transport_security import validate_mcp_url
+from yuxi.shared.errors import InvalidOperationError, StateConflictError
 
 STATIC_AUTH_MODES = {"bearer", "api_key"}
 PERSONAL_AUTH_MODES = STATIC_AUTH_MODES | {"oauth"}
@@ -68,8 +68,7 @@ def configure_mcp_auth(server, auth_mode: str, oauth_config: dict | None, api_ke
         api_key_header = None
     server.auth_mode = auth_mode
     server.api_key_header = api_key_header
-    if auth_mode in PERSONAL_AUTH_MODES:
-        validate_url(server.url)
+    validate_mcp_url(server.url, require_https=auth_mode not in {"none", "headers"} or bool(server.headers))
     reserved_headers = {"authorization"}
     if api_key_header:
         reserved_headers.add(api_key_header.lower())
@@ -90,25 +89,11 @@ def configure_mcp_auth(server, auth_mode: str, oauth_config: dict | None, api_ke
 
 
 def validate_url(value: str, *, origins: set[str] | None = None) -> str:
-    """只允许 HTTPS 与部署明确允许的实验 HTTP 来源。"""
-    parsed = urlsplit(value)
-    # urlsplit 延迟校验端口，出站前在同一配置边界拒绝非法值。
-    _ = parsed.port
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    lab_origins = set(os.getenv("MCP_OAUTH_LAB_HTTP_ORIGINS", "").split(","))
-    production = os.getenv("YUXI_ENV", "").lower() in {"prod", "production"}
-    if (
-        not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.fragment
-        or any(c.isspace() for c in value)
-        or parsed.scheme not in {"http", "https"}
-        or (parsed.scheme == "http" and (production or origin not in lab_origins))
-        or (origins is not None and origin not in origins)
-    ):
-        raise ValueError("OAuth 地址必须为可信来源的 HTTPS 地址；实验 HTTP 需要部署显式允许")
-    return value
+    """OAuth 复用传输策略，保留模型验证与协议调用的 ValueError 契约。"""
+    try:
+        return validate_mcp_url(value, origins=origins)
+    except InvalidOperationError as exc:
+        raise ValueError(exc.message) from exc
 
 
 def origin(value: str) -> str:

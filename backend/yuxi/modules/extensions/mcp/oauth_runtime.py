@@ -8,6 +8,7 @@ from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.extensions.mcp.oauth_config import STATIC_AUTH_MODES, config_revision
 from yuxi.modules.extensions.mcp.oauth_service import MCPOAuthService
 from yuxi.modules.extensions.mcp.runtime import load_mcp_tools
+from yuxi.modules.extensions.mcp.transport_security import validate_mcp_url
 from yuxi.shared.errors import StateConflictError
 
 
@@ -26,6 +27,7 @@ class PersonalMCPAuth(httpx.Auth):
 
     async def async_auth_flow(self, request):
         """实际工具调用再次检查开关，已断开的旧工具对象也无法使用。"""
+        validate_mcp_url(str(request.url))
         if self.origin is not None and (request.url.scheme, request.url.host, request.url.port) != self.origin:
             raise StateConflictError("连接器请求来源与配置不一致")
         tool_name = None

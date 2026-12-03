@@ -1419,7 +1419,7 @@ async def test_static_credential_input_and_stale_revision_cannot_publish_secrets
         assert (await db.scalars(select(MCPConnection))).all() == []
 
 
-async def test_static_401_revokes_only_current_connection_and_other_origins_are_rejected(scenario):
+async def test_static_401_revokes_only_current_connection_and_other_origins_are_rejected(scenario, monkeypatch):
     """远端 401 形成重连状态，跨来源请求在发送凭证前拒绝。"""
     from yuxi.modules.extensions.mcp.oauth_runtime import PersonalMCPAuth
 
@@ -1432,9 +1432,11 @@ async def test_static_401_revokes_only_current_connection_and_other_origins_are_
     )
     assert saved.status_code == 200
     auth = PersonalMCPAuth("fixture", "alice", revision, auth_mode="bearer", url=scenario["root"] + "/mcp")
+    other_origin = scenario["root"].replace("127.0.0.1", "localhost")
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", other_origin)
     async with httpx.AsyncClient(auth=auth, trust_env=False) as client:
         with pytest.raises(StateConflictError, match="来源"):
-            await client.post(scenario["root"].replace("127.0.0.1", "localhost") + "/mcp", json={})
+            await client.post(other_origin + "/mcp", json={})
     assert scenario["current"].get("received_credentials", []) == []
     failed = await http.post(base + "/test", headers=headers["alice"])
     assert failed.status_code == 502

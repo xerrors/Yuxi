@@ -63,4 +63,4 @@ uv run --project backend --no-sync --group test pytest backend/test/unit/config 
 playwright-cli -s=mcp-credentials run-code --filename=frontend/test/browser/mcpPersonalCredentials.js
 ```
 
-worker E2E 直接登记一次性 HTTP MCP fixture，避免修改部署的实验来源白名单；它验证凭证与结果的跨进程链路，HTTPS 配置与来源拒绝由 integration 单独证明。完整 lint、build 与测试层级见 [测试规范](../../testing-guidelines.md)。
+worker E2E 直接登记一次性 HTTP MCP fixture；API 与 worker 必须在隔离开发环境显式开启 `MCP_ALLOW_INSECURE_HTTP=true`，直接写库不再绕过出站策略。临时托管 CI 的环境准备脚本统一提供此配置。该 E2E 验证凭证与结果的跨进程链路，HTTPS 配置与来源拒绝由 integration 单独证明。完整 lint、build 与测试层级见 [测试规范](../../testing-guidelines.md)。

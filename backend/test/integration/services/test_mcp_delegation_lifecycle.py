@@ -219,6 +219,7 @@ async def test_withdrawn_plugin_mcp_hides_persisted_row_and_revokes_cached_tool(
     from yuxi.modules.knowledge.mcp.auth import create_knowledge_token
 
     context = isolated_mcp
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", context.base_url)
     slug = "reports-plugin"
     token = create_knowledge_token(uid=context.reader.uid, selection="all")
     definition = BuiltinMCP(slug, {"type": "http", "url": context.base_url + "/api/mcp", "headers": {"Authorization": f"Bearer {token}"}})

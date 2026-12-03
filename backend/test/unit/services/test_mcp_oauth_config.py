@@ -7,7 +7,128 @@ import pytest
 from cryptography.fernet import Fernet
 
 from yuxi.modules.extensions.mcp.oauth_config import MCPOAuthConfig, configure_mcp_auth, decrypt, encrypt, redirect_uri, validate_url
-from yuxi.shared.errors import StateConflictError
+from yuxi.modules.extensions.mcp.transport_security import validate_mcp_url
+from yuxi.shared.errors import InvalidOperationError, StateConflictError
+
+
+@pytest.fixture(autouse=True)
+def isolated_http_policy(monkeypatch):
+    """传输策略测试不继承执行机的 HTTP 例外。"""
+    for key in ("YUXI_ENV", "MCP_ALLOW_INSECURE_HTTP", "MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.parametrize("mode", ["bearer", "api_key", "headers", "oauth"])
+@pytest.mark.parametrize(
+    "environment,enabled,allowed",
+    [("development", "true", True), ("dev", "true", True), ("test", "true", True),
+     ("development", "false", False), ("development", "", False),
+     ("production", "true", False), ("prod", "true", False), ("", "true", False)],
+)
+def test_shared_and_personal_http_follow_same_policy(monkeypatch, mode, environment, enabled, allowed):
+    """相同 HTTP 地址不因凭证归属不同而绕过策略。"""
+    monkeypatch.setenv("YUXI_ENV", environment)
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", enabled)
+    server = SimpleNamespace(
+        url="http://mcp.internal:8080/mcp", transport="streamable_http",
+        headers={"Authorization": "Bearer shared-fixture"} if mode == "headers" else {},
+        api_key_header=None, oauth_config=None, oauth_secret=None, oauth_registration=None,
+    )
+    oauth = {"issuer_url": "https://sso.example", "client_id": "fixture"} if mode == "oauth" else None
+    if allowed:
+        configure_mcp_auth(server, mode, oauth, "X-API-Key" if mode == "api_key" else None)
+        assert server.auth_mode == mode
+    else:
+        with pytest.raises(InvalidOperationError) as error:
+            configure_mcp_auth(server, mode, oauth, "X-API-Key" if mode == "api_key" else None)
+        assert error.value.code == "mcp_https_required"
+        assert "shared-fixture" not in error.value.message
+
+
+@pytest.mark.parametrize("value", ["http://mcp.internal:8081/mcp", "http://other.internal:8080/mcp"])
+def test_production_http_exception_is_exact_origin(monkeypatch, value):
+    """生产仅接受精确来源例外，不接受开发开关或实验来源。"""
+    monkeypatch.setenv("YUXI_ENV", "production")
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
+    monkeypatch.setenv("MCP_OAUTH_LAB_HTTP_ORIGINS", value.rsplit("/", 1)[0])
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", " http://mcp.internal:8080 , http://second.internal:8080 ")
+    assert validate_mcp_url("http://mcp.internal:8080/mcp") == "http://mcp.internal:8080/mcp"
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        validate_mcp_url(value)
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", "http://mcp.internal:8080/mcp")
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        validate_mcp_url("http://mcp.internal:8080/mcp")
+
+
+@pytest.mark.parametrize("value", [
+    "http://user:secret@mcp.internal/mcp", "http://mcp.internal:bad/mcp",
+    "http://mcp.internal:65536/mcp", "http://mcp.internal/mcp#fragment",
+    "http://mcp.internal/with space", "file:///tmp/mcp", "http:///mcp",
+])
+def test_development_http_does_not_disable_url_validation(monkeypatch, value):
+    """开发放宽只针对 HTTP，不允许凭据、非法端口或无效 URL。"""
+    monkeypatch.setenv("YUXI_ENV", "development")
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
+    with pytest.raises(InvalidOperationError) as error:
+        validate_mcp_url(value)
+    assert error.value.code == "mcp_invalid_url"
+    assert value not in error.value.message
+
+
+def test_development_http_preserves_oauth_origin_and_callback_boundaries(monkeypatch):
+    """允许 HTTP 不放宽 OAuth 来源绑定与回调形状。"""
+    monkeypatch.setenv("YUXI_ENV", "development")
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
+    validate_url("http://sso.example/issuer", origins={"http://sso.example"})
+    with pytest.raises(ValueError, match="来源"):
+        validate_url("http://other.example/token", origins={"http://sso.example"})
+    monkeypatch.setenv("YUXI_PUBLIC_URL", "http://platform.example/evil")
+    with pytest.raises(ValueError):
+        redirect_uri()
+    with pytest.raises(ValueError):
+        MCPOAuthConfig(issuer_url="http://sso.example/issuer?unexpected=1", client_id="fixture")
+
+
+@pytest.mark.parametrize("mode", ["none", "headers"])
+@pytest.mark.parametrize("headers", [None, {}])
+def test_http_without_authentication_and_headers_is_allowed(monkeypatch, mode, headers):
+    """旧默认 headers 模式无凭据时无需迁移；新增任何请求头后仍须 HTTPS。"""
+    monkeypatch.setenv("YUXI_ENV", "production")
+    server = SimpleNamespace(url="http://mcp.internal/mcp", headers=headers, api_key_header=None)
+    configure_mcp_auth(server, mode, None)
+    assert server.auth_mode == mode
+    server.headers = {"X-Custom-Secret": "private-fixture"}
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        configure_mcp_auth(server, mode, None)
+
+
+@pytest.mark.parametrize("setting", ["MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"])
+@pytest.mark.parametrize("url", ["http://MCP.internal:80/mcp", "http://[::1]:80/mcp", "http://例子.example:80/mcp"])
+def test_http_allowlist_matches_client_normalization(monkeypatch, setting, url):
+    """保存地址和客户端规范化后的实际请求必须命中同一来源。"""
+    import httpx
+
+    monkeypatch.setenv(setting, url.rsplit("/", 1)[0])
+    assert validate_mcp_url(url) == url
+    request_url = str(httpx.URL(url))
+    assert validate_mcp_url(request_url) == request_url
+    with pytest.raises(InvalidOperationError):
+        validate_mcp_url(str(httpx.URL(url).copy_with(port=8080)))
+
+
+@pytest.mark.parametrize("entry", [
+    "http://mcp.internal/mcp", "http://mcp.internal?key=value", "http://mcp.internal#fragment",
+    "http://user@mcp.internal", "http://[invalid", "http://mcp.internal:bad", "http://*.internal",
+])
+def test_invalid_allowlist_entries_do_not_grant_http(monkeypatch, entry):
+    monkeypatch.setenv("MCP_HTTP_ALLOWED_ORIGINS", entry)
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        validate_mcp_url("http://mcp.internal/mcp")
+
+
+def test_https_remains_available_without_http_exceptions():
+    """默认部署无需开关即可使用 HTTPS。"""
+    assert validate_mcp_url("https://mcp.example/mcp") == "https://mcp.example/mcp"
 
 
 def test_missing_or_wrong_encryption_key_rejects_credentials(monkeypatch):

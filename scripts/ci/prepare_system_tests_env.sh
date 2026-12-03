@@ -23,6 +23,8 @@ values.update(
     SANDBOX_RUNNER_URL="http://sandbox-runner:8090",
     SANDBOX_RUNNER_TOKEN=secrets.token_urlsafe(32),
     YUXI_ENCRYPTION_KEY=base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+    # API 与 worker 的本地 MCP 重放显式使用隔离开发例外，不靠直接写库绕过策略。
+    MCP_ALLOW_INSECURE_HTTP="true",
     CUBE_API_URL="",
     CUBE_API_KEY="",
     CUBE_PROXY_NODE_IP="",

@@ -27,6 +27,24 @@ def test_connector_failure_controls_run_availability(retryable, disable_for_run)
     assert mcp_service.runtime_mcp_failure(error) == ("连接暂不可用", disable_for_run)
 
 
+@pytest.mark.parametrize("code", ["mcp_https_required", "mcp_invalid_url", "mcp_untrusted_origin"])
+@pytest.mark.parametrize("wrapper", ["direct", "cause", "group"])
+def test_transport_policy_denial_is_permanent_for_run(code, wrapper):
+    from yuxi.shared.errors import InvalidOperationError
+
+    error = InvalidOperationError("private-diagnostic", code=code)
+    if wrapper == "cause":
+        wrapped = RuntimeError("adapter failure")
+        wrapped.__cause__ = error
+        error = wrapped
+    elif wrapper == "group":
+        error = ExceptionGroup("TaskGroup", [error])
+    reason, permanent = mcp_service.runtime_mcp_failure(error)
+    assert permanent is True
+    assert "部署安全策略" in reason
+    assert "private-diagnostic" not in reason
+
+
 class _AsyncSessionContext:
     def __init__(self, db):
         self.db = db
@@ -527,9 +545,96 @@ async def test_inspection_rejects_unsupported_transport_even_for_builtin_slug():
         await mcp_service.inspect_mcp_server_tools(server)
 
 
+@pytest.mark.parametrize("mode", ["headers", "bearer", "api_key", "oauth"])
+async def test_http_policy_revocation_blocks_requests_before_credentials_or_network(monkeypatch, mode):
+    """已构建的客户端在 HTTP 例外撤销后不得再读取或发送凭据。"""
+    from yuxi.modules.extensions.mcp.oauth_runtime import PersonalMCPAuth
+    from yuxi.shared.errors import InvalidOperationError
+
+    monkeypatch.setenv("YUXI_ENV", "development")
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
+    monkeypatch.delenv("MCP_HTTP_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("MCP_OAUTH_LAB_HTTP_ORIGINS", raising=False)
+    server = MCPServer(
+        slug="fixture-http-policy", auth_mode=mode, url="http://mcp.internal:8080/mcp",
+        transport="streamable_http", headers={"Authorization": "Bearer fixture"} if mode == "headers" else {},
+    )
+    auth = (
+        mcp_runtime.SharedMCPAuth(server, server.to_mcp_config(), uid="fixture")
+        if mode == "headers"
+        else PersonalMCPAuth(server.slug, "fixture", "revision", auth_mode=mode, url=server.url)
+    )
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "false")
+
+    def forbidden_database_access():
+        pytest.fail("HTTP policy must reject before reading credentials")
+
+    monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", forbidden_database_access)
+    flow = auth.async_auth_flow(httpx.Request("POST", server.url, json={"method": "tools/list"}))
+    try:
+        with pytest.raises(InvalidOperationError) as error:
+            await anext(flow)
+        assert error.value.code == "mcp_https_required"
+    finally:
+        await flow.aclose()
+
+
+@pytest.mark.parametrize("headers", [None, {}])
+async def test_legacy_headerless_http_survives_management_and_runtime(monkeypatch, headers):
+    from yuxi.modules.extensions.mcp import repository
+    from yuxi.shared.errors import InvalidOperationError
+
+    monkeypatch.setenv("YUXI_ENV", "production")
+    for key in ("MCP_ALLOW_INSECURE_HTTP", "MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
+    server = MCPServer(
+        slug="legacy-headerless", auth_mode="headers", url="http://mcp.internal/mcp",
+        transport="streamable_http", headers=headers, enabled=1,
+    )
+    load = AsyncMock(return_value=[])
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", load)
+    assert await mcp_service.inspect_mcp_server_tools(server) == []
+    load.assert_awaited_once()
+    monkeypatch.setattr(postgres_manager.pg_manager, "get_async_session_context", lambda: _AsyncSessionContext(None))
+    monkeypatch.setattr(repository, "runtime_mcp_policy", AsyncMock(return_value=(SimpleNamespace(is_login_locked=lambda: False), server)))
+    auth = mcp_runtime.SharedMCPAuth(server, server.to_mcp_config(), uid="fixture")
+    request = httpx.Request("GET", server.url)
+    flow = auth.async_auth_flow(request)
+    try:
+        assert await anext(flow) is request
+    finally:
+        await flow.aclose()
+    server.headers = {"X-Custom-Secret": "fixture"}
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        await mcp_service.inspect_mcp_server_tools(server)
+    auth = mcp_runtime.SharedMCPAuth(server, server.to_mcp_config(), uid="fixture")
+    with pytest.raises(InvalidOperationError, match="HTTPS"):
+        await auth.validate_request(request)
+
+
+async def test_management_inspection_cannot_bypass_http_policy(monkeypatch):
+    """共享管理检查同样拒绝旧 HTTP 配置，不能绕过运行时边界。"""
+    from yuxi.shared.errors import InvalidOperationError
+
+    for key in ("MCP_ALLOW_INSECURE_HTTP", "MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
+    server = MCPServer(
+        slug="fixture-http-policy", auth_mode="headers", url="http://mcp.internal:8080/mcp",
+        transport="streamable_http", headers={"Authorization": "Bearer fixture"}, enabled=0,
+    )
+    load = AsyncMock()
+    monkeypatch.setattr(mcp_service, "load_mcp_tools", load)
+    with pytest.raises(InvalidOperationError) as error:
+        await mcp_service.inspect_mcp_server_tools(server)
+    assert error.value.code == "mcp_https_required"
+    load.assert_not_awaited()
+
+
 @pytest.mark.parametrize("outcome", ["empty", "tool", "error"])
 async def test_inspection_connects_disabled_server_without_mutating_runtime(monkeypatch, outcome):
-    """管理检查不继承运行时停用与降级语义。"""
+    """管理检查不继承运行时停用与降级语义，HTTP fixture 显式声明开发例外。"""
+    monkeypatch.setenv("YUXI_ENV", "development")
+    monkeypatch.setenv("MCP_ALLOW_INSECURE_HTTP", "true")
     server = MCPServer(
         slug="fixture-inspect",
         name="fixture",

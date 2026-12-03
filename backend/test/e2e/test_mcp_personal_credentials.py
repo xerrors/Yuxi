@@ -103,8 +103,8 @@ async def test_personal_credentials_reach_worker_with_own_saved_secret(e2e_clien
     with serve_replay_handler(Handler) as replay:
         try:
             await register_replay_provider(client, headers, base_url=replay, provider_id=provider)
-            # 一次性 HTTP fixture 直接登记可信连接，不修改部署的实验来源白名单。
-            # HTTPS 配置边界由 integration 单独证明；此处验证跨 worker 凭证与结果。
+            # 一次性 fixture 直接登记连接；API 与 worker 仍须显式启用开发 HTTP 例外。
+            # 配置拒绝由 integration 验证，此处验证跨 worker 凭证与结果。
             await db.execute(
                 "INSERT INTO mcp_servers (slug,name,url,transport,auth_mode,api_key_header,headers,enabled,created_by,updated_by) "
                 "VALUES ($1,'个人凭证验收',$2,'streamable_http',$3,$4,'{}',1,'fixture','fixture')",

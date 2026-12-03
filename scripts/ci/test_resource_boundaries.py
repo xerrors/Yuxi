@@ -419,6 +419,8 @@ class RuntimeTopologyTests(unittest.TestCase):
                 env={**env, "YUXI_ENV_FILE": str(base / ".env")}, text=True,
             ))
             for name in ("api", "worker"):
+                self.assertEqual(config["services"][name]["environment"]["YUXI_ENV"], "development")
+                self.assertEqual(config["services"][name]["environment"]["MCP_ALLOW_INSECURE_HTTP"], "true")
                 for key in ("SILICONFLOW_API_KEY", "WEB_SEARCH_PROVIDER", "DOUBAO_SEARCH_API_KEY", "TAVILY_API_KEY", "DEEPSEEK_API_KEY"):
                     self.assertEqual(config["services"][name]["environment"][key], "", f"{name}.{key} 必须保留模板空值")
             api_key = config["services"]["api"]["environment"]["YUXI_ENCRYPTION_KEY"]

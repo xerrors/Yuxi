@@ -8,10 +8,13 @@ from yuxi.modules.identity.models import User
 
 from yuxi.api.routers.extensions.mcp import mcp
 from yuxi.api.dependencies.auth import get_superadmin_user, get_db, get_required_user
+from yuxi.api.errors import domain_error_handler
+from yuxi.shared.errors import DomainError
 
 
 def _build_app(*, allow_admin: bool = True) -> FastAPI:
     app = FastAPI()
+    app.add_exception_handler(DomainError, domain_error_handler)
     app.include_router(mcp, prefix="/api")
 
     async def fake_db():
@@ -41,6 +44,42 @@ def _build_app(*, allow_admin: bool = True) -> FastAPI:
     app.dependency_overrides[get_superadmin_user] = fake_admin_user
     app.dependency_overrides[get_required_user] = fake_required_user
     return app
+
+
+@pytest.mark.parametrize("mode", ["bearer", "headers"])
+@pytest.mark.parametrize("method", ["post", "put"])
+def test_http_policy_returns_safe_business_error(monkeypatch, mode, method):
+    """管理路由保留真实传输策略的错误码和安全提示，而非转换成 500。"""
+    from types import SimpleNamespace
+
+    from yuxi.modules.extensions.mcp.oauth_config import configure_mcp_auth
+
+    for key in ("MCP_ALLOW_INSECURE_HTTP", "MCP_HTTP_ALLOWED_ORIGINS", "MCP_OAUTH_LAB_HTTP_ORIGINS"):
+        monkeypatch.delenv(key, raising=False)
+
+    async def validate_configuration(db, **kwargs):
+        server = SimpleNamespace(url=kwargs["url"], headers=kwargs["headers"], api_key_header=None)
+        configure_mcp_auth(server, kwargs["auth_mode"], None)
+        pytest.fail("HTTP with credentials must not be accepted without an exception")
+
+    monkeypatch.setattr("yuxi.api.routers.extensions.mcp.create_mcp_server", validate_configuration)
+    monkeypatch.setattr("yuxi.api.routers.extensions.mcp.update_mcp_server", validate_configuration)
+    payload = {
+        "name": "HTTP fixture", "transport": "streamable_http", "url": "http://mcp.internal:8080/mcp",
+        "auth_mode": mode, "headers": {"Authorization": "Bearer private-fixture"} if mode == "headers" else {},
+    }
+    path = "/api/system/mcp-servers"
+    if method == "post":
+        payload["slug"] = "http-fixture"
+    else:
+        path += "/http-fixture"
+    response = TestClient(_build_app()).request(method, path, json=payload)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "mcp_https_required"
+    assert "MCP_ALLOW_INSECURE_HTTP" in detail["message"]
+    assert "private-fixture" not in response.text
+    assert "mcp.internal" not in response.text
 
 
 def test_update_mcp_server_status(monkeypatch):

@@ -27,6 +27,7 @@ from yuxi.modules.extensions.mcp.runtime import (
     SharedMCPAuth,
     load_mcp_tools,
 )
+from yuxi.modules.extensions.mcp.transport_security import validate_mcp_url
 
 _SYNCED_MCP_FIELDS = (
     "name",
@@ -387,10 +388,12 @@ def runtime_mcp_failure(exc: Exception) -> tuple[str, bool]:
     """保留执行撤权，由连接器的失败语义决定本次 Run 是否禁用服务。"""
     from langgraph.errors import GraphBubbleUp
 
-    from yuxi.shared.errors import PermissionDeniedError, StateConflictError
+    from yuxi.shared.errors import InvalidOperationError, PermissionDeniedError, StateConflictError
 
     if isinstance(exc, (PermissionError, PermissionDeniedError, GraphBubbleUp)):
         raise exc
+    if isinstance(exc, InvalidOperationError) and exc.code in {"mcp_https_required", "mcp_invalid_url", "mcp_untrusted_origin"}:
+        return "连接器地址不符合部署安全策略，请联系管理员检查 HTTPS 或 HTTP 例外配置", True
     if isinstance(exc, MCPUnavailableError):
         return str(exc), not exc.retryable
     if isinstance(exc, MCPDelegationContextError):
@@ -456,6 +459,8 @@ async def inspect_mcp_server_tools(server: MCPServer, *, uid: str | None = None)
     if getattr(server, "auth_mode", "headers") == "delegation":
         config.pop("headers", None)
         config.update(await _delegation_connection(server, uid=uid, management=True))
+    else:
+        validate_mcp_url(config["url"], require_https=server.auth_mode not in {"none", "headers"} or bool(config.get("headers")))
     return await load_mcp_tools(server.slug, config)
 
 
