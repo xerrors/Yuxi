@@ -1,7 +1,7 @@
 """从工具原始结果派生审计文本、公开内容和失败语义。"""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +31,22 @@ def tool_result_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def iter_saved_image_records(message: ToolMessage) -> Iterator[tuple[int, dict[str, Any]]]:
+    """只迭代仍指向原始消息中图片块的落盘记录。"""
+    records = message.additional_kwargs.get(SAVED_MEDIA_KEY)
+    blocks = message.content
+    if not isinstance(records, list) or not isinstance(blocks, list):
+        return
+
+    for record in records:
+        index = record.get("index") if isinstance(record, dict) else None
+        if type(index) is not int or not 0 <= index < len(blocks):
+            continue
+        block = blocks[index]
+        if isinstance(block, dict) and block.get("type") == "image":
+            yield index, record
 
 
 def _image_public_block(block: dict, saved: dict | None, artifact_url_factory: Callable[[str], str] | None) -> dict | None:

@@ -32,7 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
-from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
 _APPROX_CHARS_PER_TOKEN = 4
@@ -486,16 +486,11 @@ def _reindex_saved_media(original: ToolMessage, compacted: ToolMessage) -> ToolM
     saved = original.additional_kwargs.get(SAVED_MEDIA_KEY)
     if not isinstance(saved, list) or not saved or not isinstance(original.content, list):
         return compacted
+    # 溢出预览也会保留未落盘的 image_url；按标准化后的图片顺序对齐。
     old_images = [i for i, block in enumerate(original.content_blocks) if block["type"] == "image"]
     new_images = [i for i, block in enumerate(compacted.content_blocks) if block["type"] == "image"]
     positions = dict(zip(old_images, new_images, strict=False))
-    remapped = []
-    for record in saved:
-        index = record.get("index") if isinstance(record, dict) else None
-        if type(index) is int and index in positions:
-            block = original.content[index]
-            if isinstance(block, dict) and block.get("type") == "image":
-                remapped.append({**record, "index": positions[index]})
+    remapped = [{**record, "index": positions[index]} for index, record in iter_saved_image_records(original) if index in positions]
     if remapped == saved:
         return compacted
     return compacted.model_copy(update={"additional_kwargs": {**compacted.additional_kwargs, SAVED_MEDIA_KEY: remapped}})

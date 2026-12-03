@@ -8,7 +8,7 @@ from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, Mod
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
-from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
+from yuxi.modules.agents.tool_results import iter_saved_image_records
 
 _TOOL_IMAGE_USER_TEXT = "Images returned by tools are attached below. Inspect them when answering."
 _IMAGE_ERROR_TERMS = ("image", "vision", "multimodal", "multi-modal")
@@ -87,7 +87,8 @@ def _prepare_tool_images(request: ModelRequest) -> tuple[ModelRequest, list[str]
             continue
 
         image_path = message.additional_kwargs.get("read_file_path")
-        if not isinstance(image_path, str) or not image_path:
+        has_read_file_path = isinstance(image_path, str) and bool(image_path)
+        if not has_read_file_path:
             message = _prepare_saved_images_for_ocr(message, index, latest_ocr_call_by_path, image_paths)
         blocks = message.content_blocks
         image_blocks = [block for block in blocks if block.get("type") == "image"]
@@ -95,8 +96,8 @@ def _prepare_tool_images(request: ModelRequest) -> tuple[ModelRequest, list[str]
             bridged_messages.append(message)
             continue
 
-        ocr_fallback_requested = isinstance(image_path, str) and latest_ocr_call_by_path.get(image_path, -1) > index
-        if isinstance(image_path, str) and image_path and not ocr_fallback_requested:
+        ocr_fallback_requested = has_read_file_path and latest_ocr_call_by_path.get(image_path, -1) > index
+        if has_read_file_path and not ocr_fallback_requested:
             image_paths.setdefault(image_path, None)
         if not ocr_fallback_requested and not bridge_images:
             bridged_messages.append(message)
@@ -130,19 +131,10 @@ def _prepare_saved_images_for_ocr(
     message: ToolMessage, index: int, latest_ocr_call_by_path: dict[str, int], image_paths: dict[str, None]
 ) -> ToolMessage:
     """按落盘时的原始块位置收集 OCR 路径，仅从模型视图移除已请求的图。"""
-    records = message.additional_kwargs.get(SAVED_MEDIA_KEY)
-    if not isinstance(records, list) or not isinstance(message.content, list):
-        return message
-
     processed = set()
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        position, path = record.get("index"), record.get("path")
-        if type(position) is not int or not 0 <= position < len(message.content) or not isinstance(path, str) or not path:
-            continue
-        block = message.content[position]
-        if not isinstance(block, dict) or block.get("type") != "image":
+    for position, record in iter_saved_image_records(message):
+        path = record.get("path")
+        if not isinstance(path, str) or not path:
             continue
         if latest_ocr_call_by_path.get(path, -1) > index:
             processed.add(position)
