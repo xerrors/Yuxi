@@ -96,14 +96,34 @@ const handleGlobalKeydown = (e) => {
   }
 }
 
+let discoveryRequest = null
+let discoveryComplete = false
+
+/** 页面可见时重试未完成的能力发现，共用在途请求。 */
+async function discoverDeployment() {
+  if (discoveryComplete || discoveryRequest) return
+  const request = healthApi.getDiscovery()
+  discoveryRequest = request
+  try {
+    const data = await request
+    if (discoveryRequest !== request) return
+    discoveryComplete = true
+    if (data?.capabilities?.features?.knowledge === true) void getRemoteKnowledgeBase()
+  } catch (error) {
+    if (discoveryRequest === request) console.warn('加载系统能力失败，将在页面可见时重试:', error)
+  } finally {
+    if (discoveryRequest === request) discoveryRequest = null
+  }
+}
+
+function handleDiscoveryVisibility() {
+  if (document.visibilityState === 'visible') void discoverDeployment()
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown)
-  // 可选能力未明确开启或发现失败时，跳过知识库请求；普通导航独立加载。
-  void healthApi.getDiscovery().then((data) => {
-    if (data?.capabilities?.features?.knowledge === true) void getRemoteKnowledgeBase()
-  }).catch((error) => {
-    console.warn('加载系统能力失败，跳过知识库列表:', error)
-  })
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleDiscoveryVisibility)
+  void discoverDeployment()
   // 各 Store 自行处理错误，导航不等待无依赖的品牌或配置请求。
   void infoStore.loadInfoConfig()
   void initAgentNavigation()
@@ -122,17 +142,15 @@ let threadStatusSyncTimer = null
 const startThreadStatusSync = () => {
   if (threadStatusSyncTimer) return
   threadStatusSyncTimer = setInterval(() => {
-    if (
-      !sessionsVisible.value ||
-      (typeof document !== 'undefined' && document.visibilityState !== 'visible')
-    ) {
-      return
-    }
-    void chatThreadsStore.syncThreadStatuses()
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    void discoverDeployment()
+    if (sessionsVisible.value) void chatThreadsStore.syncThreadStatuses()
   }, THREAD_STATUS_SYNC_INTERVAL_MS)
 }
 
 onUnmounted(() => {
+  discoveryRequest = null
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleDiscoveryVisibility)
   window.removeEventListener('keydown', handleGlobalKeydown)
   if (threadStatusSyncTimer) {
     clearInterval(threadStatusSyncTimer)
