@@ -9,13 +9,17 @@ from sqlalchemy import select
 
 from test.integration.support.module_audit import isolated_audit_store, serve_http
 from yuxi.api.errors import domain_error_handler
+from yuxi.api.routers.agents.management import agent_router
 from yuxi.api.routers.agents.mentions import mention_router
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.runtime.agent_backends.chatbot.graph import ChatBotContext
+from yuxi.modules.agents.runtime.context import normalize_agent_context_config
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.mentions import list_session_mention_resources
 from yuxi.modules.extensions.plugins import registry
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
+from yuxi.modules.extensions.plugins.knowledge.plugin import KnowledgePlugin
 from yuxi.modules.extensions.skills.models import Skill
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.security import AuthUtils
@@ -27,6 +31,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.self_man
 
 async def test_resource_mentions_use_session_selection_and_current_visibility(monkeypatch):
     """定义编辑不改变旧会话选择；私有、停用、错误绑定及越权身份都不可读取。"""
+    monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
     knowledge_bases = [
         {"kb_id": "snapshot-kb", "name": "会话知识库", "description": ""},
         {"kb_id": "new-kb", "name": "新定义知识库", "description": ""},
@@ -36,8 +41,8 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
 
     async def visible_knowledge_bases(uid):
         assert uid == "mention-owner"
-        assert manager.async_engine.pool.checkedout() == 0, "等待 Knowledge MCP 前应归还会话查询占用的连接"
         if knowledge_stalled:
+            assert manager.async_engine.pool.checkedout() == 0, "等待 Knowledge MCP 前应归还会话查询占用的连接"
             await resume_knowledge.wait()
         return knowledge_bases
 
@@ -59,7 +64,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
         )
         for plugin_id in plugin_ids
     )
-    monkeypatch.setattr(registry, "get_plugins", lambda: plugins)
+    monkeypatch.setattr(registry, "get_plugins", lambda: (*plugins, KnowledgePlugin))
     async with isolated_audit_store(monkeypatch) as (manager, sessions):
         async with sessions() as db:
             department = Department(name="插件提及测试")
@@ -96,13 +101,14 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                 )
                 for slug in ("mention-target", "mention-other-agent")
             ]
+            agents[1].config_json = {"context": {"plugins": ["new-plugin", "knowledge-base"]}}
             db.add_all(agents)
             project = Project(
                 id="mention-project", uid=owner.uid, selection_status="implicit", workdir_path="test/mention", directory_mode="managed"
             )
             db.add(project)
             await db.flush()
-            for plugin_id in plugin_ids:
+            for plugin_id in (*plugin_ids, "knowledge-base"):
                 private = plugin_id == "private-plugin"
                 bound_agent_id = None
                 if plugin_id == "snapshot-plugin":
@@ -152,6 +158,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                 ("mention-thread", None, "active", snapshot),
                 ("mention-app-thread", "external-app", "active", snapshot),
                 ("mention-deleted-thread", None, "deleted", snapshot),
+                ("mention-knowledge-thread", None, "active", {"plugins": ["new-plugin", "knowledge-base"], "knowledges": []}),
                 ("mention-empty-thread", None, "active", {"plugins": [], "skills": [], "knowledges": []}),
                 ("mention-legacy-thread", None, "active", {"skills": [], "mcps": []}),
                 ("mention-broken-thread", None, "active", None),
@@ -171,6 +178,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
         app = FastAPI()
         app.add_exception_handler(DomainError, domain_error_handler)
         app.include_router(mention_router, prefix="/api")
+        app.include_router(agent_router, prefix="/api")
         path = "/api/mention/resources"
         empty_directory = {"plugins": [], "skills": [], "knowledges": []}
         async with serve_http(app) as client:
@@ -191,6 +199,33 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                 knowledge_stalled = False
                 resume_knowledge.set()
             assert partial.status_code == 200 and partial.json() == {**response.json(), "knowledges": []}
+
+            for enabled, expected in (("false", ["new-plugin"]), ("true", ["new-plugin", "knowledge-base"])):
+                monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", enabled)
+                candidates = await client.get(path, params={"thread_id": "mention-knowledge-thread"}, headers=owner_headers)
+                assert candidates.status_code == 200, candidates.text
+                assert [item["key"] for item in candidates.json()["plugins"]] == expected
+                config_path = "/api/agent/mention-other-agent"
+                detail = await client.get(config_path, headers=owner_headers)
+                assert detail.status_code == 200, detail.text
+                options = detail.json()["agent"]["configurable_items"]["plugins"]["options"]
+                assert ("knowledge-base" in {option["key"] for option in options}) == (enabled == "true")
+                if enabled == "false":
+                    patch = {"config_json": {"context": {"plugins": ["knowledge-base"]}}}
+                    rejected = await client.put("/api/agent/mention-target", headers=owner_headers, json=patch)
+                    assert rejected.status_code == 422 and "无权新增智能体资源 plugins: knowledge-base" in rejected.text
+                    patch = {"config_json": {"context": {"plugins": ["new-plugin"]}}}
+                    kept = await client.put(config_path, headers=owner_headers, json=patch)
+                    assert kept.status_code == 200, kept.text
+                async with sessions() as db:
+                    definition = await db.get(Agent, agents[1].id)
+                    assert definition.config_json["context"]["plugins"] == ["new-plugin", "knowledge-base"]
+                    saved = await db.scalar(select(Session).where(Session.thread_id == "mention-knowledge-thread"))
+                    assert saved.config_snapshot["plugins"] == ["new-plugin", "knowledge-base"]
+                    runtime = await normalize_agent_context_config(
+                        saved.config_snapshot, db=db, user=owner, context_schema=ChatBotContext, agent_id=agents[0].id
+                    )
+                    assert runtime["plugins"] == expected
 
             empty = await client.get(path, params={"thread_id": "mention-empty-thread"}, headers=owner_headers)
             assert empty.status_code == 200 and empty.json() == empty_directory
