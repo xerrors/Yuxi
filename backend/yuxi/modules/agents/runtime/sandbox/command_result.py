@@ -1,7 +1,6 @@
 """模型沙盒命令的状态与有界输出。"""
 
 from dataclasses import dataclass
-from threading import Event
 from typing import Literal
 
 MODEL_COMMAND_OUTPUT_BYTES = 16 * 1024
@@ -11,7 +10,7 @@ CommandStatus = Literal["running", "exited", "timed_out", "cancelled", "not_star
 
 @dataclass(frozen=True, slots=True)
 class CommandResult:
-    """执行器的观察结果，退出码仅表示实际观测到的命令退出。"""
+    """沙盒执行结果，模型命令只在确认 Shell 退出时携带退出码。"""
 
     status: CommandStatus
     output: str = ""
@@ -19,16 +18,6 @@ class CommandResult:
     truncated: bool = False
     output_tail: str | None = None
     tail_truncated: bool = False
-
-
-class CommandObservation:
-    """在同一次 provider 调用内传递命令 ID、取消和终态。"""
-
-    def __init__(self, command_id: str):
-        """初始化该命令独有的停止信号和未启动快照。"""
-        self.id = command_id
-        self.cancelled = Event()
-        self.result = CommandResult("unknown")
 
 
 def append_output_tail(output: bytearray, chunk: bytes, budget: int) -> bool:

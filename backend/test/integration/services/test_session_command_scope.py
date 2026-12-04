@@ -11,7 +11,7 @@ from test.integration.services.agent_input_fixtures import start_input_run
 from yuxi.modules.agents.models.sandbox import SessionCommand
 from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.sandbox import run_commands
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.threads import stop_thread_command
 from yuxi.shared.datetime import utc_now
@@ -112,7 +112,7 @@ async def test_detached_command_records_unknown_on_thread_failure(sessions):
         raise ValueError("没有得到退出码")
 
     execution = asyncio.create_task(asyncio.to_thread(fail))
-    await run._observe(execution, CommandObservation(command_id))
+    await run._observe(execution, command_id, threading.Event())
 
     async with sessions() as oracle:
         row = await oracle.get(SessionCommand, command_id)
@@ -128,9 +128,9 @@ async def test_revoked_command_observes_late_execution_error(sessions, monkeypat
     release = threading.Event()
     reported = asyncio.Event()
 
-    def execute(command, timeout, observation):
+    def execute(command, timeout, command_id, cancelled):
         """执行器在软窗口关闭之后才返回异常。"""
-        assert release.wait(10) and observation.cancelled.is_set()
+        assert release.wait(10) and cancelled.is_set()
         raise ValueError("模拟迟到的执行器故障")
 
     def report(task):
@@ -217,7 +217,6 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
 async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
     """原工具调用只执行一次，接续轮使用不同模型消息时可以重新调用工具。"""
     from yuxi.modules.agents.repositories.runs import AgentRunRepository
-    from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
     from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
     from yuxi.modules.agents.services.run_lifecycle import complete_run_runtime_cleanup
 
@@ -225,9 +224,9 @@ async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
     scope = {"thread_id": run.thread_id, "turn_id": run.turn_id, "uid": run.uid, "app_id": run.app_id}
     launches = []
 
-    def execute(command, timeout, observation):
+    def execute(command, timeout, command_id, cancelled):
         """记录收到运行授权的唯一入口。"""
-        launches.append(observation.id)
+        launches.append(command_id)
         return CommandResult("exited", command, 0)
 
     backend = SimpleNamespace(command_timeout_seconds=60, execute_model_command=execute)

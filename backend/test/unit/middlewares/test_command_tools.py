@@ -13,6 +13,12 @@ from yuxi.modules.agents.runtime.sandbox import run_commands
 pytestmark = pytest.mark.unit
 
 
+def test_wait_tool_accepts_only_command_id():
+    """模型只能通过编号查询，工具协议使用固定的短尾。"""
+    wait = create_command_tools(None, None)[1]
+    assert set(wait.tool_call_schema.model_json_schema()["properties"]) == {"command_id"}
+
+
 @pytest.mark.parametrize("missing", ["matching-message", "message-id", "call-id"])
 async def test_execute_reports_missing_identity_without_starting(missing):
     """找不到原消息或它的持久身份时，明确回复该调用没有启动命令。"""

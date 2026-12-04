@@ -15,7 +15,7 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
-from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, CommandObservation, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, CommandResult
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_env, sandbox_run_owner
 from yuxi.modules.workspace.paths import normalize_workdir_path, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
@@ -290,8 +290,8 @@ class ContainerSandboxProvider:
         output_budget: int | None = None,
         python: bool = False,
         workdir: str | None = None,
-        observation: CommandObservation | None = None,
-    ):
+        model_command_id: str | None = None,
+    ) -> CommandResult:
         """在所属 Run 的容器内执行命令；没有活动 Run 时显式拒绝。"""
         cancelled = cancelled or threading.Event()
         run_id, owner = self._run_context()
@@ -310,7 +310,7 @@ class ContainerSandboxProvider:
             envs = AgentEnvRepository.load_for_sync_runtime(uid)
         if cancelled.is_set():
             raise StateConflictError("命令在启动前已取消")
-        command_id = observation.id if observation else uuid.uuid4().hex
+        command_id = uuid.uuid4().hex if model_command_id is None else model_command_id
         finished = threading.Event()
 
         def watch() -> None:
@@ -346,7 +346,7 @@ class ContainerSandboxProvider:
                 stdin_data=stdin_data,
                 python=python,
                 envs=dict(envs),
-                **({"model_command": True} if observation else {}),
+                model_command=model_command_id is not None,
             )
         finally:
             finished.set()
@@ -356,19 +356,18 @@ class ContainerSandboxProvider:
         truncated = payload.get("truncated")
         if not isinstance(output, str) or not isinstance(exit_code, int) or not isinstance(truncated, bool):
             raise UpstreamError("容器执行服务返回了无效执行结果")
-        if observation is not None:
-            status = payload.get("status")
-            if status not in {"exited", "timed_out", "cancelled", "not_started", "unknown"}:
-                raise UpstreamError("容器执行服务返回了无效命令状态")
-            output_tail, tail_truncated = payload.get("output_tail"), payload.get("tail_truncated")
-            if not isinstance(output_tail, str) or not isinstance(tail_truncated, bool) or len(output_tail) > MODEL_COMMAND_OUTPUT_BYTES:
-                raise UpstreamError("容器执行服务返回了无效命令尾部")
-            observation.result = CommandResult(
-                status, output, exit_code if status == "exited" else None, truncated, output_tail, tail_truncated
-            )
-        if cancelled.is_set():
-            return output, 143, truncated
-        return output, exit_code, truncated
+        if model_command_id is None:
+            if cancelled.is_set():
+                return CommandResult("cancelled", output, 143, truncated)
+            return CommandResult("exited", output, exit_code, truncated)
+
+        status = payload.get("status")
+        if status not in {"exited", "timed_out", "cancelled", "not_started", "unknown"}:
+            raise UpstreamError("容器执行服务返回了无效命令状态")
+        output_tail, tail_truncated = payload.get("output_tail"), payload.get("tail_truncated")
+        if not isinstance(output_tail, str) or not isinstance(tail_truncated, bool) or len(output_tail) > MODEL_COMMAND_OUTPUT_BYTES:
+            raise UpstreamError("容器执行服务返回了无效命令尾部")
+        return CommandResult(status, output, exit_code if status == "exited" else None, truncated, output_tail, tail_truncated)
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:
         """确认 Run 容器已删除；owner 存在时避免误删新 attempt 的容器。"""

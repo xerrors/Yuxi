@@ -29,7 +29,7 @@ from deepagents.backends.utils import _get_file_type
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
 from yuxi.modules.workspace.runtime_files import MAX_FILE_BYTES, RuntimeFiles
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, normalize_runtime_path, runtime_workdir_path
@@ -281,23 +281,22 @@ class UserSandboxBackend(BaseSandbox):
                 task.exception()
             raise
 
-    def execute_model_command(self, command: str, timeout: int | None, observation: CommandObservation) -> CommandResult:
+    def execute_model_command(self, command: str, timeout: int, command_id: str, cancelled: threading.Event) -> CommandResult:
         """为模型调用执行一次命令并保留执行器状态，内部调用继续使用 ExecuteResponse。"""
-        seconds = self.command_timeout_seconds if timeout is None else timeout
         cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH
         try:
-            self._provider.execute(
+            return self._provider.execute(
                 self._uid,
                 command,
                 cwd,
-                seconds,
-                observation.cancelled,
+                timeout,
+                cancelled,
                 workdir=self._workdir_path,
-                observation=observation,
+                model_command_id=command_id,
             )
         except Exception as exc:
             logger.warning("Model command result could not be confirmed: error_type={}", type(exc).__name__)
-        return observation.result
+            return CommandResult("unknown")
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """批量上传保留逐项结果，大小与路径校验失败如实回传原因。"""
@@ -405,7 +404,7 @@ class UserSandboxBackend(BaseSandbox):
             if seconds <= 0:
                 raise ValueError("timeout must be positive")
             cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH
-            output, exit_code, truncated = self._provider.execute(
+            result = self._provider.execute(
                 self._uid,
                 command,
                 cwd,
@@ -413,7 +412,7 @@ class UserSandboxBackend(BaseSandbox):
                 cancelled,
                 workdir=self._workdir_path,
             )
-            return ExecuteResponse(output=output, exit_code=exit_code, truncated=truncated)
+            return ExecuteResponse(output=result.output, exit_code=result.exit_code, truncated=result.truncated)
         except Exception as exc:
             message = str(exc) if str(exc) else "执行失败，请核对用户环境"
             return ExecuteResponse(output=f"Error: {type(exc).__name__}: {message}", exit_code=1, truncated=False)
@@ -438,7 +437,7 @@ class UserSandboxBackend(BaseSandbox):
             raise ValueError("file exceeds transfer limit")
         parameters = {"operation": operation, "path": path, "overwrite": overwrite, "max_bytes": max_bytes, "size": len(data or b"")}
         script = "params=" + repr(parameters) + "\n" + _GUEST_FILE_SCRIPT
-        output, exit_code, truncated = self._provider.execute(
+        result = self._provider.execute(
             self._uid,
             script,
             "/home/user",
@@ -448,9 +447,9 @@ class UserSandboxBackend(BaseSandbox):
             python=True,
             workdir=self._workdir_path,
         )
-        if exit_code != 0 or truncated:
+        if result.exit_code != 0 or result.truncated:
             raise OSError("Guest file operation failed or exceeded output budget")
-        payload = json.loads(output)
+        payload = json.loads(result.output)
         if payload.get("error"):
             errors = {
                 "FileNotFoundError": FileNotFoundError,

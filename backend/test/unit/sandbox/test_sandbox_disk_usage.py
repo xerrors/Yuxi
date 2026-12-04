@@ -2,6 +2,7 @@
 
 import pytest
 
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
 from yuxi.shared.errors import UpstreamError
 
@@ -9,7 +10,7 @@ from yuxi.shared.errors import UpstreamError
 def test_disk_usage_keeps_available_space_distinct_from_reserved_space(monkeypatch):
     """保留文件系统返回的可用空间，不用总量减已用伪造它。"""
     provider = CubeSandboxProvider()
-    monkeypatch.setattr(provider, "execute", lambda *args, **kwargs: ("1000 300 600\n", 0, False))
+    monkeypatch.setattr(provider, "execute", lambda *args, **kwargs: CommandResult("exited", "1000 300 600\n", 0))
     assert provider.disk_usage("fixture") == {"used_bytes": 300, "available_bytes": 600}
 
 
@@ -31,6 +32,6 @@ def test_disk_usage_keeps_available_space_distinct_from_reserved_space(monkeypat
 def test_disk_usage_rejects_failed_or_invalid_results(monkeypatch, result):
     """非法计数和命令失败必须拒绝，不能提供假用量。"""
     provider = CubeSandboxProvider()
-    monkeypatch.setattr(provider, "execute", lambda *args, **kwargs: result)
+    monkeypatch.setattr(provider, "execute", lambda *args, **kwargs: CommandResult("exited", *result))
     with pytest.raises(UpstreamError, match="磁盘用量读取失败"):
         provider.disk_usage("fixture")

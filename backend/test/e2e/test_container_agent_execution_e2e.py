@@ -122,7 +122,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
         turn = self.server
         if not tool_messages:
             if scenario == DENIED_INPUT:
-                return self._tool(payload, "wait_command", {"command_id": turn.command_id, "include_output": True})
+                return self._tool(payload, "wait_command", {"command_id": turn.command_id})
             if scenario == READ_INPUT:
                 assert "list_commands" in {t["function"]["name"] for t in payload["tools"]}
                 return self._tool(payload, "list_commands", {})
@@ -171,7 +171,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
         result = json.loads(last["content"])
         if scenario == READ_INPUT and isinstance(result, list):
             original = next(item for item in result if item["command"] == LONG_COMMAND)
-            return self._tool(payload, "wait_command", {"command_id": original["command_id"]})
+            return self._tool(payload, "wait_command", {"command_id": original["command_id"]}, call_id=READ_OUTPUT_CALL)
         if scenario == CANCEL_INPUT:
             assert result["status"] == "running" and not result["output"], result
             turn.started.set()
@@ -193,11 +193,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
             return self._stream(payload, [{"role": "assistant", "content": "命令达到硬超时"}], "stop")
         assert scenario == READ_INPUT and result["command_id"] == turn.command_id
         assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
-        if len(tool_messages) == 3:
-            assert result["truncated"] and len(result["output"]) == 16 * 1024 and FAILURE_DETAIL in result["output"]
-            return self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
-        assert result["truncated"] and len(result["output"]) <= 160 and FAILURE_DETAIL not in result["output"]
-        self._tool(payload, "wait_command", {"command_id": result["command_id"], "include_output": True}, call_id=READ_OUTPUT_CALL)
+        assert result["truncated"] and len(result["output"]) == 160 and FAILURE_DETAIL not in result["output"]
+        self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
 
     def _tool(self, payload, name, arguments, *, call_id=None):
         """发送 OpenAI 原生 function tool call。"""

@@ -55,13 +55,10 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
         return _message("execute", call_id, command_id, result)
 
     @tool(WAIT_COMMAND_TOOL_NAME)
-    async def wait_command(
-        command_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], runtime: ToolRuntime, include_output: bool = False
-    ) -> ToolMessage:
-        """Wait up to 30 seconds for a background command in this conversation. If still running, it continues unchanged.
+    async def wait_command(command_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], runtime: ToolRuntime) -> ToolMessage:
+        """Wait up to 30 seconds for a background command in this conversation and return its status, exit code and short output tail.
 
-        Set include_output to true to read all retained output (the last 16 KiB at most) instead of the short preview.
-        An unknown outcome means the command may have run.
+        If still running, it continues unchanged. An unknown outcome means the command may have run.
         """
         try:
             result = await commands.wait(command_id)
@@ -73,7 +70,7 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
             return _error(
                 "wait_command", runtime.tool_call_id, "Command is unavailable in this conversation. This request did not execute a command."
             )
-        return _message("wait_command", runtime.tool_call_id, command_id, result, include_output=include_output)
+        return _message("wait_command", runtime.tool_call_id, command_id, result)
 
     @tool(LIST_COMMANDS_TOOL_NAME)
     async def list_commands() -> str:
@@ -100,7 +97,7 @@ def _error(name: str, call_id: str, content: str) -> ToolMessage:
     return ToolMessage(name=name, tool_call_id=call_id, status="error", content=content)
 
 
-def _message(name: str, call_id: str, command_id: str, result: CommandResult, *, include_output: bool = False) -> ToolMessage:
+def _message(name: str, call_id: str, command_id: str, result: CommandResult) -> ToolMessage:
     """输出命令状态与工具协议身份，保留终态退出码的结构化 artifact。"""
     artifact = {"exit_code": result.exit_code} if result.exit_code is not None else None
     if name == "execute" and result.status == "exited":
@@ -113,13 +110,13 @@ def _message(name: str, call_id: str, command_id: str, result: CommandResult, *,
 
     output = result.output if result.output_tail is None else result.output_tail
     # JSON 会扩展控制字符，短预览也给默认上下文压缩阈值留出余量。
-    displayed = output if include_output else output[-160:]
+    preview = output[-160:]
     value = {
         "command_id": command_id,
         "status": result.status,
-        "output": displayed,
+        "output": preview,
         "exit_code": result.exit_code,
-        "truncated": (result.truncated if result.output_tail is None else result.tail_truncated) or displayed != output,
+        "truncated": (result.truncated if result.output_tail is None else result.tail_truncated) or preview != output,
     }
     if name == WAIT_COMMAND_TOOL_NAME:
         artifact = {"command_id": command_id, "status": result.status, "exit_code": result.exit_code}

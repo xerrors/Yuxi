@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextvars import ContextVar
+from threading import Event
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -13,7 +14,7 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.session_commands import OBSERVER_TIMEOUT, SessionCommandRepository
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -31,7 +32,7 @@ class RunCommands:
         self.turn_id = turn_id
         self.thread_id = thread_id
         self.scope = (uid, app_id, thread_id)
-        self._foreground: set[CommandObservation] = set()
+        self._foreground: set[Event] = set()
 
     async def execute(self, message_id, call_id, command, timeout, backend):
         """同一 checkpoint 工具调用只登记一次；执行器领取后才允许转后台。"""
@@ -40,8 +41,8 @@ class RunCommands:
         identity = json.dumps(["yuxi:execute", self.thread_id, self.turn_id, message_id, call_id])
         command_id = uuid5(NAMESPACE_URL, identity).hex
         seconds = backend.command_timeout_seconds if timeout is None else timeout
-        observation = CommandObservation(command_id)
-        self._foreground.add(observation)
+        cancelled = Event()
+        self._foreground.add(cancelled)
         execution = None
         try:
             async with pg_manager.get_async_session_context() as db:
@@ -51,7 +52,7 @@ class RunCommands:
                 row = await self.read(command_id)
                 return command_id, self._result(row) if row else CommandResult("unknown")
 
-            execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, observation))
+            execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, command_id, cancelled))
             done, _ = await asyncio.wait({execution}, timeout=COMMAND_WAIT_SECONDS)
             if done:
                 execution = None
@@ -64,19 +65,19 @@ class RunCommands:
                 await self._lock_run(db)
                 detached = await SessionCommandRepository(db).detach_or_revoke(command_id, self.owner)
             if not detached:
-                observation.cancelled.set()
+                cancelled.set()
                 return command_id, CommandResult("not_started")
 
-            monitor = asyncio.create_task(self._observe(execution, observation))
+            monitor = asyncio.create_task(self._observe(execution, command_id, cancelled))
             _observers.add(monitor)
             monitor.add_done_callback(_observers.discard)
             execution = None
             return command_id, CommandResult("running")
         except BaseException:
-            observation.cancelled.set()
+            cancelled.set()
             raise
         finally:
-            self._foreground.discard(observation)
+            self._foreground.discard(cancelled)
             if execution is not None:
                 execution.add_done_callback(_report_execution_failure)
 
@@ -111,8 +112,8 @@ class RunCommands:
 
     def stop(self):
         """运行结束只取消尚未交付给对话的执行。"""
-        for observation in self._foreground:
-            observation.cancelled.set()
+        for cancelled in self._foreground:
+            cancelled.set()
 
     async def _lock_run(self, db):
         """登记与交接只能由当前有效且未取消的 Run 执行。"""
@@ -120,7 +121,7 @@ class RunCommands:
         if not run or run.status != "running":
             raise RuntimeError("沙盒命令需要仍在运行的原 Run")
 
-    async def _observe(self, execution, observation):
+    async def _observe(self, execution, command_id, cancelled):
         """续写状态、转发停止意图，终态到达后才写输出。"""
         last_write = utc_now()
         result = None
@@ -136,7 +137,7 @@ class RunCommands:
                             result = CommandResult("unknown")
                 try:
                     async with pg_manager.get_async_session_context() as db:
-                        stop = await SessionCommandRepository(db).observe(observation.id, self.owner, result)
+                        stop = await SessionCommandRepository(db).observe(command_id, self.owner, result)
                 except Exception:
                     if utc_now() - last_write >= OBSERVER_TIMEOUT:
                         logger.exception("后台命令观察者失去持久存储，停止原执行")
@@ -148,10 +149,10 @@ class RunCommands:
                 if result is not None:
                     return
                 if stop:
-                    observation.cancelled.set()
+                    cancelled.set()
         finally:
             if not execution.done():
-                observation.cancelled.set()
+                cancelled.set()
             if result is None:
                 execution.add_done_callback(_report_execution_failure)
 

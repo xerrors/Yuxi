@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -19,7 +20,7 @@ from cubesandbox import Sandbox
 
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
 from yuxi.modules.agents.runtime.sandbox import cube_provider
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube import _CANCEL_SCRIPT, MAX_FRAME_BYTES, CubeAdapter, Environment, connect_events
 from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
@@ -566,24 +567,30 @@ def test_cube_rejects_model_command_without_run_before_touching_environment():
     """模型入口缺少可信 Run 时不能进入 VM，普通内部调用另有入口。"""
     provider = CubeSandboxProvider(adapter=SimpleNamespace(), repository=SimpleNamespace())
     with pytest.raises(StateConflictError, match="需要活动 Run"):
-        provider.execute("uid", "exit 7", "/home/user", 1, observation=CommandObservation("command"))
+        provider.execute("uid", "exit 7", "/home/user", 1, model_command_id="command")
 
 
-def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monkeypatch):
+@pytest.mark.parametrize(("model_command", "finish_error"), [(False, False), (True, False), (True, True)])
+def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monkeypatch, model_command, finish_error):
     """envd 已返回退出后，收尾跨过硬期限也保留已观察到的退出码。"""
-    observation = CommandObservation("command")
+    cancelled = threading.Event()
     environment = Environment("vm", "", "")
     repo = SimpleNamespace(
         user_lock=lambda uid: nullcontext(),
         environment=lambda connection, uid: {"generation": 1},
         claim_model_launch=lambda *_: True,
         command_started=lambda command_id, pgid: None,
-        finish_command=lambda uid, command_id: None,
     )
+
+    def finish(uid, command_id):
+        if finish_error:
+            raise OSError("执行记录清理失败")
+
+    repo.finish_command = finish
 
     def cancel(_environment, _pgid, _execution_id, *, terminal_confirmed):
         assert terminal_confirmed
-        observation.cancelled.set()
+        cancelled.set()
         time.sleep(1.15)
 
     adapter = SimpleNamespace(
@@ -597,11 +604,57 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
     monkeypatch.setattr(provider, "_add_command", lambda *_: None)
     token = sandbox_run_owner.set(("run", "owner"))
     try:
-        execution = provider.execute("/uid", "exit 7", "/home/user", 1, observation.cancelled, python=True, observation=observation)
+        execution = provider.execute(
+            "/uid", "exit 7", "/home/user", 1, cancelled, python=True, model_command_id="command" if model_command else None
+        )
     finally:
         sandbox_run_owner.reset(token)
-    assert execution == ("failure", 7, False)
-    assert observation.result == CommandResult("exited", "failure", 7, output_tail="failure")
+    assert execution == CommandResult("exited", "failure", 7, output_tail="failure" if model_command else None)
+
+
+@pytest.mark.parametrize(("stop", "confirmed"), [("cancelled", True), ("timed_out", True), ("cancelled", False)])
+def test_cube_reports_stop_only_after_process_cleanup(monkeypatch, stop, confirmed):
+    """命令流中断后，需要进程组停止回执才能返回取消或硬超时。"""
+    cancelled = threading.Event()
+    removed = []
+
+    def stream(*args, **kwargs):
+        yield {"start": {"pid": 12}}
+        yield {"data": {"stderr": base64.b64encode(b"before-stop")}}
+        if stop == "cancelled":
+            cancelled.set()
+        assert cancelled.wait(2)
+        raise OSError("命令流断开")
+
+    def cancel(_environment, pgid, command_id):
+        assert (pgid, command_id) == (12, "command")
+        if not confirmed:
+            raise OSError("停止未确认")
+
+    repo = SimpleNamespace(
+        user_lock=lambda uid: nullcontext(),
+        environment=lambda *_: {"generation": 1},
+        claim_model_launch=lambda *_: True,
+        command_started=lambda *_: None,
+        mark_cleanup=lambda *_: None,
+        finish_command=lambda uid, command_id: removed.append(command_id),
+    )
+    provider = CubeSandboxProvider(adapter=SimpleNamespace(stream=stream, cancel=cancel), repository=repo)
+    monkeypatch.setattr(provider, "_ensure", lambda *_: Environment("vm", "", ""))
+    monkeypatch.setattr(provider, "_add_command", lambda *_: None)
+    token = sandbox_run_owner.set(("run", "owner"))
+    timeout = 0.01 if stop == "timed_out" else 5
+    try:
+        if confirmed:
+            result = provider.execute("/uid", "sleep 5", "/home/user", timeout, cancelled, python=True, model_command_id="command")
+            assert result == CommandResult(stop, "before-stop", output_tail="before-stop")
+            assert removed == ["command"]
+        else:
+            with pytest.raises(OSError, match="命令流断开"):
+                provider.execute("/uid", "sleep 5", "/home/user", timeout, cancelled, python=True, model_command_id="command")
+            assert not removed
+    finally:
+        sandbox_run_owner.reset(token)
 
 
 def _run_cancel_script(env: dict) -> subprocess.CompletedProcess:

@@ -1098,7 +1098,7 @@ async def test_command_output_stays_out_of_shared_history(mode):
         call_id = f"call-{scope}"
         result = CommandResult("exited", f"{scope}-private-output-" * 500, 7)
         wait = create_command_tools(SimpleNamespace(wait=AsyncMock(return_value=result)), None)[1]
-        receipt = await wait.coroutine(command_id, SimpleNamespace(tool_call_id=call_id), include_output=True)
+        receipt = await wait.coroutine(command_id, SimpleNamespace(tool_call_id=call_id))
         messages.extend(
             [
                 HumanMessage(content=f"read {scope}"),

@@ -13,6 +13,7 @@ import pytest
 
 from yuxi.modules.agents.runtime.sandbox import container as container_module
 from yuxi.modules.agents.runtime.sandbox import provider as provider_module
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.runtime.sandbox.container import ContainerSandboxProvider, SandboxRunnerClient
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_env, sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
@@ -99,14 +100,14 @@ def test_execute_passes_trusted_run_identity_and_workdir(run_context):
     """命令由可信 ContextVar 绑定 Run，Workdir 不由模型决定。"""
     client = FakeClient()
     provider = ContainerSandboxProvider(client=client, repository=FakeRepository(active_row()))
-    output, exit_code, truncated = provider.execute(
+    result = provider.execute(
         "one",
         "echo hi",
         "/home/user/workspace/projects/demo",
         10,
         workdir="projects/demo",
     )
-    assert (output, exit_code, truncated) == ("ok", 0, False)
+    assert result == CommandResult("exited", "ok", 0)
     call = client.calls[0]
     assert call[0] == "execute"
     assert call[1]["run_id"] == "run-1"
@@ -176,7 +177,7 @@ def test_execute_cancellation_only_targets_the_command(run_context):
     cancelled.set()
     thread.join(5)
     assert thread.is_alive() is False
-    assert result["value"] == ("", 143, False)
+    assert result["value"] == CommandResult("cancelled", "", 143)
     cancel_calls = [call[1] for call in client.calls if call[0] == "cancel_exec"]
     assert cancel_calls and cancel_calls[0]["command_id"] == client.calls[0][1]["command_id"]
 

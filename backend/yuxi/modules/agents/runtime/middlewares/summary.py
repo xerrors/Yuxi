@@ -444,7 +444,7 @@ def _command_output_reference(message: AnyMessage) -> AnyMessage:
     details = message.artifact if isinstance(message.artifact, dict) else {}
     if details.get("command_id"):
         reference = {key: details.get(key) for key in ("command_id", "status", "exit_code")}
-        content = f"{json.dumps(reference)}\nRead retained output with wait_command and the same command ID."
+        content = f"{json.dumps(reference)}\nRead the short output tail with wait_command and the same command ID."
     else:
         content = "Use list_commands to find available commands in this conversation."
     return message.model_copy(update={"content": content})
