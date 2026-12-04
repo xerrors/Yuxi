@@ -349,6 +349,7 @@ async def stream_agent_execution(
     input_messages: list[AgentRunInputMessage] | None = None,
     resume_input: Any = None,
     is_resume: bool = False,
+    validate_retry_checkpoint: Callable | None = None,
 ) -> AsyncIterator[dict[str, Any] | RunExecutionResult]:
     """用同一图事件循环执行 chat 和 resume，最终结果携带 checkpoint。"""
     meta = dict(meta or {})
@@ -414,6 +415,8 @@ async def stream_agent_execution(
             "run_name": agent_item.name or agent_item.slug,
             "on_prepared": on_prepared,
         }
+        if validate_retry_checkpoint:
+            kwargs["validate_retry_checkpoint"] = validate_retry_checkpoint
         recorder = RunMessageRecorder(run_id=meta["run_id"], thread_id=thread_id, worker_id=meta["worker_id"])
         state_signature = ""
         sequence_offset = 0
@@ -473,6 +476,7 @@ async def stream_agent_execution(
                 break
             # 让位批次在提交前被取消：同 owner 从已有 checkpoint 继续，不重放用户输入。
             graph_input, is_resume = [], False
+            kwargs.pop("validate_retry_checkpoint", None)
             kwargs["on_prepared"] = None
             sequence_offset = last_sequence + 1
         if terminal_status:

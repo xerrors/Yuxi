@@ -365,9 +365,10 @@ def test_cancel_is_not_acknowledged_before_exec_starts(manager):
         with value._exec_lock:
             value._execs[key]["exec_id"] = "exec-1"
             value._execs[key]["started"] = True
-        engine.probe_result = (3, "")
+        engine.create_exec = lambda *_args, **_kwargs: "probe"
+        engine.start_exec = lambda *_args, **_kwargs: (b"absent\n", False)
         assert value.cancel_exec(uid="one", run_id="run-1", owner="worker:1", command_id="cmd") is False
-        engine.probe_result = (0, "")
+        engine.start_exec = lambda *_args, **_kwargs: (b"stopped\n", False)
         assert value.cancel_exec(uid="one", run_id="run-1", owner="worker:1", command_id="cmd") is True
     finally:
         with value._exec_lock:

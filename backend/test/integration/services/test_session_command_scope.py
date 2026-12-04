@@ -68,7 +68,7 @@ async def test_user_app_and_thread_must_match_original_command(sessions):
         stopped = await repo.get(*scope, command_id, stop=True)
         assert stopped["stop_requested"] and stopped["output"] == visible["output"]
         original = await repo.get(*scope, command_id)
-        assert original["output"] == "original" + "结" * 1024 and not original["truncated"]
+        assert original["output"] == "结" * 1024 and original["truncated"]
 
 
 async def test_detach_requires_a_registered_command(sessions):
@@ -211,7 +211,7 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
         row = await oracle.get(SessionCommand, command_id)
         assert row.detached is admitted
         assert row.status == {"executor": "running", "window": "not_started", "run_ended": "starting"}[first]
-        assert await SessionCommandRepository(oracle).has_launch_for_run(run.id) is admitted
+        assert (command_id in await SessionCommandRepository(oracle).launched_ids(run.id)) is admitted
 
 
 async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
@@ -254,11 +254,36 @@ async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
         assert acquired
     continuation = RunCommands(run_id=resumed.id, worker_id="new-owner", **scope)
     same, replay = await continuation.execute("original-message", "same-call", "printf once", None, backend)
-    assert same == original and replay.status == "unknown"
+    assert original is None and same == launches[0] and replay.status == "exited" and replay.exit_code == 0
+    assert replay == await continuation.wait(same)
+    assert replay.output == "printf once"
     newer, result = await continuation.execute("next-message", "same-call", "printf other", None, backend)
-    assert result.exit_code == 0 and newer != original
-    assert launches == [original, newer]
+    assert result.exit_code == 0 and newer is None
+    assert len(launches) == len(set(launches)) == 2
     async with sessions() as db:
         for identity in launches:
             row = await db.get(SessionCommand, identity)
             assert row.status == "exited" and not row.detached and row.command == ""
+
+
+async def test_execute_replay_reads_detached_terminal_without_launch(sessions):
+    """已交接的调用重放时按身份读同一条终态，即使执行器已经不可用。"""
+    run = await start_input_run(sessions)
+    commands = run_commands.RunCommands(
+        run_id=run.id, worker_id="owner", turn_id=run.turn_id, thread_id=run.thread_id, uid=run.uid, app_id=None
+    )
+    identity = commands.command_id("model", "call")
+    async with sessions.begin() as db:
+        repo = SessionCommandRepository(db)
+        await repo.register(*commands.scope, identity, run.id, "owner", "exit 7", 120)
+        row = await db.get(SessionCommand, identity)
+        row.status = "running"
+        row.detached = True
+        await db.flush()
+        await repo.observe(identity, "owner", CommandResult("exited", "x" * 2048 + "failed", 7))
+
+    persisted_id, replay = await commands.execute("model", "call", "exit 7", 120, None)
+    assert persisted_id == identity
+    assert replay.status == "exited" and replay.exit_code == 7 and replay.truncated
+    assert replay.output == "x" * 1018 + "failed"
+    assert replay == await commands.wait(identity)

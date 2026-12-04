@@ -1072,7 +1072,7 @@ async def test_command_receipt_fits_default_summary_budget_after_json_escaping()
 
     tools = create_command_tools(SimpleNamespace(wait=wait), None)
     tool = next(item for item in tools if item.name == "wait_command")
-    result = await tool.coroutine(command_id, SimpleNamespace(tool_call_id="wait"))
+    result = await tool.coroutine(SimpleNamespace(tool_call_id="wait"), command_id)
     assert await _compact_messages([result], _scoped_backend()) == [result]
     value = json.loads(result.content)
     assert value["command_id"] == command_id and value["exit_code"] == 7 and value["truncated"]
@@ -1080,7 +1080,8 @@ async def test_command_receipt_fits_default_summary_budget_after_json_escaping()
 
 @pytest.mark.unit
 @pytest.mark.parametrize("mode", ["normal", "overflow", "short-history-overflow"])
-async def test_command_output_stays_out_of_shared_history(mode):
+@pytest.mark.parametrize("name", ["wait_command", "execute"])
+async def test_command_output_stays_out_of_shared_history(mode, name):
     """模型正常读取保留输出，共享归档和超限裁剪只拿回查提示。"""
     backend = _MemoryBackend()
     middleware = YuxiSummarizationMiddleware(
@@ -1097,15 +1098,13 @@ async def test_command_output_stays_out_of_shared_history(mode):
         command_id = ("a" if scope == "old" else "b") * 32
         call_id = f"call-{scope}"
         result = CommandResult("exited", f"{scope}-private-output-" * 500, 7)
-        wait = create_command_tools(SimpleNamespace(wait=AsyncMock(return_value=result)), None)[1]
-        receipt = await wait.coroutine(command_id, SimpleNamespace(tool_call_id=call_id))
-        messages.extend(
-            [
-                HumanMessage(content=f"read {scope}"),
-                AIMessage(content="", tool_calls=[{"id": call_id, "name": "wait_command", "args": {"command_id": command_id}}]),
-                receipt,
-            ]
-        )
+        args = {"command_id": command_id} if name == "wait_command" else {"command": "printf done"}
+        ai = AIMessage(id=f"model-{scope}", content="", tool_calls=[{"id": call_id, "name": name, "args": args}])
+        commands = SimpleNamespace(wait=AsyncMock(return_value=result), execute=AsyncMock(return_value=(command_id, result)))
+        tool = next(item for item in create_command_tools(commands, None) if item.name == name)
+        receipt = await tool.coroutine(**args, runtime=SimpleNamespace(tool_call_id=call_id, state={"messages": [ai]}))
+        assert json.loads(receipt.content)["output"] == result.output[-160:]
+        messages.extend([HumanMessage(content=f"read {scope}"), ai, receipt])
 
     async def handler(request: ModelRequest) -> ModelResponse:
         """捕获模型收到的近期工具回执。"""

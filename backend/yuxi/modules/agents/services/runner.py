@@ -15,6 +15,7 @@ import uuid
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import Literal
 
 from arq.worker import RetryJob
@@ -563,13 +564,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
 
         # 准入拒绝共用出口；结算自身失败仍交给外层的取消与重试策略。
         try:
-            # 在当前租约内读持久许可，避免准入前的 Run 快照漏掉刚结束的旧 attempt。
-            async with pg_manager.get_async_session_context() as db:
-                if await SessionCommandRepository(db).has_launch_for_run(run_id):
-                    raise RunAdmissionRejected(
-                        "sandbox_command_replay_blocked",
-                        "前一次执行已登记沙盒命令。为避免重复执行，本次运行已停止；如果没有工具终态，命令结果无法确认。",
-                    )
             if not isinstance(run.input_payload, dict):
                 raise RunAdmissionRejected("invalid_input_payload", "run input_payload 必须是对象")
             payload = run.input_payload
@@ -651,16 +645,15 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             raise asyncio.CancelledError(f"run {run_id} cancelled after manifest recorded")
 
         context = prepared_execution.context
-        run_commands.set(
-            RunCommands(
-                run_id=run_id,
-                worker_id=worker_id,
-                turn_id=turn_id,
-                thread_id=thread_id,
-                uid=uid,
-                app_id=run.app_id,
-            )
+        commands = RunCommands(
+            run_id=run_id,
+            worker_id=worker_id,
+            turn_id=turn_id,
+            thread_id=thread_id,
+            uid=uid,
+            app_id=run.app_id,
         )
+        run_commands.set(commands)
         meta = {
             "run_id": run_id,
             "turn_id": turn_id,
@@ -695,7 +688,9 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             # 密钥只留在本次执行上下文；并发命令复用，重试 attempt 重新取快照。
             saved_env = await AgentEnvRepository(db).get_by_uid(uid)
             sandbox_run_env.set(dict(saved_env.env or {}) if saved_env else {})
+            launched_ids = await SessionCommandRepository(db).launched_ids(run_id)
             stream = stream_agent_execution(
+                validate_retry_checkpoint=partial(commands.validate_retry_checkpoint, launched_ids) if launched_ids else None,
                 thread_id=thread_id,
                 meta=meta,
                 current_user=user,

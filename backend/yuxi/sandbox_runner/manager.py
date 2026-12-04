@@ -121,16 +121,19 @@ def signal_all(sig):
             failed=True
     return failed
 if not targets:
-    sys.exit(3)
+    print('absent')
+    sys.exit(0)
 signal_all(signal.SIGTERM)
 for _ in range(10):
     if not live_groups():
+        print('stopped')
         sys.exit(0)
     time.sleep(0.1)
 if signal_all(signal.SIGKILL):
     sys.exit(1)
 time.sleep(0.2)
-sys.exit(1 if live_groups() else 0)
+if live_groups(): sys.exit(1)
+print('stopped')
 """
 
 
@@ -423,14 +426,6 @@ class ContainerManager:
                     deadline=deadline + 5,
                     observe=observe if model_command else None,
                 )
-                stream_finished_at = time.monotonic()
-                with self._exec_lock:
-                    # 输出流已结束，稍后抵达的停止请求不能改写 Docker 退出事实。
-                    self._execs[key]["stream_finished"] = True
-                if model_command:
-                    # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
-                    timer.cancel()
-                exit_code = self.engine.inspect_exec(exec_id)
             except ExecDeadlineExceeded as exc:
                 if not self._cancel_until_ack(run_id, command_id):
                     self.engine.remove_container(container_id)
@@ -456,6 +451,23 @@ class ContainerManager:
                         "timed_out" if timed_out else "cancelled",
                     )
                 raise self._translate_error(exc) from exc
+            stream_finished_at = time.monotonic()
+            with self._exec_lock:
+                # 输出流已结束，稍后抵达的停止请求不能改写 Docker 退出事实。
+                self._execs[key]["stream_finished"] = True
+            if model_command:
+                # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
+                timer.cancel()
+            try:
+                exit_code = self.engine.inspect_exec(exec_id)
+            except Exception as exc:
+                # EOF 后退出码可能无法读取。单独核实该进程组；不存在也证明已收尾。
+                if not self._stop_exec_group(container_id, command_id, absent_ok=True):
+                    self.engine.remove_container(container_id)
+                    raise SandboxError("命令组清理未确认，已销毁本 Run 容器") from exc
+                if model_command:
+                    return result(output.decode("utf-8", errors="replace"), 1, truncated, "unknown")
+                raise SandboxError("无法确认命令退出码") from exc
             with self._exec_lock:
                 entry = self._execs.get(key) or {}
                 timed_out = bool(entry.get("timed_out"))
@@ -490,25 +502,32 @@ class ContainerManager:
             started = entry["started"]
         if exec_id is None or not started:
             return False
+        return self._stop_exec_group(container_id, command_id, raise_on_failure=raise_on_failure)
+
+    def _stop_exec_group(self, container_id, command_id, *, absent_ok=False, raise_on_failure=False) -> bool:
+        """命令已结束附加流时，组不存在也是有效清理回执。"""
         try:
-            exit_code, output = self.engine.run_probe(
+            probe = self.engine.create_exec(
                 container_id,
                 cmd=["/usr/bin/python3", "-I", "-c", _KILL_SCRIPT, command_id],
                 env=[],
                 workdir="/tmp",
                 user=f"{self.settings.run_uid}:{self.settings.run_gid}",
-                timeout=15,
             )
-        except EngineError as exc:
+            # 独立控制进程输出清理回执，即使 Docker inspect 故障也可确认。
+            output, truncated = self.engine.start_exec(probe, read_timeout=15, output_budget=64)
+        except Exception as exc:
             if raise_on_failure:
                 raise SandboxError("容器内命令取消失败") from exc
             return False
-        if exit_code == 3:
-            # 进程尚未出现或已经结束；调用方需要继续重试或读取真实终态。
-            return False
-        if exit_code != 0 and raise_on_failure:
-            raise SandboxError(f"容器内命令组未终止：{output.strip()[:200]}")
-        return exit_code == 0
+        if not truncated:
+            if output == b"stopped\n":
+                return True
+            if output == b"absent\n":
+                return absent_ok
+        if raise_on_failure:
+            raise SandboxError("容器内命令组未确认终止")
+        return False
 
     def remove_run(self, *, uid: str, run_id: str, owner: str | None = None) -> dict:
         """幂等删除 Run 容器；owner 存在时只删除同 attempt 的容器。"""

@@ -32,7 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
-from yuxi.modules.agents.runtime.middlewares.command_tools import WAIT_COMMAND_TOOL_NAME
+from yuxi.modules.agents.runtime.middlewares.command_tools import is_command_receipt
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
@@ -201,7 +201,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 updated = _truncate_ai_tool_call_args(message, max_length=self.tool_arg_max_length)
             elif (
                 isinstance(message, ToolMessage)
-                and message.name != WAIT_COMMAND_TOOL_NAME
+                and not is_command_receipt(message)
                 and getattr(message, "additional_kwargs", {}).get(_TOOL_RESULT_SAVED_MARKER) is not True
                 and _should_offload_tool_message(message, self.tool_result_offload_token_limit)
             ):
@@ -439,14 +439,14 @@ async def _write_tool_result(backend, path: str, content: str) -> str:
 
 def _command_output_reference(message: AnyMessage) -> AnyMessage:
     """交给共享文件边界的命令回执只保留重新查询所需的身份和状态。"""
-    if not isinstance(message, ToolMessage) or message.name != WAIT_COMMAND_TOOL_NAME:
+    if not is_command_receipt(message):
         return message
     details = message.artifact if isinstance(message.artifact, dict) else {}
     if details.get("command_id"):
         reference = {key: details.get(key) for key in ("command_id", "status", "exit_code")}
         content = f"{json.dumps(reference)}\nRead the short output tail with wait_command and the same command ID."
     else:
-        content = "Use list_commands to find available commands in this conversation."
+        content = "Use wait_command without an ID to find available commands in this conversation."
     return message.model_copy(update={"content": content})
 
 

@@ -94,6 +94,7 @@ class BaseAgent(ABC):
         tags=None,
         run_name=None,
         on_prepared=None,
+        validate_retry_checkpoint=None,
     ):
         graph = await self.get_graph(context=context)
         logger.debug(f"stream_with_state: {context=}")
@@ -117,10 +118,29 @@ class BaseAgent(ABC):
             input_config["run_name"] = run_name
 
         context.steer_before_model = False
+        stream_config = input_config
+        if validate_retry_checkpoint:
+            snapshot = await graph.aget_state(input_config)
+            validate_retry_checkpoint(snapshot)
+            if not snapshot.tasks or any(task.interrupts and not task.result for task in snapshot.tasks):
+                yield GraphExecutionResult(checkpoint=snapshot)
+                return
+            # None 继续现有任务；重新提交用户输入或 resume 答案会生成新的调用。
+            graph_input = None
+            # 根 namespace 映射固定已核验的快照。顶层 checkpoint_id 会触发 time travel 并重跑已完成的并行节点。
+            stream_config = {
+                **input_config,
+                "metadata": {**input_config.get("metadata", {}), "yuxi_worker_id": context.worker_id},
+                "configurable": {
+                    **input_config["configurable"],
+                    "checkpoint_ns": "",
+                    "checkpoint_map": {"": snapshot.config["configurable"]["checkpoint_id"]},
+                },
+            }
         async with await graph.astream_events(
             graph_input,
             context=context,
-            config=input_config,
+            config=stream_config,
             version="v3",
             transformers=[CustomTransformer],
         ) as run:
@@ -136,7 +156,15 @@ class BaseAgent(ABC):
                     event = {**event, "method": "tools", "params": {**params, "data": payload["data"]}}
                 yield event
 
-        yield GraphExecutionResult(checkpoint=await graph.aget_state(input_config), steer_before_model=context.steer_before_model)
+        if validate_retry_checkpoint:
+            # 旧 attempt 可能迟交另一个分支；结算只读取本次续图写出的根 checkpoint。
+            async with aclosing(graph.aget_state_history(input_config, filter={"yuxi_worker_id": context.worker_id}, limit=1)) as history:
+                final_state = await anext(history, None)
+            if final_state is None:
+                raise RuntimeError("恢复执行缺少本 attempt 的最终 checkpoint")
+        else:
+            final_state = await graph.aget_state(input_config)
+        yield GraphExecutionResult(checkpoint=final_state, steer_before_model=context.steer_before_model)
 
     async def stream_messages_with_state(self, messages: list[str], *, context: BaseContext, **kwargs):
         graph_input = {"messages": messages}

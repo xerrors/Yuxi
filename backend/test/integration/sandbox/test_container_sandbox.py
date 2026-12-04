@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
@@ -104,7 +105,7 @@ def manager(tmp_path_factory):
                 pass
 
 
-def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workdir="projects/demo", python=False):
+def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workdir="projects/demo", python=False, model_command=False):
     """执行一条测试命令并返回结构化结果。"""
     return manager.execute(
         uid="one",
@@ -119,7 +120,47 @@ def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workd
         stdin_b64=base64.b64encode(stdin).decode() if stdin is not None else None,
         python=python,
         envs={"TEST_ENV": "value"},
+        model_command=model_command,
     )
+
+
+@pytest.mark.parametrize("model_command", [False, True], ids=["internal", "model"])
+def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch, model_command):
+    """Docker 返回 EOF 后一次退出码读取失败，另一个真实进程仍能写完文件。"""
+    value, _, directory = manager
+    run_id = uuid.uuid4().hex
+    started = directory / f"{run_id}-started"
+    done = directory / f"{run_id}-finished"
+    inspect = value.engine.inspect_exec
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            sibling = pool.submit(
+                run, value, run_id, f"touch {started.name}; while [ ! -f {run_id}-release ]; do sleep .1; done; printf done > {done.name}"
+            )
+            deadline = time.monotonic() + 15
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert started.exists()
+
+            def unavailable(*_args, **_kwargs):
+                """整个 Docker inspect 通道故障，控制进程也无法通过它确认退出码。"""
+                raise EngineError("injected exit-code read failure")
+
+            monkeypatch.setattr(value.engine, "inspect_exec", unavailable)
+            try:
+                if model_command:
+                    reply = run(value, run_id, "printf ended", model_command=True)
+                    assert reply["status"] == "unknown" and reply["output_tail"] == "ended"
+                else:
+                    with pytest.raises(SandboxError, match="无法确认命令退出码"):
+                        run(value, run_id, "true")
+            finally:
+                monkeypatch.setattr(value.engine, "inspect_exec", inspect)
+                (directory / f"{run_id}-release").touch()
+            assert sibling.result()["exit_code"] == 0
+            assert done.read_text() == "done"
+    finally:
+        value.remove_run(uid="one", run_id=run_id)
 
 
 def test_workspace_roundtrip_isolation_and_fail_closed_canaries(manager):
@@ -334,6 +375,7 @@ def test_stop_before_container_exec_launch_has_no_side_effect(manager, monkeypat
     monkeypatch.setattr(value.engine, "create_exec", delayed)
     permit = threading.Event()
     permit.set()
+
     def claim(*args):
         if stop_reason == "accepted_then_stopped":
             claiming.set()
@@ -471,7 +513,7 @@ def test_completed_command_stops_background_group_without_touching_parallel_comm
             """只切断控制请求，命令流和 Workdir 仍使用真实 Docker。"""
             raise EngineError("control request unavailable")
 
-        monkeypatch.setattr(value.engine, "run_probe", unavailable)
+        monkeypatch.setattr(value, "_stop_exec_group", lambda *args, **kwargs: False)
         monkeypatch.setattr(value.engine, "remove_container", unavailable)
     elif mode == "disconnected":
         command = f"echo {prefix}; exec env -i /bin/sh -c " + shlex.quote(script)

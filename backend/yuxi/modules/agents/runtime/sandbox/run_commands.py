@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from threading import Event
 from uuid import NAMESPACE_URL, uuid5
 
+from langchain_core.messages import AIMessage
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from yuxi.infrastructure.observability.logging import logger
@@ -34,12 +35,30 @@ class RunCommands:
         self.scope = (uid, app_id, thread_id)
         self._foreground: set[Event] = set()
 
+    def command_id(self, message_id, call_id):
+        """标识 checkpoint 中的一次模型调用，跨 attempt 保持稳定。"""
+        identity = json.dumps(["yuxi:execute", self.thread_id, self.turn_id, message_id, call_id])
+        return uuid5(NAMESPACE_URL, identity).hex
+
+    def validate_retry_checkpoint(self, launched_ids, snapshot):
+        """只有当前 Run 且覆盖全部已领取调用的 checkpoint 可以接续。"""
+        if (snapshot.metadata or {}).get("yuxi_run_id") == self.run_id:
+            saved = {
+                self.command_id(message.id, call["id"])
+                for message in snapshot.values.get("messages", ())
+                if isinstance(message, AIMessage) and message.id
+                for call in message.tool_calls
+                if call["name"] == "execute" and call.get("id")
+            }
+            if launched_ids <= saved:
+                return
+        raise RuntimeError("缺少覆盖已启动命令的原 Run checkpoint，无法安全恢复")
+
     async def execute(self, message_id, call_id, command, timeout, backend):
         """同一 checkpoint 工具调用只登记一次；执行器领取后才允许转后台。"""
         if not message_id:
             raise ValueError("执行命令需要 checkpoint 模型消息身份")
-        identity = json.dumps(["yuxi:execute", self.thread_id, self.turn_id, message_id, call_id])
-        command_id = uuid5(NAMESPACE_URL, identity).hex
+        command_id = self.command_id(message_id, call_id)
         seconds = backend.command_timeout_seconds if timeout is None else timeout
         cancelled = Event()
         self._foreground.add(cancelled)
@@ -47,10 +66,10 @@ class RunCommands:
         try:
             async with pg_manager.get_async_session_context() as db:
                 await self._lock_run(db)
-                registered = await SessionCommandRepository(db).register(*self.scope, command_id, self.run_id, self.owner, command, seconds)
-            if not registered:
-                row = await self.read(command_id)
-                return command_id, self._result(row) if row else CommandResult("unknown")
+                repo = SessionCommandRepository(db)
+                registered = await repo.register(*self.scope, command_id, self.run_id, self.owner, command, seconds)
+                if not registered:
+                    return command_id, self._result(await repo.get(*self.scope, command_id))
 
             execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, command_id, cancelled))
             done, _ = await asyncio.wait({execution}, timeout=COMMAND_WAIT_SECONDS)
@@ -58,8 +77,8 @@ class RunCommands:
                 execution = None
                 result = done.pop().result()
                 async with pg_manager.get_async_session_context() as db:
-                    await SessionCommandRepository(db).finish_foreground(command_id, self.owner, result.status)
-                return command_id, result
+                    await SessionCommandRepository(db).finish_foreground(command_id, self.owner, result)
+                return None if result.status == "exited" else command_id, result
 
             async with pg_manager.get_async_session_context() as db:
                 await self._lock_run(db)

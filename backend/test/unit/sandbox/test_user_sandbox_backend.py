@@ -282,7 +282,8 @@ def test_agent_sandbox_registers_one_execute_and_keeps_checkpoint_tools_passive(
         tools = create_agent_filesystem_middleware(backend=sandbox).tools
         names = [tool.name for tool in tools]
         assert names.count("execute") == 1
-        assert {"read_file", "execute", "wait_command", "list_commands"} <= set(names)
+        assert {"read_file", "execute", "wait_command"} <= set(names)
+        assert "list_commands" not in names
         assert "delete" not in names
         execute = next(tool for tool in tools if tool.name == "execute")
         assert "wait_command" in execute.description

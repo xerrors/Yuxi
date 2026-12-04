@@ -45,6 +45,7 @@ LONG_COMMAND = (
 BACKGROUND_TIMEOUT = "BACKGROUND_HARD_TIMEOUT_E2E"
 TIMEOUT_INPUT = "LONG_COMMAND_TIMEOUT_E2E"
 TIMEOUT_COMMAND = "printf 'before-timeout'; sleep 20; touch timed-out-too-late.txt"
+RETRY_BEFORE_RECEIPT = "RETRY_PENDING_EXECUTE_E2E"
 CANCEL_INPUT = "LONG_COMMAND_CANCEL_E2E"
 CANCEL_COMMAND = "printf 'before-cancel'; printf 'once\\n' >> cancel-started.txt; sleep 100; touch cancelled-too-late.txt"
 BATCH_INPUT = "LONG_COMMAND_BATCH_E2E"
@@ -66,6 +67,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
             TIMEOUT_INPUT,
             BACKGROUND_TIMEOUT,
             CANCEL_INPUT,
+            RETRY_BEFORE_RECEIPT,
             BATCH_INPUT,
             APPROVAL_INPUT,
             DENIED_INPUT,
@@ -124,8 +126,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if scenario == DENIED_INPUT:
                 return self._tool(payload, "wait_command", {"command_id": turn.command_id})
             if scenario == READ_INPUT:
-                assert "list_commands" in {t["function"]["name"] for t in payload["tools"]}
-                return self._tool(payload, "list_commands", {})
+                assert "list_commands" not in {t["function"]["name"] for t in payload["tools"]}
+                return self._tool(payload, "wait_command", {})
             if scenario in {BATCH_INPUT, APPROVAL_INPUT, LONG_INPUT}:
                 tools = (
                     [
@@ -154,6 +156,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
                 BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 90"), 72),
                 CANCEL_INPUT: (CANCEL_COMMAND, 90),
+                RETRY_BEFORE_RECEIPT: (CANCEL_COMMAND, 90),
                 EXIT_124_INPUT: ("printf 'ordinary-exit'; exit 124", 12),
             }
             command, timeout = commands[scenario]
@@ -168,14 +171,24 @@ class ReplayHandler(BaseHTTPRequestHandler):
             return self._stream(payload, [{"role": "assistant", "content": "命令自行退出 124"}], "stop")
         if scenario == APPROVAL_INPUT:
             return self._stream(payload, [{"role": "assistant", "content": "已处理审批"}], "stop")
+        if scenario == RETRY_BEFORE_RECEIPT:
+            # 旧 worker 可能在接手前已将前台退出结果写入 checkpoint。
+            if last["content"] == "before-cancel\n[Command failed with exit code 137]":
+                return self._stream(payload, [{"role": "assistant", "content": "原命令已返回退出码 137"}], "stop")
+            result = json.loads(last["content"])
+            assert result["command_id"] and result["status"] in {"unknown", "exited", "cancelled"}, result
+            turn.retry_receipt = result
+            text = "原命令结果未知" if result["status"] == "unknown" else f"原命令结束：{result['status']}，退出码 {result['exit_code']}"
+            return self._stream(payload, [{"role": "assistant", "content": text}], "stop")
         result = json.loads(last["content"])
         if scenario == READ_INPUT and isinstance(result, list):
             original = next(item for item in result if item["command"] == LONG_COMMAND)
             return self._tool(payload, "wait_command", {"command_id": original["command_id"]}, call_id=READ_OUTPUT_CALL)
         if scenario == CANCEL_INPUT:
             assert result["status"] == "running" and not result["output"], result
+            first_request = not turn.started.is_set()
             turn.started.set()
-            if not turn.release.wait(55):
+            if first_request and not turn.release.wait(55):
                 raise AssertionError("取消测试没有释放模型请求")
             return self._stream(payload, [{"role": "assistant", "content": "已受理"}], "stop")
         if scenario == LONG_INPUT:
@@ -514,7 +527,7 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
             saved = await connection.fetchval("SELECT output FROM session_commands WHERE id=$1", original)
         finally:
             await connection.close()
-        assert len(saved) == 16 * 1024 and FAILURE_DETAIL in saved and FAILURE in saved
+        assert saved == final[original]["output"]
         assert final[victim]["status"] == "cancelled", final[victim]
         assert (await viewer_file(client, headers, thread_id, f"outputs/large_tool_results/{READ_OUTPUT_CALL}")).status_code == 404
         assert (await viewer_file(client, headers, thread_id, "once.txt")).json()["content"] == "once\n"
@@ -582,18 +595,25 @@ async def test_cancel_cleans_command_after_execute_returned_running(container_ag
         await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
 
 
-async def test_retried_worker_does_not_replay_a_claimed_model_command(container_agent):
-    """在持久许可与文件写入已发生时，真实接手 worker 拒绝重新执行同段输入。"""
+@pytest.mark.parametrize("before_receipt", [False, True], ids=["after-receipt", "before-receipt"])
+async def test_retried_worker_does_not_replay_a_claimed_model_command(container_agent, before_receipt):
+    """在持久许可与文件写入已发生时，接手 worker 从原 checkpoint 完成同轮，文件只写一次。"""
+    from yuxi.infrastructure.postgres.manager import pg_manager
     from yuxi.infrastructure.postgres.models import load_models
-    from yuxi.infrastructure.redis.queue import get_arq_pool
+    from yuxi.infrastructure.redis.queue import close_queue_clients, get_arq_pool
     from yuxi.modules.agents.services.leases import release_run_lease_for_retry
 
     load_models()
     client, headers, slug, replay = container_agent
-    consumed = await start_turn(client, headers, slug, CANCEL_INPUT)
+    consumed = await start_turn(client, headers, slug, RETRY_BEFORE_RECEIPT if before_receipt else CANCEL_INPUT)
     thread_id, turn_id, run_id = consumed["thread_id"], consumed["turn_id"], consumed["run_id"]
     try:
-        assert await asyncio.to_thread(replay.started.wait, 70), replay.failure
+        if before_receipt:
+            async with asyncio.timeout(25):
+                while (await viewer_file(client, headers, thread_id, "cancel-started.txt")).status_code != 200:
+                    await asyncio.sleep(0.1)
+        else:
+            assert await asyncio.to_thread(replay.started.wait, 70), replay.failure
         pg = await asyncpg.connect(postgres_dsn())
         try:
             owner = await pg.fetchval("SELECT worker_id FROM agent_runs WHERE id=$1 AND status='running'", run_id)
@@ -602,13 +622,30 @@ async def test_retried_worker_does_not_replay_a_claimed_model_command(container_
             # 使用独立的投递 ID 模拟旧消费者尚在收尾时收到的重复工作。
             assert await queue.enqueue_job("process_agent_run", run_id, _job_id=f"e2e-retry:{run_id}")
             turn = await wait_terminal(client, headers, thread_id, turn_id)
-            assert turn["status"] == "failed", turn
+            assert turn["status"] == "completed", turn
+            if before_receipt:
+                receipt = getattr(replay, "retry_receipt", None)
+                saved = await pg.fetchrow("SELECT id,status,exit_code FROM session_commands WHERE run_id=$1", run_id)
+                if receipt is None:
+                    assert (saved["status"], saved["exit_code"]) == ("exited", 137)
+                    assert output_text(turn["yuxi"]["output"]) == "原命令已返回退出码 137"
+                else:
+                    assert receipt["command_id"] == saved["id"]
+                    if receipt["status"] == "unknown":
+                        assert receipt["exit_code"] is None and output_text(turn["yuxi"]["output"]) == "原命令结果未知"
+                    else:
+                        assert (receipt["status"], receipt["exit_code"]) == (saved["status"], saved["exit_code"])
+                        assert output_text(turn["yuxi"]["output"]) == f"原命令结束：{saved['status']}，退出码 {saved['exit_code']}"
+            else:
+                assert output_text(turn["yuxi"]["output"]) == "已受理"
             row = await pg.fetchrow("SELECT status, error_type FROM agent_runs WHERE id=$1", run_id)
-            assert dict(row) == {"status": "failed", "error_type": "sandbox_command_replay_blocked"}
+            assert dict(row) == {"status": "completed", "error_type": None}
             assert await pg.fetchval("SELECT count(*) FROM agent_run_attempts WHERE run_id=$1", run_id) == 2
             assert await pg.fetchval("""SELECT count(*) FROM session_commands WHERE run_id=$1""", run_id) == 1
         finally:
             await pg.close()
+            await close_queue_clients()
+            await pg_manager.close()
         await wait_no_container(client, headers)
         start = await viewer_file(client, headers, thread_id, "cancel-started.txt")
         late = await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")

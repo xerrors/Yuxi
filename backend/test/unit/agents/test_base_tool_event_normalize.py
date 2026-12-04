@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from yuxi.modules.agents.runtime.context import BaseContext
-
 import asyncio
 from contextlib import aclosing
 
@@ -10,6 +8,7 @@ from langchain_core.messages import AIMessageChunk, ToolMessage
 from langgraph.types import Command
 
 from yuxi.modules.agents.runtime.base import BaseAgent, GraphExecutionResult
+from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.services.message_recorder import tool_event_output
 
 
@@ -201,3 +200,84 @@ async def test_stream_with_state_preserves_protocol_sequence_and_timestamp():
     assert events[3]["params"]["data"] == {"event": "tool-output-delta", "tool_call_id": "call-1", "delta": "progress"}
     assert events[3]["seq"] == 11
     assert len(events) == 5
+
+
+@pytest.mark.asyncio
+async def test_retry_uses_validated_checkpoint_with_completed_parallel_writes():
+    """核验后线程出现新 head，恢复仍使用原快照并复用已完成的并行写入。"""
+    from typing import TypedDict
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+
+    class State(TypedDict):
+        """两个并行节点分别记录各自的输入。"""
+
+        label: str
+        saved: str
+        answer: str
+
+    committed = asyncio.Event()
+
+    class Saver(InMemorySaver):
+        """在兄弟任务的结果已进入 checkpoint 后允许另一个节点失败。"""
+
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            """新 attempt 落盘后让旧分支再交一次，验证终态读取同样绑定归属。"""
+            result = await super().aput(config, checkpoint, metadata, new_versions)
+            if checkpoint["channel_values"].get("answer") == "original":
+                ancestor = list(graph.get_state_history(cfg))[-1]
+                graph.update_state(ancestor.config, {"label": "late-final"}, as_node="pending")
+            return result
+
+        async def aput_writes(self, config, writes, task_id, task_path=""):
+            """已完成的并行任务拥有独立的持久写入。"""
+            await super().aput_writes(config, writes, task_id, task_path)
+            if any(key == "saved" for key, _ in writes):
+                committed.set()
+
+    calls = []
+
+    def sibling(state):
+        """记录应当恰好完成一次的兄弟任务。"""
+        calls.append(state["label"])
+        return {"saved": state["label"]}
+
+    interrupted = False
+
+    async def pending(state):
+        """第一轮在兄弟任务完成后失败，让图留下可恢复的工作。"""
+        nonlocal interrupted
+        if not interrupted:
+            await asyncio.wait_for(committed.wait(), timeout=3)
+            interrupted = True
+            raise RuntimeError("injected")
+        return {"answer": state["label"]}
+
+    builder = StateGraph(State)
+    for name, node in (("sibling", sibling), ("pending", pending)):
+        builder.add_node(name, node)
+        builder.add_edge(START, name)
+        builder.add_edge(name, END)
+    graph = builder.compile(checkpointer=Saver())
+    cfg = {"configurable": {"thread_id": "thread"}}
+    with pytest.raises(RuntimeError, match="injected"):
+        await graph.ainvoke({"label": "original"}, cfg)
+
+    class Agent(BaseAgent):
+        """使用和 worker 相同的图流恢复入口。"""
+
+        async def get_graph(self, **kwargs):
+            return graph
+
+    def validate(snapshot):
+        """校验时插入更新的 head，模拟旧 attempt 迟到的写入。"""
+        assert snapshot.next == ("pending",)
+        ancestor = list(graph.get_state_history(cfg))[-1]
+        graph.update_state(ancestor.config, {"label": "late"}, as_node="pending")
+
+    context = BaseContext(uid="uid", thread_id="thread", worker_id="retry-worker")
+    events = [item async for item in Agent().stream_messages_with_state([], context=context, validate_retry_checkpoint=validate)]
+    assert events[-1].checkpoint.values == {"label": "original", "saved": "original", "answer": "original"}
+    assert calls == ["original"]
+    assert (await graph.aget_state(cfg)).values["label"] == "late-final"

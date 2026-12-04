@@ -60,7 +60,20 @@ async def test_wait_reports_initial_read_timeout(monkeypatch, error):
     monkeypatch.setattr(commands, "read", AsyncMock(side_effect=error))
     wait = create_command_tools(commands, None)[1]
 
-    reply = await wait.coroutine("a" * 32, SimpleNamespace(tool_call_id="wait-call"))
+    reply = await wait.coroutine(SimpleNamespace(tool_call_id="wait-call"), "a" * 32)
 
     assert reply.status == "error" and reply.tool_call_id == "wait-call"
     assert "Retry wait_command with the same command ID" in reply.content
+
+
+@pytest.mark.parametrize("missing", ["run", "call"])
+def test_retry_rejects_checkpoint_without_original_launch(missing):
+    """相邻 Run 或早于工具调用的快照均不能重新驱动模型。"""
+    commands = run_commands.RunCommands(run_id="run", worker_id="owner", turn_id="turn", thread_id="thread", uid="user", app_id=None)
+    message = AIMessage(id="model", content="", tool_calls=[{"name": "execute", "args": {}, "id": "call"}])
+    snapshot = SimpleNamespace(
+        metadata={"yuxi_run_id": "other" if missing == "run" else "run"},
+        values={"messages": [] if missing == "call" else [message]},
+    )
+    with pytest.raises(RuntimeError, match="原 Run checkpoint"):
+        commands.validate_retry_checkpoint({commands.command_id("model", "call")}, snapshot)

@@ -2,16 +2,15 @@
 
 from datetime import timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import defer
 
 from yuxi.modules.agents.models.sandbox import SessionCommand
+from yuxi.modules.agents.runtime.sandbox.command_result import COMMAND_PREVIEW_CHARS, CommandResult
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
 OBSERVER_TIMEOUT = timedelta(seconds=30)
-COMMAND_PREVIEW_CHARS = 1024
 
 
 def live_command():
@@ -24,10 +23,12 @@ def has_session_commands(thread_ids, uid):
     return select(SessionCommand.id).where(SessionCommand.uid == uid, SessionCommand.thread_id.in_(thread_ids), live_command()).exists()
 
 
-def command_view(row: SessionCommand, *, preview: str | None = None) -> dict:
+def command_view(row: SessionCommand) -> dict:
     """观察者失联时明确显示结果未知；控制请求与进程退出分别表示。"""
     status = row.status
-    if status == "running" and row.observed_at + OBSERVER_TIMEOUT <= utc_now():
+    if not row.detached and status in {"starting", "running"}:
+        status = "unknown"
+    elif status == "running" and row.observed_at + OBSERVER_TIMEOUT <= utc_now():
         status = "unknown"
     return {
         "command_id": row.id,
@@ -36,9 +37,21 @@ def command_view(row: SessionCommand, *, preview: str | None = None) -> dict:
         "timeout_seconds": row.timeout_seconds,
         "status": status,
         "stop_requested": row.stop_requested,
-        "output": row.output if preview is None else preview[-COMMAND_PREVIEW_CHARS:],
-        "truncated": row.truncated or (preview is not None and len(preview) > COMMAND_PREVIEW_CHARS),
+        "output": row.output[-COMMAND_PREVIEW_CHARS:],
+        "truncated": row.truncated or len(row.output) > COMMAND_PREVIEW_CHARS,
         "exit_code": row.exit_code,
+    }
+
+
+def _terminal_values(result: CommandResult) -> dict:
+    """前台或后台退出都保存同一份可重读的有限回执。"""
+    tail = result.output if result.output_tail is None else result.output_tail
+    truncated = result.truncated if result.output_tail is None else result.tail_truncated
+    return {
+        "status": result.status,
+        "exit_code": result.exit_code,
+        "output": tail[-COMMAND_PREVIEW_CHARS:].replace("\x00", "�"),
+        "truncated": truncated or len(tail) > COMMAND_PREVIEW_CHARS,
     }
 
 
@@ -52,28 +65,27 @@ class SessionCommandRepository:
     def scoped(self, uid, app_id, thread_id):
         """构造同一对话的可见范围。"""
         return select(SessionCommand).where(
-            SessionCommand.detached, SessionCommand.uid == uid, SessionCommand.app_id == app_id, SessionCommand.thread_id == thread_id
+            SessionCommand.uid == uid, SessionCommand.app_id == app_id, SessionCommand.thread_id == thread_id
         )
 
     async def list(self, uid, app_id, thread_id):
         """显示全部活跃执行和最近的终态，旧结果仍可按编号查阅。"""
-        scope = self.scoped(uid, app_id, thread_id)
+        scope = self.scoped(uid, app_id, thread_id).where(SessionCommand.detached)
         fresh = live_command()
         ordered = scope.order_by(SessionCommand.started_at.desc())
         recent = ordered.with_only_columns(SessionCommand.id).where(~fresh).limit(20).correlate(None)
         visible = scope.where(fresh | SessionCommand.id.in_(recent)).order_by(fresh.desc(), SessionCommand.started_at.desc())
-        # 多读一个字符以识别预览截断，轮询只从数据库取尾部。
-        preview = func.right(SessionCommand.output, COMMAND_PREVIEW_CHARS + 1)
-        rows = await self.db.execute(visible.options(defer(SessionCommand.output)).add_columns(preview))
-        return [command_view(row, preview=tail) for row, tail in rows]
+        return [command_view(row) for row in await self.db.scalars(visible)]
 
     async def get(self, uid, app_id, thread_id, command_id, *, stop=False):
         """精确读取或锁定一条记录登记停止意图，终态可重复读取。"""
         stmt = self.scoped(uid, app_id, thread_id).where(SessionCommand.id == command_id)
-        row = await self.db.scalar(stmt.with_for_update() if stop else stmt)
+        if stop:
+            stmt = stmt.where(SessionCommand.detached).with_for_update()
+        row = await self.db.scalar(stmt)
         if row is None:
             raise ResourceNotFoundError("当前对话中没有这条后台命令")
-        view = command_view(row, preview=row.output if stop else None)
+        view = command_view(row)
         if stop and view["status"] == "running":
             row.stop_requested = view["stop_requested"] = True
         return view
@@ -102,24 +114,17 @@ class SessionCommandRepository:
             .returning(SessionCommand.id)
         )
 
-    async def has_launch_for_run(self, run_id):
-        """重试整轮前核对是否已有可能产生副作用的命令。"""
-        return bool(
-            await self.db.scalar(
-                select(
-                    select(SessionCommand.id)
-                    .where(SessionCommand.run_id == run_id, SessionCommand.status.notin_(("starting", "not_started")))
-                    .exists()
-                )
-            )
-        )
+    async def launched_ids(self, run_id):
+        """读取上一次 attempt 已领取的命令，用于核对图恢复点。"""
+        stmt = select(SessionCommand.id).where(SessionCommand.run_id == run_id, SessionCommand.status.notin_(("starting", "not_started")))
+        return set(await self.db.scalars(stmt))
 
-    async def finish_foreground(self, command_id, owner, status):
-        """快命令仅保留防重事实，原始结果由工具回复返回。"""
+    async def finish_foreground(self, command_id, owner, result):
+        """首次执行直接返回完整结果；重放保留已确认的退出事实。"""
         await self.db.execute(
             update(SessionCommand)
             .where(SessionCommand.id == command_id, SessionCommand.owner == owner, ~SessionCommand.detached)
-            .values(status=status, command="")
+            .values(command="", **_terminal_values(result))
         )
 
     async def detach_or_revoke(self, command_id, owner):
@@ -141,13 +146,7 @@ class SessionCommandRepository:
         """更新心跳或终态，并返回原执行者可见的单条停止意图。"""
         values = {"observed_at": utc_now()}
         if result is not None:
-            tail = result.output if result.output_tail is None else result.output_tail
-            values.update(
-                status=result.status,
-                output=tail.replace("\x00", "�"),
-                exit_code=result.exit_code,
-                truncated=result.truncated if result.output_tail is None else result.tail_truncated,
-            )
+            values.update(_terminal_values(result))
         return await self.db.scalar(
             update(SessionCommand)
             .where(

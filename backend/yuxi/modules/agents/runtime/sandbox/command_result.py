@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
-MODEL_COMMAND_OUTPUT_BYTES = 16 * 1024
+COMMAND_PREVIEW_CHARS = 1024
+# UTF-8 每个字符最多四字节；执行器截字节后由存储边界截字符。
+MODEL_COMMAND_OUTPUT_BYTES = 4 * COMMAND_PREVIEW_CHARS
 
 CommandStatus = Literal["running", "exited", "timed_out", "cancelled", "not_started", "unknown"]
 
