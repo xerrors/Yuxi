@@ -44,6 +44,7 @@ def run_owner(monkeypatch):
         "uid": "one",
         "status": "running",
         "worker_id": "integration-owner",
+        "background_owners": [],
         "lease_expires_at": utc_now() + timedelta(hours=1),
         "runtime_cleanup_pending": False,
     }
@@ -654,7 +655,7 @@ def test_reconciliation_snapshot_cannot_remove_new_attempt_container(manager, ru
         """Run 已有新 owner，旧快照因此成为清理候选。"""
 
         def run_owner(self, _run_id):
-            return {"uid": "one", "status": "running", "worker_id": "new-owner"}
+            return {"uid": "one", "status": "running", "worker_id": "new-owner", "background_owners": ["new-owner"]}
 
     try:
         run_owner["worker_id"] = "old-owner"

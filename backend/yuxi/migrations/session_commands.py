@@ -22,9 +22,13 @@ async def upgrade_session_commands(manager):
         async with manager.async_engine.begin() as conn:
             if versions["business"] == 10:
                 await require_schema_table(conn, "session_commands")
-                return
-            await conn.run_sync(lambda sync: SessionCommand.__table__.create(sync, checkfirst=True))
-            await conn.execute(text("UPDATE yuxi_schema_migrations SET version=10, applied_at=CURRENT_TIMESTAMP WHERE domain='business'"))
+            else:
+                await conn.run_sync(lambda sync: SessionCommand.__table__.create(sync, checkfirst=True))
+                await conn.execute(
+                    text("UPDATE yuxi_schema_migrations SET version=10, applied_at=CURRENT_TIMESTAMP WHERE domain='business'")
+                )
+            # 早期开发版 business 10 的停止字段没有服务器默认值，会阻止新的命令登记。
+            await conn.execute(text("ALTER TABLE session_commands DROP COLUMN IF EXISTS stop_requested"))
 
 
 async def main():

@@ -97,7 +97,7 @@
                 v-if="runningCommandCount"
                 class="background-command-notice" type="button"
                 :aria-controls="statePanelId" :aria-expanded="statePanelOpen"
-                @click="statePanelOpen = true"
+                @click="!statePanelOpen && toggleStatePanel()"
               >有 {{ runningCommandCount }} 个后台任务在运行</button>
               <CooperationAttention
                 :key="currentChatId"
@@ -167,12 +167,7 @@
               <p v-if="commandError" role="alert">{{ commandError }}</p>
               <article v-for="cmd in backgroundCommands" :key="cmd.command_id">
                 <code>{{ cmd.command }}</code>
-                <div class="command-actions">
-                  <span role="status">{{ commandStatus(cmd) }}</span>
-                  <button v-if="isCommandActive(cmd)" type="button"
-                    :disabled="cmd.stop_requested || stoppingCommands.has(cmd.command_id)"
-                    :aria-label="`停止命令 ${cmd.command}`" @click="stopCommand(cmd)">停止</button>
-                </div>
+                <div role="status">{{ commandStatus(cmd) }}</div>
                 <pre v-if="cmd.output">{{ cmd.output }}</pre>
                 <small v-if="cmd.output && cmd.truncated">仅显示末尾输出</small>
               </article>
@@ -851,18 +846,19 @@ const hasVisibleStateSections = computed(
 
 const backgroundCommands = ref([])
 const commandError = ref('')
-const stoppingCommands = ref(new Set())
-const isCommandActive = (cmd) => cmd.status === 'running'
-const runningCommandCount = computed(() => backgroundCommands.value.filter(isCommandActive).length)
+const runningCommandCount = computed(() => backgroundCommands.value.filter((cmd) => cmd.status === 'running').length)
 const commandStatus = (cmd) => {
   if (cmd.status === 'exited') return `已退出 · 退出码 ${cmd.exit_code}`
-  if (isCommandActive(cmd) && cmd.stop_requested) return '正在停止'
-  return ({ running: '运行中', cancelled: '已停止', timed_out: '已超时', unknown: '结果未知' })[cmd.status]
+  return ({ running: '运行中', cancelled: '已取消', timed_out: '已超时', unknown: '结果未知' })[cmd.status]
 }
 
 const commandRefresh = ref(0)
 watch([currentChatId, workspaceActive, pageVisible, isStreaming, statePanelOpen, commandRefresh],
-  async ([threadId, active, visible, , , revision], _, onCleanup) => {
+  async ([threadId, active, visible, , , revision], previous, onCleanup) => {
+    if (threadId !== previous?.[0]) {
+      backgroundCommands.value = []
+      commandError.value = ''
+    }
     if (!threadId || !active || !visible) return
     const controller = new AbortController()
     let timer
@@ -885,29 +881,6 @@ watch([currentChatId, workspaceActive, pageVisible, isStreaming, statePanelOpen,
     }
     await refresh()
   }, { immediate: true })
-watch(currentChatId, () => {
-  backgroundCommands.value = []
-  commandError.value = ''
-  stoppingCommands.value.clear()
-})
-
-async function stopCommand(cmd) {
-  const threadId = currentChatId.value
-  stoppingCommands.value.add(cmd.command_id)
-  try {
-    const updated = await agentApi.stopBackgroundCommand(threadId, cmd.command_id)
-    if (currentChatId.value === threadId) {
-      backgroundCommands.value = backgroundCommands.value.map((item) =>
-        item.command_id === updated.command_id && isCommandActive(item) ? updated : item
-      )
-      commandRefresh.value++
-    }
-  } catch {
-    if (currentChatId.value === threadId) commandError.value = '停止请求失败，请重试'
-  } finally {
-    stoppingCommands.value.delete(cmd.command_id)
-  }
-}
 
 const modelMetrics = ref(null)
 const modelMetricsError = ref(false)
@@ -1965,7 +1938,7 @@ watch(
   }
 }
 
-.background-command-notice, .command-actions button {
+.background-command-notice {
   cursor: pointer;
   border: 0;
   border-radius: 6px;
@@ -1976,8 +1949,6 @@ watch(
 .background-commands article { padding: 8px 0; border-bottom: 1px solid var(--gray-200); }
 .background-commands code { overflow-wrap: anywhere; }
 .background-commands pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; }
-.command-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.command-actions button:disabled { cursor: default; opacity: .6; }
 
 /* AgentState 按钮有内容时的样式 */
 .agent-nav-btn.agent-state-btn.has-content:hover:not(.is-disabled) {

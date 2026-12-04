@@ -131,7 +131,7 @@ def _platform_tool_names() -> set[str]:
     from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
     from yuxi.modules.agents.runtime.middlewares.memory import YuxiMemoryMiddleware
     from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware
-    from yuxi.modules.agents.runtime.sandbox.command_tools import WAIT_COMMAND_TOOL_NAME
+    from yuxi.modules.agents.runtime.sandbox.command_tools import COMMAND_TOOL_NAMES
 
     middlewares = (
         create_agent_filesystem_middleware(backend=None),
@@ -139,4 +139,4 @@ def _platform_tool_names() -> set[str]:
         YuxiMemoryMiddleware(""),
         PluginLoaderMiddleware(),
     )
-    return {tool.name for middleware in middlewares for tool in middleware.tools} | {WAIT_COMMAND_TOOL_NAME}
+    return {tool.name for middleware in middlewares for tool in middleware.tools} | COMMAND_TOOL_NAMES

@@ -12,8 +12,6 @@ from yuxi.modules.agents.models.sandbox import SessionCommand
 from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.sandbox import run_commands
 from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
-from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.threads import stop_thread_command
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -21,7 +19,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 
 async def test_user_app_and_thread_must_match_original_command(sessions):
-    """知道命令 ID 的其他用户、APP 或对话都不能读取输出或登记停止。"""
+    """知道命令 ID 的其他用户、APP 或对话都不能读取输出。"""
     run = await start_input_run(sessions)
     now = utc_now()
     command_id = "a" * 32
@@ -53,46 +51,26 @@ async def test_user_app_and_thread_must_match_original_command(sessions):
             (run.uid, "app-a", "other-thread"),
         ):
             assert await repo.list(*scope) == []
-            for stop in (False, True):
-                with pytest.raises(ResourceNotFoundError):
-                    await repo.get(*scope, command_id, stop=stop)
+            with pytest.raises(ResourceNotFoundError):
+                await repo.get_result(*scope, command_id)
     async with sessions() as oracle:
         row = await oracle.get(SessionCommand, command_id)
-        assert not row.stop_requested and row.output == "original" + "结" * 1024
+        assert row.output == "original" + "结" * 1024
     async with sessions.begin() as db:
         repo = SessionCommandRepository(db)
         scope = run.uid, "app-a", run.thread_id
         [visible] = await repo.list(*scope)
         assert visible["command_id"] == command_id
         assert visible["output"] == "结" * 1024 and visible["truncated"]
-        stopped = await repo.get(*scope, command_id, stop=True)
-        assert stopped["stop_requested"] and stopped["output"] == visible["output"]
-        original = await repo.get(*scope, command_id)
-        assert original["output"] == "结" * 1024 and original["truncated"]
+        original = await repo.get_result(*scope, command_id)
+        assert original.output == "结" * 1024 and original.truncated
 
 
-async def test_detach_requires_a_registered_command(sessions):
+async def test_foreground_settlement_requires_a_registered_command(sessions):
     """缺少启动许可时明确失败。"""
     async with sessions.begin() as db:
-        with pytest.raises(RuntimeError, match="命令启动许可记录不存在"):
-            await SessionCommandRepository(db).detach_or_revoke("a" * 32, "owner")
-
-
-async def test_stop_acknowledges_a_durable_request(sessions):
-    """响应返回前，独立事务已经读到停止意图。"""
-    run = await start_input_run(sessions)
-    scope = ActorScope(uid=run.uid, app_id=run.app_id)
-    command_id = "a" * 32
-    async with sessions.begin() as db:
-        await SessionCommandRepository(db).register(scope.uid, scope.app_id, run.thread_id, command_id, run.id, "owner", "sleep 60", 60)
-        row = await db.get(SessionCommand, command_id)
-        row.detached, row.status = True, "running"
-
-    async with sessions() as pending_request:
-        reply = await stop_thread_command(db=pending_request, scope=scope, thread_id=run.thread_id, command_id=command_id)
-        assert reply["stop_requested"] and reply["status"] == "running"
-        async with sessions() as oracle:
-            assert (await oracle.get(SessionCommand, command_id)).stop_requested
+        with pytest.raises(RuntimeError, match="前台命令许可记录不存在"):
+            await SessionCommandRepository(db).settle_foreground("a" * 32, "owner", None)
 
 
 async def test_detached_command_records_unknown_on_thread_failure(sessions):
@@ -151,9 +129,9 @@ async def test_revoked_command_observes_late_execution_error(sessions, monkeypat
     await asyncio.wait_for(reported.wait(), timeout=5)
 
 
-@pytest.mark.parametrize("first", ["window", "executor", "run_ended"])
+@pytest.mark.parametrize("first", ["window", "executor", "run_ended", "foreground_failure", "foreground_lost_result"])
 async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch, first):
-    """先到的是执行接手或软窗口撤回，迟到和重放都不能执行命令。"""
+    """执行器领取、30 秒交接和前台收尾从同一条许可判断命令是否启动。"""
     from sqlalchemy import select, text
 
     from yuxi.modules.agents.models.runs import AgentRun
@@ -178,7 +156,7 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
 
     for args in (("other", "exit 7", 60), ("owner", "exit 0", 60), ("owner", "exit 7", 99)):
         assert not claim(*args)
-    admitted = first == "executor"
+    admitted = first in {"executor", "foreground_lost_result"}
     if admitted:
         assert claim()
         assert not claim()
@@ -196,11 +174,16 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
                     if blocked:
                         break
                     await asyncio.sleep(0.05)
-            assert not await SessionCommandRepository(db).detach_or_revoke(command_id, "owner")
+            assert (await SessionCommandRepository(db).settle_foreground(command_id, "owner", None)).status == "not_started"
         assert not await late
+    elif first in {"foreground_failure", "foreground_lost_result"}:
+        async with sessions.begin() as db:
+            result = await SessionCommandRepository(db).settle_foreground(command_id, "owner", CommandResult("unknown"))
+            assert result.status == ("unknown" if admitted else "not_started")
+        assert not claim()
     elif admitted:
         async with sessions.begin() as db:
-            assert await SessionCommandRepository(db).detach_or_revoke(command_id, "owner")
+            assert (await SessionCommandRepository(db).settle_foreground(command_id, "owner", None)).status == "running"
         assert not claim()
     async with sessions.begin() as db:
         old = await db.get(AgentRun, run.id)
@@ -209,23 +192,39 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
     assert not claim()
     async with sessions() as oracle:
         row = await oracle.get(SessionCommand, command_id)
-        assert row.detached is admitted
-        assert row.status == {"executor": "running", "window": "not_started", "run_ended": "starting"}[first]
+        assert row.detached is (first == "executor")
+        assert row.status == {
+            "executor": "running",
+            "window": "not_started",
+            "run_ended": "starting",
+            "foreground_failure": "not_started",
+            "foreground_lost_result": "unknown",
+        }[first]
         assert (command_id in await SessionCommandRepository(oracle).launched_ids(run.id)) is admitted
 
 
-async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
+async def test_same_checkpoint_call_stays_claimed_after_resume(sessions, monkeypatch):
     """原工具调用只执行一次，接续轮使用不同模型消息时可以重新调用工具。"""
+    from sqlalchemy import text
+
     from yuxi.modules.agents.repositories.runs import AgentRunRepository
+    from yuxi.modules.agents.repositories.sandbox import SandboxRepository
     from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
     from yuxi.modules.agents.services.run_lifecycle import complete_run_runtime_cleanup
 
     run = await start_input_run(sessions)
     scope = {"thread_id": run.thread_id, "turn_id": run.turn_id, "uid": run.uid, "app_id": run.app_id}
     launches = []
+    async with sessions() as db:
+        schema = await db.scalar(text("select current_schema()"))
+    monkeypatch.setenv("PGOPTIONS", f"-c search_path={schema}")
+    executor = SandboxRepository()
+    attempt = run.id, "owner"
 
     def execute(command, timeout, command_id, cancelled):
-        """记录收到运行授权的唯一入口。"""
+        """按实际领取协议进入执行器，再模拟 shell 的退出结果。"""
+        with executor.connect() as connection:
+            assert executor.claim_model_launch(connection, run.uid, *attempt, command_id, command, timeout)
         launches.append(command_id)
         return CommandResult("exited", command, 0)
 
@@ -252,6 +251,7 @@ async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
     async with sessions.begin() as db:
         _, acquired = await AgentRunRepository(db).mark_running(resumed.id, worker_id="new-owner", lease_seconds=60)
         assert acquired
+    attempt = resumed.id, "new-owner"
     continuation = RunCommands(run_id=resumed.id, worker_id="new-owner", **scope)
     same, replay = await continuation.execute("original-message", "same-call", "printf once", None, backend)
     assert original is None and same == launches[0] and replay.status == "exited" and replay.exit_code == 0

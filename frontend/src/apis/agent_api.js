@@ -109,9 +109,6 @@ export const agentApi = {
   getBackgroundCommands: (threadId, signal) =>
     apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/commands`, { signal }),
 
-  stopBackgroundCommand: (threadId, commandId) =>
-    apiPost(`/api/agent/threads/${encodeURIComponent(threadId)}/commands/${encodeURIComponent(commandId)}/stop`, {}),
-
   getThreadModelMetrics: (threadId, signal) =>
     apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/model-metrics`, { signal }),
 

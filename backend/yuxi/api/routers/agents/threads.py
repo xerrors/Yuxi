@@ -8,7 +8,7 @@ from yuxi.api.dependencies.auth import get_db, require_product_user
 from yuxi.api.routers.public_v1.agents.schemas import SessionResponse
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.inputs import create_thread, thread_id_for_creation
-from yuxi.modules.agents.services.threads import get_session_resource, get_thread_model_metrics, list_thread_commands, stop_thread_command
+from yuxi.modules.agents.services.threads import get_session_resource, get_thread_model_metrics, list_thread_commands
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.services.bindings import resolve_authorized_workdir
 
@@ -68,11 +68,3 @@ async def read_thread_model_metrics(thread_id: str, user: User = Depends(require
 async def list_background_commands(thread_id: str, user: User = Depends(require_product_user), db: AsyncSession = Depends(get_db)):
     """为 State 面板读取当前 Web 对话的后台命令。"""
     return await list_thread_commands(db=db, scope=ActorScope(uid=str(user.uid), app_id=None), thread_id=thread_id)
-
-
-@router.post("/{thread_id}/commands/{command_id}/stop")
-async def stop_background_command(
-    thread_id: str, command_id: str, user: User = Depends(require_product_user), db: AsyncSession = Depends(get_db)
-):
-    """登记单个后台进程组的停止意图。"""
-    return await stop_thread_command(db=db, scope=ActorScope(uid=str(user.uid), app_id=None), thread_id=thread_id, command_id=command_id)

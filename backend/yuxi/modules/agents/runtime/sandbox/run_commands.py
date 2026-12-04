@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextvars import ContextVar
+from collections.abc import Collection
 from threading import Event
 from uuid import NAMESPACE_URL, uuid5
 
-from langchain_core.messages import AIMessage
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from yuxi.infrastructure.observability.logging import logger
@@ -24,35 +23,32 @@ _observers: set[asyncio.Task] = set()
 
 
 class RunCommands:
-    """启动由当前 attempt 授权，详情和停止由同一对话持有。"""
+    """启动由当前 attempt 授权，结果只归同一对话。"""
 
-    def __init__(self, *, run_id: str, worker_id: str, turn_id: str, thread_id: str, uid: str, app_id: str | None):
-        """保存 worker 准备的可信执行范围。"""
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        turn_id: str,
+        thread_id: str,
+        uid: str,
+        app_id: str | None,
+        launched_ids: Collection[str] = (),
+    ):
+        """保存可信执行范围和接手时尚需核对的命令。"""
         self.run_id = run_id
         self.owner = worker_id
         self.turn_id = turn_id
         self.thread_id = thread_id
         self.scope = (uid, app_id, thread_id)
+        self.retry_command_ids: set[str] = set(launched_ids)
         self._foreground: set[Event] = set()
 
     def command_id(self, message_id, call_id):
         """标识 checkpoint 中的一次模型调用，跨 attempt 保持稳定。"""
         identity = json.dumps(["yuxi:execute", self.thread_id, self.turn_id, message_id, call_id])
         return uuid5(NAMESPACE_URL, identity).hex
-
-    def validate_retry_checkpoint(self, launched_ids, snapshot):
-        """只有当前 Run 且覆盖全部已领取调用的 checkpoint 可以接续。"""
-        if (snapshot.metadata or {}).get("yuxi_run_id") == self.run_id:
-            saved = {
-                self.command_id(message.id, call["id"])
-                for message in snapshot.values.get("messages", ())
-                if isinstance(message, AIMessage) and message.id
-                for call in message.tool_calls
-                if call["name"] == "execute" and call.get("id")
-            }
-            if launched_ids <= saved:
-                return
-        raise RuntimeError("缺少覆盖已启动命令的原 Run checkpoint，无法安全恢复")
 
     async def execute(self, message_id, call_id, command, timeout, backend):
         """同一 checkpoint 工具调用只登记一次；执行器领取后才允许转后台。"""
@@ -69,29 +65,27 @@ class RunCommands:
                 repo = SessionCommandRepository(db)
                 registered = await repo.register(*self.scope, command_id, self.run_id, self.owner, command, seconds)
                 if not registered:
-                    return command_id, self._result(await repo.get(*self.scope, command_id))
+                    return command_id, await repo.get_result(*self.scope, command_id)
 
             execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, command_id, cancelled))
             done, _ = await asyncio.wait({execution}, timeout=COMMAND_WAIT_SECONDS)
+            result = None
             if done:
                 execution = None
                 result = done.pop().result()
-                async with pg_manager.get_async_session_context() as db:
-                    await SessionCommandRepository(db).finish_foreground(command_id, self.owner, result)
-                return None if result.status == "exited" else command_id, result
-
             async with pg_manager.get_async_session_context() as db:
-                await self._lock_run(db)
-                detached = await SessionCommandRepository(db).detach_or_revoke(command_id, self.owner)
-            if not detached:
-                cancelled.set()
-                return command_id, CommandResult("not_started")
-
-            monitor = asyncio.create_task(self._observe(execution, command_id, cancelled))
-            _observers.add(monitor)
-            monitor.add_done_callback(_observers.discard)
-            execution = None
-            return command_id, CommandResult("running")
+                if result is None:
+                    await self._lock_run(db)
+                receipt = await SessionCommandRepository(db).settle_foreground(command_id, self.owner, result)
+            if execution is not None:
+                if receipt.status == "running":
+                    monitor = asyncio.create_task(self._observe(execution, command_id, cancelled))
+                    _observers.add(monitor)
+                    monitor.add_done_callback(_observers.discard)
+                    execution = None
+                else:
+                    cancelled.set()
+            return None if receipt.status == "exited" else command_id, receipt
         except BaseException:
             cancelled.set()
             raise
@@ -104,7 +98,7 @@ class RunCommands:
         """读取对话范围内的指定原执行。"""
         async with pg_manager.get_async_session_context() as db:
             try:
-                return await SessionCommandRepository(db).get(*self.scope, command_id)
+                return await SessionCommandRepository(db).get_result(*self.scope, command_id)
             except ResourceNotFoundError:
                 return None
 
@@ -112,24 +106,24 @@ class RunCommands:
         """每次最多等待 30 秒，到点返回最后一次读取的状态。"""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + COMMAND_WAIT_SECONDS
-        row = None
+        result = None
         try:
             async with asyncio.timeout_at(deadline):
-                while row := await self.read(command_id):
-                    if row["status"] != "running":
+                while result := await self.read(command_id):
+                    if result.status != "running":
                         break
                     await asyncio.sleep(1)
         except (TimeoutError, PoolTimeoutError) as error:
-            if row is None:
+            if result is None:
                 raise TimeoutError from error
-        return self._result(row) if row else None
+        return result
 
     async def summaries(self):
         """为模型提供可用于领取原结果的编号和状态。"""
         async with pg_manager.get_async_session_context() as db:
             return await SessionCommandRepository(db).list(*self.scope)
 
-    def stop(self):
+    def cancel_foreground(self):
         """运行结束只取消尚未交付给对话的执行。"""
         for cancelled in self._foreground:
             cancelled.set()
@@ -141,7 +135,7 @@ class RunCommands:
             raise RuntimeError("沙盒命令需要仍在运行的原 Run")
 
     async def _observe(self, execution, command_id, cancelled):
-        """续写状态、转发停止意图，终态到达后才写输出。"""
+        """续写后台命令心跳，终态到达后保存结果。"""
         last_write = utc_now()
         result = None
         try:
@@ -156,7 +150,7 @@ class RunCommands:
                             result = CommandResult("unknown")
                 try:
                     async with pg_manager.get_async_session_context() as db:
-                        stop = await SessionCommandRepository(db).observe(command_id, self.owner, result)
+                        await SessionCommandRepository(db).observe(command_id, self.owner, result)
                 except Exception:
                     if utc_now() - last_write >= OBSERVER_TIMEOUT:
                         logger.exception("后台命令观察者失去持久存储，停止原执行")
@@ -167,24 +161,14 @@ class RunCommands:
                 last_write = utc_now()
                 if result is not None:
                     return
-                if stop:
-                    cancelled.set()
         finally:
             if not execution.done():
                 cancelled.set()
             if result is None:
                 execution.add_done_callback(_report_execution_failure)
 
-    @staticmethod
-    def _result(row):
-        """从对话中的记录生成工具结果。"""
-        return CommandResult(row["status"], row["output"], row["exit_code"], row["truncated"])
-
 
 def _report_execution_failure(task: asyncio.Task[CommandResult]) -> None:
     """领取执行线程的异常，只记录类型以避免泄露命令内容。"""
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.error("沙盒命令执行失败，异常类型={}", type(error).__name__)
-
-
-run_commands: ContextVar[RunCommands | None] = ContextVar("run_commands", default=None)

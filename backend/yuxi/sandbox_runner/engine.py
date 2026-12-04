@@ -159,8 +159,6 @@ class DockerEngine:
             ) as response,
         ):
             self._check(response)
-            if observe is not None:
-                observe(b"")
             for chunk in response.iter_raw():
                 # 先查期限再消费帧：超期时立即携带已收输出中断流。
                 if deadline is not None and time.monotonic() >= deadline:

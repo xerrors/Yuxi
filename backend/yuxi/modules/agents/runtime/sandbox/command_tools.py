@@ -12,14 +12,16 @@ from yuxi.modules.agents.runtime.sandbox.backend import UserSandboxBackend
 from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 
+EXECUTE_TOOL_NAME = "execute"
 WAIT_COMMAND_TOOL_NAME = "wait_command"
+COMMAND_TOOL_NAMES = frozenset({EXECUTE_TOOL_NAME, WAIT_COMMAND_TOOL_NAME})
 _INTERRUPT_TOOLS = frozenset({"ask_user_question", "wait_inputs", "wait_sessions"})
 
 
 def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> list[BaseTool]:
     """为当前 Run 装配沙盒命令的模型工具。"""
 
-    @tool
+    @tool(EXECUTE_TOOL_NAME)
     async def execute(
         command: Annotated[str, Field(min_length=1)],
         runtime: ToolRuntime,
@@ -45,13 +47,19 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
             None,
         )
         if model_message is None or not model_message.id:
-            return _error("execute", call_id, "Could not identify the original tool call. This request did not start a command.")
+            return _error(
+                EXECUTE_TOOL_NAME,
+                call_id,
+                "Could not identify the original tool call. This request did not start a command.",
+            )
         if any(call["name"] in _INTERRUPT_TOOLS for call in model_message.tool_calls):
             return _error(
-                "execute", call_id, "Call execute separately from tools that pause the Run. This request did not start a command."
+                EXECUTE_TOOL_NAME,
+                call_id,
+                "Call execute separately from tools that pause the Run. This request did not start a command.",
             )
         command_id, result = await commands.execute(model_message.id, call_id, command, timeout, backend)
-        return _message("execute", call_id, command_id, result)
+        return _message(EXECUTE_TOOL_NAME, call_id, command_id, result)
 
     @tool(WAIT_COMMAND_TOOL_NAME)
     async def wait_command(runtime: ToolRuntime, command_id: Annotated[str | None, Field(pattern=r"^[0-9a-f]{32}$")] = None) -> ToolMessage:
@@ -77,13 +85,17 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
             result = await commands.wait(command_id)
         except TimeoutError:
             return _error(
-                "wait_command", runtime.tool_call_id, "Timed out reading command status. Retry wait_command with the same command ID."
+                WAIT_COMMAND_TOOL_NAME,
+                runtime.tool_call_id,
+                "Timed out reading command status. Retry wait_command with the same command ID.",
             )
         if result is None:
             return _error(
-                "wait_command", runtime.tool_call_id, "Command is unavailable in this conversation. This request did not execute a command."
+                WAIT_COMMAND_TOOL_NAME,
+                runtime.tool_call_id,
+                "Command is unavailable in this conversation. This request did not execute a command.",
             )
-        return _message("wait_command", runtime.tool_call_id, command_id, result)
+        return _message(WAIT_COMMAND_TOOL_NAME, runtime.tool_call_id, command_id, result)
 
     return [execute, wait_command]
 
@@ -125,5 +137,5 @@ def is_command_receipt(message) -> bool:
     """识别对话私有回执，普通 execute 的同步输出沿用文件卸载。"""
     return isinstance(message, ToolMessage) and (
         message.name == WAIT_COMMAND_TOOL_NAME
-        or (message.name == "execute" and isinstance(message.artifact, dict) and "command_id" in message.artifact)
+        or (message.name == EXECUTE_TOOL_NAME and isinstance(message.artifact, dict) and "command_id" in message.artifact)
     )

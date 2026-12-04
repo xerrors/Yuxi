@@ -15,7 +15,6 @@ import uuid
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import partial
 from typing import Literal
 
 from arq.worker import RetryJob
@@ -545,11 +544,11 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
     thread_id = run.thread_id
     user = None
     from yuxi.modules.agents.runtime.sandbox import sandbox_run_env, sandbox_run_owner
-    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands, run_commands
+    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 
     sandbox_owner_token = sandbox_run_owner.set((run_id, worker_id))
     sandbox_env_token = sandbox_run_env.set(None)
-    command_token = run_commands.set(None)
+    commands: RunCommands | None = None
     run_ctx = RunContext(run_id=run_id, worker_id=worker_id, uid=uid)
     writer = PublicEventWriter(
         run_id=run_id,
@@ -645,15 +644,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             raise asyncio.CancelledError(f"run {run_id} cancelled after manifest recorded")
 
         context = prepared_execution.context
-        commands = RunCommands(
-            run_id=run_id,
-            worker_id=worker_id,
-            turn_id=turn_id,
-            thread_id=thread_id,
-            uid=uid,
-            app_id=run.app_id,
-        )
-        run_commands.set(commands)
         meta = {
             "run_id": run_id,
             "turn_id": turn_id,
@@ -688,9 +678,17 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             # 密钥只留在本次执行上下文；并发命令复用，重试 attempt 重新取快照。
             saved_env = await AgentEnvRepository(db).get_by_uid(uid)
             sandbox_run_env.set(dict(saved_env.env or {}) if saved_env else {})
-            launched_ids = await SessionCommandRepository(db).launched_ids(run_id)
+            commands = RunCommands(
+                run_id=run_id,
+                worker_id=worker_id,
+                turn_id=turn_id,
+                thread_id=thread_id,
+                uid=uid,
+                app_id=run.app_id,
+                launched_ids=await SessionCommandRepository(db).launched_ids(run_id),
+            )
             stream = stream_agent_execution(
-                validate_retry_checkpoint=partial(commands.validate_retry_checkpoint, launched_ids) if launched_ids else None,
+                commands=commands,
                 thread_id=thread_id,
                 meta=meta,
                 current_user=user,
@@ -844,9 +842,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             worker_id=worker_id,
         )
     finally:
-        if commands := run_commands.get():
-            commands.stop()
-        run_commands.reset(command_token)
+        if commands is not None:
+            commands.cancel_foreground()
         sandbox_run_env.reset(sandbox_env_token)
         sandbox_run_owner.reset(sandbox_owner_token)
         await run_ctx.close()

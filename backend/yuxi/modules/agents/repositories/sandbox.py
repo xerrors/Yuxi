@@ -14,11 +14,12 @@ from yuxi.modules.agents.runtime_locks import user_environment_lock_key
 from yuxi.shared.errors import StateConflictError
 
 # 仅健康观察者拥有的命令可延长已完成 Run 的沙盒寿命。
-RETAINED_COMMANDS_SQL = """
-    SELECT c.id FROM session_commands c
-    WHERE c.run_id=r.id AND c.detached AND c.status='running'
-      AND c.observed_at > now() - interval '30 seconds'
-      AND (r.status IN ('completed','interrupted','yielded') OR (r.status='running' AND r.worker_id=c.owner AND r.lease_expires_at>now()))
+RETAINED_COMMANDS_FROM = """
+    FROM session_commands retained
+    WHERE retained.run_id=r.id AND retained.detached AND retained.status='running'
+      AND retained.observed_at > now() - interval '30 seconds'
+      AND (r.status IN ('completed','interrupted','yielded') OR
+           (r.status='running' AND r.worker_id=retained.owner AND r.lease_expires_at>now()))
 """
 
 
@@ -84,7 +85,8 @@ class SandboxRepository:
         """只读 Run 的执行归属与清理责任，不取得生命周期行锁。"""
         with self.connect() as connection:
             return connection.execute(
-                f"SELECT uid,status,worker_id,lease_expires_at,runtime_cleanup_pending, ARRAY({RETAINED_COMMANDS_SQL}) AS background_ids "
+                "SELECT uid,status,worker_id,lease_expires_at,runtime_cleanup_pending, "
+                f"ARRAY(SELECT DISTINCT retained.owner {RETAINED_COMMANDS_FROM}) AS background_owners "
                 "FROM agent_runs r WHERE id=%s",
                 (run_id,),
             ).fetchone()
@@ -115,7 +117,7 @@ class SandboxRepository:
         if run_id is not None:
             return connection.execute(
                 "SELECT sc.* FROM sandbox_commands sc JOIN agent_runs r ON r.id=sc.run_id "
-                f"WHERE sc.uid=%s AND sc.run_id=%s AND sc.id NOT IN ({RETAINED_COMMANDS_SQL})",
+                f"WHERE sc.uid=%s AND sc.run_id=%s AND sc.id NOT IN (SELECT retained.id {RETAINED_COMMANDS_FROM})",
                 (uid, run_id),
             ).fetchall()
         return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
@@ -151,11 +153,10 @@ class SandboxRepository:
             "SELECT uid,status,worker_id,lease_expires_at > now() AS lease_valid FROM agent_runs WHERE id=%s",
             (run_id,),
         ).fetchone()
-        if run and run["uid"] == uid and run["status"] == "running" and run["worker_id"] == worker_id:
-            if not run["lease_valid"]:
-                raise StateConflictError("Run 执行租约已过期", code="lease_lost")
-            return
-        raise StateConflictError("Run 已取消或执行 owner 已改变", code="lease_lost")
+        if not run or run["uid"] != uid or run["status"] != "running" or run["worker_id"] != worker_id:
+            raise StateConflictError("Run 已取消或执行 owner 已改变", code="lease_lost")
+        if not run["lease_valid"]:
+            raise StateConflictError("Run 执行租约已过期", code="lease_lost")
 
     def command_started(self, command_id: str, pgid: int) -> None:
         """保存真实启动事件的进程组。"""
@@ -183,7 +184,7 @@ class SandboxRepository:
             return connection.execute(
                 "SELECT c.* FROM sandbox_commands c LEFT JOIN agent_runs r ON r.id=c.run_id "
                 "WHERE c.phase='cleanup' OR c.deadline<=now() OR (c.run_id IS NOT NULL AND "
-                f"c.id NOT IN ({RETAINED_COMMANDS_SQL}) AND "
+                f"c.id NOT IN (SELECT retained.id {RETAINED_COMMANDS_FROM}) AND "
                 "(r.id IS NULL OR r.worker_id IS DISTINCT FROM c.owner OR r.status NOT IN ('running','cancel_requested') "
                 "OR r.lease_expires_at IS NULL OR r.lease_expires_at<=now()))",
             ).fetchall()

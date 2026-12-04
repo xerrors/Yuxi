@@ -439,7 +439,7 @@ class ContainerSandboxProvider:
             return "run_missing"
         if workspace_uid_dirname(str(row["uid"])) != safe_uid:
             return "uid_mismatch"
-        if row.get("background_ids"):
+        if owner in row["background_owners"]:
             return None
         if row["status"] not in {"running", "cancel_requested"}:
             return "run_terminal"

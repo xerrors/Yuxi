@@ -255,9 +255,7 @@ class CubeSandboxProvider:
         tail_limit = min(budget, MODEL_COMMAND_OUTPUT_BYTES)
         tail_truncated = False
         stopped = False
-        exited_naturally = False
         timed_out = False
-        status = "exited"
         exit_code = None
         failure = None
         pgid = None
@@ -296,8 +294,6 @@ class CubeSandboxProvider:
                     pgid = int(event["start"]["pid"])
                     self.repository.command_started(command_id, pgid)
                 if cancelled.is_set():
-                    status = "cancelled"
-                    exit_code = 143
                     break
                 data = event.get("data", {})
                 for channel in ("stdout", "stderr"):
@@ -313,11 +309,10 @@ class CubeSandboxProvider:
                     # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
                     finished.set()
                     watcher.join()
-                    exited_naturally = not cancelled.is_set()
                     # shell 终态不保证普通后台子进程退出，明确收尾同一组。
                     self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
                     stopped = True
-            if exit_code is None:
+            if exit_code is None and not cancelled.is_set():
                 raise RuntimeError("命令未取得可靠终态")
         except Exception as exc:
             if not model_command:
@@ -337,21 +332,24 @@ class CubeSandboxProvider:
                 try:
                     self.repository.finish_command(uid, command_id)
                 except Exception as exc:
-                    if not (model_command and exited_naturally and status == "exited" and failure is None):
+                    if not (model_command and exit_code is not None and failure is None):
                         raise
                     logger.warning("Cube 命令已退出，清理记录更新失败，异常类型={}", type(exc).__name__)
 
         text = output.decode("utf-8", errors="replace")
         if not model_command:
-            return CommandResult(status, text, exit_code, truncated)
+            if exit_code is None:
+                return CommandResult("cancelled", text, 143, truncated)
+            return CommandResult("exited", text, exit_code, truncated)
 
-        if stopped and cancelled.is_set() and not exited_naturally:
+        if exit_code is None and cancelled.is_set() and stopped:
             status = "timed_out" if timed_out else "cancelled"
-            exit_code = None
         elif failure is not None:
             raise failure
-        elif not exited_naturally or status == "cancelled":
+        elif exit_code is None:
             return CommandResult("unknown")
+        else:
+            status = "exited"
         return CommandResult(status, text, exit_code, truncated, tail.decode("utf-8", errors="replace"), tail_truncated)
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:

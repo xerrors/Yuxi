@@ -545,7 +545,7 @@ class ContainerManager:
             if owner and labels.get("yuxi.owner") != owner:
                 return {"deleted": False, "reason": "owner_mismatch"}
             row = self.repository.run_owner(run_id)
-            if row and row.get("background_ids"):
+            if row and labels.get("yuxi.owner") in row["background_owners"]:
                 return {"deleted": False, "reason": "background_command"}
             self._cleanup_stdin_dir(labels, run_id)
             self.engine.remove_container(info["Id"])

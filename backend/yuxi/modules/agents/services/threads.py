@@ -184,14 +184,6 @@ async def list_thread_commands(*, db: AsyncSession, scope: ActorScope, thread_id
     return await SessionCommandRepository(db).list(scope.uid, scope.app_id, thread_id)
 
 
-async def stop_thread_command(*, db: AsyncSession, scope: ActorScope, thread_id: str, command_id: str) -> dict:
-    """在返回停止回执前提交意图，随后的列表读取可以看到它。"""
-    await require_thread(db=db, scope=scope, thread_id=thread_id)
-    command = await SessionCommandRepository(db).get(scope.uid, scope.app_id, thread_id, command_id, stop=True)
-    await db.commit()
-    return command
-
-
 async def get_thread_model_metrics(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> dict[str, float | int | None]:
     """读取当前 Web 会话中已完成的主模型流统计。"""
     session = await require_thread(db=db, scope=scope, thread_id=thread_id)

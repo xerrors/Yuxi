@@ -4,11 +4,13 @@ import asyncio
 from contextlib import aclosing
 
 import pytest
-from langchain_core.messages import AIMessageChunk, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.types import Command
 
+from yuxi.modules.agents.runtime.agent_backends.chatbot.graph import ChatbotAgent
 from yuxi.modules.agents.runtime.base import BaseAgent, GraphExecutionResult
 from yuxi.modules.agents.runtime.context import BaseContext
+from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 from yuxi.modules.agents.services.message_recorder import tool_event_output
 
 
@@ -203,7 +205,8 @@ async def test_stream_with_state_preserves_protocol_sequence_and_timestamp():
 
 
 @pytest.mark.asyncio
-async def test_retry_uses_validated_checkpoint_with_completed_parallel_writes():
+@pytest.mark.parametrize("missing", [None, "run", "call"])
+async def test_retry_uses_validated_checkpoint_with_completed_parallel_writes(monkeypatch, missing):
     """核验后线程出现新 head，恢复仍使用原快照并复用已完成的并行写入。"""
     from typing import TypedDict
 
@@ -216,6 +219,7 @@ async def test_retry_uses_validated_checkpoint_with_completed_parallel_writes():
         label: str
         saved: str
         answer: str
+        messages: list[AIMessage]
 
     committed = asyncio.Event()
 
@@ -260,24 +264,48 @@ async def test_retry_uses_validated_checkpoint_with_completed_parallel_writes():
         builder.add_edge(START, name)
         builder.add_edge(name, END)
     graph = builder.compile(checkpointer=Saver())
-    cfg = {"configurable": {"thread_id": "thread"}}
+    cfg = {
+        "configurable": {"thread_id": "thread"},
+        "metadata": {"yuxi_run_id": "other-run" if missing == "run" else "run"},
+    }
+    message = AIMessage(id="model", content="", tool_calls=[{"name": "execute", "args": {}, "id": "call"}])
+    messages = [] if missing == "call" else [message]
     with pytest.raises(RuntimeError, match="injected"):
-        await graph.ainvoke({"label": "original"}, cfg)
+        await graph.ainvoke({"label": "original", "messages": messages}, cfg)
 
-    class Agent(BaseAgent):
-        """使用和 worker 相同的图流恢复入口。"""
+    commands = RunCommands(run_id="run", worker_id="retry-worker", turn_id="turn", thread_id="thread", uid="uid", app_id=None)
+    command_id = commands.command_id("model", "call")
+    commands.retry_command_ids.add(command_id)
+
+    class Agent(ChatbotAgent):
+        """用最小执行图验证 Chatbot 实际的恢复入口。"""
 
         async def get_graph(self, **kwargs):
+            assert kwargs["commands"] is commands
             return graph
 
-    def validate(snapshot):
-        """校验时插入更新的 head，模拟旧 attempt 迟到的写入。"""
+    context = BaseContext(uid="uid", thread_id="thread")
+    if missing is not None:
+        async with aclosing(Agent().stream_messages_with_state([], context=context, commands=commands)) as events:
+            with pytest.raises(RuntimeError, match="原 Run checkpoint"):
+                await anext(events)
+        assert commands.retry_command_ids == {command_id}
+        assert calls == ["original"]
+        return
+
+    get_state = graph.aget_state
+
+    async def read_before_late_write(config):
+        """恢复读到原快照后模拟旧 attempt 改写线程 head。"""
+        snapshot = await get_state(config)
         assert snapshot.next == ("pending",)
         ancestor = list(graph.get_state_history(cfg))[-1]
         graph.update_state(ancestor.config, {"label": "late"}, as_node="pending")
+        return snapshot
 
-    context = BaseContext(uid="uid", thread_id="thread", worker_id="retry-worker")
-    events = [item async for item in Agent().stream_messages_with_state([], context=context, validate_retry_checkpoint=validate)]
-    assert events[-1].checkpoint.values == {"label": "original", "saved": "original", "answer": "original"}
+    monkeypatch.setattr(graph, "aget_state", read_before_late_write)
+    events = [item async for item in Agent().stream_messages_with_state([], context=context, commands=commands)]
+    assert events[-1].checkpoint.values == {"label": "original", "saved": "original", "answer": "original", "messages": messages}
+    assert not commands.retry_command_ids
     assert calls == ["original"]
-    assert (await graph.aget_state(cfg)).values["label"] == "late-final"
+    assert (await get_state(cfg)).values["label"] == "late-final"

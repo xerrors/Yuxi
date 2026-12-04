@@ -833,10 +833,19 @@ async def test_scheduled_task_migration_preserves_plans_and_repairs_only_matchin
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE agent_runs (id varchar(64) primary key)"))
         await upgrade_session_commands(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE session_commands ADD COLUMN stop_requested boolean NOT NULL"))
+        await upgrade_session_commands(manager)
         await upgrade_session_commands(manager)
         assert await get_schema_versions(manager) == {"business": 10, "knowledge": 2}
         await require_current_schema(manager)
         async with engine.begin() as conn:
+            assert not await conn.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                    "AND table_name = 'session_commands' AND column_name = 'stop_requested')"
+                )
+            )
             rows = await conn.execute(
                 text("SELECT id,status,input_id,error_message,target,dispatch_failures FROM scheduled_agent_runs ORDER BY id")
             )

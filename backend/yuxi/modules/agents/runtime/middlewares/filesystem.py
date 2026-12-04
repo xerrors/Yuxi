@@ -4,7 +4,7 @@ from deepagents.backends import CompositeBackend
 from deepagents.middleware.filesystem import TOOLS_EXCLUDED_FROM_EVICTION, FilesystemMiddleware, FsToolName
 
 from yuxi.modules.agents.runtime.sandbox.command_tools import create_command_tools, is_command_receipt
-from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
+from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 
 # 知识库工具自带分页。后台命令结果绑定 Thread，不能卸载到共享 Workdir。
 _TOOL_RESULT_EVICTION_EXEMPT_TOOLS = frozenset(TOOLS_EXCLUDED_FROM_EVICTION) | {"open_kb_document"}
@@ -25,18 +25,15 @@ def create_agent_filesystem_middleware(
     tool_token_limit_before_evict: int | None = None,
     *,
     backend: CompositeBackend | None,
+    commands: RunCommands | None = None,
 ) -> FilesystemMiddleware:
-    """统一注册文件与命令工具，执行图内为当前 Run 装配对话命令。"""
-    commands = run_commands.get() if backend is not None else None
-    tools = list(_AGENT_FS_TOOLS)
-    if commands is None:
-        tools.append("execute")
+    """注册文件工具，有沙盒和当前 Run 时再注册对话命令。"""
     middleware = YuxiFilesystemMiddleware(
         backend=backend,
         tool_token_limit_before_evict=tool_token_limit_before_evict,
-        tools=tools,
+        tools=list(_AGENT_FS_TOOLS),
     )
-    if commands is not None:
+    if backend is not None and commands is not None:
         middleware.tools.extend(create_command_tools(commands, backend.default))
     return middleware
 

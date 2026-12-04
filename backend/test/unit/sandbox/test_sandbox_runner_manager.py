@@ -122,6 +122,7 @@ def run_owner(monkeypatch):
         "uid": "one",
         "status": "running",
         "worker_id": "worker:1",
+        "background_owners": [],
         "lease_expires_at": utc_now() + timedelta(hours=1),
         "runtime_cleanup_pending": False,
     }

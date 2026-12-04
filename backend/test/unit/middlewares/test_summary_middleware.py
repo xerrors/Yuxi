@@ -1106,20 +1106,28 @@ async def test_command_output_stays_out_of_shared_history(mode, name):
         assert json.loads(receipt.content)["output"] == result.output[-160:]
         messages.extend([HumanMessage(content=f"read {scope}"), ai, receipt])
 
+    calls = 0
+
     async def handler(request: ModelRequest) -> ModelResponse:
-        """捕获模型收到的近期工具回执。"""
+        """验证短历史确实在服务端拒绝后缩短回执。"""
+        nonlocal calls
+        calls += 1
         visible = next(
             message for message in request.messages if isinstance(message, ToolMessage) and message.tool_call_id == "call-recent"
         )
         assert "b" * 32 in visible.content
+        if mode == "short-history-overflow" and calls == 1:
+            assert "recent-private-output" in visible.content
+            raise ContextOverflowError("server context limit")
         assert ("recent-private-output" in visible.content) == (mode == "normal")
         return ModelResponse(result=[AIMessage(content="ok")])
 
-    await middleware._awrap_model_call_with_compaction(_model_request(messages), handler, messages, overflow_triggered=mode != "normal")
-
     if mode == "short-history-overflow":
-        assert not backend.writes
+        middleware._trigger_tokens = 100_000
+        await middleware.awrap_model_call(_model_request(messages), handler)
+        assert calls == 2 and not backend.writes
     else:
+        await middleware._awrap_model_call_with_compaction(_model_request(messages), handler, messages, overflow_triggered=mode != "normal")
         [(path, history)] = backend.writes
         assert path.startswith(VIRTUAL_PATH_CONVERSATION_HISTORY)
         assert "a" * 32 in history and "private-output" not in history

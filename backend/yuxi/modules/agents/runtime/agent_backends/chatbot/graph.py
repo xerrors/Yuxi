@@ -1,14 +1,17 @@
+from contextlib import aclosing
+
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
+from langchain_core.messages import AIMessage
 
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
 from yuxi.modules.agents.runtime.agent_backends.chatbot.prompt import build_prompt_with_context
 from yuxi.modules.agents.runtime.agent_backends.chatbot.state import ChatBotState
-from yuxi.modules.agents.runtime.base import BaseAgent
+from yuxi.modules.agents.runtime.base import BaseAgent, GraphExecutionResult
 from yuxi.modules.agents.runtime.checkpoint_cleanup import CheckpointCleanupModel
-from yuxi.modules.agents.runtime.context import DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS
+from yuxi.modules.agents.runtime.context import DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS, BaseContext
 from yuxi.modules.agents.runtime.middlewares import (
     ImageInputCompatibilityMiddleware,
     NetworkRetryMiddleware,
@@ -25,6 +28,8 @@ from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_file
 from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware, PluginMiddleware
 from yuxi.modules.agents.runtime.middlewares.skills import SkillsMiddleware
 from yuxi.modules.agents.runtime.sandbox.backend import create_agent_composite_backend
+from yuxi.modules.agents.runtime.sandbox.command_tools import EXECUTE_TOOL_NAME
+from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware, normalize_tool_approval_mode
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
@@ -33,7 +38,7 @@ from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
-async def _build_middlewares(context, backend, *, cleanup_model=None):
+async def _build_middlewares(context, backend, *, commands: RunCommands | None = None, cleanup_model=None):
     """构建中间件列表"""
     middlewares = [
         # 最外层隔离普通工具异常，保留取消与 interrupt 的传播。
@@ -49,6 +54,7 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
             create_agent_filesystem_middleware(
                 getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024,
                 backend=backend,
+                commands=commands,
             ),
             SkillsMiddleware(),
             PluginLoaderMiddleware(),
@@ -106,7 +112,7 @@ class ChatbotAgent(BaseAgent):
     description = "基础的对话机器人，可以回答问题，可在配置中启用需要的工具。"
     context_schema = ChatBotContext
 
-    async def get_graph(self, *, context, checkpoint_only: bool = False, **kwargs):
+    async def get_graph(self, *, context, commands: RunCommands | None = None, checkpoint_only: bool = False, **kwargs):
         """构建执行图；checkpoint_only 仅供归属已验证的取消服务使用状态 API。"""
         if checkpoint_only:
             model = CheckpointCleanupModel()
@@ -125,7 +131,7 @@ class ChatbotAgent(BaseAgent):
                 max_retries=0,
                 metadata={"yuxi_session_model": True},
             )
-            middlewares = await _build_middlewares(context, backend)
+            middlewares = await _build_middlewares(context, backend, commands=commands)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
         for tool in tools:
@@ -139,3 +145,65 @@ class ChatbotAgent(BaseAgent):
             state_schema=ChatBotState,
             checkpointer=get_langgraph_checkpointer(pg_manager),
         )
+
+    async def _stream_input_with_state(
+        self,
+        graph_input,
+        *,
+        context: BaseContext,
+        commands: RunCommands | None = None,
+        on_prepared=None,
+        **stream_options,
+    ):
+        """首次执行与接手续图共用一个图流，恢复时只读取接手者的结果。"""
+        graph = await self.get_graph(context=context, commands=commands)
+        config = self._graph_input_config(context, **stream_options)
+        context.steer_before_model = False
+        stream_config = config
+        recovery_owner = None
+        if commands is not None and commands.retry_command_ids:
+            snapshot = await graph.aget_state(config)
+            saved = set()
+            if (snapshot.metadata or {}).get("yuxi_run_id") == commands.run_id:
+                saved = {
+                    commands.command_id(message.id, call["id"])
+                    for message in snapshot.values.get("messages", ())
+                    if isinstance(message, AIMessage) and message.id
+                    for call in message.tool_calls
+                    if call["name"] == EXECUTE_TOOL_NAME and call.get("id")
+                }
+            if not commands.retry_command_ids <= saved:
+                raise RuntimeError("缺少覆盖已启动命令的原 Run checkpoint，无法安全恢复")
+            # 同一 attempt 后续续图复用工具实例，只在接手时校验旧调用。
+            commands.retry_command_ids.clear()
+            if not snapshot.tasks or any(task.interrupts and not task.result for task in snapshot.tasks):
+                yield GraphExecutionResult(checkpoint=snapshot)
+                return
+
+            # 固定根快照并继续未完成的任务，避免重放输入和已完成的并行写入。
+            graph_input = None
+            recovery_owner = {"yuxi_worker_id": commands.owner}
+            stream_config = {
+                **config,
+                "metadata": {**config.get("metadata", {}), **recovery_owner},
+                "configurable": {
+                    **config["configurable"],
+                    "checkpoint_ns": "",
+                    "checkpoint_map": {"": snapshot.config["configurable"]["checkpoint_id"]},
+                },
+            }
+
+        events = self._stream_graph_events(graph, graph_input, context=context, config=stream_config, on_prepared=on_prepared)
+        async with aclosing(events) as stream:
+            async for event in stream:
+                yield event
+
+        if recovery_owner is None:
+            checkpoint = await graph.aget_state(config)
+        else:
+            # 旧 attempt 可能迟交 checkpoint，按接手者的身份读回本次结果。
+            async with aclosing(graph.aget_state_history(config, filter=recovery_owner, limit=1)) as history:
+                checkpoint = await anext(history, None)
+            if checkpoint is None:
+                raise RuntimeError("恢复执行缺少本 attempt 的最终 checkpoint")
+        yield GraphExecutionResult(checkpoint=checkpoint, steer_before_model=context.steer_before_model)

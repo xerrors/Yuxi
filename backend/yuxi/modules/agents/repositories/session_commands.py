@@ -23,23 +23,33 @@ def has_session_commands(thread_ids, uid):
     return select(SessionCommand.id).where(SessionCommand.uid == uid, SessionCommand.thread_id.in_(thread_ids), live_command()).exists()
 
 
-def command_view(row: SessionCommand) -> dict:
-    """观察者失联时明确显示结果未知；控制请求与进程退出分别表示。"""
+def _stored_result(row: SessionCommand) -> CommandResult:
+    """从持久记录读取短尾，观察者失联时显示结果未知。"""
     status = row.status
     if not row.detached and status in {"starting", "running"}:
         status = "unknown"
     elif status == "running" and row.observed_at + OBSERVER_TIMEOUT <= utc_now():
         status = "unknown"
+    return CommandResult(
+        status=status,
+        output=row.output[-COMMAND_PREVIEW_CHARS:],
+        exit_code=row.exit_code,
+        truncated=row.truncated or len(row.output) > COMMAND_PREVIEW_CHARS,
+    )
+
+
+def command_view(row: SessionCommand) -> dict:
+    """为 State 列表提供命令与执行结果。"""
+    result = _stored_result(row)
     return {
         "command_id": row.id,
         "command": row.command,
         "started_at": row.started_at,
         "timeout_seconds": row.timeout_seconds,
-        "status": status,
-        "stop_requested": row.stop_requested,
-        "output": row.output[-COMMAND_PREVIEW_CHARS:],
-        "truncated": row.truncated or len(row.output) > COMMAND_PREVIEW_CHARS,
-        "exit_code": row.exit_code,
+        "status": result.status,
+        "output": result.output,
+        "truncated": result.truncated,
+        "exit_code": result.exit_code,
     }
 
 
@@ -77,18 +87,13 @@ class SessionCommandRepository:
         visible = scope.where(fresh | SessionCommand.id.in_(recent)).order_by(fresh.desc(), SessionCommand.started_at.desc())
         return [command_view(row) for row in await self.db.scalars(visible)]
 
-    async def get(self, uid, app_id, thread_id, command_id, *, stop=False):
-        """精确读取或锁定一条记录登记停止意图，终态可重复读取。"""
+    async def get_result(self, uid, app_id, thread_id, command_id) -> CommandResult:
+        """按原编号读取执行结果。"""
         stmt = self.scoped(uid, app_id, thread_id).where(SessionCommand.id == command_id)
-        if stop:
-            stmt = stmt.where(SessionCommand.detached).with_for_update()
         row = await self.db.scalar(stmt)
         if row is None:
             raise ResourceNotFoundError("当前对话中没有这条后台命令")
-        view = command_view(row)
-        if stop and view["status"] == "running":
-            row.stop_requested = view["stop_requested"] = True
-        return view
+        return _stored_result(row)
 
     async def register(self, uid, app_id, thread_id, command_id, run_id, owner, command, timeout):
         """在已验证的 Run 下登记逻辑调用；重放不改变原记录。"""
@@ -119,39 +124,41 @@ class SessionCommandRepository:
         stmt = select(SessionCommand.id).where(SessionCommand.run_id == run_id, SessionCommand.status.notin_(("starting", "not_started")))
         return set(await self.db.scalars(stmt))
 
-    async def finish_foreground(self, command_id, owner, result):
-        """首次执行直接返回完整结果；重放保留已确认的退出事实。"""
-        await self.db.execute(
-            update(SessionCommand)
-            .where(SessionCommand.id == command_id, SessionCommand.owner == owner, ~SessionCommand.detached)
-            .values(command="", **_terminal_values(result))
-        )
-
-    async def detach_or_revoke(self, command_id, owner):
-        """与执行器争用同一行。已领取的交给对话，其他的关闭启动许可。"""
+    async def settle_foreground(self, command_id, owner, result: CommandResult | None) -> CommandResult:
+        """与执行器争用许可行，保存结果、交接后台或关闭未领取的许可。"""
         row = await self.db.scalar(
-            select(SessionCommand).where(SessionCommand.id == command_id, SessionCommand.owner == owner).with_for_update()
+            select(SessionCommand)
+            .where(
+                SessionCommand.id == command_id,
+                SessionCommand.owner == owner,
+                ~SessionCommand.detached,
+                SessionCommand.status.in_(("starting", "running")),
+            )
+            .with_for_update()
         )
         if row is None:
-            raise RuntimeError("命令启动许可记录不存在")
-        if row.status == "running":
+            raise RuntimeError("前台命令许可记录不存在")
+        if row.status == "starting":
+            result = CommandResult("not_started")
+        elif result is None:
             row.detached = True
             row.observed_at = utc_now()
-            return True
-        row.status = "not_started"
-        row.command = ""
-        return False
+            return CommandResult("running")
 
-    async def observe(self, command_id, owner, result):
-        """更新心跳或终态，并返回原执行者可见的单条停止意图。"""
+        row.command = ""
+        for field, value in _terminal_values(result).items():
+            setattr(row, field, value)
+        return result
+
+    async def observe(self, command_id, owner, result) -> None:
+        """保存后台执行的心跳或终态。"""
         values = {"observed_at": utc_now()}
         if result is not None:
             values.update(_terminal_values(result))
-        return await self.db.scalar(
+        await self.db.execute(
             update(SessionCommand)
             .where(
                 SessionCommand.id == command_id, SessionCommand.owner == owner, SessionCommand.detached, SessionCommand.status == "running"
             )
             .values(**values)
-            .returning(SessionCommand.stop_requested)
         )

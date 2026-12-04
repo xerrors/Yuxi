@@ -128,7 +128,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if scenario == READ_INPUT:
                 assert "list_commands" not in {t["function"]["name"] for t in payload["tools"]}
                 return self._tool(payload, "wait_command", {})
-            if scenario in {BATCH_INPUT, APPROVAL_INPUT, LONG_INPUT}:
+            if scenario in {BATCH_INPUT, APPROVAL_INPUT}:
                 tools = (
                     [
                         ("execute", {"command": "printf 'should-not-start' > parallel-interrupt.txt"}),
@@ -140,8 +140,6 @@ class ReplayHandler(BaseHTTPRequestHandler):
                         ("execute", {"command": "printf 'rejected' > rejected.txt"}),
                     ]
                 )
-                if scenario == LONG_INPUT:
-                    tools = [("execute", {"command": cmd, "timeout": 120}) for cmd in (LONG_COMMAND, CANCEL_COMMAND)]
                 calls = [
                     {
                         "index": index,
@@ -153,6 +151,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 ]
                 return self._stream(payload, [{"role": "assistant", "tool_calls": calls}], "tool_calls")
             commands = {
+                LONG_INPUT: (LONG_COMMAND, 120),
                 TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
                 BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 90"), 72),
                 CANCEL_INPUT: (CANCEL_COMMAND, 90),
@@ -192,9 +191,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 raise AssertionError("取消测试没有释放模型请求")
             return self._stream(payload, [{"role": "assistant", "content": "已受理"}], "stop")
         if scenario == LONG_INPUT:
-            outputs = [json.loads(msg["content"]) for msg in tool_messages]
-            assert len(outputs) == 2 and all(item["status"] == "running" for item in outputs), outputs
-            assert not any(item["output"] for item in outputs), outputs
+            assert len(tool_messages) == 1 and result["status"] == "running" and not result["output"], result
             return self._stream(payload, [{"role": "assistant", "content": "测试还在后台运行"}], "stop")
         if scenario == BACKGROUND_TIMEOUT and result["status"] == "running":
             assert len(tool_messages) <= 2, "wait did not eventually return a terminal result"
@@ -471,8 +468,8 @@ async def viewer_file(client, headers, thread_id, name):
     return await client.get("/api/viewer/filesystem/file", headers=headers, params={"thread_id": thread_id, "path": f"/{name}"})
 
 
-async def test_background_commands_continue_after_turn_and_stop_individually(container_agent, standard_user):
-    """第一轮正常结束，下一轮领取真实退出码，手动停止只作用于同对话的指定进程。"""
+async def test_background_command_continues_after_turn_and_is_read_next_turn(container_agent, standard_user):
+    """第一轮结束时 State 显示后台命令，下一轮领取原执行的退出码和短尾。"""
     client, headers, slug, replay = container_agent
     started = asyncio.get_running_loop().time()
     consumed = await start_turn(client, headers, slug, LONG_INPUT)
@@ -485,21 +482,14 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         assert asyncio.get_running_loop().time() - started >= 30
         listing = await client.get(commands_url, headers=headers)
         assert listing.status_code == 200, listing.text
-        commands = {item["command"]: item for item in listing.json()}
-        assert {cmd["status"] for cmd in commands.values()} == {"running"}
-        original = commands[LONG_COMMAND]["command_id"]
-        victim = commands[CANCEL_COMMAND]["command_id"]
-        assert not any(cmd["output"] for cmd in commands.values()), commands
+        [command] = listing.json()
+        assert command["command"] == LONG_COMMAND and command["status"] == "running" and not command["output"], command
+        original = command["command_id"]
         replay.command_id = original
         stranger = standard_user["headers"]
         assert (await client.get(commands_url, headers=stranger)).status_code == 404
-        assert (await client.post(f"{commands_url}/{original}/stop", headers=stranger)).status_code == 404
         archived = await client.post(f"/api/v1/agents/sessions/{thread_id}/archive", headers=headers)
         assert archived.status_code == 409, archived.text
-        stop = await client.post(f"{commands_url}/{victim}/stop", headers=headers)
-        assert stop.status_code == 200 and stop.json()["stop_requested"], stop.text
-        refreshed = {item["command_id"]: item for item in (await client.get(commands_url, headers=headers)).json()}
-        assert refreshed[victim]["stop_requested"]
         response = await client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
@@ -528,17 +518,12 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         finally:
             await connection.close()
         assert saved == final[original]["output"]
-        assert final[victim]["status"] == "cancelled", final[victim]
         assert (await viewer_file(client, headers, thread_id, f"outputs/large_tool_results/{READ_OUTPUT_CALL}")).status_code == 404
         assert (await viewer_file(client, headers, thread_id, "once.txt")).json()["content"] == "once\n"
-        assert (await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")).status_code == 404
         other = await start_turn(client, headers, slug, DENIED_INPUT)
         try:
-            other_id = other["thread_id"]
-            denied = await wait_terminal(client, headers, other_id, other["turn_id"])
+            denied = await wait_terminal(client, headers, other["thread_id"], other["turn_id"])
             assert output_text(denied["yuxi"]["output"]) == "其他对话的命令不可读取"
-            rejected = await client.post(f"/api/agent/threads/{other_id}/commands/{victim}/stop", headers=headers)
-            assert rejected.status_code == 404
         finally:
             await archive_public_thread(client, headers, other["thread_id"], turn_id=other["turn_id"])
         await wait_no_container(client, headers)

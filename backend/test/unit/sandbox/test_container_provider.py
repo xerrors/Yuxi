@@ -91,7 +91,13 @@ def run_context():
 
 
 def active_row(**overrides):
-    row = {"uid": "one", "status": "running", "worker_id": "worker-1", "lease_expires_at": utc_now() + timedelta(seconds=60)}
+    row = {
+        "uid": "one",
+        "status": "running",
+        "worker_id": "worker-1",
+        "lease_expires_at": utc_now() + timedelta(seconds=60),
+        "background_owners": [],
+    }
     row.update(overrides)
     return row
 
@@ -249,6 +255,8 @@ def test_maintain_removes_terminal_owner_changed_and_expired_containers():
         container("live", "r3", "worker-1"),
         container("lease", "r4", "worker-1"),
         container("uid", "r5", "worker-1"),
+        container("background", "r8", "worker-1"),
+        container("replaced", "r9", "worker-1"),
     ]
     creating = container("creating", "r6", "worker-1")
     creating["state"] = "created"
@@ -266,6 +274,8 @@ def test_maintain_removes_terminal_owner_changed_and_expired_containers():
         "r5": active_row(uid="two", worker_id="worker-1"),
         "r6": active_row(worker_id="worker-1"),
         "r7": active_row(worker_id="worker-1"),
+        "r8": active_row(status="completed", background_owners=["worker-1"]),
+        "r9": active_row(status="completed", background_owners=["old"]),
     }
 
     class Repo(FakeRepository):
@@ -274,7 +284,7 @@ def test_maintain_removes_terminal_owner_changed_and_expired_containers():
 
     ContainerSandboxProvider(client=client, repository=Repo()).maintain()
     removed = [call[1]["container_id"] for call in client.calls if call[0] == "remove_container"]
-    assert removed == ["terminal", "owner", "lease", "uid", "stuck"]
+    assert removed == ["terminal", "owner", "lease", "uid", "replaced", "stuck"]
 
 
 def test_maintain_keeps_active_skill_fetch_and_removes_expired_requests():
