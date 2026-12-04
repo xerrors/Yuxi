@@ -7,6 +7,8 @@ import json
 from contextvars import ContextVar
 from uuid import NAMESPACE_URL, uuid5
 
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
@@ -40,6 +42,7 @@ class RunCommands:
         seconds = backend.command_timeout_seconds if timeout is None else timeout
         observation = CommandObservation(command_id)
         self._foreground.add(observation)
+        execution = None
         try:
             async with pg_manager.get_async_session_context() as db:
                 await self._lock_run(db)
@@ -51,7 +54,8 @@ class RunCommands:
             execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, observation))
             done, _ = await asyncio.wait({execution}, timeout=COMMAND_WAIT_SECONDS)
             if done:
-                result = execution.result()
+                execution = None
+                result = done.pop().result()
                 async with pg_manager.get_async_session_context() as db:
                     await SessionCommandRepository(db).finish_foreground(command_id, self.owner, result.status)
                 return command_id, result
@@ -66,12 +70,15 @@ class RunCommands:
             monitor = asyncio.create_task(self._observe(execution, observation))
             _observers.add(monitor)
             monitor.add_done_callback(_observers.discard)
+            execution = None
             return command_id, CommandResult("running")
         except BaseException:
             observation.cancelled.set()
             raise
         finally:
             self._foreground.discard(observation)
+            if execution is not None:
+                execution.add_done_callback(_report_execution_failure)
 
     async def read(self, command_id):
         """读取对话范围内的指定原执行。"""
@@ -92,9 +99,9 @@ class RunCommands:
                     if row["status"] != "running":
                         break
                     await asyncio.sleep(1)
-        except TimeoutError:
+        except (TimeoutError, PoolTimeoutError) as error:
             if row is None:
-                raise
+                raise TimeoutError from error
         return self._result(row) if row else None
 
     async def summaries(self):
@@ -116,10 +123,17 @@ class RunCommands:
     async def _observe(self, execution, observation):
         """续写状态、转发停止意图，终态到达后才写输出。"""
         last_write = utc_now()
+        result = None
         try:
             while True:
-                done, _ = await asyncio.wait({execution}, timeout=1)
-                result = execution.result() if done else None
+                if result is None:
+                    done, _ = await asyncio.wait({execution}, timeout=1)
+                    if done:
+                        try:
+                            result = execution.result()
+                        except Exception:
+                            _report_execution_failure(execution)
+                            result = CommandResult("unknown")
                 try:
                     async with pg_manager.get_async_session_context() as db:
                         stop = await SessionCommandRepository(db).observe(observation.id, self.owner, result)
@@ -131,18 +145,26 @@ class RunCommands:
                     await asyncio.sleep(1)
                     continue
                 last_write = utc_now()
-                if done:
+                if result is not None:
                     return
                 if stop:
                     observation.cancelled.set()
         finally:
             if not execution.done():
                 observation.cancelled.set()
+            if result is None:
+                execution.add_done_callback(_report_execution_failure)
 
     @staticmethod
     def _result(row):
         """从对话中的记录生成工具结果。"""
         return CommandResult(row["status"], row["output"], row["exit_code"], row["truncated"])
+
+
+def _report_execution_failure(task: asyncio.Task[CommandResult]) -> None:
+    """领取执行线程的异常，只记录类型以避免泄露命令内容。"""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("沙盒命令执行失败，异常类型={}", type(error).__name__)
 
 
 run_commands: ContextVar[RunCommands | None] = ContextVar("run_commands", default=None)

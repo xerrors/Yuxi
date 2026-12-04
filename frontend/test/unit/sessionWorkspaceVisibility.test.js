@@ -27,6 +27,29 @@ test('根会话进入新等待点后刷新状态面板的检查点数据', async
   assert.equal(state.currentAgentState.value.token_usage.total_tokens, 42, '同一等待点对账使旧读取失效后仍会刷新')
 })
 
+test('停止响应立即更新当前命令，晚到的旧列表不能恢复运行状态', async (t) => {
+  const { state, agentApi } = await mountSessionWorkspace(t, undefined, { root: true, threadId: 'root' })
+  const target = { command_id: 'target', status: 'running', stop_requested: false }
+  const neighbor = { command_id: 'neighbor', status: 'running', stop_requested: false }
+  let releaseOld
+  t.mock.method(agentApi, 'getBackgroundCommands', () => new Promise((resolve) => { releaseOld ??= resolve }))
+  state.commandRefresh.value++
+  await nextTick()
+  state.backgroundCommands.value = [target, neighbor]
+
+  let releaseStop
+  t.mock.method(agentApi, 'stopBackgroundCommand', (threadId, commandId) => {
+    assert.deepEqual([threadId, commandId], ['root', 'target'])
+    return new Promise((resolve) => { releaseStop = resolve })
+  })
+  const stopping = state.stopCommand(target)
+  releaseStop({ ...target, stop_requested: true })
+  releaseOld([target, neighbor])
+  await stopping
+  assert.equal(state.commandStatus(state.backgroundCommands.value[0]), '正在停止')
+  assert.equal(state.commandStatus(state.backgroundCommands.value[1]), '运行中')
+})
+
 test('人工等待取消期间显示停止反馈，即使没有流和排队消息', async (t) => {
   const { state, runtime } = await mountSessionWorkspace(t, undefined, { threadId: 'thread' })
   const thread = runtime.getThreadState('thread')

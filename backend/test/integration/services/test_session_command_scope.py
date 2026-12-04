@@ -1,11 +1,19 @@
 """对话命令的访问边界在真实 PostgreSQL 上成立。"""
 
+import asyncio
+import threading
+from types import SimpleNamespace
+
 import pytest
 
 from test.integration.services.agent_input_fixtures import sessions as sessions
 from test.integration.services.agent_input_fixtures import start_input_run
 from yuxi.modules.agents.models.sandbox import SessionCommand
 from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
+from yuxi.modules.agents.runtime.sandbox import run_commands
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandObservation
+from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services.threads import stop_thread_command
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -32,7 +40,7 @@ async def test_user_app_and_thread_must_match_original_command(sessions):
                 observed_at=now,
                 detached=True,
                 status="running",
-                output="original",
+                output="original" + "结" * 1024,
                 truncated=False,
             )
         )
@@ -50,16 +58,102 @@ async def test_user_app_and_thread_must_match_original_command(sessions):
                     await repo.get(*scope, command_id, stop=stop)
     async with sessions() as oracle:
         row = await oracle.get(SessionCommand, command_id)
-        assert not row.stop_requested and row.output == "original"
-        visible = await SessionCommandRepository(oracle).list(run.uid, "app-a", run.thread_id)
-        assert [item["command_id"] for item in visible] == [command_id]
+        assert not row.stop_requested and row.output == "original" + "结" * 1024
+    async with sessions.begin() as db:
+        repo = SessionCommandRepository(db)
+        scope = run.uid, "app-a", run.thread_id
+        [visible] = await repo.list(*scope)
+        assert visible["command_id"] == command_id
+        assert visible["output"] == "结" * 1024 and visible["truncated"]
+        stopped = await repo.get(*scope, command_id, stop=True)
+        assert stopped["stop_requested"] and stopped["output"] == visible["output"]
+        original = await repo.get(*scope, command_id)
+        assert original["output"] == "original" + "结" * 1024 and not original["truncated"]
+
+
+async def test_detach_requires_a_registered_command(sessions):
+    """缺少启动许可时明确失败。"""
+    async with sessions.begin() as db:
+        with pytest.raises(RuntimeError, match="命令启动许可记录不存在"):
+            await SessionCommandRepository(db).detach_or_revoke("a" * 32, "owner")
+
+
+async def test_stop_acknowledges_a_durable_request(sessions):
+    """响应返回前，独立事务已经读到停止意图。"""
+    run = await start_input_run(sessions)
+    scope = ActorScope(uid=run.uid, app_id=run.app_id)
+    command_id = "a" * 32
+    async with sessions.begin() as db:
+        await SessionCommandRepository(db).register(scope.uid, scope.app_id, run.thread_id, command_id, run.id, "owner", "sleep 60", 60)
+        row = await db.get(SessionCommand, command_id)
+        row.detached, row.status = True, "running"
+
+    async with sessions() as pending_request:
+        reply = await stop_thread_command(db=pending_request, scope=scope, thread_id=run.thread_id, command_id=command_id)
+        assert reply["stop_requested"] and reply["status"] == "running"
+        async with sessions() as oracle:
+            assert (await oracle.get(SessionCommand, command_id)).stop_requested
+
+
+async def test_detached_command_records_unknown_on_thread_failure(sessions):
+    """无法取得后台执行的退出事实时，观察者立刻保存未知结局。"""
+    original = await start_input_run(sessions)
+    command_id = "a" * 32
+    run = run_commands.RunCommands(
+        run_id=original.id, worker_id="owner", turn_id=original.turn_id, thread_id=original.thread_id, uid=original.uid, app_id=None
+    )
+    async with sessions.begin() as db:
+        await SessionCommandRepository(db).register(*run.scope, command_id, run.run_id, run.owner, "exit 7", 60)
+        row = await db.get(SessionCommand, command_id)
+        row.detached, row.status = True, "running"
+
+    def fail():
+        """让执行线程在交接后抛出异常。"""
+        raise ValueError("没有得到退出码")
+
+    execution = asyncio.create_task(asyncio.to_thread(fail))
+    await run._observe(execution, CommandObservation(command_id))
+
+    async with sessions() as oracle:
+        row = await oracle.get(SessionCommand, command_id)
+        assert row.status == "unknown" and row.exit_code is None and row.output == ""
+
+
+async def test_revoked_command_observes_late_execution_error(sessions, monkeypatch):
+    """前台撤回许可后，工作线程迟到的异常仍被领取。"""
+    original = await start_input_run(sessions)
+    run = run_commands.RunCommands(
+        run_id=original.id, worker_id="owner", turn_id=original.turn_id, thread_id=original.thread_id, uid=original.uid, app_id=None
+    )
+    release = threading.Event()
+    reported = asyncio.Event()
+
+    def execute(command, timeout, observation):
+        """执行器在软窗口关闭之后才返回异常。"""
+        assert release.wait(10) and observation.cancelled.is_set()
+        raise ValueError("模拟迟到的执行器故障")
+
+    def report(task):
+        """接受由生产清理路径交付的原任务结果。"""
+        assert isinstance(task.exception(), ValueError)
+        reported.set()
+
+    monkeypatch.setattr(run_commands, "COMMAND_WAIT_SECONDS", 0)
+    monkeypatch.setattr(run_commands, "_report_execution_failure", report)
+    backend = SimpleNamespace(command_timeout_seconds=60, execute_model_command=execute)
+    try:
+        command_id, result = await run.execute("message", "call", "exit 7", None, backend)
+        assert result.status == "not_started"
+        async with sessions() as db:
+            assert (await db.get(SessionCommand, command_id)).status == "not_started"
+    finally:
+        release.set()
+    await asyncio.wait_for(reported.wait(), timeout=5)
 
 
 @pytest.mark.parametrize("first", ["window", "executor", "run_ended"])
 async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch, first):
     """先到的是执行接手或软窗口撤回，迟到和重放都不能执行命令。"""
-    import asyncio
-
     from sqlalchemy import select, text
 
     from yuxi.modules.agents.models.runs import AgentRun
@@ -122,8 +216,6 @@ async def test_executor_and_soft_window_claim_the_same_row(sessions, monkeypatch
 
 async def test_same_checkpoint_call_stays_claimed_after_resume(sessions):
     """原工具调用只执行一次，接续轮使用不同模型消息时可以重新调用工具。"""
-    from types import SimpleNamespace
-
     from yuxi.modules.agents.repositories.runs import AgentRunRepository
     from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
     from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands

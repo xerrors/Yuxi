@@ -3,12 +3,11 @@
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.filesystem import TOOLS_EXCLUDED_FROM_EVICTION, FilesystemMiddleware, FsToolName
 
-from yuxi.modules.agents.runtime.middlewares.command_tools import create_command_tools
+from yuxi.modules.agents.runtime.middlewares.command_tools import WAIT_COMMAND_TOOL_NAME, create_command_tools
 from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
 
-# Yuxi 在 DeepAgents 内建排除集之上额外豁免知识库文档工具结果，
-# 避免 read_file/offload 循环：该工具自带分页与引用语义。
-_TOOL_RESULT_EVICTION_EXEMPT_TOOLS = frozenset(TOOLS_EXCLUDED_FROM_EVICTION) | {"open_kb_document"}
+# 知识库工具自带分页。后台命令结果绑定 Thread，不能卸载到共享 Workdir。
+_TOOL_RESULT_EVICTION_EXEMPT_TOOLS = frozenset(TOOLS_EXCLUDED_FROM_EVICTION) | {"open_kb_document", WAIT_COMMAND_TOOL_NAME}
 
 # 文件工具 allowlist：显式排除 destructive delete。BaseSandbox 自带的默认 delete 会在
 # VM 内 rm -rf，没有审批与审计语义；allowlist 是唯一的暴露边界，开放删除前需要独立设计。

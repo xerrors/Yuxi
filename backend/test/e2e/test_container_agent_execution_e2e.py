@@ -35,9 +35,12 @@ DONE = "CONTAINER_E2E_DONE"
 
 READ_INPUT = "READ_ORIGINAL_COMMAND_E2E"
 FAILURE = "LONG_COMMAND_TEST_FAILED"
+FAILURE_DETAIL = "EARLIER_FAILURE_DETAIL"
+READ_OUTPUT_CALL = "call-read-retained-output"
 LONG_INPUT = "LONG_COMMAND_E2E"
 LONG_COMMAND = (
-    f"printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 55; printf 'x%.0s' {{1..20000}}; printf '{FAILURE}\\n' >&2; exit 7"
+    "printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 55; printf 'x%.0s' {1..3500}; "
+    f"printf '{FAILURE_DETAIL}\\n'; printf 'x%.0s' {{1..15300}}; printf '{FAILURE}\\n' >&2; exit 7"
 )
 BACKGROUND_TIMEOUT = "BACKGROUND_HARD_TIMEOUT_E2E"
 TIMEOUT_INPUT = "LONG_COMMAND_TIMEOUT_E2E"
@@ -119,7 +122,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
         turn = self.server
         if not tool_messages:
             if scenario == DENIED_INPUT:
-                return self._tool(payload, "wait_command", {"command_id": turn.command_id})
+                return self._tool(payload, "wait_command", {"command_id": turn.command_id, "include_output": True})
             if scenario == READ_INPUT:
                 assert "list_commands" in {t["function"]["name"] for t in payload["tools"]}
                 return self._tool(payload, "list_commands", {})
@@ -190,8 +193,11 @@ class ReplayHandler(BaseHTTPRequestHandler):
             return self._stream(payload, [{"role": "assistant", "content": "命令达到硬超时"}], "stop")
         assert scenario == READ_INPUT and result["command_id"] == turn.command_id
         assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
-        assert result["truncated"] and len(result["output"]) <= 160
-        self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
+        if len(tool_messages) == 3:
+            assert result["truncated"] and len(result["output"]) == 16 * 1024 and FAILURE_DETAIL in result["output"]
+            return self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
+        assert result["truncated"] and len(result["output"]) <= 160 and FAILURE_DETAIL not in result["output"]
+        self._tool(payload, "wait_command", {"command_id": result["command_id"], "include_output": True}, call_id=READ_OUTPUT_CALL)
 
     def _tool(self, payload, name, arguments, *, call_id=None):
         """发送 OpenAI 原生 function tool call。"""
@@ -480,17 +486,10 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         assert (await client.post(f"{commands_url}/{original}/stop", headers=stranger)).status_code == 404
         archived = await client.post(f"/api/v1/agents/sessions/{thread_id}/archive", headers=headers)
         assert archived.status_code == 409, archived.text
-        other = await start_turn(client, headers, slug, DENIED_INPUT)
-        try:
-            other_id = other["thread_id"]
-            denied = await wait_terminal(client, headers, other_id, other["turn_id"])
-            assert output_text(denied["yuxi"]["output"]) == "其他对话的命令不可读取"
-            rejected = await client.post(f"/api/agent/threads/{other_id}/commands/{victim}/stop", headers=headers)
-            assert rejected.status_code == 404
-        finally:
-            await archive_public_thread(client, headers, other["thread_id"], turn_id=other["turn_id"])
         stop = await client.post(f"{commands_url}/{victim}/stop", headers=headers)
         assert stop.status_code == 200 and stop.json()["stop_requested"], stop.text
+        refreshed = {item["command_id"]: item for item in (await client.get(commands_url, headers=headers)).json()}
+        assert refreshed[victim]["stop_requested"]
         response = await client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
@@ -511,11 +510,27 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         assert output_text(answered["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
         final = {item["command_id"]: item for item in (await client.get(commands_url, headers=headers)).json()}
         assert final[original]["exit_code"] == 7
-        assert final[original]["truncated"] and len(final[original]["output"]) == 16 * 1024
-        assert FAILURE in final[original]["output"]
+        assert final[original]["truncated"] and len(final[original]["output"]) == 1024
+        assert FAILURE in final[original]["output"] and FAILURE_DETAIL not in final[original]["output"]
+        connection = await asyncpg.connect(postgres_dsn())
+        try:
+            saved = await connection.fetchval("SELECT output FROM session_commands WHERE id=$1", original)
+        finally:
+            await connection.close()
+        assert len(saved) == 16 * 1024 and FAILURE_DETAIL in saved and FAILURE in saved
         assert final[victim]["status"] == "cancelled", final[victim]
+        assert (await viewer_file(client, headers, thread_id, f"outputs/large_tool_results/{READ_OUTPUT_CALL}")).status_code == 404
         assert (await viewer_file(client, headers, thread_id, "once.txt")).json()["content"] == "once\n"
         assert (await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")).status_code == 404
+        other = await start_turn(client, headers, slug, DENIED_INPUT)
+        try:
+            other_id = other["thread_id"]
+            denied = await wait_terminal(client, headers, other_id, other["turn_id"])
+            assert output_text(denied["yuxi"]["output"]) == "其他对话的命令不可读取"
+            rejected = await client.post(f"/api/agent/threads/{other_id}/commands/{victim}/stop", headers=headers)
+            assert rejected.status_code == 404
+        finally:
+            await archive_public_thread(client, headers, other["thread_id"], turn_id=other["turn_id"])
         await wait_no_container(client, headers)
     finally:
         await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
@@ -594,12 +609,7 @@ async def test_retried_worker_does_not_replay_a_claimed_model_command(container_
             row = await pg.fetchrow("SELECT status, error_type FROM agent_runs WHERE id=$1", run_id)
             assert dict(row) == {"status": "failed", "error_type": "sandbox_command_replay_blocked"}
             assert await pg.fetchval("SELECT count(*) FROM agent_run_attempts WHERE run_id=$1", run_id) == 2
-            assert (
-                await pg.fetchval(
-                    """SELECT count(*) FROM session_commands WHERE run_id=$1""", run_id
-                )
-                == 1
-            )
+            assert await pg.fetchval("""SELECT count(*) FROM session_commands WHERE run_id=$1""", run_id) == 1
         finally:
             await pg.close()
         await wait_no_container(client, headers)

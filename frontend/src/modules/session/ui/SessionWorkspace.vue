@@ -168,12 +168,13 @@
               <article v-for="cmd in backgroundCommands" :key="cmd.command_id">
                 <code>{{ cmd.command }}</code>
                 <div class="command-actions">
-                  <span>{{ commandStatus(cmd) }}</span>
+                  <span role="status">{{ commandStatus(cmd) }}</span>
                   <button v-if="isCommandActive(cmd)" type="button"
                     :disabled="cmd.stop_requested || stoppingCommands.has(cmd.command_id)"
                     :aria-label="`停止命令 ${cmd.command}`" @click="stopCommand(cmd)">停止</button>
                 </div>
                 <pre v-if="cmd.output">{{ cmd.output }}</pre>
+                <small v-if="cmd.output && cmd.truncated">仅显示末尾输出</small>
               </article>
             </section>
             <section v-if="currentAgentState?.warnings?.length" class="state-warning" role="status">
@@ -861,7 +862,7 @@ const commandStatus = (cmd) => {
 
 const commandRefresh = ref(0)
 watch([currentChatId, workspaceActive, pageVisible, isStreaming, statePanelOpen, commandRefresh],
-  async ([threadId, active, visible], _, onCleanup) => {
+  async ([threadId, active, visible, , , revision], _, onCleanup) => {
     if (!threadId || !active || !visible) return
     const controller = new AbortController()
     let timer
@@ -869,14 +870,15 @@ watch([currentChatId, workspaceActive, pageVisible, isStreaming, statePanelOpen,
       controller.abort()
       clearTimeout(timer)
     })
+    const isCurrent = () => !controller.signal.aborted && commandRefresh.value === revision
     async function refresh() {
       try {
         const items = await agentApi.getBackgroundCommands(threadId, controller.signal)
-        if (controller.signal.aborted) return
+        if (!isCurrent()) return
         backgroundCommands.value = items
         commandError.value = ''
       } catch {
-        if (controller.signal.aborted) return
+        if (!isCurrent()) return
         commandError.value = '后台命令状态读取失败'
       }
       if (isStreaming.value || runningCommandCount.value || commandError.value) timer = setTimeout(refresh, 3000)
@@ -893,8 +895,13 @@ async function stopCommand(cmd) {
   const threadId = currentChatId.value
   stoppingCommands.value.add(cmd.command_id)
   try {
-    await agentApi.stopBackgroundCommand(threadId, cmd.command_id)
-    if (currentChatId.value === threadId) commandRefresh.value++
+    const updated = await agentApi.stopBackgroundCommand(threadId, cmd.command_id)
+    if (currentChatId.value === threadId) {
+      backgroundCommands.value = backgroundCommands.value.map((item) =>
+        item.command_id === updated.command_id && isCommandActive(item) ? updated : item
+      )
+      commandRefresh.value++
+    }
   } catch {
     if (currentChatId.value === threadId) commandError.value = '停止请求失败，请重试'
   } finally {

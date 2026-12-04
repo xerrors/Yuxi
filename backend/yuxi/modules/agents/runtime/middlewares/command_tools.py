@@ -31,35 +31,49 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
         If the command is running, do independent work
         or finish this turn. The command continues in this conversation. To report its outcome,
         use list_commands for current status or wait_command with its ID for the result.
-        Never rerun a command to check its result. A not_started status means the executor did not take the command.
+        A not_started status means the executor did not take the command. With unknown, the command may have run
+        but its outcome cannot be confirmed. Never rerun a command to check its result.
         """
+        call_id = runtime.tool_call_id
+        if not call_id:
+            raise ValueError("执行命令需要工具调用 ID")
         model_message = next(
-            item
-            for item in reversed(runtime.state["messages"])
-            if isinstance(item, AIMessage) and any(call["id"] == runtime.tool_call_id for call in item.tool_calls)
+            (
+                item
+                for item in reversed(runtime.state.get("messages", ()))
+                if isinstance(item, AIMessage) and any(call.get("id") == call_id for call in item.tool_calls)
+            ),
+            None,
         )
+        if model_message is None or not model_message.id:
+            return _error("execute", call_id, "Could not identify the original tool call. This request did not start a command.")
         if any(call["name"] in _INTERRUPT_TOOLS for call in model_message.tool_calls):
-            return ToolMessage(
-                name="execute",
-                tool_call_id=runtime.tool_call_id,
-                status="error",
-                content="Call execute separately from tools that pause the Run. This request did not start a command.",
+            return _error(
+                "execute", call_id, "Call execute separately from tools that pause the Run. This request did not start a command."
             )
-        command_id, result = await commands.execute(model_message.id, runtime.tool_call_id, command, timeout, backend)
-        return _message("execute", runtime.tool_call_id, command_id, result)
+        command_id, result = await commands.execute(model_message.id, call_id, command, timeout, backend)
+        return _message("execute", call_id, command_id, result)
 
     @tool(WAIT_COMMAND_TOOL_NAME)
-    async def wait_command(command_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], runtime: ToolRuntime) -> ToolMessage:
-        """Wait up to 30 seconds for a background command in this conversation. If still running, it continues unchanged."""
-        result = await commands.wait(command_id)
-        if result is None:
-            return ToolMessage(
-                name="wait_command",
-                tool_call_id=runtime.tool_call_id,
-                status="error",
-                content="Command is unavailable in this conversation. This request did not execute a command.",
+    async def wait_command(
+        command_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], runtime: ToolRuntime, include_output: bool = False
+    ) -> ToolMessage:
+        """Wait up to 30 seconds for a background command in this conversation. If still running, it continues unchanged.
+
+        Set include_output to true to read all retained output (the last 16 KiB at most) instead of the short preview.
+        An unknown outcome means the command may have run.
+        """
+        try:
+            result = await commands.wait(command_id)
+        except TimeoutError:
+            return _error(
+                "wait_command", runtime.tool_call_id, "Timed out reading command status. Retry wait_command with the same command ID."
             )
-        return _message("wait_command", runtime.tool_call_id, command_id, result)
+        if result is None:
+            return _error(
+                "wait_command", runtime.tool_call_id, "Command is unavailable in this conversation. This request did not execute a command."
+            )
+        return _message("wait_command", runtime.tool_call_id, command_id, result, include_output=include_output)
 
     @tool(LIST_COMMANDS_TOOL_NAME)
     async def list_commands() -> str:
@@ -81,7 +95,12 @@ def create_command_tools(commands: RunCommands, backend: UserSandboxBackend) -> 
     return [execute, wait_command, list_commands]
 
 
-def _message(name: str, call_id: str, command_id: str, result: CommandResult) -> ToolMessage:
+def _error(name: str, call_id: str, content: str) -> ToolMessage:
+    """返回与原工具调用对应的错误。"""
+    return ToolMessage(name=name, tool_call_id=call_id, status="error", content=content)
+
+
+def _message(name: str, call_id: str, command_id: str, result: CommandResult, *, include_output: bool = False) -> ToolMessage:
     """输出命令状态与工具协议身份，保留终态退出码的结构化 artifact。"""
     artifact = {"exit_code": result.exit_code} if result.exit_code is not None else None
     if name == "execute" and result.status == "exited":
@@ -94,14 +113,16 @@ def _message(name: str, call_id: str, command_id: str, result: CommandResult) ->
 
     output = result.output if result.output_tail is None else result.output_tail
     # JSON 会扩展控制字符，短预览也给默认上下文压缩阈值留出余量。
-    preview = output[-160:]
+    displayed = output if include_output else output[-160:]
     value = {
         "command_id": command_id,
         "status": result.status,
-        "output": preview,
+        "output": displayed,
         "exit_code": result.exit_code,
-        "truncated": (result.truncated if result.output_tail is None else result.tail_truncated) or preview != output,
+        "truncated": (result.truncated if result.output_tail is None else result.tail_truncated) or displayed != output,
     }
+    if name == WAIT_COMMAND_TOOL_NAME:
+        artifact = {"command_id": command_id, "status": result.status, "exit_code": result.exit_code}
     return ToolMessage(
         name=name,
         tool_call_id=call_id,

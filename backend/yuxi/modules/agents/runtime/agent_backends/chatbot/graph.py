@@ -29,10 +29,7 @@ from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middl
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
 from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
-from yuxi.modules.models.chat import (
-    load_chat_model,
-    resolve_chat_model_spec,
-)
+from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
