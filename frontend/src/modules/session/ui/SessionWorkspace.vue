@@ -96,7 +96,7 @@
               <button
                 v-if="runningCommandCount"
                 class="background-command-notice" type="button"
-                aria-controls="agent-state-panel" :aria-expanded="statePanelOpen"
+                :aria-controls="statePanelId" :aria-expanded="statePanelOpen"
                 @click="statePanelOpen = true"
               >有 {{ runningCommandCount }} 个后台任务在运行</button>
               <CooperationAttention
