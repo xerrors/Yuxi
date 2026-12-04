@@ -32,7 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
-from yuxi.modules.agents.runtime.middlewares.command_tools import is_command_receipt
+from yuxi.modules.agents.runtime.sandbox.command_tools import is_command_receipt
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 

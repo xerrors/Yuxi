@@ -3,7 +3,7 @@
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.filesystem import TOOLS_EXCLUDED_FROM_EVICTION, FilesystemMiddleware, FsToolName
 
-from yuxi.modules.agents.runtime.middlewares.command_tools import create_command_tools, is_command_receipt
+from yuxi.modules.agents.runtime.sandbox.command_tools import create_command_tools, is_command_receipt
 from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
 
 # 知识库工具自带分页。后台命令结果绑定 Thread，不能卸载到共享 Workdir。

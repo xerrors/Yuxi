@@ -7,8 +7,8 @@ import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from yuxi.modules.agents.runtime.middlewares.command_tools import create_command_tools
 from yuxi.modules.agents.runtime.sandbox import run_commands
+from yuxi.modules.agents.runtime.sandbox.command_tools import create_command_tools
 
 pytestmark = pytest.mark.unit
 
