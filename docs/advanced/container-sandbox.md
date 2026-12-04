@@ -1,6 +1,6 @@
 # Container 沙盒（轻量执行后端）
 
-本页覆盖默认的 `SANDBOX_BACKEND=container`。需要 VM 隔离时选择 Cube，见[沙盒配置与运维](sandbox-operations.md)。Container 模式用独立 `sandbox-runner` 为每个 Run 懒创建一个临时容器，Run 结束后销毁；它不改变 Agent 的文件工具、`execute` 工具、审批、审计和 Run 生命周期。
+本页覆盖默认的 `SANDBOX_BACKEND=container`。需要 VM 隔离时选择 Cube，见[沙盒配置与运维](sandbox-operations.md)。Container 模式用独立 `sandbox-runner` 为每个 Run 懒创建一个临时容器，Run 结束且最后一条后台命令退出后回收；它不改变 Agent 的文件工具、`execute` 工具、审批、审计和 Run 生命周期。
 
 ## 安全定位
 
@@ -42,10 +42,10 @@ runner 直接运行在宿主机（不在 Compose 内）时，需要把 `SANDBOX_
 
 ## 生命周期
 
-1. Run 调用 `execute`（包括 Skill 中的 shell）时，provider 将可信 Run/attempt 上下文传给 runner。runner 在同一 Run 的创建/删除锁内只读 PostgreSQL，核对 uid、running 状态、attempt owner、lease 和清理标记，再创建或复用容器；清理完成后才到达的旧请求也会被拒绝。
+1. Run 调用 `execute`（包括 Skill 中的 shell）时，provider 将可信 Run/attempt 上下文传给 runner。runner 核对用户、attempt 和有效租约，在同一 Run 的创建/删除锁内创建或复用容器。runner 准备好命令后领取一次性许可。首次 30 秒结束时，已领取的命令由原 runner 继续执行；尚未领取的许可关闭，迟到的请求不能启动。
 2. runner 用 Docker 宿主数据根派生稳定的部署 scope，并按 scope 与 `run_id` 生成确定性容器名，幂等创建并启动容器；同名容器标签不匹配时返回 409，不静默复用。
 3. Run 内所有命令复用该容器。不同 Run、协作会话和用户各自独立，不共享容器；Project Workdir 通过宿主挂载共享文件。
-4. Run 终态（包括 yielded）、取消、失败、lease 失效或 worker 重试清理时删除容器。删除幂等；容器不存在视为成功。删除未确认时保留 PostgreSQL 中的 `runtime_cleanup_pending`，阻止同 Thread 接续 Run 领取；恢复沿用现有清理与补投循环。清理边界见[沙盒机制](../mechanisms/sandbox.md#执行后端)。
+4. Run 正常结束、交接或等待时，有对话后台命令的容器保留到最后一条命令退出，随后由 worker 对账删除。没有后台命令、取消、失败或失去执行归属时按原清理路径删除容器。删除幂等；容器不存在视为成功。删除未确认时保留 PostgreSQL 中的 `runtime_cleanup_pending`，阻止同 Thread 接续 Run 领取；恢复沿用现有清理与补投循环。清理边界见[沙盒机制](../mechanisms/sandbox.md#执行后端)。
 5. 容器异常退出后，下一次执行删除并新建。Home 和容器内安装的软件随容器消失，Workspace 保留。
 6. worker 每 30 秒按 Docker label 和 `agent_runs` 的归属、状态与 lease 对账；最大存活时间只由 runner 兜底。worker/runner 重启不会复用上一进程的内存状态。
 
@@ -95,7 +95,7 @@ runner 从自身容器的 `/sandbox-data`、`/sandbox-skill-projections` 挂载�
 
 每条命令的包装父进程保留执行身份与独立进程组，直接负责请求期限。正常结束或超时时，包装进程在退出前停止同组后台进程并确认收尾，保留原退出码或返回 124；Docker 取消请求不可用也不延长普通命令期限。子命令使用 `exec env -i` 清空环境后，收尾仍按进程组执行。主动取消先固定目标进程组，发送 TERM，必要时发送 KILL，并确认没有活进程；同 Run 的其他命令使用独立进程组。
 
-执行流故障且局部停止无法确认时，runner 强制删除该 Run 容器并显式报错，同 Run 的其他命令也会失败。Docker 删除也失败时不会返回普通超时结果，恢复后的 Run 清理与 TTL 继续负责回收。
+输出流正常结束后若无法读取 Docker 退出码，runner 核实或停止该命令组，模型收到结果未知。同容器的其他命令继续执行。执行流故障且局部停止无法确认时，runner 强制删除该 Run 容器并显式报错，同 Run 的其他命令也会失败。Docker 删除也失败时不会返回普通超时结果，恢复后的 Run 清理与 TTL 继续负责回收。
 
 ## 能力差异
 
@@ -105,7 +105,7 @@ Shell 命名空间包含当前 Run 的 Workdir、当前用户个人 Skill 目录
 
 在 Container 模式下不可用或语义变化：
 
-- 没有持久 Home 或跨 Run 软件安装；容器内 Home 与 `/tmp` 随 Run 销毁。
+- 没有持久 Home 或跨 Run 软件安装；容器内 Home 与 `/tmp` 随来源容器回收。
 - `--network none` 下，需要联网的 Skill（如图片生成、在线安装依赖）会失败。
 - 「设备与运行环境」中的重建和磁盘查询不适用；状态卡显示任务级临时环境。
 - 环境变量仍会在 Run 内注入，但「设备与运行环境」中的「验证配置」没有活动 Run，会显式失败。

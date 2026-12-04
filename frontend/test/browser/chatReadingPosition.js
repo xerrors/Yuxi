@@ -34,6 +34,7 @@ async page => {
     if (path.endsWith('/navigation')) json = { session_id: thread.id, name: thread.yuxi.title, tree_root_session_id: thread.id, parent_session_id: null }
     if (path.endsWith('/items')) json = { data: items, has_more: false, yuxi: { runs: items.map((item, i) => ({ id: item.yuxi.run_id, turn_id: item.turn_id, status: 'completed', artifacts: [], created_at: new Date(1793400000000 + i * 1000).toISOString() })) } }
     if (path.endsWith('/model-metrics')) json = { average_ttft_ms: 118, ttft_samples: 3, output_tokens_per_second: 39, tps_samples: 3 }
+    if (path === '/api/agent/threads/reading-thread/commands') json = [{ command_id: 'reading-command', command: 'sleep 60', status: 'running' }]
     if (path.endsWith('/state')) {
       if (delayState) await coldState.promise
       json = { agent_state: {
@@ -64,6 +65,13 @@ async page => {
   const usage = chat.getByRole('button', { name: '上下文使用情况' })
   const status = page.getByRole('button', { name: '状态', exact: true })
   const metrics = page.getByRole('heading', { name: '会话模型统计' })
+  const backgroundNotice = chat.getByRole('button', { name: '有 1 个后台任务在运行' })
+  const statePanel = page.locator('.side-panel--state')
+  await backgroundNotice.click()
+  await statePanel.getByRole('heading', { name: '后台命令' }).waitFor()
+  check(await backgroundNotice.getAttribute('aria-controls') === await statePanel.getAttribute('id'), '后台任务提示没有关联实际打开的状态面板')
+  await status.click()
+  await statePanel.getByRole('heading', { name: '后台命令' }).waitFor({ state: 'hidden' })
   const statsVisible = () => metrics.evaluate(heading => {
     const pane = heading.closest('.state-panel-body')
     const sectionBounds = heading.closest('.model-metrics').getBoundingClientRect()

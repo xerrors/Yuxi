@@ -132,6 +132,7 @@ class SessionRepository:
         """统一判断授权会话范围内的输入、轮次、运行与清理责任。"""
         from yuxi.modules.agents.models.inputs import AgentInput
         from yuxi.modules.agents.models.turns import AgentTurn
+        from yuxi.modules.agents.repositories.session_commands import has_session_commands
 
         member_threads = select(Session.thread_id).where(Session.thread_id.in_(thread_ids), Session.uid == uid, Session.app_id == app_id)
         pending_input = select(AgentInput.id).where(AgentInput.thread_id.in_(member_threads), AgentInput.status == "pending").exists()
@@ -150,7 +151,7 @@ class SessionRepository:
             )
             .exists()
         )
-        return bool(await self.db.scalar(select(or_(pending_input, active_turn, active_run))))
+        return bool(await self.db.scalar(select(or_(pending_input, active_turn, active_run, has_session_commands(member_threads, uid)))))
 
     async def mark_thread_viewed(self, thread_id: str, run_id: str) -> bool:
         """更新查看目标并报告是否有持久变化，由用例提交。"""

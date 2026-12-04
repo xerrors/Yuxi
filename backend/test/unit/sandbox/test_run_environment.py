@@ -50,7 +50,7 @@ async def test_parallel_run_commands_use_snapshot_including_empty_configuration(
         token = sandbox_run_env.set(snapshot)
         try:
             results = await asyncio.gather(*(asyncio.to_thread(provider.execute, "fixture", "print-env", "/", 10) for _ in range(2)))
-            return [json.loads(result[0]) for result in results]
+            return [json.loads(result.output) for result in results]
         finally:
             sandbox_run_env.reset(token)
 
@@ -67,12 +67,12 @@ def test_standalone_operations_read_latest_while_file_processes_have_clean_envir
     monkeypatch.setattr(
         "yuxi.modules.agents.runtime.sandbox.cube_provider.AgentEnvRepository.load_for_sync_runtime", lambda uid: dict(current)
     )
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
+    assert json.loads(provider.execute("fixture", "print-env", "/", 10).output) == current
     current["RUN_VALUE"] = "after"
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
+    assert json.loads(provider.execute("fixture", "print-env", "/", 10).output) == current
     token = sandbox_run_env.set(current)
     try:
-        assert json.loads(provider.execute("fixture", "print-env", "/", 10, python=True)[0]) == {}
+        assert json.loads(provider.execute("fixture", "print-env", "/", 10, python=True).output) == {}
     finally:
         sandbox_run_env.reset(token)
 

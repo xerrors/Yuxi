@@ -32,6 +32,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
+from yuxi.modules.agents.runtime.sandbox.command_tools import is_command_receipt
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
@@ -144,6 +145,8 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
 
         cutoff_index = self._determine_cutoff_index(compacted_messages)
         if cutoff_index <= 0:
+            if overflow_triggered:
+                compacted_messages = [_command_output_reference(message) for message in compacted_messages]
             response = await handler(request.override(messages=compacted_messages))
             return response, {}
 
@@ -152,7 +155,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         )
         if overflow_triggered:
             clipped_messages, _ = await _aclip_overflow_tail(
-                preserved_messages,
+                [_command_output_reference(message) for message in preserved_messages],
                 self._backend,
                 keep=self._lc_helper.keep,
                 max_input_tokens=self._get_profile_limits(),
@@ -174,7 +177,9 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         """选择历史、保存原文并构造对应原始位置的摘要事件。"""
         selected, preserved = self._partition_messages(compacted_messages, cutoff_index)
         original, _ = self._partition_messages(effective_messages, cutoff_index)
-        archived, failed_media = await self._aoffload_inline_media(self._backend, original)
+        archived, failed_media = await self._aoffload_inline_media(
+            self._backend, [_command_output_reference(message) for message in original]
+        )
         if failed_media:
             raise RuntimeError("对话媒体归档失败")
         session_id = self._get_session_id(state)
@@ -196,6 +201,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 updated = _truncate_ai_tool_call_args(message, max_length=self.tool_arg_max_length)
             elif (
                 isinstance(message, ToolMessage)
+                and not is_command_receipt(message)
                 and getattr(message, "additional_kwargs", {}).get(_TOOL_RESULT_SAVED_MARKER) is not True
                 and _should_offload_tool_message(message, self.tool_result_offload_token_limit)
             ):
@@ -429,6 +435,19 @@ async def _write_tool_result(backend, path: str, content: str) -> str:
         if len(files) == 1 and files[0].error is None and files[0].content == content.encode("utf-8"):
             return path
     raise RuntimeError(f"Failed to write tool result to {path}: {error}")
+
+
+def _command_output_reference(message: AnyMessage) -> AnyMessage:
+    """交给共享文件边界的命令回执只保留重新查询所需的身份和状态。"""
+    if not is_command_receipt(message):
+        return message
+    details = message.artifact if isinstance(message.artifact, dict) else {}
+    if details.get("command_id"):
+        reference = {key: details.get(key) for key in ("command_id", "status", "exit_code")}
+        content = f"{json.dumps(reference)}\nRead the short output tail with wait_command and the same command ID."
+    else:
+        content = "Use wait_command without an ID to find available commands in this conversation."
+    return message.model_copy(update={"content": content})
 
 
 def _should_offload_tool_message(message: ToolMessage, token_limit: int | None) -> bool:

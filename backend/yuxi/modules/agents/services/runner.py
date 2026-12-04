@@ -29,6 +29,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.services.checkpoint_state import get_agent_state_view
 from yuxi.modules.agents.services.event_writer import (
@@ -543,9 +544,11 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
     thread_id = run.thread_id
     user = None
     from yuxi.modules.agents.runtime.sandbox import sandbox_run_env, sandbox_run_owner
+    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 
     sandbox_owner_token = sandbox_run_owner.set((run_id, worker_id))
     sandbox_env_token = sandbox_run_env.set(None)
+    commands: RunCommands | None = None
     run_ctx = RunContext(run_id=run_id, worker_id=worker_id, uid=uid)
     writer = PublicEventWriter(
         run_id=run_id,
@@ -675,7 +678,17 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             # 密钥只留在本次执行上下文；并发命令复用，重试 attempt 重新取快照。
             saved_env = await AgentEnvRepository(db).get_by_uid(uid)
             sandbox_run_env.set(dict(saved_env.env or {}) if saved_env else {})
+            commands = RunCommands(
+                run_id=run_id,
+                worker_id=worker_id,
+                turn_id=turn_id,
+                thread_id=thread_id,
+                uid=uid,
+                app_id=run.app_id,
+                launched_ids=await SessionCommandRepository(db).launched_ids(run_id),
+            )
             stream = stream_agent_execution(
+                commands=commands,
                 thread_id=thread_id,
                 meta=meta,
                 current_user=user,
@@ -829,6 +842,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             worker_id=worker_id,
         )
     finally:
+        if commands is not None:
+            commands.cancel_foreground()
         sandbox_run_env.reset(sandbox_env_token)
         sandbox_run_owner.reset(sandbox_owner_token)
         await run_ctx.close()

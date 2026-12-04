@@ -11,6 +11,8 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import timedelta
@@ -42,10 +44,13 @@ def run_owner(monkeypatch):
         "uid": "one",
         "status": "running",
         "worker_id": "integration-owner",
+        "background_owners": [],
         "lease_expires_at": utc_now() + timedelta(hours=1),
         "runtime_cleanup_pending": False,
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
+    monkeypatch.setattr(SandboxRepository, "connect", lambda self: nullcontext())
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: True)
     return row
 
 
@@ -101,7 +106,7 @@ def manager(tmp_path_factory):
                 pass
 
 
-def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workdir="projects/demo", python=False):
+def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workdir="projects/demo", python=False, model_command=False):
     """执行一条测试命令并返回结构化结果。"""
     return manager.execute(
         uid="one",
@@ -116,7 +121,47 @@ def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workd
         stdin_b64=base64.b64encode(stdin).decode() if stdin is not None else None,
         python=python,
         envs={"TEST_ENV": "value"},
+        model_command=model_command,
     )
+
+
+@pytest.mark.parametrize("model_command", [False, True], ids=["internal", "model"])
+def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch, model_command):
+    """Docker 返回 EOF 后一次退出码读取失败，另一个真实进程仍能写完文件。"""
+    value, _, directory = manager
+    run_id = uuid.uuid4().hex
+    started = directory / f"{run_id}-started"
+    done = directory / f"{run_id}-finished"
+    inspect = value.engine.inspect_exec
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            sibling = pool.submit(
+                run, value, run_id, f"touch {started.name}; while [ ! -f {run_id}-release ]; do sleep .1; done; printf done > {done.name}"
+            )
+            deadline = time.monotonic() + 15
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert started.exists()
+
+            def unavailable(*_args, **_kwargs):
+                """整个 Docker inspect 通道故障，控制进程也无法通过它确认退出码。"""
+                raise EngineError("injected exit-code read failure")
+
+            monkeypatch.setattr(value.engine, "inspect_exec", unavailable)
+            try:
+                if model_command:
+                    reply = run(value, run_id, "printf ended", model_command=True)
+                    assert reply["status"] == "unknown" and reply["output_tail"] == "ended"
+                else:
+                    with pytest.raises(SandboxError, match="无法确认命令退出码"):
+                        run(value, run_id, "true")
+            finally:
+                monkeypatch.setattr(value.engine, "inspect_exec", inspect)
+                (directory / f"{run_id}-release").touch()
+            assert sibling.result()["exit_code"] == 0
+            assert done.read_text() == "done"
+    finally:
+        value.remove_run(uid="one", run_id=run_id)
 
 
 def test_workspace_roundtrip_isolation_and_fail_closed_canaries(manager):
@@ -259,43 +304,86 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
             run_id=run_id,
             owner="integration-owner",
             command_id=command_id,
-            command="sleep 30; echo late",
-            cwd="/home/user",
+            command="printf 'started'; touch cancel-started; sleep 30; echo late",
+            cwd="/home/user/workspace/projects/demo",
             workdir="projects/demo",
             timeout_seconds=60,
             output_budget=1024,
             stdin_b64=None,
             python=False,
             envs={},
+            model_command=True,
         )
 
     thread = threading.Thread(target=lambda: context.run(long_running))
     thread.start()
-    time.sleep(1)
+    deadline = time.monotonic() + 10
+    started = manager[1] / "shared/one/workspace/projects/demo/cancel-started"
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert started.exists()
     assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is True
     thread.join(10)
     assert thread.is_alive() is False
     assert result["value"]["exit_code"] in {137, 143}
+    assert result["value"]["status"] == "cancelled"
+    assert result["value"]["output"] == "started"
+    bounded = value.execute(
+        uid="one",
+        run_id=run_id,
+        owner="integration-owner",
+        command_id=uuid.uuid4().hex,
+        command="printf prefix-middle-tail",
+        cwd="/home/user",
+        workdir="projects/demo",
+        timeout_seconds=5,
+        output_budget=6,
+        stdin_b64=None,
+        python=False,
+        envs={},
+        model_command=True,
+    )
+    assert bounded == {
+        "output": "prefix",
+        "output_tail": "e-tail",
+        "exit_code": 0,
+        "status": "exited",
+        "truncated": True,
+        "tail_truncated": True,
+    }
     assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": True}
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": False, "reason": "not_found"}
 
 
-def test_cancel_during_container_exec_creation_has_no_side_effect(manager):
-    """cancel 在 exec 尚未启动时不能被误认为成功，命令不能产生副作用。"""
+@pytest.mark.parametrize("stop_reason", ["cancel", "revoked", "accepted_then_stopped"])
+def test_stop_before_container_exec_launch_has_no_side_effect(manager, monkeypatch, stop_reason):
+    """尚未启动时取消或关闭许可，两条路径都不能产生 shell 副作用。"""
     value, _, workdir = manager
     run_id = str(uuid.uuid4())
     command_id = uuid.uuid4().hex
     value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     original = value.engine.create_exec
     started = threading.Event()
+    claiming = threading.Event()
+    claim_finished = threading.Event()
 
     def delayed(*args, **kwargs):
         started.set()
         time.sleep(1.5)
         return original(*args, **kwargs)
 
-    value.engine.create_exec = delayed
+    monkeypatch.setattr(value.engine, "create_exec", delayed)
+    permit = threading.Event()
+    permit.set()
+
+    def claim(*args):
+        if stop_reason == "accepted_then_stopped":
+            claiming.set()
+            assert claim_finished.wait(5), "未释放领取请求"
+        return permit.is_set()
+
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", claim)
     result = {}
 
     def execute():
@@ -312,15 +400,24 @@ def test_cancel_during_container_exec_creation_has_no_side_effect(manager):
             stdin_b64=None,
             python=False,
             envs={},
+            model_command=stop_reason != "cancel",
         )
 
     thread = threading.Thread(target=execute)
     thread.start()
     assert started.wait(5)
-    assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is False
+    if stop_reason == "revoked":
+        permit.clear()
+    else:
+        if stop_reason == "accepted_then_stopped":
+            assert claiming.wait(5), "执行器未到达领取边界"
+        assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is False
+        claim_finished.set()
     thread.join(10)
     assert thread.is_alive() is False
     assert result["value"]["exit_code"] == 143
+    if stop_reason == "revoked":
+        assert result["value"]["status"] == "not_started"
     assert not (workdir / "should-not-exist.txt").exists()
     value.remove_run(uid="one", run_id=run_id)
 
@@ -417,7 +514,7 @@ def test_completed_command_stops_background_group_without_touching_parallel_comm
             """只切断控制请求，命令流和 Workdir 仍使用真实 Docker。"""
             raise EngineError("control request unavailable")
 
-        monkeypatch.setattr(value.engine, "run_probe", unavailable)
+        monkeypatch.setattr(value, "_stop_exec_group", lambda *args, **kwargs: False)
         monkeypatch.setattr(value.engine, "remove_container", unavailable)
     elif mode == "disconnected":
         command = f"echo {prefix}; exec env -i /bin/sh -c " + shlex.quote(script)
@@ -558,7 +655,7 @@ def test_reconciliation_snapshot_cannot_remove_new_attempt_container(manager, ru
         """Run 已有新 owner，旧快照因此成为清理候选。"""
 
         def run_owner(self, _run_id):
-            return {"uid": "one", "status": "running", "worker_id": "new-owner"}
+            return {"uid": "one", "status": "running", "worker_id": "new-owner", "background_owners": ["new-owner"]}
 
     try:
         run_owner["worker_id"] = "old-owner"

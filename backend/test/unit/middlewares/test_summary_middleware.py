@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from deepagents.backends import CompositeBackend
@@ -14,6 +15,8 @@ from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
 
 from yuxi.modules.agents.runtime.middlewares.summary import YuxiSummarizationMiddleware, create_summary_middleware
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_tools import create_command_tools
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
 from yuxi.modules.workspace.runtime_paths import workdir_runtime_paths
 
@@ -1055,6 +1058,80 @@ async def test_compaction_preserves_and_archives_multimodal_content(tmp_path) ->
     assert compacted.tool_call_id == message.tool_call_id
     assert compacted.artifact == message.artifact
     assert message.content == original
+
+
+@pytest.mark.unit
+async def test_command_receipt_fits_default_summary_budget_after_json_escaping() -> None:
+    """控制字符经 JSON 转义后，普通摘要仍可直接保留命令身份与结局。"""
+    command_id = "a" * 32
+
+    async def wait(identity):
+        """模拟从已授权对话中读到的终态。"""
+        assert identity == command_id
+        return CommandResult("exited", "\x01" * 16000, 7)
+
+    tools = create_command_tools(SimpleNamespace(wait=wait), None)
+    tool = next(item for item in tools if item.name == "wait_command")
+    result = await tool.coroutine(SimpleNamespace(tool_call_id="wait"), command_id)
+    assert await _compact_messages([result], _scoped_backend()) == [result]
+    value = json.loads(result.content)
+    assert value["command_id"] == command_id and value["exit_code"] == 7 and value["truncated"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["normal", "overflow", "short-history-overflow"])
+@pytest.mark.parametrize("name", ["wait_command", "execute"])
+async def test_command_output_stays_out_of_shared_history(mode, name):
+    """模型正常读取保留输出，共享归档和超限裁剪只拿回查提示。"""
+    backend = _MemoryBackend()
+    middleware = YuxiSummarizationMiddleware(
+        model=_DummyModel(),
+        backend=backend,
+        trigger=("tokens", 1),
+        keep=("messages", 10 if mode == "short-history-overflow" else 2),
+        tool_result_offload_token_limit=0,
+    )
+    middleware._history_path_prefix = VIRTUAL_PATH_CONVERSATION_HISTORY
+    middleware._large_tool_results_prefix = VIRTUAL_PATH_LARGE_TOOL_RESULTS
+    messages = []
+    for scope in ("old", "recent"):
+        command_id = ("a" if scope == "old" else "b") * 32
+        call_id = f"call-{scope}"
+        result = CommandResult("exited", f"{scope}-private-output-" * 500, 7)
+        args = {"command_id": command_id} if name == "wait_command" else {"command": "printf done"}
+        ai = AIMessage(id=f"model-{scope}", content="", tool_calls=[{"id": call_id, "name": name, "args": args}])
+        commands = SimpleNamespace(wait=AsyncMock(return_value=result), execute=AsyncMock(return_value=(command_id, result)))
+        tool = next(item for item in create_command_tools(commands, None) if item.name == name)
+        receipt = await tool.coroutine(**args, runtime=SimpleNamespace(tool_call_id=call_id, state={"messages": [ai]}))
+        assert json.loads(receipt.content)["output"] == result.output[-160:]
+        messages.extend([HumanMessage(content=f"read {scope}"), ai, receipt])
+
+    calls = 0
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        """验证短历史确实在服务端拒绝后缩短回执。"""
+        nonlocal calls
+        calls += 1
+        visible = next(
+            message for message in request.messages if isinstance(message, ToolMessage) and message.tool_call_id == "call-recent"
+        )
+        assert "b" * 32 in visible.content
+        if mode == "short-history-overflow" and calls == 1:
+            assert "recent-private-output" in visible.content
+            raise ContextOverflowError("server context limit")
+        assert ("recent-private-output" in visible.content) == (mode == "normal")
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    if mode == "short-history-overflow":
+        middleware._trigger_tokens = 100_000
+        await middleware.awrap_model_call(_model_request(messages), handler)
+        assert calls == 2 and not backend.writes
+    else:
+        await middleware._awrap_model_call_with_compaction(_model_request(messages), handler, messages, overflow_triggered=mode != "normal")
+        [(path, history)] = backend.writes
+        assert path.startswith(VIRTUAL_PATH_CONVERSATION_HISTORY)
+        assert "a" * 32 in history and "private-output" not in history
+    assert "recent-private-output" in messages[-1].content
 
 
 @pytest.mark.unit

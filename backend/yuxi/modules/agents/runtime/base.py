@@ -5,6 +5,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.stream.transformers import CustomTransformer
 
@@ -94,33 +95,47 @@ class BaseAgent(ABC):
         tags=None,
         run_name=None,
         on_prepared=None,
+        **graph_options,
     ):
-        graph = await self.get_graph(context=context)
-        logger.debug(f"stream_with_state: {context=}")
+        graph = await self.get_graph(context=context, **graph_options)
+        config = self._graph_input_config(context, callbacks=callbacks, metadata=metadata, tags=tags, run_name=run_name)
+        context.steer_before_model = False
+        events = self._stream_graph_events(graph, graph_input, context=context, config=config, on_prepared=on_prepared)
+        async with aclosing(events) as stream:
+            async for event in stream:
+                yield event
+        checkpoint = await graph.aget_state(config)
+        yield GraphExecutionResult(checkpoint=checkpoint, steer_before_model=context.steer_before_model)
 
-        input_config = {
+    @staticmethod
+    def _graph_input_config(context: BaseContext, *, callbacks=None, metadata=None, tags=None, run_name=None) -> RunnableConfig:
+        """为单次图执行组装会话身份、运行限制和追踪配置。"""
+        config: RunnableConfig = {
             "configurable": {"thread_id": context.thread_id, "uid": context.uid},
             "recursion_limit": _recursion_limit_from_context(context, DEFAULT_MAX_EXECUTION_STEPS),
         }
 
         if callbacks:
-            input_config["callbacks"] = list(callbacks)
+            config["callbacks"] = list(callbacks)
         if metadata:
             graph_metadata = dict(metadata)
             # LangGraph 的 run_id 用于图流重连，业务身份不能占用该保留字段。
             if "run_id" in graph_metadata:
                 graph_metadata["yuxi_run_id"] = graph_metadata.pop("run_id")
-            input_config["metadata"] = graph_metadata
+            config["metadata"] = graph_metadata
         if tags:
-            input_config["tags"] = list(tags)
+            config["tags"] = list(tags)
         if run_name:
-            input_config["run_name"] = run_name
+            config["run_name"] = run_name
+        return config
 
-        context.steer_before_model = False
+    async def _stream_graph_events(self, graph, graph_input, *, context: BaseContext, config: RunnableConfig, on_prepared=None):
+        """执行已编译的图，归一化流事件并在消费者退出时关闭执行。"""
+        logger.debug(f"stream_graph_events: {context=}")
         async with await graph.astream_events(
             graph_input,
             context=context,
-            config=input_config,
+            config=config,
             version="v3",
             transformers=[CustomTransformer],
         ) as run:
@@ -136,8 +151,6 @@ class BaseAgent(ABC):
                     event = {**event, "method": "tools", "params": {**params, "data": payload["data"]}}
                 yield event
 
-        yield GraphExecutionResult(checkpoint=await graph.aget_state(input_config), steer_before_model=context.steer_before_model)
-
     async def stream_messages_with_state(self, messages: list[str], *, context: BaseContext, **kwargs):
         graph_input = {"messages": messages}
         async with aclosing(self._stream_input_with_state(graph_input, context=context, **kwargs)) as stream:
@@ -150,7 +163,7 @@ class BaseAgent(ABC):
                 yield event
 
     @abstractmethod
-    async def get_graph(self, **kwargs) -> CompiledStateGraph:
+    async def get_graph(self, *, context: BaseContext, **kwargs) -> CompiledStateGraph:
         """
         获取并编译对话图实例。
         必须确保在编译时设置 checkpointer，否则将无法获取历史记录。

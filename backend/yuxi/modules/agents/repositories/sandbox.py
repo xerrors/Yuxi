@@ -13,6 +13,15 @@ from yuxi.modules.agents.models.sandbox import UserSandbox
 from yuxi.modules.agents.runtime_locks import user_environment_lock_key
 from yuxi.shared.errors import StateConflictError
 
+# 仅健康观察者拥有的命令可延长已完成 Run 的沙盒寿命。
+RETAINED_COMMANDS_FROM = """
+    FROM session_commands retained
+    WHERE retained.run_id=r.id AND retained.detached AND retained.status='running'
+      AND retained.observed_at > now() - interval '30 seconds'
+      AND (r.status IN ('completed','interrupted','yielded') OR
+           (r.status='running' AND r.worker_id=retained.owner AND r.lease_expires_at>now()))
+"""
+
 
 class RegisteredSandbox(NamedTuple):
     """已登记 VM 的身份和持久状态。"""
@@ -76,7 +85,9 @@ class SandboxRepository:
         """只读 Run 的执行归属与清理责任，不取得生命周期行锁。"""
         with self.connect() as connection:
             return connection.execute(
-                "SELECT uid,status,worker_id,lease_expires_at,runtime_cleanup_pending FROM agent_runs WHERE id=%s",
+                "SELECT uid,status,worker_id,lease_expires_at,runtime_cleanup_pending, "
+                f"ARRAY(SELECT DISTINCT retained.owner {RETAINED_COMMANDS_FROM}) AS background_owners "
+                "FROM agent_runs r WHERE id=%s",
                 (run_id,),
             ).fetchone()
 
@@ -104,8 +115,27 @@ class SandboxRepository:
     def commands(self, connection, uid: str, *, run_id: str | None = None) -> list[dict]:
         """查询尚未确认停止的命令。"""
         if run_id is not None:
-            return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s AND run_id=%s", (uid, run_id)).fetchall()
+            return connection.execute(
+                "SELECT sc.* FROM sandbox_commands sc JOIN agent_runs r ON r.id=sc.run_id "
+                f"WHERE sc.uid=%s AND sc.run_id=%s AND sc.id NOT IN (SELECT retained.id {RETAINED_COMMANDS_FROM})",
+                (uid, run_id),
+            ).fetchall()
         return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
+
+    def claim_model_launch(self, connection, uid, run_id, owner, command_id, command, timeout) -> bool:
+        """准备就绪后一次性领取命令。仅允许仍持有效租约的原启动请求。"""
+        return (
+            connection.execute(
+                "WITH owned_run AS MATERIALIZED (SELECT id,lease_expires_at FROM agent_runs "
+                "WHERE id=%s AND uid=%s AND worker_id=%s AND status='running' AND NOT runtime_cleanup_pending FOR NO KEY UPDATE) "
+                "UPDATE session_commands c SET status='running' FROM owned_run r "
+                "WHERE c.run_id=r.id AND r.lease_expires_at>clock_timestamp() AND c.id=%s AND c.uid=%s AND c.owner=%s "
+                "AND c.command=%s AND c.timeout_seconds=%s AND c.status='starting' "
+                "RETURNING c.id",
+                (run_id, uid, owner, command_id, uid, owner, command, timeout),
+            ).fetchone()
+            is not None
+        )
 
     def add_command(self, connection, row: dict) -> None:
         """外部启动前先保存 owner 与代次。"""
@@ -154,6 +184,7 @@ class SandboxRepository:
             return connection.execute(
                 "SELECT c.* FROM sandbox_commands c LEFT JOIN agent_runs r ON r.id=c.run_id "
                 "WHERE c.phase='cleanup' OR c.deadline<=now() OR (c.run_id IS NOT NULL AND "
+                f"c.id NOT IN (SELECT retained.id {RETAINED_COMMANDS_FROM}) AND "
                 "(r.id IS NULL OR r.worker_id IS DISTINCT FROM c.owner OR r.status NOT IN ('running','cancel_requested') "
                 "OR r.lease_expires_at IS NULL OR r.lease_expires_at<=now()))",
             ).fetchall()

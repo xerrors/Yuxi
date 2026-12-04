@@ -15,9 +15,15 @@ from pathlib import Path
 
 import httpx
 
+from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.runtime.sandbox.command_result import (
+    MODEL_COMMAND_OUTPUT_BYTES,
+    CommandResult,
+    append_output_tail,
+)
 from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_env, sandbox_run_owner
 from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter, Environment
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
@@ -196,7 +202,7 @@ class CubeSandboxProvider:
 
     def disk_usage(self, uid: str) -> dict:
         """手动读取主目录所在磁盘，沿用普通命令的恢复与清理语义。"""
-        output, exit_code, truncated = self.execute(
+        result = self.execute(
             uid,
             "import os; s=os.statvfs('/home/user'); print(s.f_blocks*s.f_frsize, (s.f_blocks-s.f_bfree)*s.f_frsize, s.f_bavail*s.f_frsize)",
             "/home/user",
@@ -204,10 +210,10 @@ class CubeSandboxProvider:
             output_budget=256,
             python=True,
         )
-        if exit_code != 0 or truncated:
+        if result.exit_code != 0 or result.truncated:
             raise UpstreamError("磁盘用量读取失败，请重试")
         try:
-            total, used, available = map(int, output.split())
+            total, used, available = map(int, result.output.split())
             if total <= 0 or used < 0 or available < 0 or used + available > total:
                 raise ValueError("invalid disk usage")
         except ValueError as exc:
@@ -226,18 +232,32 @@ class CubeSandboxProvider:
         output_budget: int | None = None,
         python: bool = False,
         workdir: str | None = None,
-    ):
+        model_command_id: str | None = None,
+    ) -> CommandResult:
         """流式运行独立进程组，取消不依赖 Python 线程终止。"""
         cancelled = cancelled or threading.Event()
-        command_id = uuid.uuid4().hex
+        model_command = model_command_id is not None
+        command_id = uuid.uuid4().hex if model_command_id is None else model_command_id
+        owner = sandbox_run_owner.get()
+        if model_command and owner is None:
+            raise StateConflictError("执行模型命令需要活动 Run", code="sandbox_run_required")
         with self.repository.user_lock(uid) as connection:
             environment = self._ensure(connection, uid)
             generation = self.repository.environment(connection, uid)["generation"]
             self._add_command(connection, uid, generation, command_id, "file" if python else "process", timeout + 60)
+            if model_command and owner and not self.repository.claim_model_launch(connection, uid, *owner, command_id, command, timeout):
+                self.repository.remove_command(connection, uid, command_id)
+                return CommandResult("not_started")
         budget = output_budget if output_budget is not None else get_int_env("SANDBOX_MAX_OUTPUT_BYTES", 262144)
         output = bytearray()
         truncated = False
+        tail = bytearray()
+        tail_limit = min(budget, MODEL_COMMAND_OUTPUT_BYTES)
+        tail_truncated = False
         stopped = False
+        timed_out = False
+        exit_code = None
+        failure = None
         pgid = None
         finished = threading.Event()
 
@@ -251,9 +271,11 @@ class CubeSandboxProvider:
 
         def watch():
             """同时响应超时和协程取消，命令流阻塞也能发送终止信号。"""
+            nonlocal timed_out
             deadline = time.monotonic() + timeout
             while not finished.wait(0.1):
-                if cancelled.is_set() or time.monotonic() >= deadline:
+                timed_out = not cancelled.is_set() and time.monotonic() >= deadline
+                if cancelled.is_set() or timed_out:
                     stop()
                     return
 
@@ -272,22 +294,31 @@ class CubeSandboxProvider:
                     pgid = int(event["start"]["pid"])
                     self.repository.command_started(command_id, pgid)
                 if cancelled.is_set():
-                    return output.decode("utf-8", errors="replace"), 143, truncated
+                    break
                 data = event.get("data", {})
                 for channel in ("stdout", "stderr"):
                     if channel in data:
                         raw = base64.b64decode(data[channel], validate=True)
+                        if model_command:
+                            tail_truncated |= append_output_tail(tail, raw, tail_limit)
                         remaining = max(0, budget - len(output))
                         output.extend(raw[:remaining])
                         truncated |= len(raw) > remaining
                 if "end" in event:
                     exit_code = int(event["end"]["exitCode"])
+                    # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
+                    finished.set()
+                    watcher.join()
                     # shell 终态不保证普通后台子进程退出，明确收尾同一组。
                     self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
                     stopped = True
-            if not stopped:
+            if exit_code is None and not cancelled.is_set():
                 raise RuntimeError("命令未取得可靠终态")
-            return output.decode("utf-8", errors="replace"), exit_code, truncated
+        except Exception as exc:
+            if not model_command:
+                raise
+            # 流失败时仍可在收尾阶段确认已停止的命令结局。
+            failure = exc
         finally:
             finished.set()
             watcher.join()
@@ -298,7 +329,28 @@ class CubeSandboxProvider:
                 except Exception:
                     self.repository.mark_cleanup(uid, command_id)
             if stopped:
-                self.repository.finish_command(uid, command_id)
+                try:
+                    self.repository.finish_command(uid, command_id)
+                except Exception as exc:
+                    if not (model_command and exit_code is not None and failure is None):
+                        raise
+                    logger.warning("Cube 命令已退出，清理记录更新失败，异常类型={}", type(exc).__name__)
+
+        text = output.decode("utf-8", errors="replace")
+        if not model_command:
+            if exit_code is None:
+                return CommandResult("cancelled", text, 143, truncated)
+            return CommandResult("exited", text, exit_code, truncated)
+
+        if exit_code is None and cancelled.is_set() and stopped:
+            status = "timed_out" if timed_out else "cancelled"
+        elif failure is not None:
+            raise failure
+        elif exit_code is None:
+            return CommandResult("unknown")
+        else:
+            status = "exited"
+        return CommandResult(status, text, exit_code, truncated, tail.decode("utf-8", errors="replace"), tail_truncated)
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:
         """确认指定 Run 的命令已停止，保留用户 VM 和其他 Run 的命令。"""

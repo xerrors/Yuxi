@@ -166,6 +166,34 @@ def parallel_wait_completion(messages, results):
     return [], OUTPUT
 
 
+def shell_wait_calls(messages, results):
+    """把持续运行的 shell 工具推进到终态，协作脚本继续使用原工具的输出。"""
+    names = {
+        call["id"]: call["function"]["name"]
+        for message in messages
+        if message["role"] == "assistant"
+        for call in (message.get("tool_calls") or [])
+    }
+    original_calls = {}
+    latest = {}
+    for call_id, content in results.items():
+        if names.get(call_id) not in {"execute", "wait_command"} or not isinstance(content, str) or not content.startswith("{"):
+            continue
+        result = json.loads(content)
+        command_id = result["command_id"]
+        if names[call_id] == "execute":
+            original_calls[command_id] = call_id
+        latest[command_id] = result
+    waiting = []
+    for command_id, result in latest.items():
+        if result["status"] in {"starting", "running"}:
+            waiting.append((f"wait-{command_id}-{len(results)}", "wait_command", {"command_id": command_id}))
+        else:
+            assert result["status"] == "exited" and result["exit_code"] == 0, result
+            results[original_calls[command_id]] = result["output"]
+    return waiting
+
+
 class CooperationReplayHandler(BaseHTTPRequestHandler):
     """只接受协作测试声明的模型契约。"""
 
@@ -193,25 +221,28 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
             and str(messages[0]["content"]).startswith("COOPERATION_SUMMARY_FIXTURE\n")
         )
         tools = {item["function"]["name"] for item in request.get("tools", [])}
+        results = {m.get("tool_call_id"): m.get("content") for m in messages if m["role"] == "tool"}
+        command_waits = shell_wait_calls(messages, results)
+        cooperation_tools = {
+            "create_session",
+            "send_message",
+            "submit_input",
+            "cancel_turn",
+            "wait_sessions",
+            "wait_inputs",
+            "get_result",
+            "list_sessions",
+            "list_agents",
+        }
+        if command_waits:
+            cooperation_tools -= {"wait_sessions", "wait_inputs"}
+            cooperation_tools.add("wait_command")
         error = None
         if self.headers.get("authorization") != "Bearer ci-replay-key":
             error = "authorization"
         elif request["model"] != "deterministic-chat" or (not summary and request.get("stream") is not True):
             error = "model contract"
-        elif not summary and (
-            not {
-                "create_session",
-                "send_message",
-                "submit_input",
-                "cancel_turn",
-                "wait_sessions",
-                "wait_inputs",
-                "get_result",
-                "list_sessions",
-                "list_agents",
-            }
-            <= tools
-        ):
+        elif not summary and not cooperation_tools <= tools:
             error = "uniform tools missing"
         elif not summary and child and "PRIVATE_ROOT_HISTORY" in serialized:
             error = "parent context inherited"
@@ -232,7 +263,9 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
         if summary:
             self.write_summary_completion()
             return
-        results = {m.get("tool_call_id"): m.get("content") for m in messages if m["role"] == "tool"}
+        if command_waits:
+            self.write_completion(command_waits)
+            return
         calls = []
         completion = OUTPUT
         if "USER_SCOPE_" in serialized:

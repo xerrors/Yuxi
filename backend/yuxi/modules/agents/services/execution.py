@@ -25,6 +25,7 @@ from yuxi.modules.agents.runtime.agent_backends import get_agent_backend
 from yuxi.modules.agents.runtime.base import GraphExecutionResult, json_safe
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.runtime.context import BaseContext
+from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 from yuxi.modules.agents.runtime.state import AgentStatePayload
 from yuxi.modules.agents.services.attachments import require_attachment_files, serialize_attachment
 from yuxi.modules.agents.services.checkpoint_messages import save_messages_from_langgraph_state, save_partial_message
@@ -343,6 +344,7 @@ async def stream_agent_execution(
     current_user,
     db,
     prepared_execution: PreparedRunExecution,
+    commands: RunCommands | None = None,
     on_prepared: Callable[[], Awaitable[None]] | None = None,
     model_request_recorder: FirstModelRequestRecorder | None = None,
     agent_slug: str | None = None,
@@ -409,6 +411,7 @@ async def stream_agent_execution(
             callbacks.append(model_request_recorder)
         kwargs = {
             "context": context,
+            "commands": commands,
             "metadata": langfuse_run.metadata,
             "tags": langfuse_run.tags,
             "run_name": agent_item.name or agent_item.slug,

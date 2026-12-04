@@ -7,13 +7,23 @@
 | 值 | 执行 Owner | 生命周期 | 隔离定位 |
 |---|---|---|---|
 | `cube` | 每用户一个持久 Cube VM | 跨 Run 复用，空闲休眠，显式重建 | Linux/KVM，强隔离 |
-| `container`（默认） | 独立 `sandbox-runner`，每 Run 一个临时容器 | 首次 `execute` 创建，Run 终态/取消/失败时销毁 | 普通 Docker/Podman，单租户或可信代码 |
+| `container`（默认） | 独立 `sandbox-runner`，每 Run 一个临时容器 | 首次 `execute` 创建，Run 交还且无后台执行时回收 | 普通 Docker/Podman，单租户或可信代码 |
 
-两种后端复用 Agent 工具入口、Workspace 虚拟路径、审批、审计和 Run lease。每个 Run 终态（包括 yielded）都登记 `runtime_cleanup_pending`。统一的 `cleanup_run` 确认资源释放后才清除责任。Cube 清理所属命令并保留用户 VM，container 删除所属 Run 容器。清理失败由现有恢复循环重试。
+两种后端复用 Agent 工具入口、Workspace 虚拟路径、审批、审计和 Run lease。每个 Run 终态（包括 yielded）都登记 `runtime_cleanup_pending`。统一的 `cleanup_run` 确认资源释放后才清除责任。已交给对话的命令独立结算。Cube 保留用户 VM；Container 有后台执行时保留容器，最后一条退出后回收。清理失败由现有恢复循环重试。
 
 Steer 在原事务中提交旧 Run 的 yielded 状态及新 pending Run，提交后先清理旧环境再投递接续。即使周期补投提前到达，Run 领取边界也拒绝同 Thread 尚有清理责任的首次执行；清理恢复后由 pending 补投接续，不丢失已消费输入。
 
 Container 模式的部署、挂载、资源限制和能力差异见[Container 沙盒](../advanced/container-sandbox.md)。以下“用户 VM”段落描述 Cube 后端。
+
+## 对话后台命令
+
+模型的 `execute` 首次等待 30 秒。期间退出的命令直接返回真实退出码，沿用原有大输出卸载。到点时，执行器已接手的命令返回编号和运行状态，助手可以正常结束本轮。执行器仍在排队或准备环境时，系统关闭命令的启动许可并返回未启动。硬超时使用启动时传入的 `timeout` 或部署默认值。
+
+在同一对话里，`wait_command()` 立即列出后台命令编号、状态和近期结果。`wait_command(command_id)` 按编号最多等待 30 秒，返回状态、退出码和末尾最多 160 字符。已确认仍在运行时，等到上限会返回运行状态，原命令继续运行。首次查询超时会提示用同一编号重试。命令结束后保存退出码或停止结局和末尾最多 1,024 字符。
+
+运行中的提示可展开 State。State 只读显示命令状态、退出码和末尾最多 1,024 字符。后台命令沿用启动时的硬超时，无法确认执行结局时显示结果未知。不同对话即使共用项目目录，也只能查询各自的命令。
+
+Container 在有后台命令时保留来源容器，新 Run 使用自己的容器；Cube 在用户 VM 内保留具体进程组。输出由原执行写入同一份对话命令记录。详见[对话后台命令决定](../develop-guides/decisions/implemented/2026-12-03-session-commands.md)。
 
 ## Cube 用户 VM
 
@@ -34,7 +44,7 @@ Container 模式的部署、挂载、资源限制和能力差异见[Container �
 
 个人空间可删除对话的工作目录或其上级目录。删除文件后，Project 绑定和对话消息仍可读取。会话打开时检查绑定路径，目录缺失或不可访问时停用发送和恢复执行，并显示原因。后端在执行入口校验同一绑定，托管目录只在新建隐式 Project 时创建。同一路径恢复有效目录后，重新打开原对话即可继续。打开个人空间会初始化默认 `agents/` 目录。直接绑定该路径的 Project 也按路径恢复规则处理。
 
-`runtime/sandbox/backend.py` 保持现有文件和 execute 工具返回协议。`modules/workspace/runtime_files.py` 将共享路径交给宿主文件边界，拒绝 symlink 越界；其他路径通过固定普通账号的受追踪进程访问。Cube v0.7.3 的 HTTP 文件接口不能证明普通用户权限，因此不使用该接口；读写、编辑和搜索均由 VM 内核执行权限边界。模型不能指定执行账号。
+`runtime/sandbox/backend.py` 提供文件操作和同步执行接口。`modules/workspace/runtime_files.py` 将共享路径交给宿主文件边界，拒绝 symlink 越界；其他路径通过固定普通账号的受追踪进程访问。Cube v0.7.3 的 HTTP 文件接口不能证明普通用户权限，因此不使用该接口；读写、编辑和搜索均由 VM 内核执行权限边界。模型不能指定执行账号。
 
 共享 Workspace 是用户工作文件，不是 Home 的备份。成果登记、预览和下载继续读取 Workspace 的最新文件；Home 中的成果需要先复制到 Workspace。个人 Skills 位于 Workspace 的 `agents/skills`，共享投影只包含用户获授权的来源。管理页远程 Skill CLI 在操作者 VM 的请求专属目录中运行，宿主安装边界校验发布文件，只清理该请求目录。
 

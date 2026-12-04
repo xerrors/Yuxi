@@ -45,7 +45,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 @pytest.mark.parametrize(
     "business,knowledge",
-    [(2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (5, 1), (5, 2), (6, 1), (6, 2), (7, 1), (7, 2), (8, 2), (10, 2), (16, 2), (1, 1), (1, 3)],
+    [(2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (5, 1), (5, 2), (6, 1), (6, 2), (7, 1), (7, 2), (8, 2), (9, 2), (11, 2), (16, 2), (1, 1), (1, 3)],
 )
 async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatch, business, knowledge):
     """历史及未来版本不再隐式升级，数据与两个版本均保持原值。"""
@@ -111,7 +111,7 @@ async def test_legacy_business_8_without_usage_table_cannot_start_or_replay():
         await _drop_isolated_schema(schema, admin, engine)
 
 
-@pytest.mark.parametrize("business", [7, 8, 9])
+@pytest.mark.parametrize("business", [7, 8, 9, 10])
 async def test_same_business_version_without_recent_files_is_rejected(business):
     """同编号开发分支缺最近文件表时，不得应用迁移或通过启动校验。"""
     from yuxi.migrations.scheduled_task_targets import upgrade_scheduled_task_targets
@@ -130,10 +130,15 @@ async def test_same_business_version_without_recent_files_is_rejected(business):
         if business < 9:
             with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
                 await upgrade_workspace_usage(manager)
-        if business >= 8:
+        if business in (8, 9):
             with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
                 await upgrade_scheduled_task_targets(manager)
-        if business == 9:
+        if business >= 9:
+            from yuxi.migrations.session_commands import upgrade_session_commands
+
+            with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
+                await upgrade_session_commands(manager)
+        if business == 10:
             for entrypoint in (require_current_schema, schema_bootstrap.initialize_schema):
                 with pytest.raises(RuntimeError, match="workspace_recent_files is missing"):
                     await entrypoint(manager)
@@ -141,6 +146,31 @@ async def test_same_business_version_without_recent_files_is_rejected(business):
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT uid FROM users")) == "legacy"
             assert await conn.scalar(text("SELECT to_regclass('workspace_usage') IS NOT NULL")) == (business >= 8)
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+@pytest.mark.parametrize(
+    ("business", "knowledge", "reason"),
+    [(8, 2, "迁移需要 business 9 或 10"), (9, 1, "迁移需要 business 9 或 10"), (10, 2, "session_commands is missing")],
+)
+async def test_session_command_migration_rejects_wrong_source_or_incomplete_target(business, knowledge, reason):
+    """前置工作区完好时，拒绝错误版本或缺少命令表的目标版本，并保留现场。"""
+    from yuxi.migrations.session_commands import upgrade_session_commands
+
+    schema, admin, engine, manager = await _create_isolated_manager("pytest_command_migration_gate")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", business)
+        await record_schema_version(manager, "knowledge", knowledge)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE session_commands"))
+        with pytest.raises(RuntimeError, match=reason):
+            await upgrade_session_commands(manager)
+        assert await get_schema_versions(manager) == {"business": business, "knowledge": knowledge}
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('session_commands')")) is None
     finally:
         await _drop_isolated_schema(schema, admin, engine)
 
@@ -267,7 +297,7 @@ async def test_fresh_business_schema_contains_input_lifecycle_without_request_ta
         assert "conversation_thread_id" not in input_columns
         assert "agent_state_view" in session_columns
         assert {"workspace_recent_files", "workspace_usage"} <= tables
-        assert BUSINESS_SCHEMA_VERSION == 9
+        assert BUSINESS_SCHEMA_VERSION == 10
         assert KNOWLEDGE_SCHEMA_VERSION == 2
     finally:
         await _drop_isolated_schema(schema, admin_engine, scoped_engine)
@@ -796,8 +826,26 @@ async def test_scheduled_task_migration_preserves_plans_and_repairs_only_matchin
         await upgrade_scheduled_task_targets(manager)
         await upgrade_scheduled_task_targets(manager)
         assert await get_schema_versions(manager) == {"business": 9, "knowledge": 2}
+        with pytest.raises(RuntimeError, match="business=9"):
+            await require_current_schema(manager)
+        from yuxi.migrations.session_commands import upgrade_session_commands
+
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE agent_runs (id varchar(64) primary key)"))
+        await upgrade_session_commands(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE session_commands ADD COLUMN stop_requested boolean NOT NULL"))
+        await upgrade_session_commands(manager)
+        await upgrade_session_commands(manager)
+        assert await get_schema_versions(manager) == {"business": 10, "knowledge": 2}
         await require_current_schema(manager)
         async with engine.begin() as conn:
+            assert not await conn.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                    "AND table_name = 'session_commands' AND column_name = 'stop_requested')"
+                )
+            )
             rows = await conn.execute(
                 text("SELECT id,status,input_id,error_message,target,dispatch_failures FROM scheduled_agent_runs ORDER BY id")
             )

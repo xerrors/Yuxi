@@ -93,6 +93,12 @@
             @terminal="handleTerminal"
           >
             <template #before-input>
+              <button
+                v-if="runningCommandCount"
+                class="background-command-notice" type="button"
+                :aria-controls="statePanelId" :aria-expanded="statePanelOpen"
+                @click="!statePanelOpen && toggleStatePanel()"
+              >有 {{ runningCommandCount }} 个后台任务在运行</button>
               <CooperationAttention
                 :key="currentChatId"
                 :actions="cooperationPendingActions"
@@ -156,6 +162,16 @@
           </div>
 
           <div class="state-panel-body" :aria-busy="isRefreshingState">
+            <section v-if="backgroundCommands.length || commandError" class="state-section background-commands">
+              <h3 class="state-section-title">后台命令</h3>
+              <p v-if="commandError" role="alert">{{ commandError }}</p>
+              <article v-for="cmd in backgroundCommands" :key="cmd.command_id">
+                <code>{{ cmd.command }}</code>
+                <div role="status">{{ commandStatus(cmd) }}</div>
+                <pre v-if="cmd.output">{{ cmd.output }}</pre>
+                <small v-if="cmd.output && cmd.truncated">仅显示末尾输出</small>
+              </article>
+            </section>
             <section v-if="currentAgentState?.warnings?.length" class="state-warning" role="status">
               <span class="state-section-title">警告</span>
               <p
@@ -828,6 +844,44 @@ const hasVisibleStateSections = computed(
     cooperationSessions.value.length > 1
 )
 
+const backgroundCommands = ref([])
+const commandError = ref('')
+const runningCommandCount = computed(() => backgroundCommands.value.filter((cmd) => cmd.status === 'running').length)
+const commandStatus = (cmd) => {
+  if (cmd.status === 'exited') return `已退出 · 退出码 ${cmd.exit_code}`
+  return ({ running: '运行中', cancelled: '已取消', timed_out: '已超时', unknown: '结果未知' })[cmd.status]
+}
+
+const commandRefresh = ref(0)
+watch([currentChatId, workspaceActive, pageVisible, isStreaming, statePanelOpen, commandRefresh],
+  async ([threadId, active, visible, , , revision], previous, onCleanup) => {
+    if (threadId !== previous?.[0]) {
+      backgroundCommands.value = []
+      commandError.value = ''
+    }
+    if (!threadId || !active || !visible) return
+    const controller = new AbortController()
+    let timer
+    onCleanup(() => {
+      controller.abort()
+      clearTimeout(timer)
+    })
+    const isCurrent = () => !controller.signal.aborted && commandRefresh.value === revision
+    async function refresh() {
+      try {
+        const items = await agentApi.getBackgroundCommands(threadId, controller.signal)
+        if (!isCurrent()) return
+        backgroundCommands.value = items
+        commandError.value = ''
+      } catch {
+        if (!isCurrent()) return
+        commandError.value = '后台命令状态读取失败'
+      }
+      if (isStreaming.value || runningCommandCount.value || commandError.value) timer = setTimeout(refresh, 3000)
+    }
+    await refresh()
+  }, { immediate: true })
+
 const modelMetrics = ref(null)
 const modelMetricsError = ref(false)
 const modelMetricsRefresh = ref(0)
@@ -1011,11 +1065,13 @@ async function handleAgentStateRefresh() {
 }
 
 function refreshStatePanel() {
+  commandRefresh.value++
   modelMetricsRefresh.value++
   return handleAgentStateRefresh()
 }
 
 function handleTerminal(threadId) {
+  if (threadId === currentChatId.value) commandRefresh.value++
   markThreadFilesChanged(threadId)
   if (workspaceActive.value && pageVisible.value && threadId === currentChatId.value) {
     if (statePanelOpen.value) modelMetricsRefresh.value++
@@ -1881,6 +1937,18 @@ watch(
     display: inline;
   }
 }
+
+.background-command-notice {
+  cursor: pointer;
+  border: 0;
+  border-radius: 6px;
+  background: var(--gray-100);
+  color: var(--color-text);
+  padding: 5px 10px;
+}
+.background-commands article { padding: 8px 0; border-bottom: 1px solid var(--gray-200); }
+.background-commands code { overflow-wrap: anywhere; }
+.background-commands pre { max-height: 8rem; overflow: auto; white-space: pre-wrap; }
 
 /* AgentState 按钮有内容时的样式 */
 .agent-nav-btn.agent-state-btn.has-content:hover:not(.is-disabled) {

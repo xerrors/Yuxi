@@ -596,8 +596,8 @@ def test_guest_program_receives_stdin_eof(resources):
     assert (code, output) == (24, b"000102\n")
 
     fixed_length_reader = f"import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read({len(multi_chunk_input)})).hexdigest())"
-    output, code, truncated = provider.execute(uid, fixed_length_reader, WORKSPACE_PATH, 5, stdin_data=multi_chunk_input, python=True)
-    assert (output, code, truncated) == (hashlib.sha256(multi_chunk_input).hexdigest() + "\n", 0, False)
+    result = provider.execute(uid, fixed_length_reader, WORKSPACE_PATH, 5, stdin_data=multi_chunk_input, python=True)
+    assert (result.output, result.exit_code, result.truncated) == (hashlib.sha256(multi_chunk_input).hexdigest() + "\n", 0, False)
 
 
 def test_vm_cannot_read_other_user_or_control_credentials(resources):

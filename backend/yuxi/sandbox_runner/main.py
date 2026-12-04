@@ -42,6 +42,7 @@ class ExecRequest(BaseModel):
     stdin_b64: str | None = None
     python: bool = False
     envs: dict[str, str] = Field(default_factory=dict)
+    model_command: bool = False
 
 
 class CancelRequest(BaseModel):

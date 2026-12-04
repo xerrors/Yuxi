@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import httpx
@@ -144,6 +144,7 @@ class DockerEngine:
         read_timeout: float,
         output_budget: int,
         deadline: float | None = None,
+        observe: Callable[[bytes], None] | None = None,
     ) -> tuple[bytes, bool]:
         """读取 stdout/stderr 合并流；超预算继续排空，超过墙钟期限显式失败。"""
         output = bytearray()
@@ -163,6 +164,8 @@ class DockerEngine:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise ExecDeadlineExceeded(bytes(output), truncated)
                 for payload in decoder.feed(chunk):
+                    if observe is not None:
+                        observe(payload)
                     remaining = max(0, output_budget - len(output))
                     if remaining:
                         output.extend(payload[:remaining])

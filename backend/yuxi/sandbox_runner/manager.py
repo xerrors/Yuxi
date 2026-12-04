@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 from yuxi.infrastructure.filesystem import open_directory_fd
 from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.runtime.sandbox.command_result import MODEL_COMMAND_OUTPUT_BYTES, append_output_tail
 from yuxi.modules.workspace.paths import normalize_workdir_path, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, normalize_runtime_path
 from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mutation
@@ -120,16 +121,19 @@ def signal_all(sig):
             failed=True
     return failed
 if not targets:
-    sys.exit(3)
+    print('absent')
+    sys.exit(0)
 signal_all(signal.SIGTERM)
 for _ in range(10):
     if not live_groups():
+        print('stopped')
         sys.exit(0)
     time.sleep(0.1)
 if signal_all(signal.SIGKILL):
     sys.exit(1)
 time.sleep(0.2)
-sys.exit(1 if live_groups() else 0)
+if live_groups(): sys.exit(1)
+print('stopped')
 """
 
 
@@ -206,7 +210,8 @@ class ContainerManager:
         """幂等确保 Run 容器运行，返回容器标识与标签。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
         with self._run_lock(run_id):
-            self._validate_run_owner(uid, run_id, owner)
+            row = self.repository.run_owner(run_id)
+            self._validate_run_owner(row, uid, owner)
             existing = self._inspect_existing(run_id)
             if existing is not None:
                 self._assert_labels(existing, uid=uid, run_id=run_id, owner=owner, workdir=normalized)
@@ -321,6 +326,7 @@ class ContainerManager:
         stdin_b64: str | None,
         python: bool,
         envs: dict[str, str],
+        model_command: bool = False,
     ) -> dict:
         """确保容器后执行命令，返回合并输出、退出码与截断。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
@@ -359,6 +365,22 @@ class ContainerManager:
                 "started": False,
             }
         timer = None
+        tail = bytearray()
+        tail_limit = min(output_budget, MODEL_COMMAND_OUTPUT_BYTES)
+        tail_truncated = False
+
+        def observe(payload: bytes) -> None:
+            """收集独立的有界尾部，原同步输出继续保留前缀。"""
+            nonlocal tail_truncated
+            tail_truncated |= append_output_tail(tail, payload, tail_limit)
+
+        def result(output: str, exit_code: int, truncated: bool, status: str) -> dict:
+            """同步内部消费者继续使用原有结果契约。"""
+            payload = {"output": output, "exit_code": exit_code, "truncated": truncated}
+            if model_command:
+                payload.update(status=status, output_tail=tail.decode("utf-8", errors="replace"), tail_truncated=tail_truncated)
+            return payload
+
         try:
             if stdin_local is not None and stdin_data is not None:
                 with workspace_mutation(uid, data_root=self.local_data_root):
@@ -381,11 +403,17 @@ class ContainerManager:
                 else:
                     cancel_before_start = True
             if cancel_before_start:
-                return {"output": "", "exit_code": 143, "truncated": False}
+                return result("", 143, False, "cancelled")
+            if model_command:
+                with self.repository.connect() as connection:
+                    if not self.repository.claim_model_launch(connection, uid, run_id, owner, command_id, command, timeout_seconds):
+                        return result("", 143, False, "not_started")
             with self._exec_lock:
                 entry = self._execs.get(key)
-                if entry is not None:
-                    entry["started"] = True
+                if entry is None or entry["cancel"].is_set():
+                    return result("", 143, False, "cancelled")
+                entry["started"] = True
+            deadline = time.monotonic() + timeout_seconds
             timer = threading.Timer(timeout_seconds, self._timeout, args=(run_id, command_id))
             timer.daemon = True
             timer.start()
@@ -395,9 +423,9 @@ class ContainerManager:
                     exec_id,
                     read_timeout=timeout_seconds + 30,
                     output_budget=output_budget,
-                    deadline=time.monotonic() + timeout_seconds + 5,
+                    deadline=deadline + 5,
+                    observe=observe if model_command else None,
                 )
-                exit_code = self.engine.inspect_exec(exec_id)
             except ExecDeadlineExceeded as exc:
                 if not self._cancel_until_ack(run_id, command_id):
                     self.engine.remove_container(container_id)
@@ -406,7 +434,7 @@ class ContainerManager:
                     entry = self._execs.get(key)
                     if entry is not None:
                         entry["timed_out"] = True
-                return {"output": exc.output.decode("utf-8", errors="replace"), "exit_code": 124, "truncated": exc.truncated}
+                return result(exc.output.decode("utf-8", errors="replace"), 124, exc.truncated, "timed_out")
             except Exception as exc:
                 with self._exec_lock:
                     entry = self._execs.get(key) or {}
@@ -416,15 +444,39 @@ class ContainerManager:
                     self.engine.remove_container(container_id)
                     raise SandboxError("命令停止未确认，已销毁本 Run 容器；同 Run 的其他命令也会失败") from exc
                 if timed_out or cancelled:
-                    return {"output": "", "exit_code": 124 if timed_out else 137, "truncated": False}
+                    return result(
+                        tail.decode("utf-8", errors="replace"),
+                        124 if timed_out else 137,
+                        tail_truncated,
+                        "timed_out" if timed_out else "cancelled",
+                    )
                 raise self._translate_error(exc) from exc
+            stream_finished_at = time.monotonic()
             with self._exec_lock:
-                timed_out = bool((self._execs.get(key) or {}).get("timed_out"))
-            return {
-                "output": output.decode("utf-8", errors="replace"),
-                "exit_code": 124 if timed_out else exit_code,
-                "truncated": truncated,
-            }
+                # 输出流已结束，稍后抵达的停止请求不能改写 Docker 退出事实。
+                self._execs[key]["stream_finished"] = True
+            if model_command:
+                # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
+                timer.cancel()
+            try:
+                exit_code = self.engine.inspect_exec(exec_id)
+            except Exception as exc:
+                # EOF 后退出码可能无法读取。单独核实该进程组；不存在也证明已收尾。
+                if not self._stop_exec_group(container_id, command_id, absent_ok=True):
+                    self.engine.remove_container(container_id)
+                    raise SandboxError("命令组清理未确认，已销毁本 Run 容器") from exc
+                if model_command:
+                    return result(output.decode("utf-8", errors="replace"), 1, truncated, "unknown")
+                raise SandboxError("无法确认命令退出码") from exc
+            with self._exec_lock:
+                entry = self._execs.get(key) or {}
+                timed_out = bool(entry.get("timed_out"))
+                cancelled = bool(entry.get("cancel") and entry["cancel"].is_set())
+            status = "timed_out" if timed_out else "cancelled" if cancelled else "exited"
+            if status == "exited" and exit_code == 124 and stream_finished_at >= deadline:
+                # 来宾的 124 与 shell 自己的 124 共用退出码，未观察到 timer 时无法区分超时。
+                status = "unknown"
+            return result(output.decode("utf-8", errors="replace"), 124 if timed_out else exit_code, truncated, status)
         finally:
             if timer is not None:
                 timer.cancel()
@@ -442,31 +494,40 @@ class ContainerManager:
                 return False
             if entry["uid"] != uid or entry["owner"] != owner:
                 raise SandboxConflictError("命令不属于当前 Run attempt")
+            if entry.get("stream_finished"):
+                return False
             entry["cancel"].set()
             container_id = entry["container_id"]
             exec_id = entry["exec_id"]
             started = entry["started"]
         if exec_id is None or not started:
             return False
+        return self._stop_exec_group(container_id, command_id, raise_on_failure=raise_on_failure)
+
+    def _stop_exec_group(self, container_id, command_id, *, absent_ok=False, raise_on_failure=False) -> bool:
+        """命令已结束附加流时，组不存在也是有效清理回执。"""
         try:
-            exit_code, output = self.engine.run_probe(
+            probe = self.engine.create_exec(
                 container_id,
                 cmd=["/usr/bin/python3", "-I", "-c", _KILL_SCRIPT, command_id],
                 env=[],
                 workdir="/tmp",
                 user=f"{self.settings.run_uid}:{self.settings.run_gid}",
-                timeout=15,
             )
-        except EngineError as exc:
+            # 独立控制进程输出清理回执，即使 Docker inspect 故障也可确认。
+            output, truncated = self.engine.start_exec(probe, read_timeout=15, output_budget=64)
+        except Exception as exc:
             if raise_on_failure:
                 raise SandboxError("容器内命令取消失败") from exc
             return False
-        if exit_code == 3:
-            # 进程尚未出现或已经结束；调用方需要继续重试或读取真实终态。
-            return False
-        if exit_code != 0 and raise_on_failure:
-            raise SandboxError(f"容器内命令组未终止：{output.strip()[:200]}")
-        return exit_code == 0
+        if not truncated:
+            if output == b"stopped\n":
+                return True
+            if output == b"absent\n":
+                return absent_ok
+        if raise_on_failure:
+            raise SandboxError("容器内命令组未确认终止")
+        return False
 
     def remove_run(self, *, uid: str, run_id: str, owner: str | None = None) -> dict:
         """幂等删除 Run 容器；owner 存在时只删除同 attempt 的容器。"""
@@ -483,6 +544,9 @@ class ContainerManager:
                 raise SandboxConflictError("容器标签与请求用户不匹配")
             if owner and labels.get("yuxi.owner") != owner:
                 return {"deleted": False, "reason": "owner_mismatch"}
+            row = self.repository.run_owner(run_id)
+            if row and labels.get("yuxi.owner") in row["background_owners"]:
+                return {"deleted": False, "reason": "background_command"}
             self._cleanup_stdin_dir(labels, run_id)
             self.engine.remove_container(info["Id"])
             return {"deleted": True}
@@ -656,10 +720,10 @@ class ContainerManager:
             },
         }
 
-    def _validate_run_owner(self, uid: str, run_id: str, owner: str) -> None:
+    @staticmethod
+    def _validate_run_owner(row, uid: str, owner: str) -> None:
         """在创建锁内核对持久归属，拒绝清理后才到达的旧执行请求。"""
         # 清理已提交 Run 状态后才取同一创建锁；这里不能再取 PG 行锁，否则与清理互等。
-        row = self.repository.run_owner(run_id)
         if row is None or str(row["uid"]) != uid:
             raise SandboxConflictError("Run 与用户环境不匹配")
         if row["status"] != "running" or row["worker_id"] != owner or row["runtime_cleanup_pending"]:
@@ -820,7 +884,7 @@ class ContainerManager:
         """timer 线程标记超时并尽力取消，主执行流负责返回 124。"""
         with self._exec_lock:
             entry = self._execs.get((run_id, command_id))
-            if entry is None:
+            if entry is None or entry.get("stream_finished"):
                 return
             entry["timed_out"] = True
         self._cancel_until_ack(run_id, command_id)

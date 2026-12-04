@@ -58,7 +58,7 @@ matches = {{key: os.environ.get(key) == value for key, value in expected.items()
 print(json.dumps(matches))
 """
         try:
-            output, exit_code, truncated = await await_io(
+            result = await await_io(
                 asyncio.to_thread(
                     get_sandbox_provider().execute,
                     uid,
@@ -68,8 +68,8 @@ print(json.dumps(matches))
                     stdin_data=expected,
                 )
             )
-            matches = json.loads(output)
-            if exit_code != 0 or truncated or not isinstance(matches, dict):
+            matches = json.loads(result.output)
+            if result.exit_code != 0 or result.truncated or not isinstance(matches, dict):
                 raise ValueError("验证命令未正常完成")
             if matches.keys() != saved.env.keys() or any(type(value) is not bool for value in matches.values()):
                 raise ValueError("验证结果无效")

@@ -126,7 +126,9 @@ class ProjectRepository:
                 )
                 .limit(1)
             )
-            if active_turn or pending_input or active_run:
+            from yuxi.modules.agents.repositories.session_commands import has_session_commands
+
+            if active_turn or pending_input or active_run or await self.db.scalar(select(has_session_commands(thread_ids, project.uid))):
                 raise ProjectHasPendingAgentWorkError
 
         result = await self.db.execute(
