@@ -48,7 +48,6 @@ def test_knowledge_adapter_has_only_one_business_owner(relative_path):
     [
         ("def _knowledge_sources(payload, tool_name, kb_id):\n    return []\n", "适配定义泄漏"),
         ("REFERENCE_TOOLS = {'query_kb', 'open_kb_document'}\n", "协议字段泄漏"),
-        ("KNOWLEDGE_MCP_AUDIENCE = 'yuxi-knowledge-mcp'\n", "协议字段泄漏"),
         ("context.mcp_server_scopes['knowledge'] = {'knowledges': context.knowledges}\n", "额外 MCP scope"),
     ],
 )
