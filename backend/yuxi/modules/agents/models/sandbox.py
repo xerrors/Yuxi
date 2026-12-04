@@ -56,5 +56,4 @@ class SessionCommand(Base):
     exit_code = Column(Integer)
     truncated = Column(Boolean, nullable=False)
     detached = Column(Boolean, nullable=False, default=False)
-    launch_claimed = Column(Boolean, nullable=False, default=False)
     stop_requested = Column(Boolean, nullable=False, default=False)

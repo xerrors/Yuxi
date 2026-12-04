@@ -237,7 +237,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 ### 对话命令迁移
 
-business 9 / knowledge 2 的部署在消费者停机时创建空的对话命令表。只记录部署后转入后台的命令。
+business 9 / knowledge 2 的部署在消费者停机时创建空的对话命令表。只管理部署后的执行。对话中只显示转入后台的命令。
 
 ```bash
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \

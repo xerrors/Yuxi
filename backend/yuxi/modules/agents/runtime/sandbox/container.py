@@ -59,7 +59,7 @@ class SandboxRunnerClient:
         stdin_data: bytes | None,
         python: bool,
         envs: dict[str, str],
-        observe_progress: bool = False,
+        model_command: bool = False,
     ) -> dict:
         """执行一条命令，runner 在超时、取消或容器删除时结束进程组。"""
         payload = {
@@ -75,8 +75,8 @@ class SandboxRunnerClient:
             "python": python,
             "envs": envs,
         }
-        if observe_progress:
-            payload["observe_progress"] = True
+        if model_command:
+            payload["model_command"] = True
         return self._json(
             "POST",
             f"/v1/runs/{run_id}/exec",
@@ -85,10 +85,6 @@ class SandboxRunnerClient:
             read_timeout=timeout_seconds + 90,
             write_timeout=90,
         )
-
-    def exec_progress(self, *, uid: str, run_id: str, owner: str, command_id: str) -> dict:
-        """只读取同一命令的已观察输出。"""
-        return self._json("GET", f"/v1/runs/{run_id}/exec/{command_id}", timeout=2, params={"uid": uid, "owner": owner})
 
     def cancel_exec(self, *, uid: str, run_id: str, owner: str, command_id: str) -> bool:
         """只终止指定命令的进程组，不影响同 Run 其他命令。"""
@@ -350,7 +346,7 @@ class ContainerSandboxProvider:
                 stdin_data=stdin_data,
                 python=python,
                 envs=dict(envs),
-                **({"observe_progress": True} if observation else {}),
+                **({"model_command": True} if observation else {}),
             )
         finally:
             finished.set()
@@ -362,28 +358,17 @@ class ContainerSandboxProvider:
             raise UpstreamError("容器执行服务返回了无效执行结果")
         if observation is not None:
             status = payload.get("status")
-            if status not in {"exited", "timed_out", "cancelled", "unknown"}:
+            if status not in {"exited", "timed_out", "cancelled", "not_started", "unknown"}:
                 raise UpstreamError("容器执行服务返回了无效命令状态")
             output_tail, tail_truncated = payload.get("output_tail"), payload.get("tail_truncated")
             if not isinstance(output_tail, str) or not isinstance(tail_truncated, bool) or len(output_tail) > MODEL_COMMAND_OUTPUT_BYTES:
                 raise UpstreamError("容器执行服务返回了无效命令尾部")
-            observation.update(
-                CommandResult(status, output, exit_code if status == "exited" else None, truncated, output_tail, tail_truncated)
+            observation.result = CommandResult(
+                status, output, exit_code if status == "exited" else None, truncated, output_tail, tail_truncated
             )
         if cancelled.is_set():
             return output, 143, truncated
         return output, exit_code, truncated
-
-    def observe_command(self, uid: str, observation: CommandObservation) -> CommandResult:
-        """通过 runner 的归属校验读取当前命令输出。"""
-        run_id, owner = self._run_context()
-        payload = self.client.exec_progress(uid=uid, run_id=run_id, owner=owner, command_id=observation.id)
-        status, output, truncated = payload.get("status"), payload.get("output"), payload.get("truncated")
-        if status not in {"starting", "running"} or not isinstance(output, str) or not isinstance(truncated, bool):
-            raise UpstreamError("容器执行服务返回了无效进度")
-        if len(output) > MODEL_COMMAND_OUTPUT_BYTES:
-            raise UpstreamError("容器执行服务返回超限进度")
-        return CommandResult(status, output, truncated=truncated)
 
     def cleanup_run(self, uid: str, run_id: str, owner: str | None = None) -> None:
         """确认 Run 容器已删除；owner 存在时避免误删新 attempt 的容器。"""

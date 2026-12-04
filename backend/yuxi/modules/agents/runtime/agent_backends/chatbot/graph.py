@@ -42,8 +42,6 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
     """构建中间件列表"""
     commands = run_commands.get()
     model_commands = commands is not None and backend is not None
-    if model_commands:
-        commands.enabled = True
     middlewares = [
         # 最外层隔离普通工具异常，保留取消与 interrupt 的传播。
         ToolErrorGuardMiddleware(),

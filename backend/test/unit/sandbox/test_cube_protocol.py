@@ -562,6 +562,13 @@ def test_cube_status_keeps_recovery_distinct_from_a_read_failure(persisted_state
     assert status["rebuild_required"] is requires_rebuild
 
 
+def test_cube_rejects_model_command_without_run_before_touching_environment():
+    """模型入口缺少可信 Run 时不能进入 VM，普通内部调用另有入口。"""
+    provider = CubeSandboxProvider(adapter=SimpleNamespace(), repository=SimpleNamespace())
+    with pytest.raises(StateConflictError, match="需要活动 Run"):
+        provider.execute("uid", "exit 7", "/home/user", 1, observation=CommandObservation("command"))
+
+
 def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monkeypatch):
     """envd 已返回退出后，收尾跨过硬期限也保留已观察到的退出码。"""
     observation = CommandObservation("command")
@@ -569,6 +576,7 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
     repo = SimpleNamespace(
         user_lock=lambda uid: nullcontext(),
         environment=lambda connection, uid: {"generation": 1},
+        claim_model_launch=lambda *_: True,
         command_started=lambda command_id, pgid: None,
         finish_command=lambda uid, command_id: None,
     )
@@ -585,14 +593,15 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
         cancel=cancel,
     )
     provider = CubeSandboxProvider(adapter=adapter, repository=repo)
-    monkeypatch.setattr(provider, "_ensure", lambda connection, uid, **kwargs: environment)
-    monkeypatch.setattr(provider, "_add_command", lambda *args, **kwargs: None)
-    assert provider.execute("/uid", "exit 7", "/home/user", 1, observation.cancelled, python=True, observation=observation) == (
-        "failure",
-        7,
-        False,
-    )
-    assert observation.snapshot() == CommandResult("exited", "failure", 7, output_tail="failure")
+    monkeypatch.setattr(provider, "_ensure", lambda connection, uid: environment)
+    monkeypatch.setattr(provider, "_add_command", lambda *_: None)
+    token = sandbox_run_owner.set(("run", "owner"))
+    try:
+        execution = provider.execute("/uid", "exit 7", "/home/user", 1, observation.cancelled, python=True, observation=observation)
+    finally:
+        sandbox_run_owner.reset(token)
+    assert execution == ("failure", 7, False)
+    assert observation.result == CommandResult("exited", "failure", 7, output_tail="failure")
 
 
 def _run_cancel_script(env: dict) -> subprocess.CompletedProcess:

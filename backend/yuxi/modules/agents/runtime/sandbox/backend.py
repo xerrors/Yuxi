@@ -297,14 +297,7 @@ class UserSandboxBackend(BaseSandbox):
             )
         except Exception as exc:
             logger.warning("Model command result could not be confirmed: error_type={}", type(exc).__name__)
-        last = observation.snapshot()
-        if last.status in {"starting", "running"}:
-            return CommandResult("unknown", last.output, truncated=last.truncated)
-        return last
-
-    def observe_model_command(self, observation: CommandObservation) -> CommandResult:
-        """通过当前沙盒 provider 读取同一次模型命令的有界进度。"""
-        return self._provider.observe_command(self._uid, observation)
+        return observation.result
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """批量上传保留逐项结果，大小与路径校验失败如实回传原因。"""

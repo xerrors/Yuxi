@@ -149,7 +149,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 return self._stream(payload, [{"role": "assistant", "tool_calls": calls}], "tool_calls")
             commands = {
                 TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
-                BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 80"), 38),
+                BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 90"), 72),
                 CANCEL_INPUT: (CANCEL_COMMAND, 90),
                 EXIT_124_INPUT: ("printf 'ordinary-exit'; exit 124", 12),
             }
@@ -170,7 +170,7 @@ class ReplayHandler(BaseHTTPRequestHandler):
             original = next(item for item in result if item["command"] == LONG_COMMAND)
             return self._tool(payload, "wait_command", {"command_id": original["command_id"]})
         if scenario == CANCEL_INPUT:
-            assert result["status"] == "running" and "before-cancel" in result["output"], result
+            assert result["status"] == "running" and not result["output"], result
             turn.started.set()
             if not turn.release.wait(55):
                 raise AssertionError("取消测试没有释放模型请求")
@@ -178,17 +178,19 @@ class ReplayHandler(BaseHTTPRequestHandler):
         if scenario == LONG_INPUT:
             outputs = [json.loads(msg["content"]) for msg in tool_messages]
             assert len(outputs) == 2 and all(item["status"] == "running" for item in outputs), outputs
-            turn.command_id = next(item["command_id"] for item in outputs if item["output"].startswith("started"))
+            assert not any(item["output"] for item in outputs), outputs
             return self._stream(payload, [{"role": "assistant", "content": "测试还在后台运行"}], "stop")
-        if scenario == BACKGROUND_TIMEOUT and result["status"] in {"running", "starting"}:
-            assert len(tool_messages) == 1, "wait returned without a terminal result"
+        if scenario == BACKGROUND_TIMEOUT and result["status"] == "running":
+            assert len(tool_messages) <= 2, "wait did not eventually return a terminal result"
             return self._tool(payload, "wait_command", {"command_id": result["command_id"]})
         if scenario in {BACKGROUND_TIMEOUT, TIMEOUT_INPUT}:
+            if scenario == BACKGROUND_TIMEOUT:
+                assert len(tool_messages) == 3, "first wait should return the still-running original command"
             assert result["status"] == "timed_out" and result["exit_code"] is None and "before-timeout" in result["output"], result
             return self._stream(payload, [{"role": "assistant", "content": "命令达到硬超时"}], "stop")
         assert scenario == READ_INPUT and result["command_id"] == turn.command_id
         assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
-        assert result["truncated"] and len(result["output"]) == 16 * 1024
+        assert result["truncated"] and len(result["output"]) <= 160
         self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
 
     def _tool(self, payload, name, arguments, *, call_id=None):
@@ -471,7 +473,8 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         assert {cmd["status"] for cmd in commands.values()} == {"running"}
         original = commands[LONG_COMMAND]["command_id"]
         victim = commands[CANCEL_COMMAND]["command_id"]
-        assert original == replay.command_id
+        assert not any(cmd["output"] for cmd in commands.values()), commands
+        replay.command_id = original
         stranger = standard_user["headers"]
         assert (await client.get(commands_url, headers=stranger)).status_code == 404
         assert (await client.post(f"{commands_url}/{original}/stop", headers=stranger)).status_code == 404
@@ -508,6 +511,8 @@ async def test_background_commands_continue_after_turn_and_stop_individually(con
         assert output_text(answered["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
         final = {item["command_id"]: item for item in (await client.get(commands_url, headers=headers)).json()}
         assert final[original]["exit_code"] == 7
+        assert final[original]["truncated"] and len(final[original]["output"]) == 16 * 1024
+        assert FAILURE in final[original]["output"]
         assert final[victim]["status"] == "cancelled", final[victim]
         assert (await viewer_file(client, headers, thread_id, "once.txt")).json()["content"] == "once\n"
         assert (await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")).status_code == 404
@@ -591,7 +596,7 @@ async def test_retried_worker_does_not_replay_a_claimed_model_command(container_
             assert await pg.fetchval("SELECT count(*) FROM agent_run_attempts WHERE run_id=$1", run_id) == 2
             assert (
                 await pg.fetchval(
-                    """SELECT count(*) FROM messages WHERE run_id=$1 AND extra_metadata->>'sandbox_command_id' IS NOT NULL""", run_id
+                    """SELECT count(*) FROM session_commands WHERE run_id=$1""", run_id
                 )
                 == 1
             )

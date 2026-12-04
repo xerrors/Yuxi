@@ -851,12 +851,12 @@ const hasVisibleStateSections = computed(
 const backgroundCommands = ref([])
 const commandError = ref('')
 const stoppingCommands = ref(new Set())
-const isCommandActive = (cmd) => ['starting', 'running'].includes(cmd.status)
+const isCommandActive = (cmd) => cmd.status === 'running'
 const runningCommandCount = computed(() => backgroundCommands.value.filter(isCommandActive).length)
 const commandStatus = (cmd) => {
   if (cmd.status === 'exited') return `已退出 · 退出码 ${cmd.exit_code}`
   if (isCommandActive(cmd) && cmd.stop_requested) return '正在停止'
-  return ({ starting: '正在启动', running: '运行中', cancelled: '已停止', timed_out: '已超时', unknown: '结果未知' })[cmd.status]
+  return ({ running: '运行中', cancelled: '已停止', timed_out: '已超时', unknown: '结果未知' })[cmd.status]
 }
 
 const commandRefresh = ref(0)

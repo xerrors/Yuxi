@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import timedelta
@@ -46,7 +47,8 @@ def run_owner(monkeypatch):
         "runtime_cleanup_pending": False,
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
-    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: False)
+    monkeypatch.setattr(SandboxRepository, "connect", lambda self: nullcontext())
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: True)
     return row
 
 
@@ -260,26 +262,24 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
             run_id=run_id,
             owner="integration-owner",
             command_id=command_id,
-            command="printf 'started'; sleep 30; echo late",
-            cwd="/home/user",
+            command="printf 'started'; touch cancel-started; sleep 30; echo late",
+            cwd="/home/user/workspace/projects/demo",
             workdir="projects/demo",
             timeout_seconds=60,
             output_budget=1024,
             stdin_b64=None,
             python=False,
             envs={},
-            observe_progress=True,
+            model_command=True,
         )
 
     thread = threading.Thread(target=lambda: context.run(long_running))
     thread.start()
     deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        progress = value.exec_progress(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id)
-        if progress["output"]:
-            break
+    started = manager[1] / "shared/one/workspace/projects/demo/cancel-started"
+    while not started.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert progress == {"status": "running", "output": "started", "truncated": False}
+    assert started.exists()
     assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is True
     thread.join(10)
     assert thread.is_alive() is False
@@ -299,7 +299,7 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
         stdin_b64=None,
         python=False,
         envs={},
-        observe_progress=True,
+        model_command=True,
     )
     assert bounded == {
         "output": "prefix",
@@ -314,21 +314,33 @@ def test_timeout_cancel_output_budget_and_cleanup(manager):
     assert value.remove_run(uid="one", run_id=run_id) == {"deleted": False, "reason": "not_found"}
 
 
-def test_cancel_during_container_exec_creation_has_no_side_effect(manager):
-    """cancel 在 exec 尚未启动时不能被误认为成功，命令不能产生副作用。"""
+@pytest.mark.parametrize("stop_reason", ["cancel", "revoked", "accepted_then_stopped"])
+def test_stop_before_container_exec_launch_has_no_side_effect(manager, monkeypatch, stop_reason):
+    """尚未启动时取消或关闭许可，两条路径都不能产生 shell 副作用。"""
     value, _, workdir = manager
     run_id = str(uuid.uuid4())
     command_id = uuid.uuid4().hex
     value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     original = value.engine.create_exec
     started = threading.Event()
+    claiming = threading.Event()
+    claim_finished = threading.Event()
 
     def delayed(*args, **kwargs):
         started.set()
         time.sleep(1.5)
         return original(*args, **kwargs)
 
-    value.engine.create_exec = delayed
+    monkeypatch.setattr(value.engine, "create_exec", delayed)
+    permit = threading.Event()
+    permit.set()
+    def claim(*args):
+        if stop_reason == "accepted_then_stopped":
+            claiming.set()
+            assert claim_finished.wait(5), "未释放领取请求"
+        return permit.is_set()
+
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", claim)
     result = {}
 
     def execute():
@@ -345,15 +357,24 @@ def test_cancel_during_container_exec_creation_has_no_side_effect(manager):
             stdin_b64=None,
             python=False,
             envs={},
+            model_command=stop_reason != "cancel",
         )
 
     thread = threading.Thread(target=execute)
     thread.start()
     assert started.wait(5)
-    assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is False
+    if stop_reason == "revoked":
+        permit.clear()
+    else:
+        if stop_reason == "accepted_then_stopped":
+            assert claiming.wait(5), "执行器未到达领取边界"
+        assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is False
+        claim_finished.set()
     thread.join(10)
     assert thread.is_alive() is False
     assert result["value"]["exit_code"] == 143
+    if stop_reason == "revoked":
+        assert result["value"]["status"] == "not_started"
     assert not (workdir / "should-not-exist.txt").exists()
     value.remove_run(uid="one", run_id=run_id)
 

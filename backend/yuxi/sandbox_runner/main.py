@@ -42,7 +42,7 @@ class ExecRequest(BaseModel):
     stdin_b64: str | None = None
     python: bool = False
     envs: dict[str, str] = Field(default_factory=dict)
-    observe_progress: bool = False
+    model_command: bool = False
 
 
 class CancelRequest(BaseModel):
@@ -177,12 +177,6 @@ async def fetch_skills(request_id: str, body: SkillFetchRequest) -> dict:
         return get_manager().fetch_skills(uid=body.uid, request_id=request_id, args=body.args)
 
     return await loop.run_in_executor(get_executor(), operation)
-
-
-@router.get("/v1/runs/{run_id}/exec/{command_id}")
-def exec_progress(run_id: str, command_id: str, uid: str = Query(...), owner: str = Query(...)) -> dict:
-    """读取同一执行器已观察到的进程状态和有界输出。"""
-    return get_manager().exec_progress(uid=uid, run_id=run_id, owner=owner, command_id=command_id)
 
 
 @router.post("/v1/runs/{run_id}/exec/{command_id}/cancel")

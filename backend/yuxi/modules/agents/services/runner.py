@@ -29,7 +29,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
-from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.services.checkpoint_state import get_agent_state_view
 from yuxi.modules.agents.services.event_writer import (
@@ -565,7 +565,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         try:
             # 在当前租约内读持久许可，避免准入前的 Run 快照漏掉刚结束的旧 attempt。
             async with pg_manager.get_async_session_context() as db:
-                if await ToolMessageAuditRepository(db).has_shell_execution_claim(run_id):
+                if await SessionCommandRepository(db).has_launch_for_run(run_id):
                     raise RunAdmissionRejected(
                         "sandbox_command_replay_blocked",
                         "前一次执行已登记沙盒命令。为避免重复执行，本次运行已停止；如果没有工具终态，命令结果无法确认。",
@@ -655,6 +655,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             RunCommands(
                 run_id=run_id,
                 worker_id=worker_id,
+                turn_id=turn_id,
                 thread_id=thread_id,
                 uid=uid,
                 app_id=run.app_id,

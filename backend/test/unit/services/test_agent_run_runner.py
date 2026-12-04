@@ -25,7 +25,7 @@ def api_key_derivation_secret(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def no_prior_shell_claim(monkeypatch: pytest.MonkeyPatch) -> None:
     """模拟没有历史命令许可的普通 Run；重试拒绝由真实 worker E2E 验证。"""
-    monkeypatch.setattr(runner.ToolMessageAuditRepository, "has_shell_execution_claim", AsyncMock(return_value=False))
+    monkeypatch.setattr(runner.SessionCommandRepository, "has_launch_for_run", AsyncMock(return_value=False))
 
 
 class _RaisingAsyncIter:

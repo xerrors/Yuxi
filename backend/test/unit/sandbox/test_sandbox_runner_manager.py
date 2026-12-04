@@ -7,6 +7,7 @@ import shutil
 import stat
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -125,7 +126,8 @@ def run_owner(monkeypatch):
         "runtime_cleanup_pending": False,
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
-    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: False)
+    monkeypatch.setattr(SandboxRepository, "connect", lambda self: nullcontext())
+    monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: True)
     return row
 
 
@@ -491,7 +493,7 @@ def test_observed_exec_eof_is_not_timed_out_by_delayed_inspect(manager, monkeypa
         stdin_b64=None,
         python=False,
         envs={},
-        observe_progress=True,
+        model_command=True,
     )
     assert result == {
         "output": "done",

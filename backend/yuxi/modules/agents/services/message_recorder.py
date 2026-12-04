@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
-from uuid import uuid4
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -16,7 +15,6 @@ from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditReposi
 from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
 from yuxi.modules.agents.runtime.base import json_safe
 from yuxi.modules.agents.runtime.callbacks.session_model_metrics import SessionModelMetrics
-from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
 from yuxi.modules.agents.tool_results import TOOL_FAILURE_MESSAGE, normalize_tool_result, unwrap_tool_result
 
 
@@ -233,11 +231,8 @@ class RunMessageRecorder:
         started_at = self._wall_clock(event)
         monotonic_started_at = monotonic()
 
-        commands = run_commands.get()
-        claim = None
         async with pg_manager.get_async_session_context() as db:
-            repository = ToolMessageAuditRepository(db)
-            audit, created = await repository.start(
+            _message, created = await ToolMessageAuditRepository(db).start(
                 run_id=self.run_id,
                 thread_id=self.thread_id,
                 worker_id=self.worker_id,
@@ -248,10 +243,6 @@ class RunMessageRecorder:
                 started_at=started_at,
                 metadata={"namespace": self._namespace(event)},
             )
-            if commands is not None and commands.enabled and tool_name == "execute":
-                claim = await repository.claim_shell_execution(audit, created=created, command_id=uuid4().hex)
-        if claim is not None:
-            commands.confirm_claim(tool_call_id, claim)
         if created:
             self._tools[tool_call_id] = monotonic_started_at
         else:

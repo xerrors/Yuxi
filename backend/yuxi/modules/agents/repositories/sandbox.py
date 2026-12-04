@@ -16,7 +16,7 @@ from yuxi.shared.errors import StateConflictError
 # 仅健康观察者拥有的命令可延长已完成 Run 的沙盒寿命。
 RETAINED_COMMANDS_SQL = """
     SELECT c.id FROM session_commands c
-    WHERE c.run_id=r.id AND c.detached AND c.status IN ('starting','running')
+    WHERE c.run_id=r.id AND c.detached AND c.status='running'
       AND c.observed_at > now() - interval '30 seconds'
       AND (r.status IN ('completed','interrupted','yielded') OR (r.status='running' AND r.worker_id=c.owner AND r.lease_expires_at>now()))
 """
@@ -120,43 +120,32 @@ class SandboxRepository:
             ).fetchall()
         return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
 
-    def claim_model_launch(self, uid, run_id, owner, command_id, command, timeout) -> bool:
-        """执行器一次性领取原指令；已交付的冷启动可在原轮结束后继续。返回是否已请求停止。"""
-        with self.connect() as connection:
-            row = connection.execute(
-                "UPDATE session_commands c SET launch_claimed=true FROM agent_runs r "
-                "WHERE c.id=%s AND c.uid=%s AND c.owner=%s AND c.run_id=%s AND r.id=c.run_id AND r.uid=c.uid "
-                "AND c.command=%s AND c.timeout_seconds=%s AND NOT c.launch_claimed AND "
-                "((r.status='running' AND r.worker_id=c.owner AND r.lease_expires_at>now() AND NOT r.runtime_cleanup_pending) "
-                f"OR c.id IN ({RETAINED_COMMANDS_SQL})) RETURNING c.stop_requested",
-                (command_id, uid, owner, run_id, command, timeout),
-            ).fetchone()
-            if row is None:
-                raise StateConflictError("命令启动许可已领取或失效", code="lease_lost")
-            return row["stop_requested"]
-
-    def has_model_launch(self, connection, uid, run_id, owner, command_id) -> bool:
-        """冷启动只继承原执行已领取的许可，其他用户、attempt 和命令不能借用。"""
-        return bool(
+    def claim_model_launch(self, connection, uid, run_id, owner, command_id, command, timeout) -> bool:
+        """准备就绪后一次性领取命令。仅允许仍持有效租约的原启动请求。"""
+        return (
             connection.execute(
-                "SELECT 1 FROM session_commands c JOIN agent_runs r ON r.id=c.run_id "
-                "WHERE c.id=%s AND c.uid=%s AND c.run_id=%s AND c.owner=%s AND c.launch_claimed "
-                f"AND c.id IN ({RETAINED_COMMANDS_SQL})",
-                (command_id, uid, run_id, owner),
+                "WITH owned_run AS MATERIALIZED (SELECT id,lease_expires_at FROM agent_runs "
+                "WHERE id=%s AND uid=%s AND worker_id=%s AND status='running' AND NOT runtime_cleanup_pending FOR NO KEY UPDATE) "
+                "UPDATE session_commands c SET status='running' FROM owned_run r "
+                "WHERE c.run_id=r.id AND r.lease_expires_at>clock_timestamp() AND c.id=%s AND c.uid=%s AND c.owner=%s "
+                "AND c.command=%s AND c.timeout_seconds=%s AND c.status='starting' "
+                "RETURNING c.id",
+                (run_id, uid, owner, command_id, uid, owner, command, timeout),
             ).fetchone()
+            is not None
         )
 
-    def add_command(self, connection, row: dict, *, model_command_id=None) -> None:
+    def add_command(self, connection, row: dict) -> None:
         """外部启动前先保存 owner 与代次。"""
         if row["run_id"]:
-            self.require_run_owner(connection, row["uid"], row["run_id"], row["owner"], model_command_id=model_command_id)
+            self.require_run_owner(connection, row["uid"], row["run_id"], row["owner"])
         connection.execute(
             "INSERT INTO sandbox_commands(id,uid,generation,run_id,owner,kind,phase,deadline) "
             "VALUES (%(id)s,%(uid)s,%(generation)s,%(run_id)s,%(owner)s,%(kind)s,'starting',%(deadline)s)",
             row,
         )
 
-    def require_run_owner(self, connection, uid: str, run_id: str, worker_id: str, *, model_command_id=None) -> None:
+    def require_run_owner(self, connection, uid: str, run_id: str, worker_id: str) -> None:
         """在有副作用的来宾操作前校验当前 Run、执行者和租约。"""
         run = connection.execute(
             "SELECT uid,status,worker_id,lease_expires_at > now() AS lease_valid FROM agent_runs WHERE id=%s",
@@ -165,8 +154,6 @@ class SandboxRepository:
         if run and run["uid"] == uid and run["status"] == "running" and run["worker_id"] == worker_id:
             if not run["lease_valid"]:
                 raise StateConflictError("Run 执行租约已过期", code="lease_lost")
-            return
-        if model_command_id and self.has_model_launch(connection, uid, run_id, worker_id, model_command_id):
             return
         raise StateConflictError("Run 已取消或执行 owner 已改变", code="lease_lost")
 

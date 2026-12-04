@@ -2,9 +2,6 @@
 
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.filesystem import TOOLS_EXCLUDED_FROM_EVICTION, FilesystemMiddleware, FsToolName
-from langchain_core.messages import ToolMessage
-
-from yuxi.modules.agents.runtime.middlewares.command_tools import COMMAND_PROTOCOL_RESULT
 
 # Yuxi 在 DeepAgents 内建排除集之上额外豁免知识库文档工具结果，
 # 避免 read_file/offload 循环：该工具自带分页与引用语义。
@@ -54,8 +51,6 @@ class YuxiFilesystemMiddleware(FilesystemMiddleware):
         tool_result = await handler(request)
 
         if request.tool_call["name"] in _TOOL_RESULT_EVICTION_EXEMPT_TOOLS:
-            return tool_result
-        if isinstance(tool_result, ToolMessage) and tool_result.additional_kwargs.get(COMMAND_PROTOCOL_RESULT):
             return tool_result
         if self._tool_token_limit_before_evict is None:
             return tool_result

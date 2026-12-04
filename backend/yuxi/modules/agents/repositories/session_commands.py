@@ -3,18 +3,18 @@
 from datetime import timedelta
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from yuxi.modules.agents.models.sandbox import SessionCommand
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
-ACTIVE = ("starting", "running")
 OBSERVER_TIMEOUT = timedelta(seconds=30)
 
 
 def live_command():
     """后台执行仍有观察者，可阻止所属项目或会话归档。"""
-    return SessionCommand.detached & SessionCommand.status.in_(ACTIVE) & (SessionCommand.observed_at > utc_now() - OBSERVER_TIMEOUT)
+    return SessionCommand.detached & (SessionCommand.status == "running") & (SessionCommand.observed_at > utc_now() - OBSERVER_TIMEOUT)
 
 
 def has_session_commands(thread_ids, uid):
@@ -25,7 +25,7 @@ def has_session_commands(thread_ids, uid):
 def command_view(row: SessionCommand) -> dict:
     """观察者失联时明确显示结果未知；控制请求与进程退出分别表示。"""
     status = row.status
-    if status in ACTIVE and row.observed_at + OBSERVER_TIMEOUT <= utc_now():
+    if status == "running" and row.observed_at + OBSERVER_TIMEOUT <= utc_now():
         status = "unknown"
     return {
         "command_id": row.id,
@@ -68,22 +68,83 @@ class SessionCommandRepository:
         row = await self.db.scalar(stmt.with_for_update() if stop else stmt)
         if row is None:
             raise ResourceNotFoundError("当前对话中没有这条后台命令")
-        if stop and command_view(row)["status"] in ACTIVE:
+        if stop and command_view(row)["status"] == "running":
             row.stop_requested = True
         return command_view(row)
 
-    async def observe(self, command_id, owner, result):
-        """只更新原执行拥有的活跃记录，返回同一事务中可见的停止意图。"""
-        tail = result.output if result.output_tail is None else result.output_tail
+    async def register(self, uid, app_id, thread_id, command_id, run_id, owner, command, timeout):
+        """在已验证的 Run 下登记逻辑调用；重放不改变原记录。"""
+        now = utc_now()
         return await self.db.scalar(
-            update(SessionCommand)
-            .where(SessionCommand.id == command_id, SessionCommand.owner == owner, SessionCommand.status.in_(ACTIVE))
+            insert(SessionCommand)
             .values(
+                id=command_id,
+                uid=uid,
+                app_id=app_id,
+                thread_id=thread_id,
+                run_id=run_id,
+                owner=owner,
+                command=command,
+                timeout_seconds=timeout,
+                started_at=now,
+                observed_at=now,
+                status="starting",
+                output="",
+                truncated=False,
+            )
+            .on_conflict_do_nothing(index_elements=[SessionCommand.id])
+            .returning(SessionCommand.id)
+        )
+
+    async def has_launch_for_run(self, run_id):
+        """重试整轮前核对是否已有可能产生副作用的命令。"""
+        return bool(
+            await self.db.scalar(
+                select(
+                    select(SessionCommand.id)
+                    .where(SessionCommand.run_id == run_id, SessionCommand.status.notin_(("starting", "not_started")))
+                    .exists()
+                )
+            )
+        )
+
+    async def finish_foreground(self, command_id, owner, status):
+        """快命令仅保留防重事实，原始结果由工具回复返回。"""
+        await self.db.execute(
+            update(SessionCommand)
+            .where(SessionCommand.id == command_id, SessionCommand.owner == owner, ~SessionCommand.detached)
+            .values(status=status, command="")
+        )
+
+    async def detach_or_revoke(self, command_id, owner):
+        """与执行器争用同一行。已领取的交给对话，其他的关闭启动许可。"""
+        row = await self.db.scalar(
+            select(SessionCommand).where(SessionCommand.id == command_id, SessionCommand.owner == owner).with_for_update()
+        )
+        if row.status == "running":
+            row.detached = True
+            row.observed_at = utc_now()
+            return True
+        row.status = "not_started"
+        row.command = ""
+        return False
+
+    async def observe(self, command_id, owner, result):
+        """更新心跳或终态，并返回原执行者可见的单条停止意图。"""
+        values = {"observed_at": utc_now()}
+        if result is not None:
+            tail = result.output if result.output_tail is None else result.output_tail
+            values.update(
                 status=result.status,
                 output=tail.replace("\x00", "�"),
                 exit_code=result.exit_code,
                 truncated=result.truncated if result.output_tail is None else result.tail_truncated,
-                observed_at=utc_now(),
             )
+        return await self.db.scalar(
+            update(SessionCommand)
+            .where(
+                SessionCommand.id == command_id, SessionCommand.owner == owner, SessionCommand.detached, SessionCommand.status == "running"
+            )
+            .values(**values)
             .returning(SessionCommand.stop_requested)
         )

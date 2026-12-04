@@ -15,7 +15,6 @@ from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
 
 LIST_COMMANDS_TOOL_NAME = "list_commands"
 WAIT_COMMAND_TOOL_NAME = "wait_command"
-COMMAND_PROTOCOL_RESULT = "yuxi_command_protocol_result"
 _INTERRUPT_TOOLS = frozenset({"ask_user_question", "wait_inputs", "wait_sessions"})
 
 
@@ -33,9 +32,10 @@ class ModelCommandMiddleware(AgentMiddleware):
         ) -> ToolMessage:
             """Run a shell command in the current Workdir. Timeout is the hard time limit in seconds.
 
-            If the command is starting or running, do independent work
+            If the command is running, do independent work
             or finish this turn. The command continues in this conversation. To report its outcome,
-            use list_commands for current status or wait_command with its ID for the result. Never rerun a command to check its result.
+            use list_commands for current status or wait_command with its ID for the result.
+            Never rerun a command to check its result. A not_started status means the executor did not take the command.
             """
             model_message = next(
                 item
@@ -49,12 +49,12 @@ class ModelCommandMiddleware(AgentMiddleware):
                     status="error",
                     content="Call execute separately from tools that pause the Run. This request did not start a command.",
                 )
-            command_id, result = await commands.execute(runtime.tool_call_id, command, timeout, backend)
+            command_id, result = await commands.execute(model_message.id, runtime.tool_call_id, command, timeout, backend)
             return _message("execute", runtime.tool_call_id, command_id, result)
 
         @tool(WAIT_COMMAND_TOOL_NAME)
         async def wait_command(command_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], runtime: ToolRuntime) -> ToolMessage:
-            """Wait for an existing background command in this conversation until exit or its original deadline."""
+            """Wait up to 30 seconds for a background command in this conversation. If still running, it continues unchanged."""
             result = await commands.wait(command_id)
             if result is None:
                 return ToolMessage(
@@ -76,7 +76,6 @@ class ModelCommandMiddleware(AgentMiddleware):
                         "command": item["command"][:512],
                         "status": item["status"],
                         "exit_code": item["exit_code"],
-                        "output": item["output"][-256:],
                     }
                     for item in items
                 ],
@@ -97,17 +96,19 @@ def _message(name: str, call_id: str, command_id: str, result: CommandResult) ->
             content += "\n[Output was truncated due to size limits]"
         return ToolMessage(name=name, tool_call_id=call_id, content=content, artifact=artifact)
 
+    output = result.output if result.output_tail is None else result.output_tail
+    # JSON 会扩展控制字符，短预览也给默认上下文压缩阈值留出余量。
+    preview = output[-160:]
     value = {
         "command_id": command_id,
         "status": result.status,
-        "output": result.output if result.output_tail is None else result.output_tail,
+        "output": preview,
         "exit_code": result.exit_code,
-        "truncated": result.truncated if result.output_tail is None else result.tail_truncated,
+        "truncated": (result.truncated if result.output_tail is None else result.tail_truncated) or preview != output,
     }
     return ToolMessage(
         name=name,
         tool_call_id=call_id,
         content=json.dumps(value, ensure_ascii=False),
         artifact=artifact,
-        additional_kwargs={COMMAND_PROTOCOL_RESULT: True},
     )

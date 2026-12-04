@@ -25,7 +25,6 @@ from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mu
 from yuxi.sandbox_runner.engine import DockerEngine, EngineError, ExecDeadlineExceeded
 from yuxi.sandbox_runner.settings import RunnerSettings
 from yuxi.shared.datetime import utc_now
-from yuxi.shared.errors import StateConflictError
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -204,13 +203,12 @@ class ContainerManager:
             "max_containers": self.settings.max_containers,
         }
 
-    def create(self, *, uid: str, run_id: str, owner: str, workdir: str | None, claimed_id: str | None = None) -> dict:
+    def create(self, *, uid: str, run_id: str, owner: str, workdir: str | None) -> dict:
         """幂等确保 Run 容器运行，返回容器标识与标签。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
         with self._run_lock(run_id):
             row = self.repository.run_owner(run_id)
-            if not (claimed_id and row and row["uid"] == uid and claimed_id in row.get("background_ids", ())):
-                self._validate_run_owner(row, uid, owner)
+            self._validate_run_owner(row, uid, owner)
             existing = self._inspect_existing(run_id)
             if existing is not None:
                 self._assert_labels(existing, uid=uid, run_id=run_id, owner=owner, workdir=normalized)
@@ -325,7 +323,7 @@ class ContainerManager:
         stdin_b64: str | None,
         python: bool,
         envs: dict[str, str],
-        observe_progress: bool = False,
+        model_command: bool = False,
     ) -> dict:
         """确保容器后执行命令，返回合并输出、退出码与截断。"""
         normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
@@ -335,23 +333,7 @@ class ContainerManager:
         if stdin_data is not None and normalized is None:
             raise SandboxValidationError("stdin 需要已绑定的 Workdir 挂载")
         trusted_env = self._trusted_env(envs, command_id=command_id, run_id=run_id, uid=uid)
-        if observe_progress:
-            try:
-                stop = self.repository.claim_model_launch(uid, run_id, owner, command_id, command, timeout_seconds)
-            except StateConflictError as exc:
-                raise SandboxConflictError(str(exc)) from exc
-            if stop:
-                return {
-                    "status": "cancelled",
-                    "output": "",
-                    "exit_code": 143,
-                    "truncated": False,
-                    "output_tail": "",
-                    "tail_truncated": False,
-                }
-        container = self.create(
-            uid=uid, run_id=run_id, owner=owner, workdir=normalized, claimed_id=command_id if observe_progress else None
-        )
+        container = self.create(uid=uid, run_id=run_id, owner=owner, workdir=normalized)
         container_id = container["id"]
         safe_uid = workspace_uid_dirname(uid)
         local_workdir = None
@@ -378,7 +360,6 @@ class ContainerManager:
                 "timed_out": False,
                 "exec_id": None,
                 "started": False,
-                "progress": None,
             }
         timer = None
         tail = bytearray()
@@ -388,15 +369,12 @@ class ContainerManager:
         def observe(payload: bytes) -> None:
             """收集独立的有界尾部，原同步输出继续保留前缀。"""
             nonlocal tail_truncated
-            with self._exec_lock:
-                tail_truncated |= append_output_tail(tail, payload, tail_limit)
-                if entry := self._execs.get(key):
-                    entry["progress"] = (tail, tail_truncated)
+            tail_truncated |= append_output_tail(tail, payload, tail_limit)
 
         def result(output: str, exit_code: int, truncated: bool, status: str) -> dict:
             """同步内部消费者继续使用原有结果契约。"""
             payload = {"output": output, "exit_code": exit_code, "truncated": truncated}
-            if observe_progress:
+            if model_command:
                 payload.update(status=status, output_tail=tail.decode("utf-8", errors="replace"), tail_truncated=tail_truncated)
             return payload
 
@@ -423,10 +401,15 @@ class ContainerManager:
                     cancel_before_start = True
             if cancel_before_start:
                 return result("", 143, False, "cancelled")
+            if model_command:
+                with self.repository.connect() as connection:
+                    if not self.repository.claim_model_launch(connection, uid, run_id, owner, command_id, command, timeout_seconds):
+                        return result("", 143, False, "not_started")
             with self._exec_lock:
                 entry = self._execs.get(key)
-                if entry is not None:
-                    entry["started"] = True
+                if entry is None or entry["cancel"].is_set():
+                    return result("", 143, False, "cancelled")
+                entry["started"] = True
             deadline = time.monotonic() + timeout_seconds
             timer = threading.Timer(timeout_seconds, self._timeout, args=(run_id, command_id))
             timer.daemon = True
@@ -438,13 +421,13 @@ class ContainerManager:
                     read_timeout=timeout_seconds + 30,
                     output_budget=output_budget,
                     deadline=deadline + 5,
-                    observe=observe if observe_progress else None,
+                    observe=observe if model_command else None,
                 )
                 stream_finished_at = time.monotonic()
                 with self._exec_lock:
                     # 输出流已结束，稍后抵达的停止请求不能改写 Docker 退出事实。
                     self._execs[key]["stream_finished"] = True
-                if observe_progress:
+                if model_command:
                     # 执行流正常结束后只确认退出码，inspect 耗时不产生新的超时。
                     timer.cancel()
                 exit_code = self.engine.inspect_exec(exec_id)
@@ -466,11 +449,10 @@ class ContainerManager:
                     self.engine.remove_container(container_id)
                     raise SandboxError("命令停止未确认，已销毁本 Run 容器；同 Run 的其他命令也会失败") from exc
                 if timed_out or cancelled:
-                    partial, truncated = entry.get("progress") or (b"", False)
                     return result(
-                        partial.decode("utf-8", errors="replace"),
+                        tail.decode("utf-8", errors="replace"),
                         124 if timed_out else 137,
-                        truncated,
+                        tail_truncated,
                         "timed_out" if timed_out else "cancelled",
                     )
                 raise self._translate_error(exc) from exc
@@ -491,28 +473,6 @@ class ContainerManager:
             if stdin_local is not None:
                 with workspace_cleanup(uid, data_root=self.local_data_root):
                     self._delete_stdin_file(stdin_local)
-
-    def exec_progress(self, *, uid: str, run_id: str, owner: str, command_id: str) -> dict:
-        """只允许活动 attempt 读取自己发起的执行流。"""
-        self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=None)
-        self._validate_identifier(command_id, "command_id")
-        row = self.repository.run_owner(run_id)
-        with self._exec_lock:
-            entry = self._execs.get((run_id, command_id))
-            if entry is not None and (entry["uid"] != uid or entry["owner"] != owner):
-                raise SandboxConflictError("命令不属于当前 Run attempt")
-            retained = entry is not None and row and row["uid"] == uid and command_id in row.get("background_ids", ())
-            if not retained:
-                self._validate_run_owner(row, uid, owner)
-            progress = entry["progress"] if entry else None
-            if progress is None:
-                return {"status": "running" if entry and entry["started"] else "starting", "output": "", "truncated": False}
-            output, truncated = progress
-            return {
-                "status": "running",
-                "output": output.decode("utf-8", errors="replace"),
-                "truncated": truncated,
-            }
 
     def cancel_exec(self, *, uid: str, run_id: str, owner: str, command_id: str, raise_on_failure: bool = True) -> bool:
         """只杀掉带本次执行标识的容器内进程组。"""
