@@ -57,7 +57,7 @@ Reviewer 对照上述回答与真实链路。方案若把调用者专属规则�
 
 ### 5. Verify
 
-先运行最小相关检查，再按风险升级到真实 PostgreSQL、HTTP、worker、SSE、对象/文件、浏览器或外部 provider。每个新 guard 必须有能恢复目标缺陷的负向案例。expected output 只能显式更新并 Review。完成结论需要回读数据库、文件、对象、DOM 或协议结果，不能只看 Agent 自述、HTTP 200、日志关键词或 workflow 绿色状态。
+先运行最小相关检查，再按风险升级到真实 PostgreSQL、HTTP、worker、SSE、对象/文件、浏览器或外部 provider。每个新 guard 留一条能恢复目标缺陷的代表负例。测试选多少以[覆盖取舍](./testing-guidelines.md#覆盖取舍)为准：相邻非法输入、替身状态机、同一条转移的第二层测试、源码字符串、历史数据形态、部署文件清单和检索效果探针不作为 PR 阻断。浏览器自动化只覆盖焦点、滚动、拖拽、输入法和弹层；样式和布局改完看一眼。expected output 只能显式更新并 Review。完成结论需要回读数据库、文件、对象、DOM 或协议结果，不能只看 Agent 自述、HTTP 200、日志关键词或 workflow 绿色状态。
 
 确定性 replay 与真实 provider probe 是互补证据。前者适合 PR 阻断并证明 shipping composition，后者校准外部漂移。缺少密钥或环境时写 `Not run`，不把 optional skip 计为产品通过。
 

@@ -296,10 +296,10 @@ docker compose exec api uv run --no-sync --group test pytest test/unit/performan
 
 - 测试位于正确层级，且名称表达行为。
 - 断言了业务结果和关键副作用。不要只断言 HTTP 状态码。
-- 新增 guard 有能恢复目标缺陷的负向案例。
+- 新增 guard 有一条能恢复目标缺陷的代表负例。覆盖取舍里退出自动化的面不补矩阵。
 - fixture 不依赖共享默认数据，测试数据会清理。
 - skip 有明确原因。原因是可选外部依赖，或是缺失的环境变量。
-- 真实 API、数据库、worker、文件、对象或浏览器语义已经按风险验证。
+- 真实 API、数据库、worker、文件或对象语义按风险验证。浏览器只验证真实 DOM 交互。
 - expected output、fixture 和 snapshot 的更新经过人工审阅。
 - PR 如实记录命令、结果和未验证范围。
 

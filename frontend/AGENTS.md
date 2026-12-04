@@ -17,4 +17,4 @@ docker compose exec frontend pnpm run test:unit
 docker compose exec frontend pnpm run build
 ```
 
-UI 改动必须在真实页面验证，并提供最终截图或录屏；适用时覆盖浅/深色、响应式、loading、empty 和 error 状态。适配与验收宽度遵循[设计规范的响应式范围](../docs/develop-guides/design.md#_8-响应式行为)。
+UI 行为改动在真实页面看主路径。样式、空态、主题和布局看一眼即可，不要求逐状态截图，也不再写浏览器脚本。焦点、滚动、拖拽、输入法和弹层仍在真实 DOM 上确认。适配宽度遵循[设计规范的响应式范围](../docs/develop-guides/design.md#_8-响应式行为)。

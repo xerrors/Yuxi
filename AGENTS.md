@@ -37,7 +37,7 @@ Yuxi 是基于 LangGraph、FastAPI、Vue 和多种持久化服务构建的知识
 ## 证据规则
 
 - Agent 的完成报告、HTTP 200、日志关键词或 mock 调用次数都不是最终事实；重新读取数据库、文件、对象、DOM 或协议结果。
-- 每个新 guard 都要有一个负向测试，能恢复目标缺陷，并使其在正确原因上失败。
+- 每个新 guard 留一条能恢复目标缺陷的代表负向测试，并在正确原因上失败。相邻输入、替身状态机、重复集成、源码字符串、历史形态和检索效果不再追加，范围见[测试规范的覆盖取舍](docs/develop-guides/testing-guidelines.md#覆盖取舍)。
 - 测试从最小相关集合开始，再按风险扩大；不要用 unit 结果替代真实 PostgreSQL、真实 HTTP、worker 或浏览器语义。
 - Expected output、snapshot 和 fixture 只能显式更新并审阅；CI 不得一边生成 oracle 一边验证 oracle。
 - 实际执行命令、结果和未执行原因写入 PR；未验证不能写成通过。

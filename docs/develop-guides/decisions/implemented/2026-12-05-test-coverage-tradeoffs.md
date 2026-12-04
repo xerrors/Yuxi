@@ -14,7 +14,7 @@ Owner：docs/develop-guides/testing-guidelines.md
 
 ### 实现方案
 
-规则只维护在 `docs/develop-guides/testing-guidelines.md`。当前执行方式：
+规则只维护在 `docs/develop-guides/testing-guidelines.md`。[Spec Loop](../../spec-loop.md) 的验证步骤、根 `AGENTS.md` 的证据规则、[工程信任系统](../../engineering-trust.md) 和 `frontend/AGENTS.md` 的页面验收都指向这份取舍，不再另写一套更宽的测试义务。当前执行方式：
 
 - 同一 `reason` 或 `error` 只留一条代表输入。不同失败原因仍然各留一条。
 - 密集 mock 的服务、仓储和中间件单元测试不再收集。纯函数、鉴权、检索护栏和知识库访问收窄仍留在 `pytest test/unit`。
