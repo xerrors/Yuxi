@@ -263,3 +263,30 @@ def test_agent_filesystem_tools_do_not_expose_delete(backend):
     names = {tool.name for tool in middleware.tools}
     assert "read_file" in names
     assert "delete" not in names
+
+
+def test_agent_sandbox_registers_one_execute_and_keeps_checkpoint_tools_passive(backend):
+    """真实注册入口只提供一个 execute，后台工具仅在有 Run 和沙盒时挂载。"""
+    from deepagents.backends import CompositeBackend
+
+    from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
+    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands, run_commands
+
+    sandbox = CompositeBackend(default=backend, routes={})
+    assert not {"wait_command", "list_commands"}.intersection(
+        tool.name for tool in create_agent_filesystem_middleware(backend=sandbox).tools
+    )
+    commands = RunCommands(run_id="run", worker_id="worker", turn_id="turn", thread_id="thread", uid="one", app_id=None)
+    token = run_commands.set(commands)
+    try:
+        tools = create_agent_filesystem_middleware(backend=sandbox).tools
+        names = [tool.name for tool in tools]
+        assert names.count("execute") == 1
+        assert {"read_file", "execute", "wait_command", "list_commands"} <= set(names)
+        assert "delete" not in names
+        execute = next(tool for tool in tools if tool.name == "execute")
+        assert "wait_command" in execute.description
+        checkpoint_tools = create_agent_filesystem_middleware(backend=None).tools
+        assert not {"wait_command", "list_commands"}.intersection(tool.name for tool in checkpoint_tools)
+    finally:
+        run_commands.reset(token)

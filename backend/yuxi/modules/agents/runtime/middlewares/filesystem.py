@@ -1,7 +1,10 @@
-"""Agent 文件工具注册与大结果处理策略。"""
+"""Agent 沙盒工具注册与大结果处理策略。"""
 
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.filesystem import TOOLS_EXCLUDED_FROM_EVICTION, FilesystemMiddleware, FsToolName
+
+from yuxi.modules.agents.runtime.middlewares.command_tools import create_command_tools
+from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
 
 # Yuxi 在 DeepAgents 内建排除集之上额外豁免知识库文档工具结果，
 # 避免 read_file/offload 循环：该工具自带分页与引用语义。
@@ -16,22 +19,27 @@ _AGENT_FS_TOOLS: tuple[FsToolName, ...] = (
     "edit_file",
     "glob",
     "grep",
-    "execute",
 )
 
 
 def create_agent_filesystem_middleware(
     tool_token_limit_before_evict: int | None = None,
     *,
-    backend: CompositeBackend,
-    include_execute: bool = True,
+    backend: CompositeBackend | None,
 ) -> FilesystemMiddleware:
-    """构造文件系统中间件，按 allowlist 注册文件工具。"""
-    return YuxiFilesystemMiddleware(
+    """统一注册文件与命令工具，执行图内为当前 Run 装配对话命令。"""
+    commands = run_commands.get() if backend is not None else None
+    tools = list(_AGENT_FS_TOOLS)
+    if commands is None:
+        tools.append("execute")
+    middleware = YuxiFilesystemMiddleware(
         backend=backend,
         tool_token_limit_before_evict=tool_token_limit_before_evict,
-        tools=[name for name in _AGENT_FS_TOOLS if include_execute or name != "execute"],
+        tools=tools,
     )
+    if commands is not None:
+        middleware.tools.extend(create_command_tools(commands, backend.default))
+    return middleware
 
 
 class YuxiFilesystemMiddleware(FilesystemMiddleware):

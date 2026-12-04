@@ -13,7 +13,7 @@ from langchain.agents.middleware.types import ExtendedModelResponse, ModelReques
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
 
-from yuxi.modules.agents.runtime.middlewares.command_tools import ModelCommandMiddleware
+from yuxi.modules.agents.runtime.middlewares.command_tools import create_command_tools
 from yuxi.modules.agents.runtime.middlewares.summary import YuxiSummarizationMiddleware, create_summary_middleware
 from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY
@@ -1069,7 +1069,7 @@ async def test_command_receipt_fits_default_summary_budget_after_json_escaping()
         assert identity == command_id
         return CommandResult("exited", "\x01" * 16000, 7)
 
-    tools = ModelCommandMiddleware(SimpleNamespace(wait=wait), None).tools
+    tools = create_command_tools(SimpleNamespace(wait=wait), None)
     tool = next(item for item in tools if item.name == "wait_command")
     result = await tool.coroutine(command_id, SimpleNamespace(tool_call_id="wait"))
     assert await _compact_messages([result], _scoped_backend()) == [result]

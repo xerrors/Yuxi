@@ -20,13 +20,11 @@ from yuxi.modules.agents.runtime.middlewares import (
     create_tool_media_middleware,
 )
 from yuxi.modules.agents.runtime.middlewares.authorization import RuntimeAuthorizationMiddleware
-from yuxi.modules.agents.runtime.middlewares.command_tools import ModelCommandMiddleware
 from yuxi.modules.agents.runtime.middlewares.cooperation import create_cooperation_middleware
 from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
 from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware, PluginMiddleware
 from yuxi.modules.agents.runtime.middlewares.skills import SkillsMiddleware
 from yuxi.modules.agents.runtime.sandbox.backend import create_agent_composite_backend
-from yuxi.modules.agents.runtime.sandbox.run_commands import run_commands
 from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware, normalize_tool_approval_mode
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
@@ -40,8 +38,6 @@ from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 async def _build_middlewares(context, backend, *, cleanup_model=None):
     """构建中间件列表"""
-    commands = run_commands.get()
-    model_commands = commands is not None and backend is not None
     middlewares = [
         # 最外层隔离普通工具异常，保留取消与 interrupt 的传播。
         ToolErrorGuardMiddleware(),
@@ -56,7 +52,6 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
             create_agent_filesystem_middleware(
                 getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024,
                 backend=backend,
-                include_execute=not model_commands,
             ),
             SkillsMiddleware(),
             PluginLoaderMiddleware(),
@@ -93,8 +88,6 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
         middlewares.append(approval_middleware)
     # after_model 按逆序执行，授权必须先于审批产生等待点。
     middlewares.append(RuntimeAuthorizationMiddleware())
-    if model_commands:
-        middlewares.append(ModelCommandMiddleware(commands, backend.default))
     # 图片回退读取授权过滤后的工具集，保持与实际模型请求一致。
     middlewares.append(ImageInputCompatibilityMiddleware())
     # 统计经过授权和图片转换后实际交给 provider 的请求。

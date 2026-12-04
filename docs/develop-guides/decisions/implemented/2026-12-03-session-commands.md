@@ -12,6 +12,8 @@ Owner：backend/yuxi/modules/agents/runtime/sandbox/run_commands.py
 
 ### 实现方案
 
+Agent 通过同一个沙盒中间件注册文件工具和 `execute`、`list_commands`、`wait_command`。后台命令工具只在有执行上下文和沙盒 backend 时接入。命令的登记、等待和后台交接由沙盒执行层负责，工具注册负责把其结果交给模型。
+
 模型工具在原 Run 有效租约内，为 checkpoint 中的模型消息与工具调用登记唯一命令。执行器准备好环境后，只能领取这条记录一次。30 秒到点时，worker 在数据库中交付已接手的命令，或关闭尚未领取的启动许可。关闭成功后返回未启动，后到的执行请求不能运行 shell。同期工具审计独立记录实际事件。
 
 `list_commands` 查看当前对话的运行状态和近期结果，`wait_command` 按编号最多等待 30 秒。运行中只保留状态与停止意图，完成后保存有界输出。State 与模型工具对用户、APP 和 Thread 复核归属。停止请求只作用于指定进程组。同步文件与 Skill 调用沿用原接口。
