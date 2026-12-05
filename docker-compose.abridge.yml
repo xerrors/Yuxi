@@ -29,7 +29,7 @@ services:
     volumes:
       - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:?Run scripts/init_abridge.py first}:/run/yuxi-identity/provider.pem:ro
   abridge:
-    image: ${ABRIDGE_IMAGE:-ghcr.io/xerrors/abridge:0.5.2@sha256:b242d65625922680e4b94284e67d1a192565aa4d38d54da10fe3f0a6f861a938}
+    image: ${ABRIDGE_IMAGE:-ghcr.io/xerrors/abridge:0.5.5@sha256:d03437f5eb8affe6c14ccc3760c763680f68c1c0191bc59b5a05cd051af17171}
     restart: unless-stopped
     environment:
       ABRIDGE_DB: /data/server.db
