@@ -1,41 +1,17 @@
-# 并行 worktree 环境
+# 并行开发环境
 
-## 推荐方式
+单套开发环境按[快速开始](../intro/quick-start.md)准备配置，运行 `make up`。默认 Container 沙盒需要 `container` profile。只读代码或不启动服务时无需创建槽位。
 
-| 代码目录 | 运行环境 | 数据目录 |
-| --- | --- | --- |
-| `Yuxi` | 使用现有 `yuxi` 环境和默认端口 | `./docker/volumes` |
-| 其他需要同时运行的 worktree | 每个 worktree 使用独立槽位 | `../.yuxi/slots/<槽位名>` |
-| `Yuxi-prod` | 独立生产环境，不参与开发 | 生产专用目录 |
+## 配置独立槽位
 
-不运行服务的 worktree 不需要槽位。兼容分支也可以在旧服务停止后复用已有槽位。只有并行运行或 Schema 不兼容时才创建新槽位。
+两套服务需要同时运行，或分支之间的 Schema 不兼容时，在各自的开发代码目录配置独立的 Compose 项目、数据目录、宿主端口和沙盒镜像标签。兼容分支可在原服务停止后复用同一槽位。生产环境使用独立配置和数据，禁止复制生产凭据。
 
-只运行 `Yuxi` 时无需增加配置，继续使用：
-
-```bash
-docker compose up -d
-```
-
-Compose 会按 project 自动隔离容器、网络、命名 volume 和本地镜像。其他 worktree 只需额外隔离数据目录和宿主端口。
-
-## 创建分支环境
-
-创建 worktree，并复用现有开发 `.env` 中的 API Key：
-
-```bash
-git worktree add ../Yuxi-feature-a -b feat/example upstream/main
-cd ../Yuxi-feature-a
-cp ../Yuxi/.env .env
-chmod 600 .env
-```
-
-不要复制 `Yuxi-prod` 的 `.env`。
-
-在新 worktree 的 `.env` 中添加以下配置；变量已存在时直接修改，不要重复添加：
+在已初始化的开发目录中编辑 `.env`。以下是第二个槽位的示例，示例把数据放在代码目录之外；每个槽位使用独占的数据目录，端口须空闲。Compose 通过项目名区分容器和网络；`SANDBOX_CONTAINER_IMAGE` 决定沙盒构建和 runner 使用的镜像，使用独立标签可避免另一套环境重建时覆盖它。
 
 ```dotenv
 COMPOSE_PROJECT_NAME=yuxi-dev-a
-YUXI_STATE_DIR=../.yuxi/slots/dev-a
+YUXI_STATE_DIR=../yuxi-dev-a-data
+SANDBOX_CONTAINER_IMAGE=yuxi-dev-a-sandbox:dev
 
 YUXI_API_PORT=25050
 YUXI_FRONTEND_PORT=25173
@@ -50,21 +26,21 @@ YUXI_NEO4J_HTTP_PORT=27474
 YUXI_NEO4J_BOLT_PORT=27687
 ```
 
-使用 `all` profile 时，再设置 `YUXI_MINERU_PORT`。
+需要 MinerU 时，同时启用 `container` 和 `all`，并设置独立的 `YUXI_MINERU_PORT`。
 
 启动：
 
 ```bash
-docker compose config
-docker compose up -d --build
+docker compose --profile container config --quiet
+docker compose --profile container up -d --build
 ```
 
 常用命令：
 
 ```bash
-docker compose ps
-docker compose logs api worker
-docker compose down  # 停止并保留数据
+docker compose --profile container ps
+docker compose --profile container logs api worker sandbox-runner
+docker compose --profile container down  # 停止并保留数据
 ```
 
 容器名由 Compose 生成，例如 `yuxi-dev-a-api-1`。命令和脚本应使用 service 名，不要依赖具体容器名。
@@ -72,7 +48,7 @@ docker compose down  # 停止并保留数据
 ## 数据规则
 
 - 一个运行中的槽位只允许一套 API、worker 和 `app-init` 写入。
-- 同一槽位可以在执行 `docker compose down` 后交给兼容分支使用。
+- 同一槽位可以在执行 `docker compose --profile container down` 后交给兼容分支使用。
 - Schema 不兼容时创建新槽位，不修改 `yuxi_schema_migrations` 伪装兼容。
 - 知识库同时依赖 PostgreSQL、MinIO、Milvus 和 Neo4j。复制时必须在停机后备份整套状态。
 - 不提交 `.env` 或状态目录，不对需要保留的槽位执行 `docker compose down -v`。

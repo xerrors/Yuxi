@@ -63,7 +63,7 @@ Reviewer 对照上述回答与真实链路。方案若把调用者专属规则�
 
 ### 6. Independent review
 
-commit 前由不继承开发上下文的全新 Reviewer 读取完整需求、decision、完整 diff、实际测试结果和未验证范围。Reviewer 检查目标/非目标、Owner、oracle 独立性、负控、复杂度和当前文档。涉及接口复用或条件分支时，执行[语义边界检查](#接口复用与语义边界)。Review 不能替代直接证据。
+依据[贡献指南](./contributing.md#_5-提交前-review)判断是否需要独立审阅。需要时，审阅者读取原始需求、决策、完整 diff、实际测试结果和未验证范围。Reviewer 检查目标/非目标、Owner、oracle 独立性、负控、复杂度和当前文档。涉及接口复用或条件分支时，执行[语义边界检查](#接口复用与语义边界)。Review 不能替代直接证据。
 
 ### 7. Converge
 
@@ -104,4 +104,4 @@ commit 前由不继承开发上下文的全新 Reviewer 读取完整需求、dec
 - [测试规范](./testing-guidelines.md) 拥有测试分层和运行命令。
 - [工程决策记录](./decisions/README.md) 保存问题、决定、替代、后果与验证。
 - [事故复盘](./postmortems/README.md) 只保存达到门槛的逃逸事故及其防复发机制。
-- PR 描述记录本次变更实际执行的命令、结果、Reviewer 结论与未验证范围。
+- PR 描述记录验证结果、未验证范围和适用的独立审阅结论。

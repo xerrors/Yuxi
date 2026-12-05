@@ -61,14 +61,7 @@ docker compose restart api worker
 
 ## 3. 实现原则
 
-- 用满足验收标准的最小实现，保持主路径线性可读。
-- HTTP 路由只做请求解析、认证上下文和响应装配；用例流程放在各模块的 `services/`，持久化查询放在各模块的 `repositories/`（如 `yuxi/modules/agents/services`、`yuxi/modules/agents/repositories`）。
-- 预设条件不成立时明确失败，不用静默回退或吞异常掩盖问题。
-- 权限在后端依赖和 repository 可见性查询处执行；前端守卫、prompt、schema omission 和隐藏按钮不是授权边界。
-- PostgreSQL 保存业务事实；Redis 只负责投递、短期事件、取消和缓存。LangGraph checkpoint 只使用 PostgreSQL。
-- 文件路径、沙盒虚拟路径、对象 URL 和宿主机路径不能混用；在真正产生副作用的 executor 或 repository 处做边界校验。
-- 修复 Bug 时先补一个能稳定复现原问题的回归测试，再改实现。
-- 新增函数或类使用简洁中文 docstring；注释说明时序、Owner、安全边界和调用义务，较长处理段可在段首概括职责与阶段，不逐行翻译代码。
+根 [AGENTS.md](https://github.com/xerrors/Yuxi/blob/main/AGENTS.md) 记录项目共同遵循的实现原则，包括变更范围、事务顺序、后端授权、文件隔离及中文 docstring。修复 Bug 时先补一个能稳定复现问题的回归测试，再改实现。
 
 知识库管理从负责该用例的领域 service 进入，检索和处理调度由 `KnowledgeBaseManager` 选择 executor。修改前按[知识库源码定位](../mechanisms/knowledge-base.md#源码定位与验证)选择用例与验证入口。
 
@@ -103,55 +96,13 @@ if not await repo.try_lock(turn_id):
 
 ## 4. 检查和测试
 
-先跑与改动最相关的最小集合，再根据风险扩大：
-
-| 改动 | 最低验证 |
-| --- | --- |
-| 纯 Python/JavaScript 逻辑 | 相关 unit，断言业务结果 |
-| API、权限或持久化 | 真实 HTTP integration |
-| Run、FIFO、SSE、沙盒、恢复或文件 | E2E，核对最终状态和产物 |
-| 前端交互 | lint、unit；重要行为再 build 和真实页面检查 |
-| 文档、导航或链接 | 相对链接检查、文档构建和 `git diff --check` |
-
-后端常用命令：
-
-```bash
-docker compose exec api uv run --no-sync --group test pytest test/unit -m "not slow"
-docker compose exec api uv run --no-sync --group test pytest test/integration/api
-docker compose exec api uv run --no-sync --group test pytest test/integration --ignore=test/integration/api --ignore=test/integration/services/test_background_job_worker_path.py
-backend/test/run_tests.sh e2e
-```
-
-批次边界、`test_background_job_worker_path.py` 的独立拓扑和容器内跳过部署配置测试的条件由[测试规范](./testing-guidelines.md#常用命令)维护。
-
-前端常用命令：
-
-```bash
-docker compose exec frontend pnpm run lint:check
-docker compose exec frontend pnpm run test:unit
-docker compose exec frontend pnpm run build
-```
-
-项目统一格式化命令会修改工作树，完成格式化后应重新查看 diff：
-
-```bash
-make format
-```
-
-提交前至少运行仓库信任检查、其单元测试和后端 unit：
-
-```bash
-python3 scripts/ci/verify_engineering_contracts.py
-python3 -m unittest scripts.ci.test_verify_engineering_contracts
-docker compose exec api uv run --no-sync --group test pytest test/unit -m "not slow"
-git diff --check
-```
-
-如果环境、凭证或外部服务导致某项检查无法执行，在 PR 中写明命令、原因、未验证范围和剩余风险。应由 fixture 创建资源。没有默认数据不是跳过测试的理由。测试“通过”也不能替代对数据库、文件、对象、DOM 或协议结果的回读。
+按[本地验证与 CI](./testing-guidelines.md#本地验证与-ci)选择提交前检查，命令、容器跳过条件和分批规则见[测试规范](./testing-guidelines.md#常用命令)。`make format` 会改写文件，执行后检查 diff。
 
 ## 5. 提交前 Review
 
-代码变更在 commit 前必须经过独立 Review。该审阅由不继承本次实现上下文的全新会话 Reviewer Agent 执行，至少读取完整需求、decision、规范、完整 diff、源码、实际测试结果和未验证范围；维护者的确认不替代该审阅。Fork PR 由有写权限的维护者在合并前确认该审阅已经完成。Reviewer 应重点检查：
+改变权限、隔离、凭据、持久数据、迁移、事务、队列或恢复、外部副作用、公开兼容承诺、模型可执行操作，或削弱合并与测试保障的变更，必须在提交前经过独立审阅。影响这些边界的部署说明与命令示例同样适用。审阅可由未参与实现的开发者，或未继承实现对话的 Agent 承担。提供原始需求、完整 diff、适用规范、决策、测试结果和未验证范围。Fork PR 的维护者在合并前核对审阅记录。
+
+局部文案、机械更名及不触及上述边界的常规修复，提交者自查需求、diff 和相关测试即可。仓库既有合并审批照常执行。独立审阅关注以下问题：
 
 1. 主路径、边界、错误处理和回归测试是否完整；
 2. 路由、服务、仓储、前端 API 和测试是否位于正确边界；涉及接口复用或新增条件分支时，按[语义边界检查](./spec-loop.md#接口复用与语义边界)核对契约与消费者；
@@ -179,13 +130,15 @@ git diff --check
 git diff
 ```
 
-PR 标题直接说明目标。正文以「简介」开头，用两到三段说明使用场景、改动原因、解决办法和可观察的变化。之后展开具体改动、影响范围以及需要审阅者关注的风险和迁移。
+PR 标题说明目标。简介写给还没看过 Issue 和代码的维护者。用一两个短段落讲清谁在做什么、遇到了什么困难、这次怎样解决，以及合并后有什么变化。修复缺陷可以对照同一个操作的前后结果。内部改动也可以从开发、测试或部署中的具体困难讲起。
 
-用折叠区保留实现依据、实际验证、独立审阅、未验证范围及适用的简化或事故反馈。非平凡变更链接决策记录，并按具体行为提供证据和负向案例。在相关行为旁链接拥有该事实的代码、数据约束或契约，说明何时生效及如何观察。工程证据要求见[工程信任系统](./engineering-trust.md)。
+例如，修改并行环境指南的 PR 可以这样写：
 
-- **Bug 修复**：说明触发步骤、错误表现、根因、回归测试、数据影响和未覆盖边界。
-- **新功能**：说明用户场景、目标、非目标、设计取舍、接口/配置/迁移影响和测试结果。
-- **UI 改动**：附真实页面截图或录屏，覆盖关键状态和适用的浅色、暗色、响应式场景；没有截图就写明未完成视觉验证。
+> 开发者在一台机器上启动第二套 Yuxi 时，照着指南里的命令操作，会漏掉负责执行沙盒任务的服务，智能体就用不了这套环境的默认沙盒。
+>
+> 这次给启动命令补上了 `--profile container`。第二套环境会一起启动沙盒服务。示例还给两套环境使用的沙盒镜像取了不同的名字，重建其中一个时不会覆盖另一个。
+
+正文补充维护者需要判断的取舍、影响范围和验证结果。非平凡变更链接决策记录；需要独立审阅时附审阅结论和能暴露目标缺陷的反例。涉及迁移、兼容或事故复盘时，补充对应证据。UI 附件按[验证表](./testing-guidelines.md#本地验证与-ci)提供。
 
 Agent 创建 PR 前，先把拟提交的标题和完整正文展示给用户，得到明确确认后再创建。确认不代表跳过测试、敏感信息检查或 CI。
 
@@ -194,7 +147,7 @@ PR 正文按创建方式选择模板：
 - Agent 创建的 PR 使用默认的 [Agent PR 模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE.md)；
 - 人工或其他非 Agent 方式创建的 PR 可使用[简化模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE/non-agent.md)。使用 GitHub compare 页面时增加 `template=non-agent.md` 查询参数，使用 GitHub CLI 时传入 `--template .github/PULL_REQUEST_TEMPLATE/non-agent.md`。
 
-模板复杂度不同，不改变非平凡或高风险变更的工程证据要求。来自 Fork 的 PR 默认无法读取主仓库 Secrets。不要通过修改工作流、打印环境变量或扩大权限绕过这一限制。如果验证必须依赖受保护凭证，应在 PR 中说明并由维护者执行对应检查。
+两种模板遵循相同的验证和审阅条件。来自 Fork 的 PR 默认无法读取主仓库 Secrets。不要通过修改工作流、打印环境变量或扩大权限绕过这一限制。如果验证必须依赖受保护凭证，应在 PR 中说明并由维护者执行对应检查。
 
 ### 候选版本与正式发布
 
@@ -230,14 +183,7 @@ npm run pack:check
 
 文档使用直接、自然的现在时，写明执行者、条件、结果和失败后果。教程要有可观察验收，参考要有默认值和生效时机，机制页要链接源码和验证入口。完整规则见[文档编写与维护规范](./documentation-guidelines.md)。
 
-文档变更至少运行：
-
-```bash
-python3 scripts/ci/verify_engineering_contracts.py
-python3 -m unittest scripts.ci.test_verify_engineering_contracts
-cd docs && pnpm run build
-git diff --check
-```
+文档检查见[本地验证与 CI](./testing-guidelines.md#本地验证与-ci)。
 
 ## AI 辅助开发
 

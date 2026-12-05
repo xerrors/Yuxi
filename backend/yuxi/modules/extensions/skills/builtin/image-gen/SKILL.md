@@ -1,7 +1,7 @@
 ---
 name: image-gen
 description: "在 Agent 沙盒中生成并保存图片。当用户要求生成图片、海报、插画、文生图，或指定 Qwen-Image、其它兼容图片生成接口时使用此技能。"
-version: "2026.11.27"
+version: "2026.12.05"
 ---
 
 # 图片生成技能
@@ -26,7 +26,7 @@ version: "2026.11.27"
 1. 明确用户要生成的图片内容、风格、尺寸或约束；信息不足但不影响生成时，使用合理默认值，不要反复追问。
 2. 使用可用的执行工具在沙盒中运行脚本，调用图片生成接口，传入用户需求整理后的 `prompt`，并按需传入 `negative_prompt`、`num_inference_steps`、`guidance_scale`。
 3. 从生成接口响应中读取图片地址，默认路径为 `images[0].url`。
-4. 在同一个沙盒脚本中用 `Authorization: Bearer $SILICONFLOW_API_KEY` 下载该图片地址；如果接口直接返回 base64，则直接解码保存。
+4. 返回下载链接时，使用 HTTPS 下载图片，不向该链接发送生成接口的密钥。下载需要鉴权时先核对供应商规定的下载主机和凭据。返回 base64 时直接解码保存。
 5. 根据用户要求和项目结构，将最终图片保存到当前 Workdir 中合适的位置。
 6. 读取共享说明 `/home/user/skills/chat-widgets/SKILL.md`，在最终回复的完整 widget 围栏中输出独立 Image，多张图片使用 ImageGroup；path 使用保存后的绝对虚拟路径，alt 描述图片内容，需要短语时用 caption 放在左下角。用户需要下载或保存文件时，同时调用 `present_artifacts` 登记路径。
 7. 最终回复简要说明图片已生成，不要把外部临时 URL 当作最终结果展示。
@@ -58,11 +58,11 @@ response = requests.post(
 response.raise_for_status()
 image_url = response.json()["images"][0]["url"]
 
-image_response = requests.get(
-    image_url,
-    headers={"Authorization": f"Bearer {api_key}"},
-    timeout=120,
-)
+if not image_url.startswith("https://"):
+    raise ValueError("需要 HTTPS 图片下载地址")
+image_response = requests.get(image_url, timeout=120, allow_redirects=False)
+if 300 <= image_response.status_code < 400:
+    raise ValueError("图片地址发生重定向，请核对供应商的下载地址")
 image_response.raise_for_status()
 
 output_path = Path.cwd() / "generated-image.png"

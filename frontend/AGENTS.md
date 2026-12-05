@@ -9,12 +9,4 @@
 - 保持 loading、empty、error、断线恢复和终态投影语义一致；不要用乐观 UI 覆盖 PostgreSQL 返回的最终事实。
 - `pnpm run lint:check` 是只读 gate；`pnpm run lint` 才允许本地自动修复。
 
-提交前运行：
-
-```bash
-docker compose exec frontend pnpm run lint:check
-docker compose exec frontend pnpm run test:unit
-docker compose exec frontend pnpm run build
-```
-
-UI 行为改动在真实页面看主路径。样式、空态、主题和布局看一眼即可，不要求逐状态截图，也不再写浏览器脚本。焦点、滚动、拖拽、输入法和弹层仍在真实 DOM 上确认。适配宽度遵循[设计规范的响应式范围](../docs/develop-guides/design.md#_8-响应式行为)。
+本地检查和 CI 分工见[测试规范](../docs/develop-guides/testing-guidelines.md#本地验证与-ci)。界面行为在真实页面核对；是否需要浏览器用例见[覆盖取舍](../docs/develop-guides/testing-guidelines.md#覆盖取舍)。布局和断点按[响应式范围](../docs/develop-guides/design.md#_8-响应式行为)检查目标宽度与 1024px 桌面边界。
