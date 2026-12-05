@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 /** 在公开请求边界控制能力发现，导航与知识库仍由真实布局装配。 */
-async function mountLayout(t, discovery = async () => ({ capabilities: { features: { knowledge: true } } })) {
+async function mountLayout(t, discovery = async () => ({ capabilities: { features: { knowledge: true } } }), extensionsPath) {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   globalThis.window = { addEventListener() {}, removeEventListener() {} }
   const visibility = new EventTarget()
@@ -61,10 +61,36 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     parentNode: () => null,
     nextSibling: () => null
   })
-  app = renderer.createApp({ ...Layout, render: () => h('div') })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/extensions', name: 'ExtensionsComp' },
+      { path: '/extensions/knowledge-bases/:kbId', name: 'ExtensionKnowledgeBaseDetail' },
+      { path: '/extensions/knowledge-bases/:kbId/evaluation/:datasetId', name: 'ExtensionEvaluationBenchmarkDetail' }
+    ].map(route => ({ ...route, component: { render: () => h('div') } }))
+  })
+  let layout
+  let extensions
+  let child
+  if (extensionsPath) {
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
+    useUserStore().userRole = 'admin'
+    const { useBackgroundJobsStore } = await server.ssrLoadModule('/src/modules/background-jobs/model/jobs.js')
+    t.mock.method(useBackgroundJobsStore(), 'loadJobs', async () => {})
+    const { default: Extensions } = await server.ssrLoadModule('/src/pages/ExtensionsView.vue')
+    child = { setup() {
+      extensions = Extensions.setup({}, { expose() {} })
+      return () => h('div')
+    } }
+    await router.push(extensionsPath)
+  }
+  app = renderer.createApp({ setup() {
+    layout = Layout.setup({}, { expose() {} })
+    return () => h(child || 'div')
+  } })
   app.provide(ssrContextKey, { modules: new Set() })
   app.use(pinia)
-  app.use(createRouter({ history: createMemoryHistory(), routes: [] }))
+  app.use(router)
   const { useKnowledgeBaseStore } = await server.ssrLoadModule('/src/modules/knowledge/model/knowledgeBase.js')
   const knowledgeBase = app.runWithContext(() => useKnowledgeBaseStore())
   t.mock.method(knowledgeBase, 'loadKnowledgeBases', () => {
@@ -77,7 +103,10 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
   app.mount({})
   await Promise.resolve()
   await setImmediate()
-  return { calls, requests, interval, clear, visibility, unmount() { app.unmount(); app = null } }
+  return {
+    calls, requests, interval, clear, visibility, layout, extensions, router,
+    unmount() { app.unmount(); app = null }
+  }
 }
 
 test('布局导航不等待品牌或知识库，卸载后清理状态同步计时器', async (t) => {
@@ -147,4 +176,61 @@ test('能力发现仍在等待时，导航不被阻塞且尚不读取布局管�
   assert.equal(h.calls.includes('loadKnowledgeBases'), false)
   assert.ok(h.calls.includes('loadThreads'))
   assert.ok(h.calls.includes('loadProjects'))
+})
+
+
+test('扩展导航等待能力结果，知识库关闭时转到技能并保留其他扩展', async (t) => {
+  const discovery = Promise.withResolvers()
+  const h = await mountLayout(t, () => discovery.promise, '/extensions?tab=knowledge&source=old#entry')
+  const sidebar = () => h.layout.mainList.value.find(item => item.path === '/extensions').name
+  const tabs = () => h.extensions.extensionTabs.value.map(tab => tab.key)
+
+  assert.equal(sidebar(), '技能')
+  assert.deepEqual(tabs(), ['skills', 'tools', 'mcp'])
+  assert.equal(h.extensions.activeTab.value, 'skills')
+  assert.equal(h.router.currentRoute.value.query.tab, 'knowledge', '发现未完成时保留旧标签链接')
+
+  discovery.resolve({ capabilities: { features: { knowledge: false } } })
+  await setImmediate()
+  assert.equal(h.router.currentRoute.value.fullPath, '/extensions?source=old#entry')
+
+  for (const path of ['/extensions/knowledge-bases/old', '/Extensions/Knowledge-Bases/old/evaluation/old/']) {
+    await h.router.push(path)
+    assert.equal(h.extensions.isDetailPage.value, false)
+    await setImmediate()
+    assert.equal(h.router.currentRoute.value.fullPath, '/extensions')
+  }
+  assert.deepEqual(h.requests, ['/api/system/discovery'])
+  assert.equal(h.calls.includes('loadKnowledgeBases'), false)
+})
+
+test('知识库开启时恢复管理员的目录和详情入口', async (t) => {
+  const discovery = Promise.withResolvers()
+  const path = '/extensions/knowledge-bases/current'
+  const h = await mountLayout(t, () => discovery.promise, path)
+  assert.equal(h.extensions.isDetailPage.value, false)
+  assert.equal(h.router.currentRoute.value.fullPath, path)
+
+  discovery.resolve({ capabilities: { features: { knowledge: true } } })
+  await setImmediate()
+  assert.equal(h.extensions.isDetailPage.value, true)
+  assert.equal(h.router.currentRoute.value.fullPath, path)
+  assert.equal(h.layout.mainList.value.find(item => item.path === '/extensions').name, '知识库 · 技能')
+  await h.router.push('/extensions')
+  assert.deepEqual(h.extensions.extensionTabs.value.map(tab => tab.key), ['knowledge', 'skills', 'tools', 'mcp'])
+  assert.equal(h.extensions.activeTab.value, 'knowledge')
+})
+
+
+test('能力发现完成前点选技能，知识库开启后仍留在技能页', async (t) => {
+  const discovery = Promise.withResolvers()
+  const h = await mountLayout(t, () => discovery.promise, '/extensions')
+  assert.equal(h.extensions.activeTab.value, 'skills')
+  h.extensions.activeTab.value = 'skills'
+  await setImmediate()
+  assert.equal(h.router.currentRoute.value.query.tab, 'skills')
+
+  discovery.resolve({ capabilities: { features: { knowledge: true } } })
+  await setImmediate()
+  assert.equal(h.extensions.activeTab.value, 'skills')
 })
