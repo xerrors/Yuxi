@@ -52,7 +52,12 @@ from yuxi.modules.agents.services.openai_events import OpenAIEventAdapter
 from yuxi.modules.agents.services.preparation import (
     prepare_and_record_run_execution,
 )
-from yuxi.modules.agents.services.run_lifecycle import complete_run_runtime_cleanup, finish_run_lifecycle, settle_run
+from yuxi.modules.agents.services.run_lifecycle import (
+    complete_run_runtime_cleanup,
+    finish_run_lifecycle,
+    lock_run_lifecycle,
+    settle_checkpoint,
+)
 from yuxi.modules.agents.services.titles import start_session_title
 from yuxi.modules.agents.services.transport import (
     wait_for_cancel_signal,
@@ -259,22 +264,26 @@ async def _get_run(run_id: str):
 
 
 async def mark_run_terminal(
-    run_id: str,
+    adapter: OpenAIEventAdapter,
     status: str,
     error_type: str | None = None,
     error_message: str | None = None,
     token_usage: dict | None = None,
-    worker_id: str | None = None,
 ):
+    run_id, worker_id = adapter.run_id, adapter.worker_id
     async with pg_manager.get_async_session_context() as db:
         repo = AgentRunRepository(db)
         run = await repo.get_run(run_id)
         if run is None:
             return TerminalTransition(status=None, changed=False)
         if run.status not in TERMINAL_RUN_STATUSES:
-            settled = await settle_run(
+            locked = await lock_run_lifecycle(db, run_id=run_id, allow_steer=status == "completed")
+            if status == "cancelled" and locked.run.status == "cancel_requested":
+                # 执行流已关闭；先保存展示过的正文，再在同一事务释放 Run 的 lease。
+                await adapter.persist_incomplete(cancel_transaction=db)
+            settled = await settle_checkpoint(
                 db=db,
-                run=run,
+                locked=locked,
                 worker_id=worker_id,
                 status=status,
                 token_usage=token_usage,
@@ -283,6 +292,9 @@ async def mark_run_terminal(
             )
             changed = settled.changed
             persisted_status = settled.status
+            if status == "cancelled" and not changed:
+                # 持锁期间 lease 也可能到期，不能单独提交失去所有权的快照。
+                await db.rollback()
         else:
             run, changed = await repo.set_terminal_status(
                 run_id,
@@ -405,18 +417,17 @@ async def _publish_committed_terminal(
 
 
 async def _settle_uncommitted_run(
-    run_id: str,
+    adapter: OpenAIEventAdapter,
     status: Literal["failed", "cancelled"],
     *,
-    thread_id: str | None,
     current_user,
-    worker_id: str,
     error_type: str | None = None,
     error_message: str | None = None,
     writer: PublicEventWriter | None = None,
     publish_end: bool = True,
 ) -> TerminalTransition:
     """收敛尚未提交的失败或用户取消；已提交执行结果由公共发布边界收尾。"""
+    run_id, thread_id = adapter.run_id, adapter.thread_id
     if writer is not None:
         await flush_writer_best_effort(writer)
     run = await _get_run(run_id)
@@ -434,22 +445,20 @@ async def _settle_uncommitted_run(
     if status == "cancelled":
         error_type, error_message = "cancelled", "对话已取消"
     transition = await mark_run_terminal(
-        run_id,
+        adapter,
         status,
         error_type=error_type,
         error_message=error_message,
         token_usage=token_usage,
-        worker_id=worker_id,
     )
     if status == "failed" and transition.status == "cancel_requested":
         # 用户取消可能晚于失败检查、早于终态事务；仍由当前 owner 确认取消。
         transition = await mark_run_terminal(
-            run_id,
+            adapter,
             "cancelled",
             error_type="cancelled",
             error_message="对话已取消",
             token_usage=token_usage,
-            worker_id=worker_id,
         )
     if publish_end and transition.status in TERMINAL_RUN_STATUSES:
         committed_run = await _get_run(run_id)
@@ -546,6 +555,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
 
     sandbox_owner_token = sandbox_run_owner.set((run_id, worker_id))
     sandbox_env_token = sandbox_run_env.set(None)
+    adapter = OpenAIEventAdapter(run_id=run_id, turn_id=turn_id, thread_id=thread_id, worker_id=worker_id)
     run_ctx = RunContext(run_id=run_id, worker_id=worker_id, uid=uid)
     writer = PublicEventWriter(
         run_id=run_id,
@@ -626,12 +636,10 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
 
         except RunAdmissionRejected as rejection:
             await _settle_uncommitted_run(
-                run_id,
+                adapter,
                 "failed",
-                worker_id=worker_id,
                 error_type=rejection.error_type,
                 error_message=str(rejection),
-                thread_id=thread_id,
                 current_user=user,
             )
             return
@@ -681,6 +689,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                 current_user=user,
                 db=db,
                 prepared_execution=prepared_execution,
+                adapter=adapter,
                 on_prepared=record_prepared,
                 model_request_recorder=model_request_recorder,
                 agent_slug=agent_slug,
@@ -717,11 +726,9 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                         if event.status != "failed":
                             raise RuntimeError(f"执行结果缺少 PostgreSQL {event.status} 终态")
                         transition = await _settle_uncommitted_run(
-                            run_id,
+                            adapter,
                             event.status,
-                            thread_id=thread_id,
                             current_user=user,
-                            worker_id=worker_id,
                             error_type=event.error_type,
                             error_message=event.error_message,
                             publish_end=False,
@@ -748,10 +755,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         if await _confirmed_user_cancel(run_id):
             transition = await _settle_uncommitted_run(
                 status="cancelled",
-                run_id=run_id,
-                thread_id=thread_id,
+                adapter=adapter,
                 current_user=user,
-                worker_id=worker_id,
                 writer=writer,
             )
             logger.info(f"Run user cancellation settled: run={run_id}, changed={transition.changed}")
@@ -759,11 +764,9 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
 
         if execution_timeout.expired():
             await _settle_uncommitted_run(
-                run_id,
+                adapter,
                 "failed",
-                thread_id=thread_id,
                 current_user=user,
-                worker_id=worker_id,
                 error_type="execution_timeout",
                 error_message=f"任务执行超过 {RUN_TIMEOUT_SECONDS} 秒时限",
             )
@@ -777,10 +780,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         if not released and await _confirmed_user_cancel(run_id):
             transition = await _settle_uncommitted_run(
                 status="cancelled",
-                run_id=run_id,
-                thread_id=thread_id,
+                adapter=adapter,
                 current_user=user,
-                worker_id=worker_id,
                 writer=writer,
             )
             logger.info(f"Run concurrent user cancellation settled: run={run_id}, changed={transition.changed}")
@@ -795,10 +796,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         if await _confirmed_user_cancel(run_id):
             await _settle_uncommitted_run(
                 status="cancelled",
-                run_id=run_id,
-                thread_id=thread_id,
+                adapter=adapter,
                 current_user=user,
-                worker_id=worker_id,
                 writer=writer,
             )
             return
@@ -807,7 +806,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                 return
             retry_run = await _get_run(run_id)
             await _require_runtime_cleanup(retry_run, f"Run {run_id} 尚未完成 retry runtime cleanup")
-            adapter = OpenAIEventAdapter(run_id=run_id, turn_id=turn_id, thread_id=thread_id, worker_id=worker_id)
             await append_run_event_best_effort(
                 run_id,
                 adapter.extension(
@@ -820,13 +818,11 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             raise RetryableRunError(str(exc)) from exc
         logger.error("Run failed {}: {}", run_id, exc)
         await _settle_uncommitted_run(
-            run_id,
+            adapter,
             "failed",
-            thread_id=thread_id,
             error_type="worker_error",
             error_message=str(exc),
             current_user=user,
-            worker_id=worker_id,
         )
     finally:
         sandbox_run_env.reset(sandbox_env_token)

@@ -855,6 +855,9 @@ async def test_cancelled_steer_continuation_preserves_wire_ids_and_audit_order(s
         events = [
             event
             async for event in execution.stream_agent_execution(
+                adapter=execution.OpenAIEventAdapter(
+                    run_id=current.id, thread_id="input-thread", turn_id=current.turn_id, worker_id="owner"
+                ),
                 agent_slug="main",
                 input_messages=input_messages,
                 thread_id="input-thread",

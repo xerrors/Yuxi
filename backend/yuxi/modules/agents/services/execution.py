@@ -343,6 +343,7 @@ async def stream_agent_execution(
     current_user,
     db,
     prepared_execution: PreparedRunExecution,
+    adapter: OpenAIEventAdapter,
     on_prepared: Callable[[], Awaitable[None]] | None = None,
     model_request_recorder: FirstModelRequestRecorder | None = None,
     agent_slug: str | None = None,
@@ -358,7 +359,6 @@ async def stream_agent_execution(
         raise ValueError("Run 缺少已消费的输入消息")
 
     langfuse_run = None
-    adapter = OpenAIEventAdapter(run_id=meta["run_id"], turn_id=meta["turn_id"], thread_id=thread_id, worker_id=meta["worker_id"])
     accumulated_content = []
     trace_info = {}
     try:
@@ -491,18 +491,10 @@ async def stream_agent_execution(
         for event in await adapter.finish():
             yield event
         yield RunExecutionResult(checkpoint=final_state, status=terminal_status, committed=True)
-    except (asyncio.CancelledError, GeneratorExit):
-        # 消费者停在 yield 时通过 aclose 关闭，仍须保存已展示的取消正文。
-        async with pg_manager.get_async_session_context() as db:
-            current = await AgentRunRepository(db).get_run(meta["run_id"])
-        if current is not None and current.status == "cancel_requested" and current.worker_id == meta["worker_id"]:
-            await adapter.persist_incomplete(cancelled_partial=True)
-        raise
     except Exception as exc:
         async with pg_manager.get_async_session_context() as db:
             current = await AgentRunRepository(db).get_run(meta["run_id"])
         if current is not None and current.status == "cancel_requested" and current.worker_id == meta["worker_id"]:
-            await adapter.persist_incomplete(cancelled_partial=True)
             raise asyncio.CancelledError("输出提交与用户取消竞争") from exc
         logger.exception("Agent 执行失败")
         error_message = str(exc)

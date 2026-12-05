@@ -9,4 +9,4 @@
 - 保持 loading、empty、error、断线恢复和终态投影语义一致；不要用乐观 UI 覆盖 PostgreSQL 返回的最终事实。
 - `pnpm run lint:check` 是只读 gate；`pnpm run lint` 才允许本地自动修复。
 
-前端本地检查和 CI 分工见[测试规范](../docs/develop-guides/testing-guidelines.md#本地验证与-ci)。涉及布局、换行、滚动或断点时，按[设计规范](../docs/develop-guides/design.md#_8-响应式行为)检查目标宽度与 1024px 桌面边界。
+本地检查和 CI 分工见[测试规范](../docs/develop-guides/testing-guidelines.md#本地验证与-ci)。界面行为在真实页面核对；是否需要浏览器用例见[覆盖取舍](../docs/develop-guides/testing-guidelines.md#覆盖取舍)。布局和断点按[响应式范围](../docs/develop-guides/design.md#_8-响应式行为)检查目标宽度与 1024px 桌面边界。

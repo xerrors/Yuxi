@@ -2,7 +2,7 @@
 
 Yuxi 把 Agent 或开发者提交的实现视为待证伪候选。完成状态需要明确 Owner、真实系统事实、与风险匹配的 oracle、只读 gate 和可问责语义 Review 共同证明。提交者自述、测试数量和一次手工演示不能单独形成完成证据。
 
-从请求、提案、实现、证据到收敛的日常顺序由 [Yuxi Spec Loop](./spec-loop.md) 维护；本页只拥有信任闭环与证据等级。
+讲清问题、修改并验证、交付的日常流程见 [Yuxi Spec Loop](./spec-loop.md)；本页只拥有信任闭环与证据等级。
 
 ## 权威模型：主张在语义 Owner 处闭合
 
@@ -42,7 +42,7 @@ python3 scripts/ci/verify_engineering_contracts.py --report
 | Real probe | 外部模型、浏览器或部署实例的现实校准 | 低噪声、每 PR 都可执行的阻塞 gate |
 | Semantic Review | 目标、取舍、oracle 独立性和 expected-output 语义 | 可机械判断的格式、引用、选择器和构建错误 |
 
-每个 guard 都要证明目标缺陷会让它变红，关键 guard 定向注入目标故障并确认失败原因。Snapshot、fixture 和 expected output 只能显式更新，CI 只读验证。随机/并发测试失败必须保留可重放输入、seed 或数据库事实；偶发失败要归责修复，不能用重试掩盖，也不能隔离核心契约的唯一证据。新增或删除测试的证据要求见[测试规范](./testing-guidelines.md)。
+每个 guard 留一条代表负例，证明目标缺陷会让它变红；范围见[测试规范的覆盖取舍](./testing-guidelines.md#覆盖取舍)。关键 guard 定向注入目标故障并确认失败原因。Snapshot、fixture 和 expected output 只能显式更新，CI 只读验证。随机/并发测试失败必须保留可重放输入、seed 或数据库事实；偶发失败要归责修复，不能用重试掩盖，也不能隔离核心契约的唯一证据。新增或删除测试的证据要求见[测试规范](./testing-guidelines.md)。
 
 ## 决策记忆
 

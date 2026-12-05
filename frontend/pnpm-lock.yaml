@@ -6,6 +6,7 @@ settings:
 
 overrides:
   '@vscode/markdown-it-katex>katex': 0.18.4
+  dompurify: 3.5.1
   source-map-js: 1.2.2
   brace-expansion: 5.0.12
   esbuild: 0.28.2
@@ -68,8 +69,8 @@ importers:
         specifier: ^1.11.23
         version: 1.11.23
       dompurify:
-        specifier: ^3.4.16
-        version: 3.4.17
+        specifier: 3.5.1
+        version: 3.5.1
       echarts:
         specifier: ^6.1.0
         version: 6.1.0
@@ -1331,11 +1332,8 @@ packages:
   dom-scroll-into-view@2.0.1:
     resolution: {integrity: sha512-bvVTQe1lfaUr1oFzZX80ce9KLDlZ3iU+XGNE/bz9HnGdklTieqsbmsLHe+rT2XWqopvL0PckkYqN7ksmm5pe3w==}
 
-  dompurify@3.4.17:
-    resolution: {integrity: sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==}
-
-  dompurify@3.4.18:
-    resolution: {integrity: sha512-ofe3wI/uNm68HInABYFJYqQxRw1EaKAjNdrFVKqjUY+UZurvNd2L/HuQe097s/4RivWiZyP6tT7aoT8atjfhwg==}
+  dompurify@3.5.1:
+    resolution: {integrity: sha512-9fRTM0QJhaSDzR2y4Ym59AW3J3wvNIsQrFQmDilCsExEA/Daks2t5UXh75tE38PB7v8S2/3+JP1UT89Zo9YvEg==}
 
   e-virt-table@1.4.18:
     resolution: {integrity: sha512-t6EipswGvN/tBzrhZCY1QHv/XkcPNTZDNmO2cuEJQi66nbgMq5YeaaPMfmvNKNRCHHrkNVRr9+fFBefRjHm6mQ==}
@@ -2661,11 +2659,11 @@ snapshots:
 
   '@file-viewer/core@3.3.6':
     dependencies:
-      dompurify: 3.4.18
+      dompurify: 3.5.1
 
   '@file-viewer/doc@3.3.6':
     dependencies:
-      dompurify: 3.4.18
+      dompurify: 3.5.1
 
   '@file-viewer/docx@0.3.42':
     dependencies:
@@ -2675,7 +2673,7 @@ snapshots:
   '@file-viewer/pptx@3.3.6':
     dependencies:
       dingbat-to-unicode: 1.0.2
-      dompurify: 3.4.18
+      dompurify: 3.5.1
       jszip: 3.10.2
       tinycolor2: 1.6.0
       utif: 3.1.0
@@ -3473,11 +3471,7 @@ snapshots:
 
   dom-scroll-into-view@2.0.1: {}
 
-  dompurify@3.4.17:
-    optionalDependencies:
-      '@types/trusted-types': 2.0.7
-
-  dompurify@3.4.18:
+  dompurify@3.5.1:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 

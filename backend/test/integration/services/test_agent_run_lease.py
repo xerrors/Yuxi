@@ -509,7 +509,10 @@ async def test_root_failure_preserves_independent_child_turn(postgres_sessions, 
             await db.commit()
 
         monkeypatch.setattr(run_worker.pg_manager, "get_async_session_context", lambda: _session_context(sessions))
-        transition = await run_worker.mark_run_terminal(parent_id, "failed", error_type="parent_failed", worker_id="parent-owner")
+        adapter = run_worker.OpenAIEventAdapter(
+            run_id=parent_id, thread_id=parent_thread_id, turn_id=parent.turn_id, worker_id="parent-owner"
+        )
+        transition = await run_worker.mark_run_terminal(adapter, "failed", error_type="parent_failed")
         assert transition.changed is True
         async with sessions() as db:
             parent = await db.get(AgentRun, parent_id)

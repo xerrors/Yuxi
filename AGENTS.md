@@ -13,8 +13,8 @@ Yuxi 是基于 LangGraph、FastAPI、Vue 和多种持久化服务构建的知识
 ## 任务与决策
 
 1. 确认用户要得到的结果和验收方式。多步任务列出关键步骤和验证方法。不同解释会改变验收、数据、安全或外部状态时，说明差别并询问用户。
-2. 先检查现有实现。改动只覆盖验收所需范围；新增抽象、依赖、兼容路径或配置须有真实用途。公开接口、存量数据和已有部署也算使用者。复用接口或增加分支时，按[语义边界检查](docs/develop-guides/spec-loop.md#接口复用与语义边界)核对职责、调用方和副作用。
-3. 非平凡变更新增或更新[决策记录](docs/develop-guides/decisions/README.md)，写清问题、取舍和验证。代码、数据约束和公开契约负责说明当前行为。`docs/vibe/` 只存放本地临时计划。
+2. 先检查现有实现。改动只覆盖验收所需范围；新增抽象、依赖、兼容路径或配置须有真实用途。公开接口、存量数据和已有部署也算使用者。改变共享接口的承诺时，按[语义边界检查](docs/develop-guides/spec-loop.md#接口复用与语义边界)核对职责、调用方和副作用。
+3. 动工前有待裁决的取舍，或需要保留长期决策理由时，新增或更新[决策记录](docs/develop-guides/decisions/README.md)，写清问题、取舍和验证。代码、数据约束和公开契约负责说明当前行为。`docs/vibe/` 只存放本地临时计划。
 
 ## 不能破坏的系统事实
 
@@ -32,7 +32,7 @@ Yuxi 是基于 LangGraph、FastAPI、Vue 和多种持久化服务构建的知识
 ## 证据规则
 
 - Agent 的完成报告、HTTP 200、日志关键词或 mock 调用次数都不是最终事实；重新读取数据库、文件、对象、DOM 或协议结果。
-- 每个新 guard 都要有一个负向测试，能恢复目标缺陷，并使其在正确原因上失败。
+- 每个新 guard 留一条能恢复目标缺陷的代表负向测试，并在正确原因上失败。相邻输入、替身状态机、重复集成、源码字符串、历史形态和检索效果不再追加，范围见[测试规范的覆盖取舍](docs/develop-guides/testing-guidelines.md#覆盖取舍)。
 - 测试从最小相关集合开始，再按风险扩大；不要用 unit 结果替代真实 PostgreSQL、真实 HTTP、worker 或浏览器语义。
 - Expected output、snapshot 和 fixture 只能显式更新并审阅；CI 不得一边生成 oracle 一边验证 oracle。
 - 实际执行命令、结果和未执行原因写入 PR；未验证不能写成通过。
@@ -49,7 +49,7 @@ Yuxi 是基于 LangGraph、FastAPI、Vue 和多种持久化服务构建的知识
 
 ## Review 与交付
 
-按[贡献指南的审阅条件](docs/develop-guides/contributing.md#_5-提交前-review)判断是否需要独立审阅。使用中文 Conventional Commit。PR 写清改动、验证结果及尚存风险；高风险变更附决策、反例和独立审阅结论。
+按[贡献指南的审阅条件](docs/develop-guides/contributing.md#_5-提交前-review)判断是否需要独立审阅。使用中文 Conventional Commit。PR 写清改动、验证结果及尚存风险；高风险变更附反例和独立审阅结论；有决策记录时附链接。
 
 ---
 

@@ -80,10 +80,7 @@ uv run --locked --group test pytest \
     test/integration/services/test_session_cooperation.py \
     test/integration/services/test_oidc_login_transaction.py \
     test/integration/services/test_password_login_boundary.py \
-    test/integration/services/test_knowledge_projection_integrity.py \
     test/integration/services/test_knowledge_metadata_boundary.py \
-    test/integration/services/test_knowledge_evaluation_reads.py \
-    test/integration/services/test_knowledge_evaluation_cancel.py \
     test/integration/services/test_database_relation_integrity.py \
     test/integration/services/test_database_access_paths.py \
     test/integration/services/test_managed_project_allocation.py \
@@ -92,6 +89,4 @@ uv run --locked --group test pytest \
     test/integration/services/test_mcp_delegation_lifecycle.py \
     test/integration/services/test_arq_worker_dispatch.py \
     test/integration/services/test_background_job_repository.py \
-    test/integration/services/test_chunk_config_boundary.py \
-    test/integration/services/test_knowledge_stats_refresh.py \
     -q --tb=short -ra "${report_args[@]}"

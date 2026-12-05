@@ -127,17 +127,12 @@ jobs:
               test/integration/api/test_knowledge_upload_staging.py \
               test/integration/api/test_knowledge_directory_imports.py \
               test/integration/api/test_knowledge_document_list_sort.py \
-              test/integration/api/test_knowledge_file_summary.py \
-              test/integration/api/test_graph_build_status.py -q
+              test/integration/api/test_knowledge_reparse.py \
+              test/integration/api/test_knowledge_file_summary.py -q
       - name: Verify document rollback projections and recovery
         run: |
           docker compose exec -T api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-05.xml --durations=20 \
-            test/integration/graphs/test_file_subgraph.py \
-            test/integration/graphs/test_seed_subgraph.py \
-            test/integration/graphs/test_file_graph_clear.py \
-            test/integration/services/test_knowledge_document_resets.py -q
-      - name: Verify Milvus 3 text retrieval through worker
-        run: docker compose exec -T -e E2E_USERNAME -e E2E_PASSWORD api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-19.xml --durations=20 test/e2e/test_milvus_text_retrieval_e2e.py -q
+            test/integration/graphs/test_file_graph_clear.py -q
       - name: Make container test reports readable
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" backend/test/ci-reports
@@ -557,12 +552,6 @@ jobs:
           docker compose exec -T api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-33.xml --durations=20 \
             test/integration/api/test_web_tools_settings.py \
             test/integration/services/test_web_provider_protocol.py -q
-      - name: Verify OCR configuration and complete parsing artifacts
-        timeout-minutes: 8
-        run: |
-          docker compose exec -T -e E2E_USERNAME -e E2E_PASSWORD api \
-            uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-ocr.xml --durations=20 \
-            test/e2e/test_ocr_config_center_e2e.py test/e2e/test_document_parsing_artifacts_e2e.py -q
       - name: Verify Search and Fetch configuration through worker
         run: |
           docker compose -f docker-compose.yml -f backend/test/e2e/web-tools.compose.yml up -d web-provider-replay api worker

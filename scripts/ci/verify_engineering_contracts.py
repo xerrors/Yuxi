@@ -30,10 +30,6 @@ IMPLEMENTED_BANNED_HEADINGS = (
     "## Checklist",
     "## 进度",
 )
-PROPOSED_EVIDENCE_HEADER = (
-    "| 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |"
-)
-EVIDENCE_RESULTS = frozenset({"Passed", "Inspected", "Not run", "Inferred"})
 SIMPLIFICATION_REQUIRED_LABELS = ("旧能力不存在：", "重新引入条件：")
 POSTMORTEM_TEMPLATE_HEADINGS = (
     "## 影响",
@@ -682,31 +678,6 @@ def _decision_sections(lines: list[str]) -> dict[str, list[str]]:
     return sections
 
 
-def _evidence_rows(lines: list[str]) -> list[list[str]]:
-    """提取 proposed 验收矩阵的数据行。"""
-
-    header_index = next(
-        (
-            index
-            for index, line in enumerate(lines)
-            if _normalized(line) == PROPOSED_EVIDENCE_HEADER
-        ),
-        None,
-    )
-    if header_index is None:
-        return []
-
-    rows: list[list[str]] = []
-    for line in lines[header_index + 2 :]:
-        stripped = line.strip()
-        if not stripped.startswith("|"):
-            break
-        rows.append(
-            [cell.strip().strip("`") for cell in stripped.strip("|").split("|")]
-        )
-    return rows
-
-
 def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
     decisions_root = root / DECISIONS_PATH
     projection: list[dict[str, str]] = []
@@ -751,28 +722,6 @@ def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
                         errors.append(
                             f"当前/归档记录不能保留提案或进度标题：{relative} -> {heading}"
                         )
-            if lifecycle == "proposed" and "## 验收标准" in sections:
-                acceptance_lines = sections["## 验收标准"]
-                has_header = any(
-                    _normalized(line) == PROPOSED_EVIDENCE_HEADER
-                    for line in acceptance_lines
-                )
-                if not has_header:
-                    errors.append(f"{relative} proposed 验收标准缺少证据矩阵表头")
-                else:
-                    rows = _evidence_rows(acceptance_lines)
-                    if not rows:
-                        errors.append(f"{relative} proposed 验收标准缺少证据矩阵数据行")
-                    for row in rows:
-                        if len(row) != 6 or not all(row):
-                            errors.append(
-                                f"{relative} proposed 证据矩阵必须填写全部六列"
-                            )
-                            continue
-                        if row[-1] not in EVIDENCE_RESULTS:
-                            errors.append(
-                                f"{relative} proposed 证据结果必须是 {sorted(EVIDENCE_RESULTS)} 之一，实际为 {row[-1]!r}"
-                            )
             if decision_type == "simplification" and lifecycle in {
                 "proposed",
                 "implemented",

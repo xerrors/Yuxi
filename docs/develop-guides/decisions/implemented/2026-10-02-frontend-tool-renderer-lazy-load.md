@@ -40,6 +40,6 @@ session UI 的 `toolRenderers.js` 在模块级拥有固定工具映射与 Vue �
 - `docker compose exec -T frontend pnpm run lint:check`、`docker compose exec -T frontend pnpm run build`：Passed；构建保留已有的大 chunk 提示，未声称性能测量收益。
 - `python3 scripts/ci/verify_engineering_contracts.py`、`python3 -m unittest scripts.ci.test_verify_engineering_contracts`、`pnpm --dir docs run build`：Passed。
 
-旧能力不存在：工具消费入口中不再创建异步包装；FileTable 不再用 component 包装固定图标 VNode；getMentionIconStyle 的定义与消费者全部删除。tools/index.js 不再重新导出低频 renderer；静态 import 检查仍由 toolRendererLoading.test.js 拒绝低频 renderer 回到同步入口。
+旧能力不存在：工具消费入口中不再创建异步包装；FileTable 不再用 component 包装固定图标 VNode；getMentionIconStyle 的定义与消费者全部删除。tools/index.js 不再重新导出低频 renderer。源码字符串测试不再看守这条约束，见[测试覆盖取舍](./2026-12-05-test-coverage-tradeoffs.md)。
 
 重新引入条件：只有真实 consumer 需要同步入口，或测量证明按需加载存在不可接受的回归，才恢复对应静态导入或导出并补充构建及浏览器证据；只有入口需要不同的组件生命周期或明确不同的加载展示，才单独定义异步组件；只有真实样式 consumer 出现，才恢复样式接口。

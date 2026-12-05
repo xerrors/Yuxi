@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.public_items import PublicItemRepository
 from yuxi.modules.agents.services.public_items import serialize_public_items
@@ -66,26 +68,28 @@ class OpenAIEventAdapter:
                 )
         return events
 
-    async def persist_incomplete(self, *, cancelled_partial: bool = False) -> None:
+    async def persist_incomplete(self, *, cancel_transaction: AsyncSession | None = None) -> None:
         """失败收敛前保存已展示的正文和推理，不承诺逐 token 落库。"""
         for model in self.models.values():
             if model["item"] is not None and model["item"]["status"] == "in_progress":
-                item = model["item"]
-                item["status"] = "incomplete"
-                item["yuxi"]["reasoning"] = dict(model["reasoning"])
-                if cancelled_partial:
-                    async with pg_manager.get_async_session_context() as db:
-                        model["item"] = await PublicItemRepository(db).save(
-                            run_id=self.run_id,
-                            worker_id=self.worker_id,
-                            operation_id=model["operation_id"],
-                            role="assistant",
-                            key="message",
-                            item=item,
-                            cancelled_partial=True,
-                        )
-                else:
+                item = {
+                    **model["item"],
+                    "status": "incomplete",
+                    "yuxi": {**model["item"]["yuxi"], "reasoning": dict(model["reasoning"])},
+                }
+                if cancel_transaction is None:
                     model["item"] = await self._save(model["operation_id"], "assistant", "message", item)
+                else:
+                    # 取消快照随 Run 终态提交。事务仍可能回滚，保留内存中的未完成正文。
+                    await PublicItemRepository(cancel_transaction).save(
+                        run_id=self.run_id,
+                        worker_id=self.worker_id,
+                        operation_id=model["operation_id"],
+                        role="assistant",
+                        key="message",
+                        item=item,
+                        cancelled_partial=True,
+                    )
 
     def extension(self, name: str, identity: str, **fields) -> dict:
         """生成业务明确选取内容的扩展事件。"""

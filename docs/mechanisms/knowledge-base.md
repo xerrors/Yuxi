@@ -232,8 +232,8 @@ Agent Context 中的资源选项查询用于配置界面；执行权限仍由访
 - [知识库 unit tests](https://github.com/xerrors/Yuxi/tree/main/backend/test/unit/knowledge)
 - [权限与路由 tests](https://github.com/xerrors/Yuxi/tree/main/backend/test/unit/routers)
 - [知识库 HTTP integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_knowledge_router.py)
-- [知识库管理边界](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/services/test_knowledge_management_boundaries.py) · [删除与外部清理集成测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/services/test_knowledge_projection_integrity.py)
-- [入库补解析测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/unit/knowledge/test_index_unparsed_retry.py)
+- [知识库管理边界](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/services/test_knowledge_management_boundaries.py) · [对象生命周期](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/services/test_knowledge_object_lifecycle.py)
+- 解析、分块、评估任务和索引进度的中间态不再自动化，取舍见[测试规范](../develop-guides/testing-guidelines.md#覆盖取舍)
 - [Public 工具 integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_public_knowledge_tools.py)
 
 修改状态、权限、存储或 Agent 工具链路时，至少运行对应 unit 和真实 HTTP integration；涉及外部存储时，从 PostgreSQL、MinIO、Milvus 或 Neo4j 回读最终结果。
