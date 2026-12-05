@@ -50,3 +50,7 @@ Yuxi 是基于 LangGraph、FastAPI、Vue 和多种持久化服务构建的知识
 ## Review 与交付
 
 按[贡献指南的审阅条件](docs/develop-guides/contributing.md#_5-提交前-review)判断是否需要独立审阅。使用中文 Conventional Commit。PR 写清改动、验证结果及尚存风险；高风险变更附决策、反例和独立审阅结论。
+
+---
+
+除此之外，如果存在 `.yuxi/AGENTS.md`，请阅读该文件。
