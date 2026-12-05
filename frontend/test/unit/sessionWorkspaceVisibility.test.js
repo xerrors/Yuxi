@@ -187,13 +187,22 @@ test('会话没有警告或模型样本时仍读取按模型分组的统计', as
   const { state, runtime, agentApi } = await mountSessionWorkspace(t, undefined, {
     threadId: 'thread', root: true, stubChildren: true
   })
-  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => ({ models: {} }))
+  const emptyMetrics = {
+    models: {},
+    summary: {
+      average_ttft_ms: null,
+      ttft_samples: 0,
+      output_tokens_per_second: null,
+      tps_samples: 0
+    }
+  }
+  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => emptyMetrics)
   runtime.getThreadState('thread').agentState = { warnings: [] }
   state.statePanelOpen.value = true
   await nextTick()
   await nextTick()
   assert.equal(metrics.mock.calls[0].arguments[0], 'thread')
-  assert.deepEqual(state.modelMetrics.value, { models: {} })
+  assert.deepEqual(state.modelMetrics.value, emptyMetrics)
   assert.equal(state.modelMetricsError.value, false)
 })
 

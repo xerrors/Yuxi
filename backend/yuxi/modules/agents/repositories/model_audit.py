@@ -187,7 +187,12 @@ class ModelMessageAuditRepository:
             )
         ).all()
         models = {}
-        summary = None
+        summary = {
+            "average_ttft_ms": None,
+            "ttft_samples": 0,
+            "output_tokens_per_second": None,
+            "tps_samples": 0,
+        }
         # 旧样本参与会话汇总，但没有足够信息归入某个配置模型。
         for spec, is_summary, ttft_ns, ttft_samples, generation_ns, output_tokens, tps_samples in rows:
             metrics = {
