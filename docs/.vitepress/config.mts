@@ -123,7 +123,7 @@ export default defineConfig({
           { text: 'Agents API 维护索引', link: '/develop-guides/agents-api-alignment-plan' },
           { text: 'Yuxi Spec Loop', link: '/develop-guides/spec-loop' },
           { text: '工程信任系统', link: '/develop-guides/engineering-trust' },
-          { text: '并行 worktree 环境', link: '/develop-guides/parallel-worktree-environments' },
+          { text: '并行开发环境', link: '/develop-guides/parallel-worktree-environments' },
           {
             text: '文档与版本',
             collapsed: false,

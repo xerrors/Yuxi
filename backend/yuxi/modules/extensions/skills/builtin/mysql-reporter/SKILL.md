@@ -2,7 +2,7 @@
 name: mysql reporter
 slug: mysql-reporter
 description: "生成 MySQL 查询报表。当用户需要查询 MySQL 数据库并以报表形式展示结果时使用此技能，包括：统计销售数据、分析用户行为、生成业务报表、查询业务指标等。"
-version: "2026.09.17"
+version: "2026.12.05"
 ---
 
 # MySQL 报表技能
@@ -12,7 +12,7 @@ version: "2026.09.17"
 ## 操作流程
 
 1. 理解用户的指令，明确报表的需求和目标
-2. 通过 terminal 进入技能目录：`cd /home/user/skills/mysql-reporter`
+2. 使用 `execute` 运行脚本。每次调用在同一条命令中先 `cd /home/user/skills/mysql-reporter`，再运行对应脚本
 3. 使用 `uv run scripts/list_tables.py` 查看可用表；如果脚本提示缺少 MySQL 配置，按“环境变量缺失处理”回复用户
 4. 必要时用 `uv run scripts/describe_table.py --table 表名` 查看表结构
 5. 生成正确且高效的只读 SQL，通过 `uv run scripts/query.py --sql "SQL语句" --timeout 60` 执行查询并获取结果
@@ -43,5 +43,5 @@ version: "2026.09.17"
 
 ## 允许的工具
 
-- terminal：执行 `scripts/list_tables.py`、`scripts/describe_table.py`、`scripts/query.py`
+- `execute`：执行 `scripts/list_tables.py`、`scripts/describe_table.py`、`scripts/query.py`
 - 网络检索工具：必要时补充背景信息

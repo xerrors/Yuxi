@@ -25,19 +25,11 @@ docker compose logs --tail=100 api
 
 ## 常用检查
 
-```bash
-make lint
-make test
-python3 scripts/ci/verify_engineering_contracts.py
-python3 -m unittest scripts.ci.test_verify_engineering_contracts
-git diff --check
-```
-
-涉及 API、数据库、worker、SSE、沙盒、对象或浏览器时，按[测试规范](../docs/develop-guides/testing-guidelines.md)补充真实 integration 或 E2E。未执行的检查要在 PR 中说明原因，不要把未验证写成通过。
+按[本地验证与 CI](../docs/develop-guides/testing-guidelines.md#本地验证与-ci)选取本次改动所需的检查。PR 列出实际结果和未执行项。
 
 ## Pull Request
 
-PR 标题直接说明目标，正文写清背景、影响范围和验证命令。UI 改动附真实页面截图或录屏；接口、配置或行为变化同步更新文档。非平凡改动还要记录事实 Owner、决策记录、oracle、负向案例和未验证范围。
+PR 标题说明目标。简介讲清谁遇到了什么问题、这次怎样解决，以及合并后有什么变化。[贡献指南](../docs/develop-guides/contributing.md#_6-commit-和-pull-request)提供了示例。正文补充影响范围和验证结果。布局、交互或可见状态变化时附真实页面截图或录屏；接口、配置或行为变化同步更新文档。非平凡改动还要记录事实 Owner、决策记录、oracle、负向案例和未验证范围。
 
 提交信息使用中文 Conventional Commit，例如：
 

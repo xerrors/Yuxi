@@ -115,15 +115,15 @@ Yuxi 采用 [Diátaxis](https://diataxis.fr/) 的四类文档思路。现有目�
 
 ## 修改流程
 
-局部文案、链接或机械清理只读取适用指令与直接相关内容；下列完整流程适用于新增、重写或机制说明变更。所有文档改动均须执行提交前验证与独立 Review。
+局部文案、链接或机械清理只读取适用指令与直接相关内容；下列完整流程适用于新增、重写或机制说明变更。独立审阅范围见[贡献指南](./contributing.md#_5-提交前-review)。
 
 1. 读取根与子树 `AGENTS.md`、当前 Owner 和相关源码。架构与开发指南按根 `AGENTS.md` 的任务范围加载。
 2. 写出读者、任务、前置条件、完成标准、非目标和页面类型。非平凡的信息架构或长期约束变化先建立 proposed decision。
 3. 沿入口 → service/executor → repository/发布点 → 用户或模型可见结果核对事实，同时检查权限、失败和可选依赖。
 4. 先列出每节唯一要回答的问题，再按“概念 → 关系 → 状态/Owner → 权限/失败 → 源码定位”展开；教程按完成任务的顺序展开。
-5. 一次只写或审阅一个 Section。每节完成后检查事实、链接、术语和重复，再继续下一节。
+5. 长文可以分节撰写和核对。检查相邻章节的事实、链接、术语和重复内容。
 6. 先更新事实 Owner，再同步导航、索引和引用页。移动或拆分页面时在同一变更中修复所有入站链接。
-7. 先跑最小相关检查，再运行文档构建、工程契约检查和 `git diff --check`。交付前由不继承开发上下文的 Reviewer 对照源码、完整 diff、测试和未验证范围审阅。
+7. 按[验证表](./testing-guidelines.md#本地验证与-ci)执行检查，记录结果和未验证范围。
 
 ## 提交前检查
 
@@ -136,14 +136,5 @@ Yuxi 采用 [Diátaxis](https://diataxis.fr/) 的四类文档思路。现有目�
 - 相对链接、标题、代码块、表格和 Mermaid 图可以由 VitePress 构建。
 - 新页面已加入正确导航；页面移动或拆分后没有遗留入站链接。
 - 交付说明如实记录实际运行的命令、结果、未执行项和剩余风险。
-
-至少运行：
-
-```bash
-python3 scripts/ci/verify_engineering_contracts.py
-python3 -m unittest scripts.ci.test_verify_engineering_contracts
-cd docs && pnpm run build
-git diff --check
-```
 
 外部资料只用于学习文档组织和表达方式。可参考 [Diátaxis](https://diataxis.fr/) 的文档分类，以及 [Write the Docs 入门指南](https://www.writethedocs.org/guide/writing/beginners-guide-to-docs/) 对读者、安装、使用和贡献路径的建议；Yuxi 的当前行为仍以仓库内事实 Owner 为准。
