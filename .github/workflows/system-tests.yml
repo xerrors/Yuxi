@@ -127,6 +127,7 @@ jobs:
               test/integration/api/test_knowledge_upload_staging.py \
               test/integration/api/test_knowledge_directory_imports.py \
               test/integration/api/test_knowledge_document_list_sort.py \
+              test/integration/api/test_knowledge_reparse.py \
               test/integration/api/test_knowledge_file_summary.py -q
       - name: Verify document rollback projections and recovery
         run: |

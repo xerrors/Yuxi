@@ -29,7 +29,7 @@ docker compose logs --tail=100 api
 
 ## Pull Request
 
-PR 标题说明目标。简介讲清谁遇到了什么问题、这次怎样解决，以及合并后有什么变化。[贡献指南](../docs/develop-guides/contributing.md#_6-commit-和-pull-request)提供了示例。正文补充影响范围和验证结果。布局、交互或可见状态变化时附真实页面截图或录屏；接口、配置或行为变化同步更新文档。非平凡改动还要记录事实 Owner、决策记录、oracle、负向案例和未验证范围。
+PR 标题说明目标。简介讲清谁遇到了什么问题、这次怎样解决，以及合并后有什么变化。[贡献指南](../docs/develop-guides/contributing.md#_6-commit-和-pull-request)提供了示例。正文补充影响范围和验证结果。界面变更说明真实页面的验证结果，关键视觉差异可附截图或录屏；接口、配置或行为变化同步更新文档。重大取舍附决策记录；高风险改动说明独立验证、反例和未验证范围。
 
 提交信息使用中文 Conventional Commit，例如：
 

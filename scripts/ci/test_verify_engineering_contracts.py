@@ -652,10 +652,10 @@ Owner 与 gate 必须在同一变更中保持一致。
             any("缺少标题：## 验收标准" in error for error in self._errors())
         )
 
-    def test_proposed_decision_without_evidence_matrix_is_rejected(self) -> None:
+    def test_proposed_decision_accepts_observable_criteria_in_prose(self) -> None:
         self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-no-evidence.md",
-            """# 缺证据矩阵的提案
+            "docs/develop-guides/decisions/proposed/2026-08-16-prose-criteria.md",
+            """# 以文字说明验收的提案
 
 状态：proposed
 类型：feature
@@ -671,118 +671,14 @@ Owner：owner.md
 替代。
 
 ## 验收标准
-只有散文验收。
+旧版本数据库在启动前报告不兼容，业务数据保持原值。
 
 ## 风险
 风险。
 """,
         )
 
-        self.assertTrue(
-            any(
-                "proposed 验收标准缺少证据矩阵表头" in error for error in self._errors()
-            )
-        )
-
-    def test_proposed_decision_empty_evidence_matrix_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-empty-evidence.md",
-            """# 空证据矩阵
-
-状态：proposed
-类型：feature
-Owner：owner.md
-
-## 问题
-问题。
-
-## 提案
-方案。
-
-## 替代方案
-替代。
-
-## 验收标准
-| 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
-|---|---|---|---|---|---|
-
-## 风险
-风险。
-""",
-        )
-
-        self.assertTrue(
-            any(
-                "proposed 验收标准缺少证据矩阵数据行" in error
-                for error in self._errors()
-            )
-        )
-
-    def test_proposed_evidence_matrix_empty_cell_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-empty-cell.md",
-            """# 证据矩阵空列
-
-状态：proposed
-类型：feature
-Owner：owner.md
-
-## 问题
-问题。
-
-## 提案
-方案。
-
-## 替代方案
-替代。
-
-## 验收标准
-| 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
-|---|---|---|---|---|---|
-| 主张 |  | owner.md | command | negative | Not run |
-
-## 风险
-风险。
-""",
-        )
-
-        self.assertTrue(
-            any(
-                "proposed 证据矩阵必须填写全部六列" in error for error in self._errors()
-            )
-        )
-
-    def test_proposed_evidence_matrix_unknown_result_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-bad-result.md",
-            """# 证据矩阵非法结果
-
-状态：proposed
-类型：feature
-Owner：owner.md
-
-## 问题
-问题。
-
-## 提案
-方案。
-
-## 替代方案
-替代。
-
-## 验收标准
-| 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
-|---|---|---|---|---|---|
-| 主张 | 失败 | owner.md | command | negative | Maybe |
-
-## 风险
-风险。
-""",
-        )
-
-        self.assertTrue(
-            any("proposed 证据结果必须是" in error for error in self._errors())
-        )
+        self.assertEqual(self._errors(), [])
 
     def test_simplification_without_deletion_contract_is_rejected(self) -> None:
         self._write(

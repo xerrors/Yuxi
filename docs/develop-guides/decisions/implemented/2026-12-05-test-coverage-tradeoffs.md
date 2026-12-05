@@ -52,6 +52,8 @@ Owner：docs/develop-guides/testing-guidelines.md
 
 ## 验证
 
+原件保留属于数据契约。系统测试中的 `test_knowledge_reparse.py` 上传一份 DOCX，等待首次解析和重新解析任务完成，通过文件下载接口比对原始字节。这一用例无需入索引、构图或检查派生产物。
+
 旧能力不存在：工作流和 shell 不再选择 `test_knowledge_document_resets.py`、`test_graph_build_status.py`、`test_knowledge_projection_integrity.py`、`test_knowledge_stats_refresh.py`、`test_milvus_text_retrieval_e2e.py`、`test_ocr_config_center_e2e.py`、`test_document_parsing_artifacts_e2e.py`、`test_file_subgraph.py`、`test_seed_subgraph.py`。前端不再引用 `settingsStyles.js` 和 `toolRendererLoading.test.js`。资源边界测试只断言系统测试工作流不含 Milvus 检索、OCR 配置和文档解析产物入口。
 
 重新引入条件：该类缺陷在预发或线上重复出现，或评审认定该边界已经进入会话、鉴权、恢复或持久化主路径。重新引入时只加一条代表失败，不恢复整张矩阵。
