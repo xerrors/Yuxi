@@ -12,17 +12,9 @@ const AgentFeedbackList = createAsyncPanel(
   () => import('@/modules/dashboard/ui/AgentFeedbackList.vue')
 )
 const DashboardView = createAsyncPanel(() => import('./DashboardView.vue'))
-const DepartmentManagementComponent = createAsyncPanel(
-  () => import('@/modules/settings/ui/DepartmentManagementComponent.vue')
-)
 const UserManagementComponent = createAsyncPanel(
   () => import('@/modules/settings/ui/UserManagementComponent.vue')
 )
-const directoryPanels = {
-  users: UserManagementComponent,
-  departments: DepartmentManagementComponent
-}
-
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
@@ -36,7 +28,6 @@ const tabs = computed(() => {
   if (userStore.isAdmin) tabs.push({ key: 'providers', label: '模型供应商' })
   if (userStore.isSuperAdmin) tabs.push({ key: 'integration', label: 'API 集成' })
   if (userStore.isAdmin) tabs.push({ key: 'users', label: '用户管理' })
-  if (userStore.isSuperAdmin) tabs.push({ key: 'departments', label: '部门管理' })
   if (userStore.isSuperAdmin) {
     tabs.push({ key: 'overview', label: '系统概览' }, { key: 'feedback', label: '智能体反馈' })
   }
@@ -47,6 +38,7 @@ const activeTab = computed(() => {
   const tab = route.query.tab
   const visibleTab = tabs.value.find((item) => item.key === tab)
   if (visibleTab) return visibleTab.key
+  // 部门管理已并入用户管理，旧书签仍落到用户管理。
   if (tab === 'departments' && userStore.isAdmin) return 'users'
   return tabs.value[0]?.key
 })
@@ -98,10 +90,8 @@ function requestTabChange({ key }) {
       <div v-if="activeTab === 'integration'" class="tab-panel settings-tab-panel">
         <ApiIntegrationPanel ref="apiIntegrationPanelRef" />
       </div>
-      <div v-if="directoryPanels[activeTab]" class="tab-panel settings-tab-panel">
-        <KeepAlive :key="userStore.userRole">
-          <component :is="directoryPanels[activeTab]" />
-        </KeepAlive>
+      <div v-if="activeTab === 'users'" class="tab-panel settings-tab-panel">
+        <UserManagementComponent :key="userStore.userRole" />
       </div>
     </div>
   </div>
