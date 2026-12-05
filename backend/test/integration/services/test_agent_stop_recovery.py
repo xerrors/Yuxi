@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
 from test.integration.services.agent_input_fixtures import SCOPE, queue_inputs, start_input_run
+from test.support.agent_stream_fixtures import native
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
 from yuxi.modules.agents.services.run_lifecycle import settle_run
 from test.integration.services.test_arq_worker_dispatch import isolated_queue as isolated_queue
@@ -386,24 +387,53 @@ async def test_failure_before_model_preparation_finishes_cleanup_without_scan(se
         assert (await db.get(AgentTurn, run.turn_id)).status == "failed"
 
 
-async def test_cancel_between_failure_check_and_terminal_commit_is_settled_by_owner(sessions, monkeypatch):
+@pytest.mark.parametrize("lease_expires_at_commit", [False, True], ids=["owns-lease", "lease-expires-at-commit"])
+async def test_cancel_between_failure_check_and_terminal_commit_is_settled_by_owner(sessions, monkeypatch, lease_expires_at_commit):
     """失败或超时已选定后到达的取消，仍须由当前 owner 完整收敛。"""
     run = await start_input_run(sessions)
+    adapter = runner.OpenAIEventAdapter(run_id=run.id, turn_id=run.turn_id, thread_id=run.thread_id, worker_id="owner")
+    async with sessions() as db:
+        message = Message(
+            session_record_id=run.session_record_id, turn_id=run.turn_id, run_id=run.id, role="assistant", operation_id="model", content=""
+        )
+        db.add(message)
+        await db.commit()
+    await adapter.consume(native(0, {"event": "message-start", "id": "model"}))
+    events = await adapter.consume(native(1, {"event": "content-block-delta", "delta": {"type": "text-delta", "text": "已显示"}}))
+    shown = events[-1]["delta"]
+    assert shown == "已显示"
     assert not await runner._confirmed_user_cancel(run.id)
     async with sessions() as db:
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="late-cancel")
     monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
+    # 普通写入已被取消拒绝，终态事务仍要保存之前发出的正文。
+    with pytest.raises(ValueError, match="只有当前有效 AgentRun lease owner"):
+        await adapter.persist_incomplete()
+    if lease_expires_at_commit:
+        set_terminal = AgentRunRepository.set_terminal_status
+
+        async def expire_at_commit(repo, run_id, **kwargs):
+            """仅推进终态判定的时钟，快照写入仍持有有效 lease。"""
+            return await set_terminal(repo, run_id, **kwargs, now=run.lease_expires_at)
+
+        monkeypatch.setattr(AgentRunRepository, "set_terminal_status", expire_at_commit)
+
     transition = await runner._settle_uncommitted_run(
-        run.id,
+        adapter,
         "failed",
-        thread_id="input-thread",
         current_user=None,
-        worker_id="owner",
         error_type="execution_timeout",
     )
-    assert transition.status == "cancelled"
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
+        saved = (await db.get(Message, message.id)).extra_metadata["public_items"]["message"]
+        assert saved["id"] == events[-1]["item_id"]
+        if lease_expires_at_commit:
+            assert not transition.changed and current.status == "cancel_requested"
+            assert saved["content"] == [] and saved["status"] == "in_progress"
+            return
+        assert transition.status == "cancelled" and saved["status"] == "incomplete"
+        assert saved["content"] == [{"type": "output_text", "text": shown}]
         assert (current.status, current.error_type) == ("cancelled", "cancelled")
         assert not current.runtime_cleanup_pending and current.worker_id is None
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
