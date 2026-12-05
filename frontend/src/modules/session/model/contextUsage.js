@@ -2,6 +2,8 @@
  * 上下文 Token 用量与环形指示器辅助工具
  */
 
+import { formatRunTimingDuration } from './runTiming.js'
+
 /**
  * 格式化 Token 数量（如 51.8K、168K、2.5M）
  * @param {number|string|null|undefined} value
@@ -131,6 +133,113 @@ export const formatTokenCount = (value) => {
     return `${Number((numeric / TOKEN_COUNT_K_UNIT).toPrecision(3))}K`
   }
   return String(Math.round(numeric))
+}
+
+/** 格式化缓存命中比例，未上报时返回占位文本。 */
+export const formatTokenRatio = (value) => {
+  const numeric = toFiniteNumber(value)
+  return numeric === null ? '未上报' : `${Math.round(Math.max(0, Math.min(numeric, 1)) * 100)}%`
+}
+
+const formatTtftLabel = (value) => {
+  const numeric = toFiniteNumber(value)
+  return numeric === null ? '--' : formatRunTimingDuration(numeric) || '--'
+}
+
+const formatTpsLabel = (value) => {
+  const numeric = toFiniteNumber(value)
+  return numeric === null ? '--' : numeric.toFixed(1)
+}
+
+/** 会话和模型指标共用 TTFT 与 TPS 的展示格式。 */
+export function getModelTimingLabels(metrics) {
+  return {
+    ttftLabel: formatTtftLabel(metrics?.average_ttft_ms),
+    tpsLabel: formatTpsLabel(metrics?.output_tokens_per_second),
+    ttftSamples: toFiniteNumber(metrics?.ttft_samples),
+    tpsSamples: toFiniteNumber(metrics?.tps_samples)
+  }
+}
+
+/** 合并累计模型用量与流采样，生成按模型分组的展示事实。 */
+export function getModelUsageItems(usage, metrics) {
+  const threadUsage = usage?.thread && typeof usage.thread === 'object' ? usage.thread : null
+  const models = threadUsage?.models && typeof threadUsage.models === 'object' ? threadUsage.models : {}
+  const samples = metrics && typeof metrics === 'object' ? metrics : {}
+  const items = Object.entries(models).map(([bucketKey, bucket]) => {
+    const model = bucket?.model && typeof bucket.model === 'object' ? bucket.model : {}
+    const modelUsage = bucket?.usage && typeof bucket.usage === 'object' ? bucket.usage : {}
+    const configuredSpec =
+      typeof model.configured_model_spec === 'string' ? model.configured_model_spec : ''
+    const configuredModelId =
+      typeof model.configured_model_id === 'string' ? model.configured_model_id : ''
+    const sample =
+      configuredSpec && samples[configuredSpec] && typeof samples[configuredSpec] === 'object'
+        ? samples[configuredSpec]
+        : {}
+    const responseModelIds = Array.isArray(model.response_model_ids)
+      ? [...new Set(model.response_model_ids.filter((item) => typeof item === 'string' && item))]
+      : []
+    const responseModels = responseModelIds.filter((item) => item !== configuredModelId)
+
+    const inputTokens = toFiniteNumber(modelUsage.input_tokens)
+    const outputTokens = toFiniteNumber(modelUsage.output_tokens)
+    const totalTokens =
+      toFiniteNumber(modelUsage.total_tokens) ??
+      (inputTokens === null && outputTokens === null
+        ? null
+        : Math.max(inputTokens ?? 0, 0) + Math.max(outputTokens ?? 0, 0))
+    const cacheObservedCalls = Math.max(toFiniteNumber(bucket?.cache_observed_call_count) || 0, 0)
+    const cacheRatio = toFiniteNumber(bucket?.cache_hit_ratio)
+    const cacheHitLabel =
+      cacheObservedCalls > 0 && cacheRatio !== null ? formatTokenRatio(cacheRatio) : null
+    const cacheRead = toFiniteNumber(bucket?.cache_read_input_tokens)
+    const uncachedInput = toFiniteNumber(bucket?.uncached_input_tokens)
+    const reasoning = toFiniteNumber(modelUsage.output_token_details?.reasoning)
+
+    const detailLines = [`Token 用量 ${totalTokens === null ? '未上报' : formatTokenCount(totalTokens)}`]
+    if (inputTokens !== null) detailLines.push(`输入 ${formatTokenCount(inputTokens)}`)
+    if (cacheObservedCalls > 0) {
+      if (cacheHitLabel !== null) detailLines.push(`缓存命中 ${cacheHitLabel}`)
+      if (uncachedInput !== null) detailLines.push(`未缓存输入 ${formatTokenCount(uncachedInput)}`)
+      if (cacheRead !== null) detailLines.push(`缓存读取 ${formatTokenCount(cacheRead)}`)
+    }
+    if (outputTokens !== null) detailLines.push(`输出 ${formatTokenCount(outputTokens)}`)
+    if (reasoning !== null) detailLines.push(`推理 ${formatTokenCount(reasoning)}`)
+
+    return {
+      key: bucketKey,
+      spec: configuredSpec,
+      name: model.configured_model_spec || bucketKey,
+      responseModel:
+        responseModels.length > 1
+          ? `${responseModels[0]} 等 ${responseModels.length} 个模型`
+          : responseModels[0] || '',
+      callCount: Math.max(toFiniteNumber(bucket?.model_call_count) || 0, 0),
+      tokenLabel: formatTokenCount(totalTokens),
+      ...getModelTimingLabels(sample),
+      cacheHitLabel: cacheHitLabel ?? '--',
+      detail: detailLines.join('\n')
+    }
+  })
+
+  // 不可信供应商只有计时采样、没有 Token 用量桶；仍需按模型展示 TTFT/TPS。
+  const knownSpecs = new Set(items.map((item) => item.spec).filter(Boolean))
+  Object.entries(samples).forEach(([spec, sample]) => {
+    if (knownSpecs.has(spec) || !sample || typeof sample !== 'object') return
+    items.push({
+      key: `sample:${spec}`,
+      spec,
+      name: spec,
+      responseModel: '',
+      callCount: null,
+      tokenLabel: '-',
+      ...getModelTimingLabels(sample),
+      cacheHitLabel: '--',
+      detail: 'Token 用量未上报'
+    })
+  })
+  return items
 }
 
 /** 计算最近上下文构成，保留旧遥测的消息回退。 */

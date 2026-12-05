@@ -1,13 +1,14 @@
 <template>
-  <section v-if="usage" class="state-section token-usage-section" aria-label="上下文使用情况">
+  <section class="state-section token-usage-section" aria-label="上下文使用情况">
     <button
+      ref="usageCard"
       type="button"
       class="token-usage-context-card"
       :aria-expanded="expanded"
-      aria-controls="token-usage-details"
+      :aria-controls="detailsId"
       @click="expanded = !expanded"
     >
-      <div class="token-usage-card-main-row">
+      <span class="token-usage-card-main-row">
         <strong class="token-usage-card-percent">{{ tokenUsageHeaderPercentLabel }}</strong>
         <span class="token-usage-card-meta">
           <span class="token-usage-card-title">上下文占用</span>
@@ -20,112 +21,73 @@
             }"
           />
         </span>
-      </div>
-
-      <span
-        class="token-usage-context-track"
-        role="progressbar"
-        aria-valuemin="0"
-        aria-valuemax="100"
-        :aria-valuenow="tokenUsageContextRatio === null ? undefined : tokenUsageContextRatio * 100"
-        :aria-valuetext="tokenUsageContextAriaLabel"
-      >
-        <span
-          class="token-usage-context-fill"
-          :class="tokenUsageContextTone"
-          :style="{ width: tokenUsageContextPercent }"
-        ></span>
       </span>
 
-      <span v-if="hasTokenUsageMetrics" class="token-usage-card-metrics">
-        <span v-if="tokenUsageThreadTotalLabel !== null">
-          <small title="已上报模型调用的输入与输出 Token 总量">累计模型用量</small>
-          <strong>{{ tokenUsageThreadTotalLabel }}</strong>
+      <span class="token-usage-stack-track" role="img" aria-label="上下文占用与最近构成">
+        <span class="token-usage-stack-fill" :style="{ width: `${tokenUsagePercent ?? 0}%` }">
+          <span
+            v-for="segment in tokenUsageBarSegments"
+            :key="segment.key"
+            class="token-usage-stack-segment"
+            :class="segment.tone"
+            :style="{ flexGrow: segment.value }"
+            :title="`${segment.label}: ${segment.valueLabel}`"
+          ></span>
         </span>
-        <span v-if="tokenUsageCacheHitLabel !== null">
-          <small>累计缓存命中率</small>
-          <strong>{{ tokenUsageCacheHitLabel }}</strong>
+      </span>
+
+      <span v-if="expanded && tokenUsageSegments.length" class="token-usage-composition-list">
+        <span
+          v-for="segment in tokenUsageSegments"
+          :key="segment.key"
+          class="token-usage-composition-item"
+        >
+          <span><i :class="segment.tone"></i>{{ segment.label }}</span>
+          <strong>{{ segment.valueLabel }}</strong>
+        </span>
+      </span>
+
+      <span v-if="hasTokenUsageMetrics" class="token-usage-stats token-usage-card-metrics">
+        <span v-for="field in metricFields" :key="field.key" :class="field.className">
+          <small :title="metricTitle(field.summaryTitle, sessionMetricLabels[field.samples])">{{ field.label }}</small>
+          <strong>{{ sessionMetricLabels[field.key] ?? '--' }}</strong>
         </span>
       </span>
     </button>
-    <div class="state-collapse-panel" :class="{ 'is-expanded': expanded }">
+    <p v-if="metricsError" class="token-usage-metrics-error" role="status">
+      模型指标统计暂不可用
+    </p>
+    <p v-else-if="!modelMetrics" class="token-usage-metrics-error" role="status">
+      正在读取模型指标…
+    </p>
+    <div class="state-collapse-panel" :class="{ 'is-expanded': expanded }" :inert="!expanded">
       <div class="state-collapse-inner">
-        <div id="token-usage-details" class="token-usage-details">
+        <div :id="detailsId" class="token-usage-details">
           <div v-if="tokenUsageModelItems.length" class="token-usage-model-list">
             <article
               v-for="model in tokenUsageModelItems"
               :key="model.key"
               class="token-usage-model-item"
+              :title="model.detail"
             >
               <header class="token-usage-model-header">
                 <div>
-                  <strong>{{ model.name }}</strong>
+                  <strong :title="model.name">{{ model.name }}</strong>
                   <span v-if="model.responseModel">响应 {{ model.responseModel }}</span>
                 </div>
-                <span>{{ model.callCount }} 次调用</span>
+                <span v-if="model.callCount !== null">{{ model.callCount }} 次调用</span>
               </header>
-              <div
-                class="token-usage-model-stats"
-                :class="{ 'has-reasoning': Boolean(model.reasoning) }"
-              >
-                <div class="is-io">
-                  <span>输入 / 输出</span>
-                  <strong>{{ model.io }}</strong>
-                </div>
-                <div v-if="model.cache" class="is-cache">
-                  <span>缓存</span>
-                  <strong>{{ model.cache }}</strong>
-                </div>
-                <div v-if="model.reasoning" class="is-reasoning">
-                  <span>推理</span>
-                  <strong>{{ model.reasoning }}</strong>
-                </div>
+              <div class="token-usage-stats token-usage-model-stats">
+                <span v-for="field in metricFields" :key="field.key" :class="field.className">
+                  <small :title="metricTitle(field.title, model[field.samples])">{{ field.label }}</small>
+                  <strong>{{ model[field.key] }}</strong>
+                </span>
               </div>
             </article>
           </div>
-
-          <div class="token-usage-composition">
-            <div class="token-usage-detail-heading">
-              <span>最近上下文构成</span>
-              <button
-                type="button"
-                class="context-compression-btn"
-                :title="contextCompressionButtonLabel"
-                :aria-label="contextCompressionButtonLabel"
-                :aria-busy="compressing"
-                :disabled="compressing || compressionDisabled"
-                @click="emit('compress')"
-              >
-                <LoaderCircle
-                  v-if="compressing"
-                  :size="14"
-                  class="is-spinning"
-                  aria-hidden="true"
-                />
-                <ListCollapse v-else :size="14" aria-hidden="true" />
-              </button>
-            </div>
-            <div class="token-usage-stack-track" aria-label="Token 构成">
-              <div
-                v-for="segment in tokenUsageBarSegments"
-                :key="segment.key"
-                class="token-usage-stack-segment"
-                :class="segment.tone"
-                :style="{ width: segment.percent }"
-                :title="`${segment.label}: ${segment.valueLabel}`"
-              ></div>
-            </div>
-            <div class="token-usage-composition-list">
-              <div
-                v-for="segment in tokenUsageSegments"
-                :key="segment.key"
-                class="token-usage-composition-item"
-              >
-                <span><i :class="segment.tone"></i>{{ segment.label }}</span>
-                <strong>{{ segment.valueLabel }}</strong>
-              </div>
-            </div>
-          </div>
+          <p v-else-if="modelMetrics && !metricsError" class="token-usage-metrics-error">
+            暂无模型用量样本
+          </p>
 
           <div v-if="tokenUsageSupplementRows.length" class="token-usage-supplement">
             <div
@@ -139,9 +101,20 @@
           </div>
 
           <p v-if="shouldSuggestContextCompression" class="context-compression-warning">
-            当前上下文已达到压缩阈值的
-            {{ tokenUsageHeaderPercentLabel }}，建议先压缩再开始下一次运行。
+            当前上下文已达到压缩阈值的 {{ tokenUsageHeaderPercentLabel }}，建议先压缩再开始下一次运行。
           </p>
+          <button
+            v-if="usage"
+            type="button"
+            class="context-compression-btn"
+            :aria-busy="compressing"
+            :disabled="compressing || compressionDisabled"
+            @click="emit('compress')"
+          >
+            <LoaderCircle v-if="compressing" :size="14" class="yuxi-rotate" aria-hidden="true" />
+            <ListCollapse v-else :size="14" aria-hidden="true" />
+            {{ compressing ? '正在压缩…' : '压缩上下文' }}
+          </button>
         </div>
       </div>
     </div>
@@ -149,63 +122,81 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
-import { ChevronDown, LoaderCircle, ListCollapse } from '@lucide/vue'
+import { computed, ref, useId } from 'vue'
+import { ChevronDown, ListCollapse, LoaderCircle } from '@lucide/vue'
 import {
   formatTokenCount,
+  formatTokenRatio,
   toFiniteNumber,
   getContextUsageSegments,
+  getModelTimingLabels,
+  getModelUsageItems,
   resolveContextUsageSummary,
   shouldSuggestContextCompression as isContextCompressionSuggested
 } from '../model/contextUsage'
 
 const props = defineProps({
   usage: { type: Object, default: null },
+  modelMetrics: { type: Object, default: null },
+  metricsError: { type: Boolean, default: false },
   compressing: { type: Boolean, default: false },
   compressionDisabled: { type: Boolean, default: false }
 })
 const emit = defineEmits(['compress'])
+const usageCard = ref(null)
+const detailsId = useId()
+defineExpose({ usageCard })
+const metricFields = [
+  {
+    key: 'tokenLabel',
+    className: 'is-tokens',
+    label: 'Token',
+    summaryTitle: '本会话累计模型 Token 用量'
+  },
+  {
+    key: 'cacheHitLabel',
+    className: 'is-cache-hit',
+    label: '缓存命中率',
+    summaryTitle: '本会话累计缓存命中率'
+  },
+  {
+    key: 'ttftLabel',
+    className: 'is-ttft',
+    label: 'TTFT',
+    samples: 'ttftSamples',
+    title: 'Time to first token',
+    summaryTitle: '本会话平均首 Token 延迟'
+  },
+  {
+    key: 'tpsLabel',
+    className: 'is-tps',
+    label: 'TPS',
+    samples: 'tpsSamples',
+    title: 'Tokens per second',
+    summaryTitle: '本会话每秒输出 Token 数'
+  }
+]
+/** 指标样本数独立于模型总调用数。 */
+function metricTitle(label, samples) {
+  return samples == null ? label : `${label}（${samples} 次调用）`
+}
 const expanded = ref(false)
 const currentTokenUsage = computed(() => props.usage)
 const summary = computed(() => resolveContextUsageSummary(props.usage))
 const tokenUsageSegments = computed(() => getContextUsageSegments(props.usage))
-const tokenUsageStackTotal = computed(() => summary.value.stackTotal)
 const tokenUsagePressureTotal = computed(() => summary.value.usedTokens)
-const tokenUsageStackLimit = computed(() => summary.value.limitTokens)
 const tokenUsageContextRatio = computed(() => summary.value.ratio)
-const formatTokenRatio = (value) => {
-  const numeric = toFiniteNumber(value)
-  return numeric === null ? '未上报' : `${Math.round(Math.max(0, Math.min(numeric, 1)) * 100)}%`
-}
+const tokenUsagePercent = computed(() =>
+  tokenUsageContextRatio.value === null ? null : tokenUsageContextRatio.value * 100
+)
 const shouldSuggestContextCompression = computed(() =>
   isContextCompressionSuggested(tokenUsageContextRatio.value)
 )
-const contextCompressionButtonLabel = computed(() =>
-  props.compressing ? '正在压缩…' : '压缩上下文'
-)
 const tokenUsageHeaderPercentLabel = computed(() => {
-  if (tokenUsageContextRatio.value === null) return '--'
-  const percent = tokenUsageContextRatio.value * 100
+  const percent = tokenUsagePercent.value
+  if (percent === null) return '--'
   if (percent > 0 && percent < 1) return '<1%'
   return `${Math.round(percent)}%`
-})
-const tokenUsageContextPercent = computed(() => {
-  return tokenUsageContextRatio.value === null
-    ? '0%'
-    : `${(tokenUsageContextRatio.value * 100).toFixed(2)}%`
-})
-const tokenUsageContextTone = computed(() => {
-  const ratio = tokenUsageContextRatio.value
-  if (ratio === null) return ''
-  if (ratio >= 0.9) return 'is-danger'
-  if (ratio >= 0.75) return 'is-warning'
-  return ''
-})
-const tokenUsageContextAriaLabel = computed(() => {
-  if (tokenUsageContextRatio.value === null) {
-    return `上下文上限未知，当前估算 ${formatTokenCount(tokenUsagePressureTotal.value)}`
-  }
-  return `上下文占用 ${tokenUsageHeaderPercentLabel.value}`
 })
 const tokenUsageStackHeadLabel = computed(() => {
   const summaryTriggerTokens = toFiniteNumber(currentTokenUsage.value?.summary_trigger_tokens)
@@ -237,60 +228,23 @@ const tokenUsageCacheHitLabel = computed(() => {
   if (observedCalls <= 0 || observedInputTokens <= 0) return null
   return formatTokenRatio(cacheReadTokens / observedInputTokens)
 })
-// 旧会话没有累计统计，指标都为 null 时隐藏整个指标行
+const sessionMetricLabels = computed(() => ({
+  tokenLabel: tokenUsageThreadTotalLabel.value,
+  cacheHitLabel: tokenUsageCacheHitLabel.value,
+  ...getModelTimingLabels(props.modelMetrics?.summary)
+}))
 const hasTokenUsageMetrics = computed(
-  () => tokenUsageThreadTotalLabel.value !== null || tokenUsageCacheHitLabel.value !== null
-)
-const tokenUsageBarSegments = computed(() => {
-  const limit = tokenUsageStackLimit.value || Math.max(tokenUsageStackTotal.value, 1)
-  let remaining = limit
-  return tokenUsageSegments.value
-    .filter((segment) => segment.key !== 'cut')
-    .map((segment) => {
-      const value = Math.min(segment.value, Math.max(remaining, 0))
-      remaining -= value
-      return {
-        ...segment,
-        percent: `${Math.max(0, Math.min((value / limit) * 100, 100)).toFixed(2)}%`
-      }
-    })
-    .filter((segment) => segment.value > 0 && segment.percent !== '0.00%')
-})
-const tokenUsageModelItems = computed(() => {
-  const usage = currentTokenUsage.value
-  if (!usage) return []
-  const threadUsage = usage.thread && typeof usage.thread === 'object' ? usage.thread : null
-  const models =
-    threadUsage?.models && typeof threadUsage.models === 'object' ? threadUsage.models : {}
-  return Object.entries(models).map(([bucketKey, bucket]) => {
-    const model = bucket?.model && typeof bucket.model === 'object' ? bucket.model : {}
-    const modelUsage = bucket?.usage && typeof bucket.usage === 'object' ? bucket.usage : {}
-    const responseModelIds = Array.isArray(model.response_model_ids)
-      ? [...new Set(model.response_model_ids.filter((item) => typeof item === 'string' && item))]
-      : []
-    const responseModels = responseModelIds.filter((item) => item !== model.configured_model_id)
-    const cacheRatio = toFiniteNumber(bucket?.cache_hit_ratio)
-    const cacheObservedCalls = toFiniteNumber(bucket?.cache_observed_call_count) || 0
-    const reasoning = toFiniteNumber(modelUsage.output_token_details?.reasoning)
-    return {
-      key: bucketKey,
-      name: model.configured_model_spec || bucketKey,
-      responseModel:
-        responseModels.length > 1
-          ? `${responseModels[0]} 等 ${responseModels.length} 个模型`
-          : responseModels[0] || '',
-      callCount: Math.max(toFiniteNumber(bucket?.model_call_count) || 0, 0),
-      io: `${formatTokenCount(modelUsage.input_tokens)} / ${formatTokenCount(modelUsage.output_tokens)}`,
-      cache:
-        cacheObservedCalls === 0
-          ? ''
-          : cacheRatio === null
-            ? formatTokenCount(bucket?.cache_read_input_tokens)
-            : `${formatTokenCount(bucket?.cache_read_input_tokens)} · ${formatTokenRatio(cacheRatio)}`,
-      reasoning: reasoning === null ? '' : formatTokenCount(reasoning)
-    }
+  () => metricFields.some(({ key }) => {
+    const label = sessionMetricLabels.value[key]
+    return label !== null && label !== '--'
   })
-})
+)
+const tokenUsageBarSegments = computed(() =>
+  tokenUsageSegments.value.filter((segment) => segment.key !== 'cut')
+)
+const tokenUsageModelItems = computed(() =>
+  getModelUsageItems(props.usage, props.modelMetrics?.models)
+)
 const tokenUsageSupplementRows = computed(() => {
   const usage = currentTokenUsage.value
   if (!usage) return []
@@ -435,72 +389,19 @@ const tokenUsageSupplementRows = computed(() => {
   white-space: nowrap;
 }
 
-.token-usage-context-track {
-  width: 100%;
-  height: 5px;
-  display: block;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--gray-100);
-}
-
-.token-usage-context-fill {
-  display: block;
-  height: 100%;
-  min-width: 2px;
-  border-radius: inherit;
-  background: var(--main-500);
-  transition:
-    width 0.2s ease,
-    background-color 0.2s ease;
-
-  &.is-warning {
-    background: var(--color-warning-500);
-  }
-
-  &.is-danger {
-    background: var(--color-error-500);
-  }
-}
-
-.token-usage-card-metrics {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.token-usage-card-metrics > span {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.token-usage-card-metrics > span + span {
-  padding-left: 12px;
-  border-left: 1px solid var(--gray-150);
-}
-
-.token-usage-card-metrics small {
-  color: var(--gray-500);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.token-usage-card-metrics strong {
-  overflow: hidden;
-  color: var(--gray-900);
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: proportional-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .token-usage-details {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 0 2px;
+}
+
+.token-usage-metrics-error {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--color-warning-700);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .token-usage-model-list {
@@ -515,6 +416,11 @@ const tokenUsageSupplementRows = computed(() => {
   padding: 11px;
   background: var(--gray-0);
   border-bottom: 1px solid var(--gray-150);
+  transition: background-color 0.18s ease;
+
+  &:hover {
+    background: var(--gray-10);
+  }
 }
 
 .token-usage-model-item:last-child {
@@ -558,29 +464,25 @@ const tokenUsageSupplementRows = computed(() => {
   background: var(--gray-50);
 }
 
-.token-usage-model-stats {
+.token-usage-stats {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-
-  &.has-reasoning {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
-.token-usage-model-stats > div {
+.token-usage-stats > span {
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.token-usage-model-stats span {
+.token-usage-stats small {
   color: var(--gray-500);
   font-size: 10px;
 }
 
-.token-usage-model-stats strong {
+.token-usage-stats strong {
   overflow-wrap: anywhere;
   color: var(--gray-900);
   font-size: 12px;
@@ -588,39 +490,26 @@ const tokenUsageSupplementRows = computed(() => {
   font-variant-numeric: proportional-nums;
 }
 
-.token-usage-composition {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 11px;
-  border: 1px solid var(--gray-150);
-  border-radius: 9px;
-  background: var(--gray-0);
-}
-
-.token-usage-detail-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--gray-600);
-  font-size: 11px;
-  font-weight: 600;
-}
-
 .token-usage-stack-track {
-  display: flex;
-  gap: 1px;
+  display: block;
   height: 10px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--gray-100);
 }
 
-.token-usage-stack-segment {
+.token-usage-stack-fill {
+  display: flex;
+  gap: min(1px, 5%);
   height: 100%;
-  min-width: 2px;
-  transition: width 0.2s ease;
+
+  &:empty {
+    background: var(--gray-400);
+  }
+}
+
+.token-usage-stack-segment {
+  flex-basis: 0;
 }
 
 .token-usage-composition-list {
@@ -742,45 +631,28 @@ const tokenUsageSupplementRows = computed(() => {
 .context-compression-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: none;
+  justify-self: start;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-surface);
   border-radius: 6px;
-  background: transparent;
-  color: var(--gray-500);
+  background: var(--gray-0);
+  color: var(--color-text-secondary);
+  font-size: 12px;
   cursor: pointer;
 
   &:hover:not(:disabled) {
     background: var(--gray-100);
-    color: var(--main-700);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--main-200);
-    outline-offset: 2px;
   }
 
   &:disabled {
-    cursor: not-allowed;
     opacity: 0.55;
-  }
-
-  .is-spinning {
-    animation: spin 1s linear infinite;
+    cursor: not-allowed;
   }
 }
 
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .token-usage-context-fill,
-  .token-usage-stack-segment,
   .state-section-chevron,
   .state-collapse-panel,
   .state-collapse-inner {

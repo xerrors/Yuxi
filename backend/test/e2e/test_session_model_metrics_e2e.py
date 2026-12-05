@@ -63,22 +63,37 @@ class MetricsReplayHandler(BaseHTTPRequestHandler):
 async def test_session_metrics_from_completed_streams(e2e_client, e2e_headers, standard_user):
     """同会话聚合不同窗口，回读最终消息并验证 Web 会话边界。"""
     provider = f"ci-stream-metrics-{uuid4().hex[:8]}"
+    other_provider = f"{provider}-other"
+    model_spec = f"{provider}:deterministic-chat"
+    other_model = f"{other_provider}:deterministic-chat"
     slug = thread = empty = None
     uid = (await e2e_client.get("/api/auth/me", headers=e2e_headers)).json()["uid"]
     with serve_replay_handler(MetricsReplayHandler) as url:
         try:
             assert await register_replay_provider(e2e_client, e2e_headers, base_url=url, provider_id=provider)
-            slug = await create_lifecycle_agent(e2e_client, e2e_headers, uid, model_spec=f"{provider}:deterministic-chat")
+            assert await register_replay_provider(e2e_client, e2e_headers, base_url=url, provider_id=other_provider)
+            slug = await create_lifecycle_agent(e2e_client, e2e_headers, uid, model_spec=model_spec)
             thread = await create_public_thread(e2e_client, e2e_headers, slug, tag="model-metrics")
             empty = await create_public_thread(e2e_client, e2e_headers, slug, tag="empty-model-metrics")
             path = f"/api/agent/threads/{thread}/model-metrics"
             run_ids = []
-            for text in ("first metrics", "second metrics"):
+            calls = [
+                ("first metrics", model_spec, 0.20, 12),
+                ("second metrics", model_spec, 0.40, 18),
+                ("other metrics", other_model, 0.40, 18),
+            ]
+            for text, spec, _, _ in calls:
                 response = await e2e_client.post(
                     f"/api/v1/agents/sessions/{thread}/events",
                     headers={**e2e_headers, "Idempotency-Key": str(uuid4())},
                     json={
-                        "events": [{"type": "agent.session.input.message", "input": [public_message(text)], "yuxi": {"mode": "follow_up"}}]
+                        "events": [
+                            {
+                                "type": "agent.session.input.message",
+                                "input": [public_message(text)],
+                                "yuxi": {"mode": "follow_up", "model": spec},
+                            }
+                        ]
                     },
                 )
                 assert response.status_code == 202, response.text
@@ -97,30 +112,54 @@ async def test_session_metrics_from_completed_streams(e2e_client, e2e_headers, s
                 )
             finally:
                 await connection.close()
-            assert len(rows) == 2 and all(row["message_type"] == "text" for row in rows)
+            assert len(rows) == len(calls) and all(row["message_type"] == "text" for row in rows)
             samples = {row["run_id"]: json.loads(row["metrics"]) for row in rows}
-            for run_id, gap, tokens in zip(run_ids, (0.20, 0.40), (12, 18), strict=True):
+            for run_id, (_, spec, gap, tokens) in zip(run_ids, calls, strict=True):
                 sample = samples[run_id]
+                assert sample["model_spec"] == spec
                 assert 300 <= sample["ttft_ns"] / 1e6 < 1100
                 assert sample["generation_ns"] / 1e9 == pytest.approx(gap, abs=0.12)
                 assert sample["output_tokens"] == tokens
 
+            def aggregate(*run_ids):
+                """从各次真实采样计算 HTTP 统计预期。"""
+                measured = [samples[run_id] for run_id in run_ids]
+                count = len(measured)
+                return {
+                    "average_ttft_ms": pytest.approx(sum(item["ttft_ns"] for item in measured) / (count * 1e6)),
+                    "ttft_samples": count,
+                    "output_tokens_per_second": pytest.approx(
+                        sum(item["output_tokens"] for item in measured) * 1e9 / sum(item["generation_ns"] for item in measured)
+                    ),
+                    "tps_samples": count,
+                }
+
             result = await e2e_client.get(path, headers=e2e_headers)
             assert result.status_code == 200, result.text
             assert result.json() == {
-                "average_ttft_ms": pytest.approx(sum(item["ttft_ns"] for item in samples.values()) / 2e6),
-                "ttft_samples": 2,
-                "output_tokens_per_second": pytest.approx(30e9 / sum(item["generation_ns"] for item in samples.values())),
-                "tps_samples": 2,
+                "models": {
+                    model_spec: aggregate(*run_ids[:2]),
+                    other_model: aggregate(run_ids[2]),
+                },
+                "summary": aggregate(*run_ids),
             }
+            state = await e2e_client.get(f"/api/v1/agents/sessions/{thread}/state", headers=e2e_headers)
+            assert state.status_code == 200, state.text
+            usage_models = state.json()["agent_state"]["token_usage"]["thread"]["models"].values()
+            assert {bucket["model"]["configured_model_spec"] for bucket in usage_models} == {model_spec, other_model}
+
             no_samples = await e2e_client.get(f"/api/agent/threads/{empty}/model-metrics", headers=e2e_headers)
             assert no_samples.status_code == 200, no_samples.text
             assert no_samples.json() == {
-                "average_ttft_ms": None,
-                "ttft_samples": 0,
-                "output_tokens_per_second": None,
-                "tps_samples": 0,
+                "models": {},
+                "summary": {
+                    "average_ttft_ms": None,
+                    "ttft_samples": 0,
+                    "output_tokens_per_second": None,
+                    "tps_samples": 0,
+                },
             }
+
             # 用有真实 usage 和耗时的旧形状验证缺样。
             connection = await asyncpg.connect(postgres_dsn())
             try:
@@ -143,5 +182,6 @@ async def test_session_metrics_from_completed_streams(e2e_client, e2e_headers, s
                     await archive_public_thread(e2e_client, e2e_headers, thread_id)
             if slug:
                 await delete_agent(e2e_client, e2e_headers, slug)
-            removed = await e2e_client.delete(f"/api/system/model-providers/{provider}", headers=e2e_headers)
-            assert removed.status_code in {200, 404}, removed.text
+            for provider_id in (provider, other_provider):
+                removed = await e2e_client.delete(f"/api/system/model-providers/{provider_id}", headers=e2e_headers)
+                assert removed.status_code in {200, 404}, removed.text

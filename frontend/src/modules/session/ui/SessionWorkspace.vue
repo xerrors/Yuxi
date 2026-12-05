@@ -125,6 +125,7 @@
 
       <div
         :id="statePanelId"
+        tabindex="-1"
         ref="statePanelRef"
         :inert="!statePanelOpen"
         :aria-hidden="!statePanelOpen"
@@ -166,35 +167,15 @@
               </p>
             </section>
             <ContextUsagePanel
+              v-if="currentChatId || currentTokenUsage"
+              ref="contextUsagePanelRef"
               :usage="currentTokenUsage"
-              :compressing="isContextCompressionPending"
+              :model-metrics="modelMetrics"
+              :metrics-error="modelMetricsError"
+              :compressing="currentThreadState?.contextCompressing"
               :compression-disabled="mainThread?.compressionDisabled ?? true"
               @compress="mainThread?.compressContext()"
             />
-
-            <section v-if="statePanelOpen && currentChatId" class="state-section model-metrics">
-              <h3 ref="modelMetricsHeadingRef" class="state-section-title" tabindex="-1">会话模型统计</h3>
-              <p v-if="modelMetricsError" role="status">统计暂不可用，可刷新重试。</p>
-              <p v-else-if="!modelMetrics" role="status">正在读取统计…</p>
-              <dl v-else>
-                <div>
-                  <dt title="Time to first token (TTFT)">平均首 token 延迟</dt>
-                  <dd v-if="modelMetrics.average_ttft_ms != null">
-                    <strong>{{ formatRunTimingDuration(modelMetrics.average_ttft_ms) }}</strong>
-                    <span>{{ modelMetrics.ttft_samples }} 次调用</span>
-                  </dd>
-                  <dd v-else>暂无样本</dd>
-                </div>
-                <div>
-                  <dt title="Tokens per second (TPS)">输出速度</dt>
-                  <dd v-if="modelMetrics.output_tokens_per_second != null">
-                    <strong>{{ modelMetrics.output_tokens_per_second.toFixed(1) }} <small>tok/s</small></strong>
-                    <span>{{ modelMetrics.tps_samples }} 次调用</span>
-                  </dd>
-                  <dd v-else>暂无样本</dd>
-                </div>
-              </dl>
-            </section>
 
             <section
               v-if="currentStateFiles.length"
@@ -448,7 +429,6 @@ import {
   getSessionAttentionLabel
 } from '../model/cooperationAttention'
 import { resolveContextUsageSummary } from '../model/contextUsage'
-import { formatRunTimingDuration } from '../model/runTiming'
 import { useSessionRuntimeStore } from '../model/sessionRuntime'
 import { useSessionCooperation } from '../model/useSessionCooperation'
 import { normalizeArtifacts } from '../model/artifacts'
@@ -511,7 +491,7 @@ const localUIState = reactive({
 const statePanelId = `agent-state-panel-${getCurrentInstance().uid}`
 const statePanelOpen = ref(false)
 const contextUsageRingRef = ref(null)
-const modelMetricsHeadingRef = ref(null)
+const contextUsagePanelRef = ref(null)
 const workspaceChatRef = ref(null)
 const mainStateTriggerRef = ref(null)
 const panelStateTriggerRef = ref(null)
@@ -604,10 +584,10 @@ const stateTriggerRef = computed(() =>
 )
 const currentAgentState = computed(() => currentThreadState.value?.agentState || null)
 watch(currentAgentState, () => {
-  const heading = modelMetricsHeadingRef.value
-  // 首次状态回读可能在统计标题上方插入内容，保持当前键盘位置可见。
-  if (statePanelOpen.value && heading && heading === document.activeElement) {
-    heading.scrollIntoView({ block: 'start' })
+  const card = contextUsagePanelRef.value?.usageCard
+  // 首次状态回读可能在用量卡片上方插入内容，保持当前键盘位置可见。
+  if (statePanelOpen.value && card && card === document.activeElement) {
+    card.scrollIntoView({ block: 'start' })
   }
 }, { flush: 'post' })
 const currentThreadAttachments = computed(() => mainThread.value?.attachments || [])
@@ -617,9 +597,6 @@ const currentTokenUsage = computed(() => {
   return usage && typeof usage === 'object' && !Array.isArray(usage) ? usage : null
 })
 const contextUsageSummary = computed(() => resolveContextUsageSummary(currentTokenUsage.value))
-const isContextCompressionPending = computed(() =>
-  Boolean(currentThreadState.value?.contextCompressing)
-)
 const currentArtifacts = computed(() => {
   const artifacts = currentAgentState.value?.artifacts
   return Array.isArray(artifacts) ? artifacts : []
@@ -1039,9 +1016,10 @@ const toggleStatePanel = async () => {
 async function openUsagePanel() {
   if (!statePanelOpen.value) void toggleStatePanel()
   await nextTick()
-  const heading = modelMetricsHeadingRef.value
-  heading?.focus({ preventScroll: true })
-  heading?.scrollIntoView({ block: 'start' })
+  const card = contextUsagePanelRef.value?.usageCard
+  const target = card || statePanelRef.value
+  target?.focus({ preventScroll: true })
+  card?.scrollIntoView({ block: 'start' })
 }
 
 function closeFilePanel(restoreFocus = false) {
@@ -1719,54 +1697,6 @@ watch(
   font-size: 13px;
   font-weight: 600;
   color: var(--gray-800);
-}
-
-.model-metrics {
-  gap: 8px;
-
-  h3, p, dl, dd {
-    margin: 0;
-  }
-
-  dl {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr));
-    gap: 8px;
-  }
-
-  dl > div {
-    min-width: 0;
-    padding: 10px 12px;
-    border-radius: 8px;
-    background: var(--gray-25);
-  }
-
-  dt, dd, p {
-    color: var(--color-text-secondary);
-    font-size: 12px;
-    line-height: 1.5;
-  }
-
-  dd {
-    margin-top: 4px;
-    display: grid;
-    gap: 2px;
-    font-variant-numeric: tabular-nums;
-    overflow-wrap: anywhere;
-  }
-
-  strong {
-    color: var(--color-text);
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 1.3;
-  }
-
-  small {
-    color: var(--color-text-secondary);
-    font-size: 12px;
-    font-weight: 400;
-  }
 }
 
 .state-section-chevron {
