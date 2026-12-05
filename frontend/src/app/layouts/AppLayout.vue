@@ -97,18 +97,19 @@ const handleGlobalKeydown = (e) => {
 }
 
 let discoveryRequest = null
-let discoveryComplete = false
+const knowledgeEnabled = ref(null)
+provide('knowledgeEnabled', knowledgeEnabled)
 
 /** 页面可见时重试未完成的能力发现，共用在途请求。 */
 async function discoverDeployment() {
-  if (discoveryComplete || discoveryRequest) return
+  if (knowledgeEnabled.value !== null || discoveryRequest) return
   const request = healthApi.getDiscovery()
   discoveryRequest = request
   try {
     const data = await request
     if (discoveryRequest !== request) return
-    discoveryComplete = true
-    if (data?.capabilities?.features?.knowledge === true) void getRemoteKnowledgeBase()
+    knowledgeEnabled.value = data?.capabilities?.features?.knowledge === true
+    if (knowledgeEnabled.value) void getRemoteKnowledgeBase()
   } catch (error) {
     if (discoveryRequest === request) console.warn('加载系统能力失败，将在页面可见时重试:', error)
   } finally {
@@ -193,7 +194,7 @@ const mainList = computed(() => {
   })
 
   items.push({
-    name: userStore.isAdmin ? '知识库 · 技能' : '技能',
+    name: userStore.isAdmin && knowledgeEnabled.value ? '知识库 · 技能' : '技能',
     path: '/extensions',
     activePaths: ['/extensions'],
     icon: LibraryBig,
