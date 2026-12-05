@@ -1,6 +1,6 @@
 """用户环境及待清理命令的持久事实。"""
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text
 
 from yuxi.infrastructure.postgres.base import BusinessBase as Base
 from yuxi.shared.datetime import utc_now
@@ -53,6 +53,9 @@ class SessionCommand(Base):
     observed_at = Column(DateTime(timezone=True), nullable=False)
     status = Column(String(16), nullable=False)
     output = Column(Text, nullable=False)
+    output_position = Column(BigInteger, nullable=False, server_default="0")
+    read_position = Column(BigInteger, nullable=False, server_default="0")
+    last_receipt = Column(JSON)
     exit_code = Column(Integer)
     truncated = Column(Boolean, nullable=False)
     detached = Column(Boolean, nullable=False, default=False)

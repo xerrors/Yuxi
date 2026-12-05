@@ -834,7 +834,14 @@ async def test_scheduled_task_migration_preserves_plans_and_repairs_only_matchin
             await conn.execute(text("CREATE TABLE agent_runs (id varchar(64) primary key)"))
         await upgrade_session_commands(manager)
         async with engine.begin() as conn:
-            await conn.execute(text("ALTER TABLE session_commands ADD COLUMN stop_requested boolean NOT NULL"))
+            await conn.execute(
+                text(
+                    "ALTER TABLE session_commands ADD COLUMN stop_requested boolean NOT NULL, "
+                    "DROP COLUMN output_position, DROP COLUMN read_position, DROP COLUMN last_receipt"
+                )
+            )
+        with pytest.raises(RuntimeError, match="Command output columns"):
+            await require_current_schema(manager)
         await upgrade_session_commands(manager)
         await upgrade_session_commands(manager)
         assert await get_schema_versions(manager) == {"business": 10, "knowledge": 2}

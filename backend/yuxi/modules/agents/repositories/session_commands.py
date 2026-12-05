@@ -1,16 +1,19 @@
 """按对话范围读取后台命令；只有原执行者更新输出和退出事实。"""
 
+from dataclasses import asdict
 from datetime import timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from yuxi.modules.agents.models.sandbox import SessionCommand
-from yuxi.modules.agents.runtime.sandbox.command_result import COMMAND_PREVIEW_CHARS, CommandResult
+from yuxi.modules.agents.runtime.sandbox.command_result import COMMAND_PREVIEW_CHARS, COMMAND_RESULT_TAIL_CHARS, CommandResult
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
 OBSERVER_TIMEOUT = timedelta(seconds=30)
+COMMAND_CLAIM_WINDOW_SECONDS = 30
+COMMAND_FOREGROUND_WAIT_SECONDS = 10
 
 
 def live_command():
@@ -36,6 +39,27 @@ def _stored_result(row: SessionCommand) -> CommandResult:
         exit_code=row.exit_code,
         truncated=row.truncated or len(row.output) > COMMAND_PREVIEW_CHARS,
     )
+
+
+def _read_new_output(row, receipt_key):
+    """行锁内分配本次新增片段，保存最近一次交付供同一调用重试。"""
+    snapshot = _stored_result(row)
+    unread = row.output_position - row.read_position
+    delta = snapshot.output[-unread:] if unread else ""
+    result = CommandResult(
+        status=snapshot.status,
+        output=delta,
+        exit_code=snapshot.exit_code,
+        truncated=unread > len(delta) or (row.read_position == 0 and snapshot.truncated),
+        result_tail=snapshot.output[-COMMAND_RESULT_TAIL_CHARS:] if snapshot.status != "running" else None,
+    )
+    row.read_position = row.output_position
+    if receipt_key:
+        group, call_id = receipt_key
+        current = row.last_receipt or {}
+        reads = current.get("reads", {}) if current.get("group") == group else {}
+        row.last_receipt = {"group": group, "reads": {**reads, call_id: asdict(result)}}
+    return result
 
 
 def command_view(row: SessionCommand) -> dict:
@@ -95,9 +119,22 @@ class SessionCommandRepository:
             raise ResourceNotFoundError("当前对话中没有这条后台命令")
         return _stored_result(row)
 
+    async def read_new_output(self, uid, app_id, thread_id, command_id, receipt_key, *, deliver_running=True, replay_execute=False):
+        """同一对话的读取共享游标，State 与列表读取不消耗输出。"""
+        row = await self.db.scalar(self.scoped(uid, app_id, thread_id).where(SessionCommand.id == command_id).with_for_update())
+        if row is None:
+            raise ResourceNotFoundError("当前对话中没有这条后台命令")
+        if receipt_key and row.last_receipt and row.last_receipt["group"] == receipt_key[0]:
+            saved = row.last_receipt["reads"].get(receipt_key[1])
+            if saved and (not replay_execute or saved["status"] == _stored_result(row).status):
+                return CommandResult(**saved)
+        if not deliver_running and _stored_result(row).status == "running":
+            return None
+        return _read_new_output(row, receipt_key)
+
     async def register(self, uid, app_id, thread_id, command_id, run_id, owner, command, timeout):
         """在已验证的 Run 下登记逻辑调用；重放不改变原记录。"""
-        now = utc_now()
+        now = func.statement_timestamp()
         return await self.db.scalar(
             insert(SessionCommand)
             .values(
@@ -124,7 +161,20 @@ class SessionCommandRepository:
         stmt = select(SessionCommand.id).where(SessionCommand.run_id == run_id, SessionCommand.status.notin_(("starting", "not_started")))
         return set(await self.db.scalars(stmt))
 
-    async def settle_foreground(self, command_id, owner, result: CommandResult | None) -> CommandResult:
+    async def foreground_wait(self, command_id, owner, wait_seconds) -> tuple[bool, float]:
+        """按数据库时钟返回接手状态和当前窗口的剩余秒数。"""
+        stmt = select(SessionCommand.status, SessionCommand.started_at, SessionCommand.observed_at, func.clock_timestamp()).where(
+            SessionCommand.id == command_id,
+            SessionCommand.owner == owner,
+            ~SessionCommand.detached,
+            SessionCommand.status.in_(("starting", "running")),
+        )
+        status, registered_at, observed_at, now = (await self.db.execute(stmt)).one()
+        if status == "starting":
+            return False, COMMAND_CLAIM_WINDOW_SECONDS - (now - registered_at).total_seconds()
+        return True, wait_seconds - (now - observed_at).total_seconds()
+
+    async def settle_foreground(self, command_id, owner, result: CommandResult | None, call_id=None) -> CommandResult:
         """与执行器争用许可行，保存结果、交接后台或关闭未领取的许可。"""
         row = await self.db.scalar(
             select(SessionCommand)
@@ -143,18 +193,31 @@ class SessionCommandRepository:
         elif result is None:
             row.detached = True
             row.observed_at = utc_now()
-            return CommandResult("running")
+            return _read_new_output(row, (command_id, call_id) if call_id else None)
 
         row.command = ""
-        for field, value in _terminal_values(result).items():
+        values = _terminal_values(result)
+        if row.output_position:
+            values.pop("output")
+            values.pop("truncated")
+        else:
+            row.output_position = len(values["output"])
+        for field, value in values.items():
             setattr(row, field, value)
-        return result
+        if result.status == "exited":
+            return result
+        return _read_new_output(row, (command_id, call_id) if call_id else None)
 
     async def observe(self, command_id, owner, result) -> None:
         """保存后台执行的心跳或终态。"""
         values = {"observed_at": utc_now()}
         if result is not None:
             values.update(_terminal_values(result))
+            # 已发布的输出可能比断流后的终态回执完整；只给未发布过的命令补写终态输出。
+            streamed = SessionCommand.output_position > 0
+            values["output_position"] = case((streamed, SessionCommand.output_position), else_=len(values["output"]))
+            values["output"] = case((streamed, SessionCommand.output), else_=values["output"])
+            values["truncated"] = case((streamed, SessionCommand.truncated), else_=values["truncated"])
         await self.db.execute(
             update(SessionCommand)
             .where(

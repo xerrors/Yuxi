@@ -1,7 +1,8 @@
 """用户环境查询与跨进程生命周期锁。"""
 
+import codecs
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import NamedTuple
 
 import psycopg
@@ -10,6 +11,8 @@ from sqlalchemy import select
 
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
 from yuxi.modules.agents.models.sandbox import UserSandbox
+from yuxi.modules.agents.repositories.session_commands import COMMAND_CLAIM_WINDOW_SECONDS
+from yuxi.modules.agents.runtime.sandbox.command_result import COMMAND_PREVIEW_CHARS
 from yuxi.modules.agents.runtime_locks import user_environment_lock_key
 from yuxi.shared.errors import StateConflictError
 
@@ -128,14 +131,51 @@ class SandboxRepository:
             connection.execute(
                 "WITH owned_run AS MATERIALIZED (SELECT id,lease_expires_at FROM agent_runs "
                 "WHERE id=%s AND uid=%s AND worker_id=%s AND status='running' AND NOT runtime_cleanup_pending FOR NO KEY UPDATE) "
-                "UPDATE session_commands c SET status='running' FROM owned_run r "
+                "UPDATE session_commands c SET status='running',observed_at=clock_timestamp() FROM owned_run r "
                 "WHERE c.run_id=r.id AND r.lease_expires_at>clock_timestamp() AND c.id=%s AND c.uid=%s AND c.owner=%s "
                 "AND c.command=%s AND c.timeout_seconds=%s AND c.status='starting' "
+                "AND c.started_at+make_interval(secs => %s)>clock_timestamp() "
                 "RETURNING c.id",
-                (run_id, uid, owner, command_id, uid, owner, command, timeout),
+                (run_id, uid, owner, command_id, uid, owner, command, timeout, COMMAND_CLAIM_WINDOW_SECONDS),
             ).fetchone()
             is not None
         )
+
+    @contextmanager
+    def command_output(self, uid, run_id, owner, command_id):
+        """按字符记录已发布的位置，跨帧保留尚未解码的 UTF-8 字节。"""
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        with ExitStack() as resources:
+            connection = None
+
+            def publish(chunk, *, final=False):
+                """只向已领取的原命令追加输出，保留有界尾部。"""
+                nonlocal connection
+                decoded = decoder.decode(chunk, final=final).replace("\x00", "�")
+                if not decoded:
+                    return
+                if connection is None:
+                    connection = resources.enter_context(self.connect())
+                connection.execute(
+                    "UPDATE session_commands SET output=right(output || %s, %s), output_position=output_position+%s, "
+                    "truncated=truncated OR output_position+%s>%s WHERE id=%s AND uid=%s AND run_id=%s AND owner=%s AND status='running'",
+                    (
+                        decoded[-COMMAND_PREVIEW_CHARS:],
+                        COMMAND_PREVIEW_CHARS,
+                        len(decoded),
+                        len(decoded),
+                        COMMAND_PREVIEW_CHARS,
+                        command_id,
+                        uid,
+                        run_id,
+                        owner,
+                    ),
+                )
+
+            try:
+                yield publish
+            finally:
+                publish(b"", final=True)
 
     def add_command(self, connection, row: dict) -> None:
         """外部启动前先保存 owner 与代次。"""

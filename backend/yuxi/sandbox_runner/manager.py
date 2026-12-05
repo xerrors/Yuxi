@@ -12,6 +12,7 @@ import socket
 import stat
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
@@ -373,6 +374,7 @@ class ContainerManager:
             """收集独立的有界尾部，原同步输出继续保留前缀。"""
             nonlocal tail_truncated
             tail_truncated |= append_output_tail(tail, payload, tail_limit)
+            publish(payload)
 
         def result(output: str, exit_code: int, truncated: bool, status: str) -> dict:
             """同步内部消费者继续使用原有结果契约。"""
@@ -419,13 +421,15 @@ class ContainerManager:
             timer.start()
             try:
                 # 读取窗口与截止时间都比命令超时多留余量，给容器内收尾和取消确认留出时间。
-                output, truncated = self.engine.start_exec(
-                    exec_id,
-                    read_timeout=timeout_seconds + 30,
-                    output_budget=output_budget,
-                    deadline=deadline + 5,
-                    observe=observe if model_command else None,
-                )
+                stream = self.repository.command_output(uid, run_id, owner, command_id) if model_command else nullcontext()
+                with stream as publish:
+                    output, truncated = self.engine.start_exec(
+                        exec_id,
+                        read_timeout=timeout_seconds + 30,
+                        output_budget=output_budget,
+                        deadline=deadline + 5,
+                        observe=observe if model_command else None,
+                    )
             except ExecDeadlineExceeded as exc:
                 if not self._cancel_until_ack(run_id, command_id):
                     self.engine.remove_container(container_id)

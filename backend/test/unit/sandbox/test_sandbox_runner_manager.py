@@ -128,6 +128,7 @@ def run_owner(monkeypatch):
     }
     monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
     monkeypatch.setattr(SandboxRepository, "connect", lambda self: nullcontext())
+    monkeypatch.setattr(SandboxRepository, "command_output", lambda *args: nullcontext(lambda chunk: None))
     monkeypatch.setattr(SandboxRepository, "claim_model_launch", lambda *args: True)
     return row
 

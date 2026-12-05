@@ -287,31 +287,34 @@ class CubeSandboxProvider:
                 envs = AgentEnvRepository.load_for_sync_runtime(uid)
             if cancelled.is_set():
                 raise StateConflictError("命令在启动前已取消")
-            for event in self.adapter.stream(
-                environment, command, cwd, command_id, envs, timeout=timeout, stdin_data=stdin_data, python=python
-            ):
-                if "start" in event:
-                    pgid = int(event["start"]["pid"])
-                    self.repository.command_started(command_id, pgid)
-                if cancelled.is_set():
-                    break
-                data = event.get("data", {})
-                for channel in ("stdout", "stderr"):
-                    if channel in data:
-                        raw = base64.b64decode(data[channel], validate=True)
-                        if model_command:
-                            tail_truncated |= append_output_tail(tail, raw, tail_limit)
-                        remaining = max(0, budget - len(output))
-                        output.extend(raw[:remaining])
-                        truncated |= len(raw) > remaining
-                if "end" in event:
-                    exit_code = int(event["end"]["exitCode"])
-                    # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
-                    finished.set()
-                    watcher.join()
-                    # shell 终态不保证普通后台子进程退出，明确收尾同一组。
-                    self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
-                    stopped = True
+            stream = self.repository.command_output(uid, *owner, command_id) if model_command else nullcontext()
+            with stream as publish:
+                for event in self.adapter.stream(
+                    environment, command, cwd, command_id, envs, timeout=timeout, stdin_data=stdin_data, python=python
+                ):
+                    if "start" in event:
+                        pgid = int(event["start"]["pid"])
+                        self.repository.command_started(command_id, pgid)
+                    if cancelled.is_set():
+                        break
+                    data = event.get("data", {})
+                    for channel in ("stdout", "stderr"):
+                        if channel in data:
+                            raw = base64.b64decode(data[channel], validate=True)
+                            if model_command:
+                                tail_truncated |= append_output_tail(tail, raw, tail_limit)
+                                publish(raw)
+                            remaining = max(0, budget - len(output))
+                            output.extend(raw[:remaining])
+                            truncated |= len(raw) > remaining
+                    if "end" in event:
+                        exit_code = int(event["end"]["exitCode"])
+                        # 已观察到真实退出；终止计时，进程组收尾耗时不计入命令硬期限。
+                        finished.set()
+                        watcher.join()
+                        # shell 终态不保证普通后台子进程退出，明确收尾同一组。
+                        self.adapter.cancel(environment, pgid, command_id, terminal_confirmed=True)
+                        stopped = True
             if exit_code is None and not cancelled.is_set():
                 raise RuntimeError("命令未取得可靠终态")
         except Exception as exc:

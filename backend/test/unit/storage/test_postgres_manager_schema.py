@@ -1,12 +1,12 @@
 """当前业务与知识 Schema 的只读契约。"""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from yuxi.infrastructure.postgres.models import load_models
-from yuxi.infrastructure.postgres.base import BusinessBase, KnowledgeBase
 from yuxi.infrastructure.postgres import schema as schema_versions
+from yuxi.infrastructure.postgres.base import BusinessBase, KnowledgeBase
+from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.runs import AgentRun
 
 
@@ -42,7 +42,9 @@ async def test_runtime_rejects_missing_or_incompatible_schema_versions(monkeypat
     monkeypatch.setattr(schema_versions, "get_schema_versions", versions)
     require_workspace_schema = AsyncMock()
     monkeypatch.setattr(schema_versions, "require_workspace_schema", require_workspace_schema)
-    manager = object()
+    manager = MagicMock()
+    column_count = AsyncMock(return_value=3)
+    manager.async_engine.connect.return_value.__aenter__.return_value.scalar = column_count
 
     with pytest.raises(RuntimeError, match=r"business=missing .*knowledge=missing"):
         await schema_versions.require_current_schema(manager)
@@ -51,6 +53,7 @@ async def test_runtime_rejects_missing_or_incompatible_schema_versions(monkeypat
     with pytest.raises(RuntimeError, match="business=99"):
         await schema_versions.require_current_schema(manager)
     require_workspace_schema.assert_not_awaited()
+    column_count.assert_not_awaited()
 
     versions.return_value = {
         "business": schema_versions.BUSINESS_SCHEMA_VERSION,
@@ -58,6 +61,9 @@ async def test_runtime_rejects_missing_or_incompatible_schema_versions(monkeypat
     }
     await schema_versions.require_current_schema(manager)
     require_workspace_schema.assert_awaited_once_with(manager)
+    column_count.return_value = 2
+    with pytest.raises(RuntimeError, match="Command output columns"):
+        await schema_versions.require_current_schema(manager)
 
 
 def test_ownership_columns_can_store_enterprise_identity_without_truncation():

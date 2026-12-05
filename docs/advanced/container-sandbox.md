@@ -42,7 +42,7 @@ runner 直接运行在宿主机（不在 Compose 内）时，需要把 `SANDBOX_
 
 ## 生命周期
 
-1. Run 调用 `execute`（包括 Skill 中的 shell）时，provider 将可信 Run/attempt 上下文传给 runner。runner 核对用户、attempt 和有效租约，在同一 Run 的创建/删除锁内创建或复用容器。runner 准备好命令后领取一次性许可。首次 30 秒结束时，已领取的命令由原 runner 继续执行；尚未领取的许可关闭，迟到的请求不能启动。
+1. Run 调用 `execute`（包括 Skill 中的 shell）时，provider 将可信 Run/attempt 上下文传给 runner。runner 核对用户、attempt 和有效租约，在同一 Run 的创建/删除锁内创建或复用容器。模型命令的 runner 在 30 秒内领取一次性许可。领取后按 `execute.wait_seconds` 等待，默认 10 秒。到点仍在运行时，模型取得编号和已有输出，原 runner 继续执行。许可到期后 runner 无法启动命令。
 2. runner 用 Docker 宿主数据根派生稳定的部署 scope，并按 scope 与 `run_id` 生成确定性容器名，幂等创建并启动容器；同名容器标签不匹配时返回 409，不静默复用。
 3. Run 内所有命令复用该容器。不同 Run、协作会话和用户各自独立，不共享容器；Project Workdir 通过宿主挂载共享文件。
 4. Run 正常结束、交接或等待时，有对话后台命令的容器保留到最后一条命令退出，随后由 worker 对账删除。没有后台命令、取消、失败或失去执行归属时按原清理路径删除容器。删除幂等；容器不存在视为成功。删除未确认时保留 PostgreSQL 中的 `runtime_cleanup_pending`，阻止同 Thread 接续 Run 领取；恢复沿用现有清理与补投循环。清理边界见[沙盒机制](../mechanisms/sandbox.md#执行后端)。

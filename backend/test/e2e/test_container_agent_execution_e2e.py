@@ -39,7 +39,7 @@ FAILURE_DETAIL = "EARLIER_FAILURE_DETAIL"
 READ_OUTPUT_CALL = "call-read-retained-output"
 LONG_INPUT = "LONG_COMMAND_E2E"
 LONG_COMMAND = (
-    "printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 55; printf 'x%.0s' {1..3500}; "
+    "printf 'started\\n'; printf 'once\\n' >> once.txt; sleep 6; printf 'middle\\n'; sleep 16; printf 'x%.0s' {1..3500}; "
     f"printf '{FAILURE_DETAIL}\\n'; printf 'x%.0s' {{1..15300}}; printf '{FAILURE}\\n' >&2; exit 7"
 )
 BACKGROUND_TIMEOUT = "BACKGROUND_HARD_TIMEOUT_E2E"
@@ -152,14 +152,17 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 return self._stream(payload, [{"role": "assistant", "tool_calls": calls}], "tool_calls")
             commands = {
                 LONG_INPUT: (LONG_COMMAND, 120),
-                TIMEOUT_INPUT: (TIMEOUT_COMMAND, 13),
-                BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 90"), 72),
+                TIMEOUT_INPUT: (TIMEOUT_COMMAND, 3),
+                BACKGROUND_TIMEOUT: (TIMEOUT_COMMAND.replace("sleep 20", "sleep 90"), 22),
                 CANCEL_INPUT: (CANCEL_COMMAND, 90),
                 RETRY_BEFORE_RECEIPT: (CANCEL_COMMAND, 90),
                 EXIT_124_INPUT: ("printf 'ordinary-exit'; exit 124", 12),
             }
             command, timeout = commands[scenario]
-            return self._tool(payload, "execute", {"command": command, "timeout": timeout})
+            arguments = {"command": command, "timeout": timeout}
+            if scenario == LONG_INPUT:
+                arguments["wait_seconds"] = 1
+            return self._tool(payload, "execute", arguments)
 
         last = tool_messages[-1]
         if scenario == DENIED_INPUT:
@@ -182,28 +185,36 @@ class ReplayHandler(BaseHTTPRequestHandler):
         result = json.loads(last["content"])
         if scenario == READ_INPUT and isinstance(result, list):
             original = next(item for item in result if item["command"] == LONG_COMMAND)
-            return self._tool(payload, "wait_command", {"command_id": original["command_id"]}, call_id=READ_OUTPUT_CALL)
+            return self._tool(payload, "wait_command", {"command_id": original["command_id"], "wait_seconds": 75}, call_id=READ_OUTPUT_CALL)
         if scenario == CANCEL_INPUT:
-            assert result["status"] == "running" and not result["output"], result
+            assert result["status"] == "running" and result["output"] == "before-cancel", result
             first_request = not turn.started.is_set()
             turn.started.set()
             if first_request and not turn.release.wait(55):
                 raise AssertionError("取消测试没有释放模型请求")
             return self._stream(payload, [{"role": "assistant", "content": "已受理"}], "stop")
         if scenario == LONG_INPUT:
-            assert len(tool_messages) == 1 and result["status"] == "running" and not result["output"], result
+            if len(tool_messages) == 1:
+                assert result["status"] == "running" and result["output"] == "started\n", result
+                return self._tool(payload, "wait_command", {"command_id": result["command_id"], "wait_seconds": 7})
+            assert result["status"] == "running" and result["output"] == "middle\n", result
             return self._stream(payload, [{"role": "assistant", "content": "测试还在后台运行"}], "stop")
         if scenario == BACKGROUND_TIMEOUT and result["status"] == "running":
+            assert result["output"] == ("before-timeout" if len(tool_messages) == 1 else ""), result
             assert len(tool_messages) <= 2, "wait did not eventually return a terminal result"
-            return self._tool(payload, "wait_command", {"command_id": result["command_id"]})
+            wait_seconds = 2 if len(tool_messages) == 1 else 30
+            return self._tool(payload, "wait_command", {"command_id": result["command_id"], "wait_seconds": wait_seconds})
         if scenario in {BACKGROUND_TIMEOUT, TIMEOUT_INPUT}:
             if scenario == BACKGROUND_TIMEOUT:
                 assert len(tool_messages) == 3, "first wait should return the still-running original command"
-            assert result["status"] == "timed_out" and result["exit_code"] is None and "before-timeout" in result["output"], result
+            assert result["status"] == "timed_out" and result["exit_code"] is None and "before-timeout" in result["result_tail"], result
             return self._stream(payload, [{"role": "assistant", "content": "命令达到硬超时"}], "stop")
         assert scenario == READ_INPUT and result["command_id"] == turn.command_id
-        assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["output"], result
-        assert result["truncated"] and len(result["output"]) == 160 and FAILURE_DETAIL not in result["output"]
+        assert result["status"] == "exited" and result["exit_code"] == 7 and FAILURE in result["result_tail"], result
+        if len(tool_messages) == 2:
+            assert result["truncated"] and len(result["output"]) == 1024 and FAILURE in result["output"], result
+            return self._tool(payload, "wait_command", {"command_id": result["command_id"]})
+        assert result["output"] == "" and not result["truncated"], result
         self._stream(payload, [{"role": "assistant", "content": f"测试失败，退出码 7，{FAILURE}"}], "stop")
 
     def _tool(self, payload, name, arguments, *, call_id=None):
@@ -479,11 +490,11 @@ async def test_background_command_continues_after_turn_and_is_read_next_turn(con
         first = await wait_terminal(client, headers, thread_id, turn_id)
         assert first["status"] == "completed", replay.failure or first
         assert output_text(first["yuxi"]["output"]) == "测试还在后台运行"
-        assert asyncio.get_running_loop().time() - started >= 30
+        assert asyncio.get_running_loop().time() - started >= 7
         listing = await client.get(commands_url, headers=headers)
         assert listing.status_code == 200, listing.text
         [command] = listing.json()
-        assert command["command"] == LONG_COMMAND and command["status"] == "running" and not command["output"], command
+        assert command["command"] == LONG_COMMAND and command["status"] == "running" and command["output"] == "started\nmiddle\n", command
         original = command["command_id"]
         replay.command_id = original
         stranger = standard_user["headers"]

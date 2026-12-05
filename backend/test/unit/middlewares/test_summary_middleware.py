@@ -1065,14 +1065,16 @@ async def test_command_receipt_fits_default_summary_budget_after_json_escaping()
     """控制字符经 JSON 转义后，普通摘要仍可直接保留命令身份与结局。"""
     command_id = "a" * 32
 
-    async def wait(identity):
+    async def wait(identity, wait_seconds, message_id, call_id):
         """模拟从已授权对话中读到的终态。"""
         assert identity == command_id
+        assert wait_seconds == 30
         return CommandResult("exited", "\x01" * 16000, 7)
 
-    tools = create_command_tools(SimpleNamespace(wait=wait), None)
+    tools = create_command_tools(SimpleNamespace(wait=wait), SimpleNamespace(command_timeout_seconds=180))
     tool = next(item for item in tools if item.name == "wait_command")
-    result = await tool.coroutine(SimpleNamespace(tool_call_id="wait"), command_id)
+    message = AIMessage(id="model", content="", tool_calls=[{"name": "wait_command", "args": {}, "id": "wait"}])
+    result = await tool.coroutine(SimpleNamespace(tool_call_id="wait", state={"messages": [message]}), command_id)
     assert await _compact_messages([result], _scoped_backend()) == [result]
     value = json.loads(result.content)
     assert value["command_id"] == command_id and value["exit_code"] == 7 and value["truncated"]
@@ -1101,9 +1103,10 @@ async def test_command_output_stays_out_of_shared_history(mode, name):
         args = {"command_id": command_id} if name == "wait_command" else {"command": "printf done"}
         ai = AIMessage(id=f"model-{scope}", content="", tool_calls=[{"id": call_id, "name": name, "args": args}])
         commands = SimpleNamespace(wait=AsyncMock(return_value=result), execute=AsyncMock(return_value=(command_id, result)))
-        tool = next(item for item in create_command_tools(commands, None) if item.name == name)
+        tools = create_command_tools(commands, SimpleNamespace(command_timeout_seconds=180))
+        tool = next(item for item in tools if item.name == name)
         receipt = await tool.coroutine(**args, runtime=SimpleNamespace(tool_call_id=call_id, state={"messages": [ai]}))
-        assert json.loads(receipt.content)["output"] == result.output[-160:]
+        assert json.loads(receipt.content)["output"] == result.output[-1024:]
         messages.extend([HumanMessage(content=f"read {scope}"), ai, receipt])
 
     calls = 0

@@ -579,6 +579,7 @@ def test_cube_cleanup_after_observed_exit_does_not_change_result_to_timeout(monk
         user_lock=lambda uid: nullcontext(),
         environment=lambda connection, uid: {"generation": 1},
         claim_model_launch=lambda *_: True,
+        command_output=lambda *_: nullcontext(lambda chunk: None),
         command_started=lambda command_id, pgid: None,
     )
 
@@ -635,6 +636,7 @@ def test_cube_reports_stop_only_after_process_cleanup(monkeypatch, stop, confirm
         user_lock=lambda uid: nullcontext(),
         environment=lambda *_: {"generation": 1},
         claim_model_launch=lambda *_: True,
+        command_output=lambda *_: nullcontext(lambda chunk: None),
         command_started=lambda *_: None,
         mark_cleanup=lambda *_: None,
         finish_command=lambda uid, command_id: removed.append(command_id),

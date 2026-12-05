@@ -48,6 +48,15 @@ async def require_current_schema(manager: PostgresManager) -> None:
         detail = ", ".join(mismatches)
         raise RuntimeError(f"Database schema initialization is incomplete or incompatible: {detail}")
     await require_workspace_schema(manager)
+    async with manager.async_engine.connect() as conn:
+        columns = await conn.scalar(
+            text(
+                "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() "
+                "AND table_name='session_commands' AND column_name IN ('output_position','read_position','last_receipt')"
+            )
+        )
+        if columns != 3:
+            raise RuntimeError("Command output columns are missing. Run yuxi.migrations.session_commands.")
 
 
 async def require_workspace_schema(manager: PostgresManager) -> None:

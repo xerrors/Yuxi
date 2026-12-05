@@ -133,6 +133,8 @@ def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch, model
     started = directory / f"{run_id}-started"
     done = directory / f"{run_id}-finished"
     inspect = value.engine.inspect_exec
+    published = bytearray()
+    monkeypatch.setattr(SandboxRepository, "command_output", lambda *args: nullcontext(published.extend))
     try:
         with ThreadPoolExecutor(1) as pool:
             sibling = pool.submit(
@@ -151,6 +153,7 @@ def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch, model
             try:
                 if model_command:
                     reply = run(value, run_id, "printf ended", model_command=True)
+                    assert published == b"ended"
                     assert reply["status"] == "unknown" and reply["output_tail"] == "ended"
                 else:
                     with pytest.raises(SandboxError, match="无法确认命令退出码"):

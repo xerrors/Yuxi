@@ -27,6 +27,13 @@ async def upgrade_session_commands(manager):
                 await conn.execute(
                     text("UPDATE yuxi_schema_migrations SET version=10, applied_at=CURRENT_TIMESTAMP WHERE domain='business'")
                 )
+            await conn.execute(
+                text(
+                    "ALTER TABLE session_commands ADD COLUMN IF NOT EXISTS output_position bigint NOT NULL DEFAULT 0, "
+                    "ADD COLUMN IF NOT EXISTS read_position bigint NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS last_receipt json"
+                )
+            )
+            await conn.execute(text("UPDATE session_commands SET output_position=length(output) WHERE output_position=0 AND output<>''"))
             # 早期开发版 business 10 的停止字段没有服务器默认值，会阻止新的命令登记。
             await conn.execute(text("ALTER TABLE session_commands DROP COLUMN IF EXISTS stop_requested"))
 

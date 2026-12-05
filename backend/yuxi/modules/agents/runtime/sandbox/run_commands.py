@@ -13,12 +13,14 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.repositories.session_commands import OBSERVER_TIMEOUT, SessionCommandRepository
+from yuxi.modules.agents.repositories.session_commands import COMMAND_FOREGROUND_WAIT_SECONDS, OBSERVER_TIMEOUT, SessionCommandRepository
 from yuxi.modules.agents.runtime.sandbox.command_result import CommandResult
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
 
-COMMAND_WAIT_SECONDS = 30
+DEFAULT_COMMAND_WAIT_SECONDS = 30
+MAX_COMMAND_WAIT_SECONDS = 300
+_CLAIM_POLL_SECONDS = 0.5
 _observers: set[asyncio.Task] = set()
 
 
@@ -50,7 +52,7 @@ class RunCommands:
         identity = json.dumps(["yuxi:execute", self.thread_id, self.turn_id, message_id, call_id])
         return uuid5(NAMESPACE_URL, identity).hex
 
-    async def execute(self, message_id, call_id, command, timeout, backend):
+    async def execute(self, message_id, call_id, command, timeout, backend, wait_seconds=COMMAND_FOREGROUND_WAIT_SECONDS):
         """同一 checkpoint 工具调用只登记一次；执行器领取后才允许转后台。"""
         if not message_id:
             raise ValueError("执行命令需要 checkpoint 模型消息身份")
@@ -65,26 +67,19 @@ class RunCommands:
                 repo = SessionCommandRepository(db)
                 registered = await repo.register(*self.scope, command_id, self.run_id, self.owner, command, seconds)
                 if not registered:
-                    return command_id, await repo.get_result(*self.scope, command_id)
+                    return command_id, await repo.read_new_output(*self.scope, command_id, (command_id, call_id), replay_execute=True)
 
             execution = asyncio.create_task(asyncio.to_thread(backend.execute_model_command, command, seconds, command_id, cancelled))
-            done, _ = await asyncio.wait({execution}, timeout=COMMAND_WAIT_SECONDS)
-            result = None
-            if done:
+            receipt = await self._foreground_receipt(execution, command_id, wait_seconds, call_id)
+            if receipt.status == "running":
+                monitor = asyncio.create_task(self._observe(execution, command_id, cancelled))
+                _observers.add(monitor)
+                monitor.add_done_callback(_observers.discard)
                 execution = None
-                result = done.pop().result()
-            async with pg_manager.get_async_session_context() as db:
-                if result is None:
-                    await self._lock_run(db)
-                receipt = await SessionCommandRepository(db).settle_foreground(command_id, self.owner, result)
-            if execution is not None:
-                if receipt.status == "running":
-                    monitor = asyncio.create_task(self._observe(execution, command_id, cancelled))
-                    _observers.add(monitor)
-                    monitor.add_done_callback(_observers.discard)
-                    execution = None
-                else:
-                    cancelled.set()
+            elif execution.done():
+                execution = None
+            else:
+                cancelled.set()
             return None if receipt.status == "exited" else command_id, receipt
         except BaseException:
             cancelled.set()
@@ -94,29 +89,23 @@ class RunCommands:
             if execution is not None:
                 execution.add_done_callback(_report_execution_failure)
 
-    async def read(self, command_id):
-        """读取对话范围内的指定原执行。"""
-        async with pg_manager.get_async_session_context() as db:
-            try:
-                return await SessionCommandRepository(db).get_result(*self.scope, command_id)
-            except ResourceNotFoundError:
-                return None
-
-    async def wait(self, command_id):
-        """每次最多等待 30 秒，到点返回最后一次读取的状态。"""
+    async def wait(self, command_id, wait_seconds: int = DEFAULT_COMMAND_WAIT_SECONDS, message_id=None, call_id=None):
+        """终态提前交付；等待结束时再读一次，并提交本次交付的位置。"""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + COMMAND_WAIT_SECONDS
-        result = None
+        deadline = loop.time() + wait_seconds
+        key = (self.command_id(message_id, "wait"), call_id) if call_id else None
         try:
-            async with asyncio.timeout_at(deadline):
-                while result := await self.read(command_id):
-                    if result.status != "running":
-                        break
-                    await asyncio.sleep(1)
-        except (TimeoutError, PoolTimeoutError) as error:
-            if result is None:
-                raise TimeoutError from error
-        return result
+            while True:
+                final_poll = loop.time() >= deadline
+                async with asyncio.timeout(wait_seconds), pg_manager.get_async_session_context() as db:
+                    result = await SessionCommandRepository(db).read_new_output(*self.scope, command_id, key, deliver_running=final_poll)
+                if result is not None:
+                    return result
+                await asyncio.sleep(min(1, max(0, deadline - loop.time())))
+        except ResourceNotFoundError:
+            return None
+        except PoolTimeoutError as error:
+            raise TimeoutError from error
 
     async def summaries(self):
         """为模型提供可用于领取原结果的编号和状态。"""
@@ -127,6 +116,23 @@ class RunCommands:
         """运行结束只取消尚未交付给对话的执行。"""
         for cancelled in self._foreground:
             cancelled.set()
+
+    async def _foreground_receipt(self, execution, command_id, wait_seconds, call_id):
+        """按接手阶段等待，到点后在原 Run 锁内判定关闭或交接。"""
+        while True:
+            async with pg_manager.get_async_session_context() as db:
+                repo = SessionCommandRepository(db)
+                if execution.done():
+                    return await repo.settle_foreground(command_id, self.owner, execution.result(), call_id)
+                claimed, remaining = await repo.foreground_wait(command_id, self.owner, wait_seconds)
+                if remaining <= 0:
+                    # 窗口边界可能刚提交领取。拿到同一把 Run 锁后再读一次。
+                    await self._lock_run(db)
+                    claimed, remaining = await repo.foreground_wait(command_id, self.owner, wait_seconds)
+                    if execution.done() or remaining <= 0:
+                        result = execution.result() if execution.done() else None
+                        return await repo.settle_foreground(command_id, self.owner, result, call_id)
+            await asyncio.wait({execution}, timeout=remaining if claimed else min(remaining, _CLAIM_POLL_SECONDS))
 
     async def _lock_run(self, db):
         """登记与交接只能由当前有效且未取消的 Run 执行。"""

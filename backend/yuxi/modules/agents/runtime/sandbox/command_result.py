@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 COMMAND_PREVIEW_CHARS = 1024
+COMMAND_RESULT_TAIL_CHARS = 160
 # UTF-8 每个字符最多四字节；执行器截字节后由存储边界截字符。
 MODEL_COMMAND_OUTPUT_BYTES = 4 * COMMAND_PREVIEW_CHARS
 
@@ -20,6 +21,7 @@ class CommandResult:
     truncated: bool = False
     output_tail: str | None = None
     tail_truncated: bool = False
+    result_tail: str | None = None
 
 
 def append_output_tail(output: bytearray, chunk: bytes, budget: int) -> bool:

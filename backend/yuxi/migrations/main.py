@@ -12,7 +12,7 @@ from yuxi.infrastructure.postgres.schema import (
     BUSINESS_SCHEMA_VERSION,
     KNOWLEDGE_SCHEMA_VERSION,
     get_schema_versions,
-    require_workspace_schema,
+    require_current_schema,
 )
 from yuxi.migrations.schema import (
     create_business_tables,
@@ -34,7 +34,7 @@ async def initialize_schema(manager: PostgresManager) -> None:
         await drop_fresh_schema(manager)
         versions = {}
     if versions == current:
-        await require_workspace_schema(manager)
+        await require_current_schema(manager)
         return
     if versions:
         raise RuntimeError(f"Unsupported Yuxi schema versions: {versions}; required {current}")
