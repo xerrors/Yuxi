@@ -15,13 +15,13 @@ uv run --project backend python scripts/init_abridge.py \
 
 初始化器生成独立 RSA 签名密钥、OIDC 客户端凭据和 aBridge 管理员 Token，保存到环境文件和旁边的私有 `.yuxi-identity/` 目录。重复运行保留已有凭据。目录为私有访问，密钥以 `0640` 供文件所属组只读；Compose 将该组补充给固定 UID 的 API/worker，避免宿主用户 UID 不同时无法读取。环境文件及密钥需要备份，不能提交到仓库；aBridge 仅取得公开密钥，不取得 Yuxi 登录签名密钥或 Provider 私钥。
 
-升级既有部署时，先备份 aBridge 数据卷并核对实际镜像和数据库。0.5.2 可初始化空库或启动兼容的 SQLite schema 6 数据库。0.4.13 的 schema 3 和使用旧试用登记表的数据库需要先在副本上完成并验证离线转换。允许重新绑定设备时，可按[升级已有登记和 Cube](#升级已有登记和-cube)使用新卷，保留旧卷用于回退。检查环境变量和 Compose 覆盖文件是否仍固定旧镜像。
+升级既有部署时，先备份 aBridge 数据卷并核对实际镜像和数据库。0.5.5 可初始化空库或启动兼容的 SQLite schema 6 数据库。0.4.13 的 schema 3 和使用旧试用登记表的数据库需要先在副本上完成并验证离线转换。允许重新绑定设备时，可按[升级已有登记和 Cube](#升级已有登记和-cube)使用新卷，保留旧卷用于回退。检查环境变量和 Compose 覆盖文件是否仍固定旧镜像。
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.abridge.yml up -d --wait
 ```
 
-Container 沙盒按原部署方式附加 `--profile container`；生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 固定官方 aBridge 0.5.2 多架构镜像摘要，沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。
+Container 沙盒按原部署方式附加 `--profile container`；生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 固定官方 aBridge 0.5.5 多架构镜像摘要，沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。
 
 公开来源是浏览器和设备使用的地址。生产 Yuxi 的 OIDC 回调使用 HTTPS。初始化器只接受回环地址上的 HTTP 来源。隔离部署已配置 HTTP 来源时，需在 Yuxi 与 aBridge 显式设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。aBridge 的 OIDC backchannel 在 Compose 中映射到 `http://api:5050`，只改变服务器请求的传输地址，issuer、浏览器跳转和令牌受众仍使用公开来源。使用浏览器可以访问的公开地址。
 
@@ -53,8 +53,8 @@ aBridge 从智能体的直接 MCP 选择和会话连接器提及列表中排除�
 
 外部 APP 通过 [Agents Public API](agents-public-api.md#启动托管浏览器)启动所属终端用户的浏览器。部署需要以下条件。
 
-1. 使用 Compose 默认的 aBridge 0.5.2 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记，数据库使用 SQLite schema 6。
-2. 从 [aBridge v0.5.2 Release](https://github.com/xerrors/aBridge/releases/tag/v0.5.2) 下载 `abridge-client-browser-0.5.2-linux.tar.gz`，按 Release 的 `SHA256SUMS` 校验后解包。在 Cube 节点用解包后的 `abridge-client-browser` 作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。
+1. 使用 Compose 默认的 aBridge 0.5.5 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记，数据库使用 SQLite schema 6。
+2. 从 [aBridge v0.5.5 Release](https://github.com/xerrors/aBridge/releases/tag/v0.5.5) 下载 `abridge-client-browser-0.5.5-linux.tar.gz`，按 Release 的 `SHA256SUMS` 校验后解包。在 Cube 节点用解包后的 `abridge-client-browser` 作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。
 
    ```bash
    docker build -f docker/cube/Dockerfile.managed-browser \
@@ -82,7 +82,7 @@ aBridge 从智能体的直接 MCP 选择和会话连接器提及列表中排除�
 
 ### 升级已有登记和 Cube
 
-在维护窗口暂停接收新任务，排空正在执行的任务后停止 API、Worker 和 aBridge，再切换 aBridge 数据卷。
+在维护窗口暂停接收新任务，排空正在执行的任务后停止 API、Worker 和 aBridge。用备份副本确认 schema 6 兼容后，可切换到 0.5.5 并沿用原数据卷。
 
 本地部署允许丢弃 aBridge 数据时，可在原 Compose 项目中用覆盖文件将 `volumes.abridge-data.name` 指向新的空卷，保留原卷和原配置以便回退。Yuxi 继续使用原 PostgreSQL 和 Cube VM。普通设备需要重新绑定，APP 与 Web 沙盒浏览器也需重新登记，空库会签发新的设备 ID 和密钥。已保存旧 v2 绑定的 VM 需先按下文处理本地绑定。
 
@@ -150,11 +150,13 @@ PY
 
 ## 协议验证
 
-默认部署使用官方 `v0.5.2`，对应源码 revision `6dcaf1e69a6dd85a8e21e4ca4db271fa1ae33a48`。在独立目录构建该版本后，验证普通设备授权、既有配置升级和个人 Cube 浏览器登记。
+先在隔离 Compose 项目中用空卷启动 aBridge，再用现有 schema 6 数据卷的备份副本验证升级。通过 `/health` 核对运行版本，并从 aBridge 设备列表核对已有登记。Cube 需要单独验证浏览器登记和在线状态，容器健康检查只覆盖 Server 启动。
+
+在配置了 aBridge 的隔离环境中，使用已在 aBridge 完成平台授权的专用测试超级管理员账号验证插件链路。该用例通过真实 API 与 Worker 运行只读设备列表工具，并回读两轮会话的持久结果。
 
 ```bash
-ABRIDGE_TEST_SOURCE=../aBridge \
-  uv run --project backend --group test pytest backend/test/integration/services/test_abridge_devices.py
+docker compose exec -e E2E_USERNAME -e E2E_PASSWORD api \
+  uv run --no-sync --group test pytest test/e2e/test_abridge_plugin_e2e.py
 ```
 
-探针还需要指向隔离 PostgreSQL 与 Redis 的 `POSTGRES_URL`、`REDIS_URL`。它创建自己的用户、Schema、aBridge 数据库和回环端口，不连接现有设备。未提供源码时该可选探针会跳过；显式指定的目录缺少构建产物则失败。发布此集成时须执行探针并检查没有跳过，跳过不能证明跨项目链路可用。
+测试账号与执行前提见[测试规范](../develop-guides/testing-guidelines.md#常用命令)。未配置 aBridge，或设备预检返回需要登录时，该探针会跳过。
