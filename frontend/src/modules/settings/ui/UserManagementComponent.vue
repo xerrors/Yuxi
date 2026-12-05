@@ -26,247 +26,202 @@
       </div>
     </div>
 
-    <div class="user-table-toolbar">
-      <div class="user-table-filters">
-        <a-input
-          v-model:value="userManagement.searchKeyword"
-          class="search-input"
-          placeholder="搜索用户名 / ID / 手机号"
-          allow-clear
-        >
-          <template #prefix><Search :size="16" /></template>
-        </a-input>
-        <label for="managed-user-kind" class="filter-label">用户类型</label>
-        <a-select id="managed-user-kind" v-model:value="userManagement.userKindFilter" class="user-kind-select">
-          <a-select-option value="human">系统用户</a-select-option>
-          <a-select-option value="end_user">APP 终端用户</a-select-option>
-          <a-select-option value="all">全部用户类型</a-select-option>
-        </a-select>
-      </div>
-      <div v-if="selectedUserIds.length" class="user-selection-actions" role="group" aria-label="所选用户操作">
-        <a-button type="text" @click="selectedUserIds = []">清空选择</a-button>
-        <a-button
-          danger
-          class="lucide-icon-btn"
-          :disabled="selectionUnavailable"
-          @click="deleteSelectedUsers"
-        >
-          <Trash2 :size="14" />
-          批量删除 ({{ selectedUserIds.length }})
-        </a-button>
-      </div>
-    </div>
+    <div class="user-management-body">
+      <DepartmentDirectoryPanel
+        v-if="userStore.isSuperAdmin"
+        :departments="departmentManagement.departments"
+        :loading="departmentManagement.loading"
+        :selected-department-id="userManagement.selectedDepartmentId"
+        :selectable="userManagement.userKindFilter !== 'end_user'"
+        :load-failed="departmentManagement.loadFailed"
+        @select="selectDepartment"
+        @refresh="refreshUserDirectory"
+      />
 
-    <!-- 主内容区域 -->
-    <div class="settings-management-content">
-      <a-spin :spinning="userManagement.loading">
-        <div v-if="userManagement.error" class="settings-error">
-          <a-alert type="error" :message="userManagement.error" show-icon />
+      <div class="user-management-main">
+        <div class="user-table-toolbar">
+          <div class="user-table-filters">
+            <a-input
+              v-model:value="userManagement.searchKeyword"
+              class="search-input"
+              placeholder="搜索用户名 / ID / 手机号"
+              allow-clear
+            >
+              <template #prefix><Search :size="16" /></template>
+            </a-input>
+            <label for="managed-user-kind" class="filter-label">用户类型</label>
+            <a-select id="managed-user-kind" v-model:value="userManagement.userKindFilter" class="user-kind-select">
+              <a-select-option value="human">系统用户</a-select-option>
+              <a-select-option value="end_user">APP 终端用户</a-select-option>
+              <a-select-option value="all">全部用户类型</a-select-option>
+            </a-select>
+          </div>
+          <div v-if="selectedUserIds.length" class="user-selection-actions" role="group" aria-label="所选用户操作">
+            <a-button type="text" @click="selectedUserIds = []">清空选择</a-button>
+            <a-button
+              danger
+              class="lucide-icon-btn"
+              :disabled="selectionUnavailable"
+              @click="deleteSelectedUsers"
+            >
+              <Trash2 :size="14" />
+              批量删除 ({{ selectedUserIds.length }})
+            </a-button>
+          </div>
         </div>
 
-        <template v-if="userManagement.users.length > 0 || hasActiveFilters">
-          <div class="settings-table-wrapper">
-            <a-table
-              :dataSource="userManagement.users"
-              :columns="columns"
-              :rowKey="(record) => record.id"
-              :row-selection="userSelection"
-              :pagination="false"
-              table-layout="fixed"
-              :scroll="{ x: 760 }"
-            >
-              <template #headerCell="{ column }">
-                <template v-if="column.key === 'role' && showHeaderFilter">
-                  <div class="header-filter-cell">
-                    <span>角色</span>
-                    <a-dropdown :trigger="['click']" placement="bottomRight" :open="filterOpen.role" @open-change="(open) => setFilterOpen('role', open)">
-                      <template #overlay>
-                        <div class="yuxi-header-filter-panel" @click.stop>
-                          <a-checkbox-group
-                            v-model:value="filterDraft.role"
-                            class="header-filter-options"
-                            :options="roleFilterOptions"
-                          />
-                          <div class="header-filter-actions">
-                            <button type="button" class="header-filter-clear" :disabled="!filterDraft.role.length" @click="filterDraft.role = []">清空</button>
-                            <a-button size="small" @click="filterOpen.role = false">取消</a-button>
-                            <a-button type="primary" size="small" @click="applyFilter('role')">确认</a-button>
-                          </div>
-                        </div>
-                      </template>
-                      <button
-                        type="button"
-                        class="header-filter-btn"
-                        :class="{ active: userManagement.roleFilterValues.length }"
-                        :aria-label="`筛选角色（已选 ${userManagement.roleFilterValues.length} 项）`"
-                        :aria-expanded="filterOpen.role"
-                      >
-                        <ListFilter :size="14" />
-                      </button>
-                    </a-dropdown>
-                  </div>
-                </template>
-                <template v-else-if="column.key === 'department' && showHeaderFilter">
-                  <div class="header-filter-cell">
-                    <span>所属部门/实例</span>
-                    <a-dropdown
-                      :trigger="['click']"
-                      placement="bottomRight"
-                      :open="filterOpen.department"
-                      @open-change="(open) => setFilterOpen('department', open)"
-                    >
-                      <template #overlay>
-                        <div class="yuxi-header-filter-panel department-filter-panel" @click.stop>
-                          <template v-if="departmentFilterOptions.length">
-                            <a-input
-                              v-if="departmentFilterOptions.length > 8"
-                              v-model:value="departmentFilterKeyword"
-                              class="yuxi-header-filter-search"
-                              size="small"
-                              placeholder="搜索部门"
-                              allow-clear
-                            />
-                            <a-checkbox-group
-                              v-model:value="filterDraft.department"
-                              class="header-filter-options"
-                            >
-                              <!-- 保留隐藏项的注册，避免 Ant 在勾选搜索结果时丢弃此前已选部门。 -->
-                              <a-checkbox
-                                v-for="option in departmentFilterOptions"
-                                v-show="visibleDepartmentOptions.includes(option)"
-                                :key="option.value"
-                                :value="option.value"
-                              >
-                                {{ option.label }}
-                              </a-checkbox>
-                            </a-checkbox-group>
-                            <div
-                              v-if="departmentFilterOptions.length && !visibleDepartmentOptions.length"
-                              class="header-filter-empty"
-                            >
-                              没有匹配的部门
+        <!-- 主内容区域 -->
+        <div class="settings-management-content">
+          <a-spin :spinning="userManagement.loading">
+            <div v-if="userManagement.error" class="settings-error">
+              <a-alert type="error" :message="userManagement.error" show-icon />
+            </div>
+
+            <template v-if="userManagement.users.length > 0 || hasActiveFilters">
+              <div class="settings-table-wrapper">
+                <a-table
+                  :dataSource="userManagement.users"
+                  :columns="columns"
+                  :rowKey="(record) => record.id"
+                  :row-selection="userSelection"
+                  :pagination="false"
+                  table-layout="fixed"
+                  :scroll="{ x: 760 }"
+                >
+                  <template #headerCell="{ column }">
+                    <template v-if="column.key === 'role' && showRoleFilter">
+                      <div class="header-filter-cell">
+                        <span>角色</span>
+                        <a-dropdown :trigger="['click']" placement="bottomRight" :open="roleFilterOpen" @open-change="(open) => setRoleFilterOpen(open)">
+                          <template #overlay>
+                            <div class="yuxi-header-filter-panel" @click.stop>
+                              <a-checkbox-group
+                                v-model:value="roleFilterDraft"
+                                class="header-filter-options"
+                                :options="roleFilterOptions"
+                              />
+                              <div class="header-filter-actions">
+                                <button type="button" class="header-filter-clear" :disabled="!roleFilterDraft.length" @click="roleFilterDraft = []">清空</button>
+                                <a-button size="small" @click="roleFilterOpen = false">取消</a-button>
+                                <a-button type="primary" size="small" @click="applyRoleFilter()">确认</a-button>
+                              </div>
                             </div>
                           </template>
-                          <div v-else class="header-filter-empty">暂无可筛选的部门</div>
-                          <div class="header-filter-actions">
-                            <button type="button" class="header-filter-clear" :disabled="!filterDraft.department.length" @click="filterDraft.department = []">清空</button>
-                            <a-button size="small" @click="filterOpen.department = false">取消</a-button>
-                            <a-button type="primary" size="small" @click="applyFilter('department')">确认</a-button>
-                          </div>
-                        </div>
-                      </template>
-                      <button
-                        type="button"
-                        class="header-filter-btn"
-                        :class="{ active: userManagement.departmentFilterValues.length }"
-                        :aria-label="`筛选部门（已选 ${userManagement.departmentFilterValues.length} 项）`"
-                        :aria-expanded="filterOpen.department"
-                      >
-                        <ListFilter :size="14" />
-                      </button>
-                    </a-dropdown>
-                  </div>
-                </template>
-              </template>
-              <template #bodyCell="{ column, record }">
-                <template v-if="column.key === 'user'">
-                  <div class="user-table-cell">
-                    <FallbackAvatar
-                      :src="record.avatar"
-                      :name="record.username"
-                      :seed="record.uid || record.username"
-                      kind="user"
-                      :size="28"
-                      shape="circle"
-                      :alt="record.username"
-                      class="user-avatar"
-                    />
-                    <a-popover trigger="click" title="用户信息">
-                      <template #content>
-                        <div class="user-identity-details">
-                          <div>用户名：{{ record.username }}</div>
-                          <div>ID：{{ record.uid }}</div>
-                          <div v-if="record.user_kind === 'end_user'">APP 实例：{{ record.app_id }}</div>
-                        </div>
-                      </template>
-                      <button type="button" class="user-meta" aria-label="查看完整用户信息">
-                        <span class="user-name">{{ record.username }}</span>
-                        <span v-if="record.uid" class="user-uid">ID: {{ record.uid }}</span>
-                      </button>
-                    </a-popover>
-                  </div>
-                </template>
-                <template v-if="column.key === 'role'">
-                  <span class="role-badge" :class="record.role">
-                    <UserLock v-if="record.role === 'superadmin'" :size="12" />
-                    <UserStar v-else-if="record.role === 'admin'" :size="12" />
-                    <User v-else :size="12" />
-                    <span>{{ getRoleDisplayName(record.role) }}</span>
-                  </span>
-                </template>
-                <template v-if="column.key === 'department'">
-                  <span class="dept-text" :title="record.user_kind === 'end_user' ? record.app_id : record.department_name">
-                    {{ record.user_kind === 'end_user' ? record.app_id : record.department_name || '-' }}
-                  </span>
-                </template>
-                <template v-if="column.key === 'phone'">
-                  <span class="phone-text">{{ record.phone_number || '-' }}</span>
-                </template>
-                <template v-if="column.key === 'lastLogin'">
-                  <span class="time-text">{{ formatTime(record.last_login) }}</span>
-                </template>
-                <template v-if="column.key === 'action'">
-                  <a-space :size="4">
-                    <a-tooltip :title="record.user_kind === 'end_user' ? 'APP 终端用户不支持编辑' : '编辑用户'">
-                      <a-button
-                        type="text"
-                        size="small"
-                        class="yuxi-table-action lucide-icon-btn"
-                        :disabled="isUserEditDisabled(record)"
-                        @click="showEditUserModal(record)"
-                      >
-                        <SquarePen :size="14" />
-                      </a-button>
-                    </a-tooltip>
-                    <a-tooltip
-                      :title="
-                        isUserDeleteDisabled(record) ? '无权删除该用户' : '删除用户'
-                      "
-                    >
-                      <a-button
-                        type="text"
-                        size="small"
-                        danger
-                        :disabled="isUserDeleteDisabled(record)"
-                        class="yuxi-table-action lucide-icon-btn"
-                        @click="confirmDeleteUser(record)"
-                      >
-                        <Trash2 :size="14" />
-                      </a-button>
-                    </a-tooltip>
-                  </a-space>
-                </template>
-              </template>
-            </a-table>
-          </div>
+                          <button
+                            type="button"
+                            class="header-filter-btn"
+                            :class="{ active: userManagement.roleFilterValues.length }"
+                            :aria-label="`筛选角色（已选 ${userManagement.roleFilterValues.length} 项）`"
+                            :aria-expanded="roleFilterOpen"
+                          >
+                            <ListFilter :size="14" />
+                          </button>
+                        </a-dropdown>
+                      </div>
+                    </template>
+                  </template>
+                  <template #bodyCell="{ column, record }">
+                    <template v-if="column.key === 'user'">
+                      <div class="user-table-cell">
+                        <FallbackAvatar
+                          :src="record.avatar"
+                          :name="record.username"
+                          :seed="record.uid || record.username"
+                          kind="user"
+                          :size="28"
+                          shape="circle"
+                          :alt="record.username"
+                          class="user-avatar"
+                        />
+                        <a-popover trigger="click" title="用户信息">
+                          <template #content>
+                            <div class="user-identity-details">
+                              <div>用户名：{{ record.username }}</div>
+                              <div>ID：{{ record.uid }}</div>
+                              <div v-if="record.user_kind === 'end_user'">APP 实例：{{ record.app_id }}</div>
+                            </div>
+                          </template>
+                          <button type="button" class="user-meta" aria-label="查看完整用户信息">
+                            <span class="user-name">{{ record.username }}</span>
+                          </button>
+                        </a-popover>
+                      </div>
+                    </template>
+                    <template v-if="column.key === 'role'">
+                      <span class="role-badge" :class="record.role">
+                        <UserLock v-if="record.role === 'superadmin'" :size="12" />
+                        <UserStar v-else-if="record.role === 'admin'" :size="12" />
+                        <User v-else :size="12" />
+                        <span>{{ getRoleDisplayName(record.role) }}</span>
+                      </span>
+                    </template>
+                    <template v-if="column.key === 'department'">
+                      <span class="dept-text" :title="record.user_kind === 'end_user' ? record.app_id : record.department_name">
+                        {{ record.user_kind === 'end_user' ? record.app_id : record.department_name || '-' }}
+                      </span>
+                    </template>
+                    <template v-if="column.key === 'phone'">
+                      <span class="phone-text">{{ record.phone_number || '-' }}</span>
+                    </template>
+                    <template v-if="column.key === 'lastLogin'">
+                      <span class="time-text">{{ formatTime(record.last_login) }}</span>
+                    </template>
+                    <template v-if="column.key === 'action'">
+                      <a-space :size="4">
+                        <a-tooltip :title="record.user_kind === 'end_user' ? 'APP 终端用户不支持编辑' : '编辑用户'">
+                          <a-button
+                            type="text"
+                            size="small"
+                            class="yuxi-table-action lucide-icon-btn"
+                            :disabled="isUserEditDisabled(record)"
+                            aria-label="编辑用户"
+                            @click="showEditUserModal(record)"
+                          >
+                            <SquarePen :size="14" />
+                          </a-button>
+                        </a-tooltip>
+                        <a-tooltip
+                          :title="
+                            isUserDeleteDisabled(record) ? '无权删除该用户' : '删除用户'
+                          "
+                        >
+                          <a-button
+                            type="text"
+                            size="small"
+                            danger
+                            :disabled="isUserDeleteDisabled(record)"
+                            class="yuxi-table-action lucide-icon-btn"
+                            aria-label="删除用户"
+                            @click="confirmDeleteUser(record)"
+                          >
+                            <Trash2 :size="14" />
+                          </a-button>
+                        </a-tooltip>
+                      </a-space>
+                    </template>
+                  </template>
+                </a-table>
+              </div>
 
-          <div v-if="userManagement.total > userManagement.pageSize" class="pagination-section">
-            <a-pagination
-              :current="userManagement.currentPage"
-              :page-size="userManagement.pageSize"
-              :total="userManagement.total"
-              :page-size-options="['20', '50', '100']"
-              show-size-changer
-              size="small"
-              @change="handlePageChange"
-            />
-          </div>
-        </template>
+              <div v-if="userManagement.total > userManagement.pageSize" class="pagination-section">
+                <a-pagination
+                  :current="userManagement.currentPage"
+                  :page-size="userManagement.pageSize"
+                  :total="userManagement.total"
+                  :page-size-options="['20', '50', '100']"
+                  show-size-changer
+                  size="small"
+                  @change="handlePageChange"
+                />
+              </div>
+            </template>
 
-        <div v-else class="settings-empty">
-          <a-empty :description="hasActiveFilters ? '没有匹配的用户' : '暂无用户数据'" />
+            <div v-else class="settings-empty">
+              <a-empty :description="hasActiveFilters ? '没有匹配的用户' : '暂无用户数据'" />
+            </div>
+          </a-spin>
         </div>
-      </a-spin>
+      </div>
     </div>
 
     <!-- 用户表单模态框 -->
@@ -376,6 +331,7 @@ import { Plus, SquarePen, Trash2, User, UserLock, UserStar, RefreshCw, Search, L
 import { formatDateTime } from '@/shared/lib/time'
 import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '@/modules/identity'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
+import DepartmentDirectoryPanel from './DepartmentDirectoryPanel.vue'
 import { confirmManagementBatchDeletion } from '../model/confirmManagementBatchDeletion'
 
 const userStore = useUserStore()
@@ -405,7 +361,7 @@ const userManagement = reactive({
   users: [],
   total: 0,
   searchKeyword: '',
-  departmentFilterValues: [],
+  selectedDepartmentId: null,
   roleFilterValues: [],
   userKindFilter: 'human',
   currentPage: 1,
@@ -431,47 +387,38 @@ const userManagement = reactive({
 
 // 部门列表（仅超级管理员使用）
 const departmentManagement = reactive({
-  departments: []
+  departments: [],
+  loading: true,
+  loadFailed: false
 })
+let latestDepartmentRequest = 0
 
 const hasActiveFilters = computed(
   () =>
     Boolean(userManagement.searchKeyword.trim()) ||
-    userManagement.departmentFilterValues.length > 0 ||
+    userManagement.selectedDepartmentId !== null ||
     userManagement.roleFilterValues.length > 0 ||
     userManagement.userKindFilter !== 'human'
 )
 
-// APP 终端用户没有部门与产品角色，表头筛选只在系统用户视图提供；切换视图时清空不可见筛选。
-const showHeaderFilter = computed(() => userManagement.userKindFilter !== 'end_user')
-watch(showHeaderFilter, (visible) => {
+// APP 终端用户没有产品角色，角色筛选只在系统用户视图提供；切换视图时清空不可见筛选。
+const showRoleFilter = computed(() => userManagement.userKindFilter !== 'end_user')
+watch(showRoleFilter, (visible) => {
   if (visible) return
-  userManagement.departmentFilterValues = []
   userManagement.roleFilterValues = []
 })
 
 // 打开菜单时复制已应用的筛选，只有确认才发布草稿。
-const filterOpen = reactive({ role: false, department: false })
-const filterDraft = reactive({ role: [], department: [] })
-const setFilterOpen = (kind, open) => {
-  if (open) {
-    filterDraft[kind] = [...userManagement[`${kind}FilterValues`]]
-    if (kind === 'department') departmentFilterKeyword.value = ''
-  }
-  filterOpen[kind] = open
+const roleFilterOpen = ref(false)
+const roleFilterDraft = ref([])
+const setRoleFilterOpen = (open) => {
+  if (open) roleFilterDraft.value = [...userManagement.roleFilterValues]
+  roleFilterOpen.value = open
 }
-const applyFilter = (kind) => {
-  userManagement[`${kind}FilterValues`] = [...filterDraft[kind]]
-  filterOpen[kind] = false
+const applyRoleFilter = () => {
+  userManagement.roleFilterValues = [...roleFilterDraft.value]
+  roleFilterOpen.value = false
 }
-
-// 部门候选可能很多，菜单内按关键词本地过滤。
-const departmentFilterKeyword = ref('')
-const visibleDepartmentOptions = computed(() => {
-  const keyword = departmentFilterKeyword.value.trim().toLowerCase()
-  if (!keyword) return departmentFilterOptions.value
-  return departmentFilterOptions.value.filter((option) => option.label.toLowerCase().includes(keyword))
-})
 
 const roleFilterOptions = [
   { label: '超级管理员', value: 'superadmin' },
@@ -479,43 +426,26 @@ const roleFilterOptions = [
   { label: '普通用户', value: 'user' }
 ]
 
-const departmentFilterOptions = computed(() => {
-  const options = new Map()
-
-  // 只提供还有用户的部门：无人的部门进入筛选只会制造噪音。
-  departmentManagement.departments.forEach((dept) => {
-    if (!(dept.user_count > 0)) return
-    options.set(String(dept.id), {
-      value: String(dept.id),
-      label: dept.name
-    })
-  })
-
-  userManagement.users.forEach((user) => {
-    // 部门筛选走后端 department_ids 数字契约，缺 id 的记录（仅名称回退）不可作为筛选项。
-    if (user.department_id == null) return
-
-    const value = String(user.department_id)
-
-    if (!options.has(value)) {
-      options.set(value, {
-        value,
-        label: user.department_name || `部门 ${user.department_id}`
-      })
-    }
-  })
-
-  return [...options.values()]
-})
-
 // 获取部门列表
 const fetchDepartments = async () => {
   if (!userStore.isSuperAdmin) return // 普通管理员不需要获取所有部门列表
+  const requestId = ++latestDepartmentRequest
+  departmentManagement.loading = true
   try {
     const departments = await departmentApi.getDepartments()
+    if (requestId !== latestDepartmentRequest) return
     departmentManagement.departments = departments
+    departmentManagement.loadFailed = false
+    const selectedId = userManagement.selectedDepartmentId
+    if (selectedId !== null && !departments.some((department) => department.id === selectedId)) {
+      userManagement.selectedDepartmentId = null
+    }
   } catch (error) {
+    if (requestId !== latestDepartmentRequest) return
     console.error('获取部门列表失败:', error)
+    departmentManagement.loadFailed = true
+  } finally {
+    if (requestId === latestDepartmentRequest) departmentManagement.loading = false
   }
 }
 
@@ -604,8 +534,10 @@ watch(() => userStore.token, () => {
 })
 
 watch(
-  () => [userManagement.searchKeyword, userManagement.departmentFilterValues, userManagement.roleFilterValues, userManagement.userKindFilter],
+  () => [userManagement.searchKeyword, userManagement.selectedDepartmentId, userManagement.roleFilterValues, userManagement.userKindFilter],
   () => {
+    // APP 终端用户不归属部门，切换到该视图时回到全部用户。
+    if (userManagement.userKindFilter === 'end_user') userManagement.selectedDepartmentId = null
     selectedUserIds.value = []
     userManagement.currentPage = 1
     // 筛选防抖期间保留旧行供展示，停止选择并丢弃旧请求结果。
@@ -640,7 +572,14 @@ const userSelection = computed(() => ({
   })
 }))
 
+/** 左侧面板选中某个部门即按该部门过滤；null 表示全部用户。 */
+const selectDepartment = (departmentId) => {
+  userManagement.selectedDepartmentId = departmentId
+}
+
 const fetchUsers = async () => {
+  clearTimeout(filterRequestTimer)
+  filterRequestTimer = null
   const requestId = ++latestUserRequest
   try {
     userManagement.loading = true
@@ -649,7 +588,7 @@ const fetchUsers = async () => {
       offset: (userManagement.currentPage - 1) * pageSize,
       limit: pageSize,
       search: userManagement.searchKeyword.trim(),
-      departmentIds: userManagement.departmentFilterValues,
+      departmentId: userManagement.selectedDepartmentId ?? undefined,
       roles: userManagement.roleFilterValues,
       userKind: userManagement.userKindFilter
     })
@@ -683,16 +622,18 @@ const handlePageChange = (page, pageSize) => {
   fetchUsers()
 }
 
-// 刷新用户和部门信息
+/** 部门和成员变更后，从服务端重新读取目录及表格。 */
+function refreshUserDirectory() {
+  void fetchDepartments()
+  return fetchUsers()
+}
+
 const handleRefresh = async () => {
   if (userManagement.refreshing) return
   userManagement.refreshing = true
   try {
-    await Promise.all([fetchUsers(), fetchDepartments()])
-    message.success('刷新成功')
-  } catch (error) {
-    console.error('刷新失败:', error)
-    message.error('刷新失败')
+    await Promise.all([fetchDepartments(), fetchUsers()])
+    if (!userManagement.error && !departmentManagement.loadFailed) message.success('刷新成功')
   } finally {
     userManagement.refreshing = false
   }
@@ -825,8 +766,7 @@ const handleUserFormSubmit = async () => {
       message.success('用户创建成功')
     }
 
-    // 重新获取用户列表
-    await fetchUsers()
+    await refreshUserDirectory()
     userManagement.modalVisible = false
   } catch (error) {
     console.error('用户操作失败:', error)
@@ -840,12 +780,9 @@ const handleUserFormSubmit = async () => {
 function deleteSelectedUsers() {
   confirmManagementBatchDeletion({
     ids: [...selectedUserIds.value],
-    label: '用户',
-    consequence: '',
-    deleteById: userStore.deleteUser,
     async refresh(failedIds) {
       selectedUserIds.value = failedIds
-      await fetchUsers()
+      await refreshUserDirectory()
     }
   })
 }
@@ -871,8 +808,7 @@ const confirmDeleteUser = (user) => {
         await userStore.deleteUser(user.id)
         selectedUserIds.value = selectedUserIds.value.filter(id => id !== user.id)
         message.success('用户删除成功')
-        // 重新获取用户列表
-        await fetchUsers()
+        await refreshUserDirectory()
       } catch (error) {
         console.error('删除用户失败:', error)
         message.error(error.message || '删除失败，请稍后重试')
@@ -884,14 +820,15 @@ const confirmDeleteUser = (user) => {
 }
 
 // 在组件挂载时获取用户列表
-onMounted(async () => {
-  await fetchUsers()
-  await fetchDepartments()
+onMounted(() => {
+  void fetchUsers()
+  void fetchDepartments()
 })
 
 onUnmounted(() => {
   if (filterRequestTimer) clearTimeout(filterRequestTimer)
   latestUserRequest += 1
+  latestDepartmentRequest += 1
 })
 </script>
 
@@ -902,6 +839,17 @@ onUnmounted(() => {
 }
 
 .user-management {
+  .user-management-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+  }
+
+  .user-management-main {
+    flex: 1;
+    min-width: 0;
+  }
+
   .user-table-toolbar,
   .user-table-filters,
   .user-selection-actions {
@@ -986,17 +934,6 @@ onUnmounted(() => {
         white-space: nowrap;
         font-size: 13px;
         line-height: 18px;
-      }
-
-      .user-uid {
-        font-size: 12px;
-        color: var(--gray-600);
-        line-height: 14px;
-        font-family: 'JetBrains Mono', 'Fira Code', 'Menlo', monospace;
-        width: 100%;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
       }
     }
   }
@@ -1129,10 +1066,6 @@ onUnmounted(() => {
   background: var(--gray-0);
   box-shadow: var(--shadow-popover);
 
-  &.department-filter-panel {
-    width: 280px;
-  }
-
   .header-filter-options {
     display: flex;
     flex-direction: column;
@@ -1163,16 +1096,6 @@ onUnmounted(() => {
         overflow-wrap: anywhere;
       }
     }
-  }
-
-  .yuxi-header-filter-search {
-    flex-shrink: 0;
-  }
-
-  .header-filter-empty {
-    padding: 4px 0;
-    color: var(--gray-500);
-    font-size: 12px;
   }
 
   .header-filter-clear {
