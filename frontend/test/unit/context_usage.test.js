@@ -5,6 +5,7 @@ import {
   calculateContextRatio,
   resolveContextUsageSummary,
   getContextUsageSegments,
+  getModelUsageItems,
   formatTokenCount,
   formatContextToken,
   formatContextUsageTooltip,
@@ -139,4 +140,51 @@ test('缺失遥测保留未知占比，旧消息统计回退不把已压缩消�
     ratio: null,
     stackTotal: 0
   })
+})
+
+
+test('按配置模型合并用量和采样，保留悬浮明细', () => {
+  const spec = 'fixture/model'
+  const model = {
+    configured_model_spec: spec,
+    configured_model_id: spec,
+    response_model_ids: [spec, 'upstream/model']
+  }
+  const bucket = {
+    model,
+    model_call_count: 3,
+    usage: { input_tokens: 1024, output_tokens: 512, total_tokens: 2048, output_token_details: { reasoning: 64 } },
+    cache_observed_call_count: 2,
+    cache_read_input_tokens: 512,
+    uncached_input_tokens: 512,
+    cache_hit_ratio: 0.5
+  }
+  const sample = { average_ttft_ms: 4200, ttft_samples: 2, output_tokens_per_second: 99.6, tps_samples: 1 }
+  const [item] = getModelUsageItems({ thread: { models: { [spec]: bucket } } }, { [spec]: sample })
+
+  assert.deepEqual(
+    [item.name, item.responseModel, item.callCount, item.tokenLabel, item.ttftLabel, item.tpsLabel, item.cacheHitLabel],
+    [spec, 'upstream/model', 3, '2K', '4.2s', '99.6', '50%']
+  )
+  assert.deepEqual([item.ttftSamples, item.tpsSamples], [2, 1])
+  assert.deepEqual(item.detail.split('\n'), [
+    'Token 用量 2K', '输入 1K', '缓存命中 50%', '未缓存输入 512', '缓存读取 512', '输出 512', '推理 64'
+  ])
+})
+
+test('区分缺失数据与零缓存命中率，计时采样独立成卡', () => {
+  const models = {
+    unattributed: { usage: { input_tokens: 10, output_tokens: 5 }, cache_hit_ratio: 0 },
+    observed: { cache_observed_call_count: 1, cache_hit_ratio: 0 }
+  }
+  const metrics = { 'fixture:timing': { average_ttft_ms: 100, output_tokens_per_second: 20 } }
+  const items = getModelUsageItems({ thread: { models } }, metrics)
+
+  assert.deepEqual(items.map(item => [item.name, item.tokenLabel, item.ttftLabel, item.tpsLabel, item.cacheHitLabel]), [
+    ['unattributed', '15', '--', '--', '--'],
+    ['observed', '-', '--', '--', '0%'],
+    ['fixture:timing', '-', '100ms', '20.0', '--']
+  ])
+  assert.doesNotMatch(items[0].detail, /缓存/)
+  assert.match(items[1].detail, /缓存命中 0%/)
 })

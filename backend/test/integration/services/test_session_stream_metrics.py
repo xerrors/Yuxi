@@ -12,6 +12,7 @@ from sqlalchemy import select
 from test.integration.services.agent_input_fixtures import sessions as sessions
 from test.integration.services.agent_input_fixtures import start_input_run
 from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
 from yuxi.modules.models.stream_metrics import ObserveModelStream
 
@@ -50,7 +51,7 @@ async def test_only_successful_model_retry_survives_later_graph_failure(sessions
                 raise ValueError("post-stream failure")
             return result
 
-    client = Client(metadata={"yuxi_session_model": True, "yuxi_provider_id": "fixture"})
+    client = Client(metadata={"yuxi_session_model": True, "yuxi_provider_id": "fixture", "yuxi_model_spec": "fixture:chat"})
 
     async def node(state):
         """首次客户端调用失败后重新发起独立调用。"""
@@ -82,3 +83,51 @@ async def test_only_successful_model_retry_survives_later_graph_failure(sessions
         assert {row.extra_metadata["model_run_id"] for row in rows} == set(attempts)
         measured = [row for row in rows if row.extra_metadata.get("model_stream_metrics")]
         assert [row.extra_metadata["model_run_id"] for row in measured] == [attempts[1]]
+        assert measured[0].extra_metadata["model_stream_metrics"]["model_spec"] == "fixture:chat"
+
+
+async def test_legacy_model_sample_only_contributes_to_session_summary(sessions):
+    """旧样本仍计入会话汇总，只有带配置模型标识的样本进入各模型分组。"""
+    run = await start_input_run(sessions)
+    samples = [
+        ("fixture:model-a", 100_000_000, None, None),
+        (None, 900_000_000, 1_000_000_000, 99),
+    ]
+    async with sessions() as db:
+        for index, (model_spec, ttft_ns, generation_ns, output_tokens) in enumerate(samples):
+            sample = {"ttft_ns": ttft_ns}
+            if generation_ns is not None:
+                sample.update(generation_ns=generation_ns, output_tokens=output_tokens)
+            if model_spec:
+                sample["model_spec"] = model_spec
+            db.add(
+                Message(
+                    session_record_id=run.session_record_id,
+                    role="assistant",
+                    content="",
+                    extra_metadata={"model_stream_metrics": sample},
+                    run_id=run.id,
+                    turn_id=run.turn_id,
+                    operation_id=f"stream-sample-{index}",
+                    execution_status="completed",
+                )
+            )
+        await db.commit()
+        metrics = await ModelMessageAuditRepository(db).session_stream_metrics(run.session_record_id)
+
+    assert metrics == {
+        "models": {
+            "fixture:model-a": {
+                "average_ttft_ms": 100.0,
+                "ttft_samples": 1,
+                "output_tokens_per_second": None,
+                "tps_samples": 0,
+            }
+        },
+        "summary": {
+            "average_ttft_ms": 500.0,
+            "ttft_samples": 2,
+            "output_tokens_per_second": 99.0,
+            "tps_samples": 1,
+        },
+    }

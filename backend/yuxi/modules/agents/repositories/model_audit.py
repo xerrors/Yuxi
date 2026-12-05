@@ -138,7 +138,7 @@ class ModelMessageAuditRepository:
         )
         return list(result.scalars().all())
 
-    async def save_stream_metrics(self, *, run_id: str, thread_id: str, worker_id: str, samples: dict[str, dict[str, int]]) -> None:
+    async def save_stream_metrics(self, *, run_id: str, thread_id: str, worker_id: str, samples: dict[str, dict[str, int | str]]) -> None:
         """按回调 ID 将成功样本绑定到同一 Run 和会话的已完成审计。"""
         run = await self.run_repo.lock_output_persistence(run_id, thread_id=thread_id, worker_id=worker_id)
         if run is None:
@@ -158,28 +158,49 @@ class ModelMessageAuditRepository:
             metadata = message.extra_metadata
             message.extra_metadata = {**metadata, "model_stream_metrics": samples[metadata["model_run_id"]]}
 
-    async def session_stream_metrics(self, session_record_id: int) -> dict[str, float | int | None]:
-        """聚合会话的完成模型调用，包含已发布到普通历史的最终输出。"""
+    async def session_stream_metrics(self, session_record_id: int) -> dict[str, Any]:
+        """聚合会话和各配置模型已完成调用的流采样。"""
         sample = Message.extra_metadata["model_stream_metrics"]
+        model_spec = sample["model_spec"].as_string()
         ttft = sample["ttft_ns"].as_string().cast(BigInteger)
         generation = sample["generation_ns"].as_string().cast(BigInteger)
         tokens = sample["output_tokens"].as_string().cast(BigInteger)
-        ttft_ns, ttft_samples, generation_ns, output_tokens, tps_samples = (
+        rows = (
             await self.db.execute(
-                select(func.avg(ttft), func.count(ttft), func.sum(generation), func.sum(tokens), func.count(generation)).where(
+                select(
+                    model_spec,
+                    func.grouping(model_spec),
+                    func.avg(ttft),
+                    func.count(ttft),
+                    func.sum(generation),
+                    func.sum(tokens),
+                    func.count(generation),
+                )
+                .where(
                     Message.session_record_id == session_record_id,
                     Message.role == "assistant",
                     Message.operation_id.is_not(None),
                     Message.execution_status == "completed",
+                    ttft.is_not(None),
                 )
+                .group_by(func.rollup(model_spec))
             )
-        ).one()
-        return {
-            "average_ttft_ms": float(ttft_ns) / 1_000_000 if ttft_ns is not None else None,
-            "ttft_samples": ttft_samples,
-            "output_tokens_per_second": output_tokens * 1_000_000_000 / generation_ns if generation_ns else None,
-            "tps_samples": tps_samples,
-        }
+        ).all()
+        models = {}
+        summary = None
+        # 旧样本参与会话汇总，但没有足够信息归入某个配置模型。
+        for spec, is_summary, ttft_ns, ttft_samples, generation_ns, output_tokens, tps_samples in rows:
+            metrics = {
+                "average_ttft_ms": float(ttft_ns) / 1_000_000 if ttft_ns is not None else None,
+                "ttft_samples": ttft_samples,
+                "output_tokens_per_second": float(output_tokens * 1_000_000_000 / generation_ns) if generation_ns else None,
+                "tps_samples": tps_samples,
+            }
+            if is_summary:
+                summary = metrics
+            elif spec:
+                models[spec] = metrics
+        return {"models": models, "summary": summary}
 
     async def _get(self, run_id: str, operation_id: str) -> Message | None:
         result = await self.db.execute(

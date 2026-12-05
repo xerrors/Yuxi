@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from copy import deepcopy
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -177,8 +178,8 @@ async def archive_thread(*, db: AsyncSession, scope: ActorScope, thread_id: str)
     await db.commit()
 
 
-async def get_thread_model_metrics(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> dict[str, float | int | None]:
-    """读取当前 Web 会话中已完成的主模型流统计。"""
+async def get_thread_model_metrics(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> dict[str, Any]:
+    """读取当前 Web 会话中按模型分组的完成模型流统计。"""
     session = await require_thread(db=db, scope=scope, thread_id=thread_id)
     return await ModelMessageAuditRepository(db).session_stream_metrics(session.id)
 

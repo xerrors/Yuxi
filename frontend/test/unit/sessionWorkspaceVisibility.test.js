@@ -183,33 +183,30 @@ test('首条输入在回复位置保留取消入口，取消期间禁用重复�
   }
 })
 
-test('会话没有警告或模型样本时仍显示模型统计空态', async (t) => {
-  const { state, runtime, agentApi, component } = await mountSessionWorkspace(t, undefined, {
+test('会话没有警告或模型样本时仍读取按模型分组的统计', async (t) => {
+  const { state, runtime, agentApi } = await mountSessionWorkspace(t, undefined, {
     threadId: 'thread', root: true, stubChildren: true
   })
-  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => ({
-    average_ttft_ms: null, output_tokens_per_second: null, ttft_samples: 0, tps_samples: 0
-  }))
+  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => ({ models: {} }))
   runtime.getThreadState('thread').agentState = { warnings: [] }
   state.statePanelOpen.value = true
   await nextTick()
   await nextTick()
   assert.equal(metrics.mock.calls[0].arguments[0], 'thread')
-  const app = createSSRApp({ ...component, setup: () => state })
-  app.config.warnHandler = () => {}
-  const html = await renderToString(app)
-  assert.equal((html.match(/暂无样本/g) || []).length, 2)
-  assert.ok(!html.includes('暂无状态内容'))
+  assert.deepEqual(state.modelMetrics.value, { models: {} })
+  assert.equal(state.modelMetricsError.value, false)
 })
 
 test('后台结束的调用在回到已打开的状态面板时计入统计', async (t) => {
   const { state, agentApi } = await mountSessionWorkspace(t, undefined, { threadId: 'thread', root: true })
   let samples = 1
-  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => ({ ttft_samples: samples }))
+  const metrics = t.mock.method(agentApi, 'getThreadModelMetrics', async () => ({
+    models: { 'fixture/model': { ttft_samples: samples } }
+  }))
   state.statePanelOpen.value = true
   await nextTick()
   await nextTick()
-  assert.equal(state.modelMetrics.value.ttft_samples, 1)
+  assert.equal(state.modelMetrics.value.models['fixture/model'].ttft_samples, 1)
 
   document.visibilityState = 'hidden'
   state.handlePageVisibilityChange()
@@ -223,7 +220,7 @@ test('后台结束的调用在回到已打开的状态面板时计入统计', as
   state.handlePageVisibilityChange()
   await nextTick()
   await nextTick()
-  assert.equal(state.modelMetrics.value.ttft_samples, 2)
+  assert.equal(state.modelMetrics.value.models['fixture/model'].ttft_samples, 2)
 })
 
 test('状态警告逐条渲染安全文本，空列表不显示警告区域', async (t) => {
