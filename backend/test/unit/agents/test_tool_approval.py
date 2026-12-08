@@ -97,3 +97,10 @@ def test_always_trust_mode_does_not_build_approval_middleware():
 def test_unknown_tool_approval_mode_is_rejected():
     with pytest.raises(ValueError, match="不支持的 tool_approval_mode"):
         normalize_tool_approval_mode("unknown")
+
+
+def test_scheduling_shell_checks_uses_existing_approval_mode():
+    """定时脚本保持 shell 审批，普通定时指令沿用原有行为。"""
+    predicate = create_tool_approval_middleware("default").interrupt_on["upsert_scheduled_task"]["when"]
+    assert predicate(SimpleNamespace(tool_call={"args": {"check_script_path": "check.sh"}})) is True
+    assert predicate(SimpleNamespace(tool_call={"args": {"cron_expression": "0 9 * * *"}})) is False

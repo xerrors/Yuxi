@@ -165,10 +165,11 @@ function subMillisecond(isoTime) {
   return remainder ? Number('0.' + remainder) : 0
 }
 
-export const describeScheduledJob = (job) =>
-  job.at
+export function describeScheduledJob(job) {
+  return job.at
     ? `单次 ${job.at.slice(0, 16).replace('T', ' ')} · ${job.timezone}`
     : describeSchedule(parseCronExpression(job.cron_expression))
+}
 
 export const isFixedOffset = (timezone) => /^[+-]\d{2}:\d{2}$/.test(timezone)
 

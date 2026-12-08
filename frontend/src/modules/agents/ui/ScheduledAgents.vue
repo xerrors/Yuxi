@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { CalendarClock, Clock3, Pause, Play, Trash2, X, Zap } from '@lucide/vue'
+import { CalendarClock, Clock3, Pause, Play, Save, Trash2, X, Zap } from '@lucide/vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import { scheduledAgentApi } from '@/apis/scheduled_agent_api'
@@ -9,7 +9,9 @@ import ScheduledAgentEditor from '@/modules/agents/ui/ScheduledAgentEditor.vue'
 import ScheduledAgentHistory from '@/modules/agents/ui/ScheduledAgentHistory.vue'
 import {
   createRetriableRequestIds,
-  createScheduledAgentAutosave
+  createScheduledAgentAutosave,
+  isUnknownSaveResult,
+  newScheduledAgentRequestId
 } from '@/modules/agents/ui/scheduledAgentAutosave'
 import AgentManageFilters from '@/modules/agents/ui/AgentManageFilters.vue'
 import AgentManageHeader from '@/modules/agents/ui/AgentManageHeader.vue'
@@ -17,7 +19,11 @@ import AgentManageSplit from '@/modules/agents/ui/AgentManageSplit.vue'
 import InfoCard from '@/shared/ui/InfoCard.vue'
 import ExtensionCardGrid from '@/modules/extensions/ui/ExtensionCardGrid.vue'
 import { useAgentStore } from '@/modules/agents/model/agent'
-import { compareScheduledJobs, describeScheduledJob, scheduleStatus } from '@/modules/agents/model/scheduleFrequency'
+import {
+  compareScheduledJobs,
+  describeScheduledJob,
+  scheduleStatus
+} from '@/modules/agents/model/scheduleFrequency'
 
 const router = useRouter()
 const agentStore = useAgentStore()
@@ -31,13 +37,21 @@ const saving = ref(false)
 const listError = ref('')
 const editorError = ref('')
 const saveState = ref('idle')
+const taskEditor = ref(null)
 const selectedJobId = ref('')
 const creatingDraft = ref(false)
+const pendingCreate = ref(null)
 const activeActionId = ref('')
 const searchQuery = ref('')
 const statusFilter = ref('all')
 const runNowRequests = createRetriableRequestIds()
+let latestListRead = null
 const statusLabels = { active: '已开启', paused: '已暂停', ended: '已结束' }
+const stopReasons = {
+  trigger_limit: '已达到最大执行次数',
+  deadline: '截止时间内没有可执行的排期',
+  schedule_consumed: '单次排期已领取'
+}
 const ACCEPTED_RUN_NOW_STATUSES = new Set([
   'dispatching',
   'submitted',
@@ -53,16 +67,29 @@ const detailOpen = computed(() => creatingDraft.value || Boolean(selectedJob.val
 const selectedStatus = computed(() =>
   selectedJob.value ? scheduleStatus(selectedJob.value) : null
 )
+const hasUnsavedChanges = computed(() => ['dirty', 'saving', 'invalid', 'error'].includes(saveState.value))
+const saveLabel = computed(() => {
+  if (saveState.value === 'error' && pendingCreate.value) return '创建结果待确认'
+  if (saveState.value === 'invalid') return '有字段需要补全'
+  if (saveState.value === 'dirty') return '等待自动保存'
+  if (saveState.value === 'saving') return '正在保存'
+  if (saveState.value === 'saved') return '已自动保存'
+  if (saveState.value === 'created') return '任务已创建'
+  if (saveState.value === 'error') return '保存失败'
+  return selectedJob.value ? '修改会自动保存' : '点击保存创建任务'
+})
 
 const filteredJobs = computed(() => {
   const query = searchQuery.value.trim().toLocaleLowerCase()
-  return jobs.value.filter((job) => {
-    if (statusFilter.value !== 'all' && statusFilter.value !== scheduleStatus(job)) return false
-    if (!query) return true
-    return [job.name, job.prompt, agentLabel(job), describeScheduledJob(job)]
-      .filter(Boolean)
-      .some((value) => String(value).toLocaleLowerCase().includes(query))
-  }).sort(compareScheduledJobs)
+  return jobs.value
+    .filter((job) => {
+      if (statusFilter.value !== 'all' && statusFilter.value !== scheduleStatus(job)) return false
+      if (!query) return true
+      return [job.name, job.prompt, agentLabel(job), describeScheduledJob(job)]
+        .filter(Boolean)
+        .some((value) => String(value).toLocaleLowerCase().includes(query))
+    })
+    .sort(compareScheduledJobs)
 })
 
 const filterOptions = computed(() => [
@@ -74,19 +101,24 @@ const filterOptions = computed(() => [
   }))
 ])
 
-async function load({ silent = false } = {}) {
+async function load({ silent = false, refreshHistory = true } = {}) {
+  const read = Symbol()
+  latestListRead = read
   if (!silent) loading.value = true
   listError.value = ''
   try {
-    jobs.value = (await scheduledAgentApi.list()).jobs || []
-    historyRevision.value += 1
+    const result = await scheduledAgentApi.list()
+    if (latestListRead !== read) return
+    jobs.value = result.jobs
+    if (refreshHistory) historyRevision.value += 1
     if (selectedJobId.value && !jobs.value.some((job) => job.id === selectedJobId.value)) {
       selectedJobId.value = ''
+      autosave.leaveEditor()
     }
   } catch (error) {
-    listError.value = error.message || '加载定时任务失败'
+    if (latestListRead === read) listError.value = error.message || '加载计划任务失败'
   } finally {
-    if (!silent) loading.value = false
+    if (latestListRead === read) loading.value = false
   }
 }
 
@@ -97,19 +129,10 @@ function agentLabel(job) {
 }
 
 const autosave = createScheduledAgentAutosave({
-  persist: ({ jobId, payload, requestId }) =>
-    jobId
-      ? scheduledAgentApi.update(jobId, payload)
-      : scheduledAgentApi.create({ ...payload, request_id: requestId }),
-  onPersisted(savedJob, { created, finalizeDraft }) {
-    if (created) jobs.value = [savedJob, ...jobs.value]
-    else {
-      jobs.value = jobs.value.map((job) => (job.id === savedJob.id ? savedJob : job))
-    }
-    if (finalizeDraft) {
-      creatingDraft.value = false
-      selectedJobId.value = savedJob.id
-    }
+  persist: ({ jobId, payload }) => scheduledAgentApi.update(jobId, payload),
+  onPersisted(savedJob) {
+    jobs.value = jobs.value.map((job) => job.id === savedJob.id ? savedJob : job)
+    void load({ silent: true, refreshHistory: false })
   },
   onState(next) {
     saveState.value = next.state
@@ -119,11 +142,47 @@ const autosave = createScheduledAgentAutosave({
 })
 
 function flushAutoSave() {
-  return autosave.flush()
+  return creatingDraft.value ? !pendingCreate.value : autosave.flush()
 }
 
 function queueAutoSave(change) {
-  autosave.queue(change, selectedJob.value?.id)
+  if (selectedJob.value) autosave.queue(change, selectedJob.value.id)
+}
+
+/** 显式创建使用固定请求，响应不明时原样重试。 */
+async function createDraft(payload) {
+  if (saving.value) return
+  const resolvingEarlierAttempt = Boolean(pendingCreate.value)
+  pendingCreate.value ??= { ...payload, request_id: newScheduledAgentRequestId() }
+  saving.value = true
+  saveState.value = 'saving'
+  editorError.value = ''
+  try {
+    const job = await scheduledAgentApi.create(pendingCreate.value)
+    pendingCreate.value = null
+    selectedJobId.value = job.deleted_at ? '' : job.id
+    creatingDraft.value = false
+    saveState.value = 'created'
+    message.success('已保存')
+    void load({ silent: true, refreshHistory: false })
+  } catch (error) {
+    const expired = error.response?.data?.detail?.code === 'schedule_create_time_elapsed'
+    if (expired || (!resolvingEarlierAttempt && !isUnknownSaveResult(error))) pendingCreate.value = null
+    saveState.value = 'error'
+    editorError.value = pendingCreate.value
+      ? '创建结果待确认，请点击保存重试。'
+      : error.message || '创建计划任务失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function saveEditor() {
+  if (pendingCreate.value) return createDraft()
+  const payload = await taskEditor.value?.validatedPayload()
+  if (!payload) return
+  if (creatingDraft.value) return createDraft(payload)
+  if (await flushAutoSave()) message.success('已保存')
 }
 
 async function selectJob(job) {
@@ -135,14 +194,13 @@ async function selectJob(job) {
 
 async function openCreate() {
   if (!(await flushAutoSave())) return
-  autosave.beginDraft()
+  autosave.leaveEditor()
   creatingDraft.value = true
   selectedJobId.value = ''
 }
 
 async function closeDetail() {
-  const discardingInvalidDraft = creatingDraft.value && autosave.canDiscardInvalidDraft()
-  if (!discardingInvalidDraft && !(await flushAutoSave())) return
+  if (!(await flushAutoSave())) return
   creatingDraft.value = false
   selectedJobId.value = ''
   autosave.leaveEditor()
@@ -171,6 +229,17 @@ function toggle(job) {
   )
 }
 
+function saveCheckScript(job) {
+  return runAction(
+    job,
+    () => {
+      if (selectedJobId.value !== job.id || taskEditor.value?.checkScriptPath !== job.check_script_path) return null
+      return scheduledAgentApi.update(job.id, { check_script_path: job.check_script_path })
+    },
+    '重新保存脚本失败'
+  )
+}
+
 async function runNow(job) {
   if (!(await flushAutoSave())) return
   activeActionId.value = job.id
@@ -179,7 +248,9 @@ async function runNow(job) {
     const run = await scheduledAgentApi.runNow(job.id, requestId)
     runNowRequests.complete(job.id)
     await load({ silent: true })
-    if (ACCEPTED_RUN_NOW_STATUSES.has(run.status)) {
+    if (run.status === 'checking') {
+      message.info('已提交脚本检查')
+    } else if (ACCEPTED_RUN_NOW_STATUSES.has(run.status)) {
       message.success('已创建一次立即运行')
     } else if (run.status === 'completed') {
       message.success('本次运行已完成')
@@ -201,7 +272,7 @@ async function runNow(job) {
 
 function remove(job) {
   Modal.confirm({
-    title: '删除定时任务？',
+    title: '删除计划任务？',
     content: '删除只会停止未来触发，不会删除已经产生的 AgentRun。',
     okText: '删除',
     cancelText: '取消',
@@ -210,7 +281,7 @@ function remove(job) {
       const removed = await runAction(
         job,
         () => scheduledAgentApi.remove(job.id),
-        '删除定时任务失败'
+        '删除计划任务失败'
       )
       if (removed !== null) await closeDetail()
     }
@@ -242,7 +313,7 @@ onBeforeRouteLeave(() => flushAutoSave())
       v-model:search="searchQuery"
       :title="title"
       search-label="搜索已安排任务"
-      refresh-label="刷新定时任务"
+      refresh-label="刷新计划任务"
       create-label="新建任务"
       :loading="loading"
       :saving="saving"
@@ -251,9 +322,8 @@ onBeforeRouteLeave(() => flushAutoSave())
     />
 
     <AgentManageSplit
-      list-label="定时任务列表"
-      :expanded="Boolean(selectedJob)"
-      :hide-list="creatingDraft"
+      list-label="计划任务列表"
+      :expanded="detailOpen"
     >
       <a-alert v-if="listError" class="list-alert" type="error" show-icon :message="listError">
         <template #action><a-button size="small" @click="load()">重新加载</a-button></template>
@@ -267,8 +337,8 @@ onBeforeRouteLeave(() => flushAutoSave())
           aria-label="任务状态筛选"
         />
 
-        <div v-if="loading" role="status" aria-label="正在加载定时任务">
-          <div v-if="selectedJob" class="task-list">
+        <div v-if="loading" role="status" aria-label="正在加载计划任务">
+          <div v-if="detailOpen" class="task-list">
             <span v-for="index in 3" :key="index" class="task-skeleton-row"></span>
           </div>
           <ExtensionCardGrid v-else :min-width="320">
@@ -276,7 +346,7 @@ onBeforeRouteLeave(() => flushAutoSave())
           </ExtensionCardGrid>
         </div>
 
-        <ExtensionCardGrid v-else-if="!selectedJob && filteredJobs.length" :min-width="320">
+        <ExtensionCardGrid v-else-if="!detailOpen && filteredJobs.length" :min-width="320">
           <InfoCard
             v-for="job in filteredJobs"
             :key="job.id"
@@ -302,7 +372,9 @@ onBeforeRouteLeave(() => flushAutoSave())
                 :datetime="job.next_run_at_local || job.next_run_at"
                 :title="job.next_run_at_local ? job.timezone : 'UTC'"
               >
-                下次执行 {{ (job.next_run_at_local || job.next_run_at).slice(0, 16).replace('T', ' ') }}{{ job.next_run_at_local ? '' : ' UTC' }}
+                {{ job.check_script_path ? '下次检查' : '下次执行' }}
+                {{ (job.next_run_at_local || job.next_run_at).slice(0, 16).replace('T', ' ')
+                }}{{ job.next_run_at_local ? '' : ' UTC' }}
               </time>
             </template>
           </InfoCard>
@@ -326,22 +398,32 @@ onBeforeRouteLeave(() => flushAutoSave())
         </div>
 
         <div v-else class="list-empty">
-          <strong>{{ jobs.length ? '没有匹配的任务' : '还没有定时任务' }}</strong>
+          <strong>{{ jobs.length ? '没有匹配的任务' : '还没有计划任务' }}</strong>
           <span>{{ jobs.length ? '调整搜索或筛选条件。' : '使用右上角的新建任务开始。' }}</span>
         </div>
       </template>
       <template #detail>
         <Transition name="detail-slide">
-          <section v-if="detailOpen" class="detail-pane manage-split-detail" :class="{ 'draft-pane': creatingDraft }" aria-label="定时任务详情">
+          <section
+            v-if="detailOpen"
+            class="detail-pane manage-split-detail"
+            aria-label="计划任务详情"
+          >
             <header class="detail-toolbar">
-              <span class="task-status" :class="{ inactive: selectedStatus !== 'active' }">
-                {{ selectedJob ? statusLabels[selectedStatus] : '新任务' }}
-              </span>
+              <div class="detail-status">
+                <span class="task-status" :class="{ inactive: selectedStatus !== 'active' }">
+                  {{ selectedJob ? statusLabels[selectedStatus] : '新任务' }}
+                </span>
+                <span v-if="stopReasons[selectedJob?.stop_reason]" class="save-state">
+                  {{ stopReasons[selectedJob.stop_reason] }}
+                </span>
+                <span class="save-state" :class="saveState" role="status">{{ saveLabel }}</span>
+              </div>
               <div class="detail-actions">
                 <template v-if="selectedJob">
                   <button
                     type="button"
-                    :disabled="Boolean(activeActionId)"
+                    :disabled="Boolean(activeActionId) || selectedJob.stop_reason === 'trigger_limit'"
                     @click="runNow(selectedJob)"
                   >
                     <Zap :size="15" aria-hidden="true" />
@@ -367,6 +449,10 @@ onBeforeRouteLeave(() => flushAutoSave())
                     <Trash2 :size="15" aria-hidden="true" />
                   </button>
                 </template>
+                <button type="button" class="save-button" :disabled="saving" @click="saveEditor">
+                  <Save :size="15" aria-hidden="true" />
+                  保存
+                </button>
                 <button
                   type="button"
                   class="icon-button"
@@ -378,13 +464,17 @@ onBeforeRouteLeave(() => flushAutoSave())
               </div>
             </header>
 
+            <p v-if="creatingDraft && editorError" class="draft-error" role="alert">{{ editorError }}</p>
             <ScheduledAgentEditor
+              ref="taskEditor"
               :job="selectedJob"
               :agents="availableAgents"
               :saving="saving"
-              :save-state="saveState"
-              :error="editorError"
+              :has-unsaved-changes="hasUnsavedChanges"
+              :error="creatingDraft ? '' : editorError"
+              :inert="Boolean(pendingCreate)"
               @change="queueAutoSave"
+              @save-script="saveCheckScript(selectedJob)"
             />
 
             <ScheduledAgentHistory
@@ -517,18 +607,48 @@ onBeforeRouteLeave(() => flushAutoSave())
   background: var(--gray-0);
 }
 
-.draft-pane {
-  max-width: 920px;
-  margin-inline: auto;
-}
-
 .detail-toolbar {
+  position: sticky;
+  z-index: 2;
+  top: 0;
   display: flex;
   min-height: 48px;
   padding: 0 16px 0 22px;
+  background: var(--gray-0);
+  border-bottom: 1px solid var(--gray-100);
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.detail-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.save-state {
+  color: var(--gray-600);
+  font-size: 12px;
+
+  &.saved,
+  &.created {
+    color: var(--color-success-700);
+  }
+
+  &.error,
+  &.invalid {
+    color: var(--color-error-700);
+  }
+}
+
+.draft-error {
+  width: min(100%, 820px);
+  margin: 8px auto 0;
+  padding-inline: 22px;
+  color: var(--color-error-700);
+  font-size: 12px;
 }
 
 .task-status {
@@ -621,11 +741,24 @@ onBeforeRouteLeave(() => flushAutoSave())
 }
 
 @media (max-width: 640px) {
+  :deep(.manage-split.has-detail) {
+    display: block;
+
+    .manage-split-list {
+      display: none;
+    }
+
+    .manage-split-detail {
+      width: 100%;
+      height: 100%;
+    }
+  }
+
   .detail-toolbar {
     padding-inline: 12px;
   }
 
-  .detail-actions button:not(.icon-button) {
+  .detail-actions button:not(.icon-button):not(.save-button) {
     width: 30px;
     padding: 0;
     font-size: 0;

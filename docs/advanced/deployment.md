@@ -250,7 +250,18 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
   api uv run --no-sync --no-dev python -m yuxi.migrations.session_commands
 ```
 
-迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
+迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。保持 API 与 worker 停写，继续执行[计划任务迁移](#计划任务迁移)。
+
+### 计划任务迁移
+
+在 business 10 / knowledge 2 完成后，保持 API 与 worker 停写，运行计划任务迁移。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.planned_tasks
+```
+
+回读版本应为 business 11 / knowledge 2。已有计划的绑定、排期和执行记录保留。原派发失败和取消记录仍可在执行历史中查询。最大执行次数留空，计数从升级后的触发开始。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
 
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 

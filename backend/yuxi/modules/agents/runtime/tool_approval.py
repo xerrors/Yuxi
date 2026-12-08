@@ -35,8 +35,14 @@ def create_tool_approval_middleware(
             "edit_file": {"allowed_decisions": _ALLOWED_DECISIONS, "when": write_requires_approval},
             "execute": {"allowed_decisions": _ALLOWED_DECISIONS},
             "stop_command": {"allowed_decisions": _ALLOWED_DECISIONS},
+            "upsert_scheduled_task": {"allowed_decisions": _ALLOWED_DECISIONS, "when": _schedules_script},
         }
     )
+
+
+def _schedules_script(request) -> bool:
+    """登记脚本等同安排未来的 shell 执行，沿用运行时审批。"""
+    return bool(request.tool_call["args"].get("check_script_path"))
 
 
 def _project_write_requires_approval(current_project_path: str):

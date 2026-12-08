@@ -19,7 +19,7 @@ import pytest
 from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
 from yuxi.modules.sandbox.command_result import CommandOutput
 from yuxi.modules.sandbox.container.client import ContainerSandboxClient, SandboxRunnerClient
-from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, SandboxConflictError
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
@@ -745,3 +745,35 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         assert not directory.exists()
     finally:
         remove_environment(cli, run_id)
+
+
+def test_scheduled_check_uses_no_agent_run_and_cleans_up(manager, monkeypatch):
+    """真实一次性容器执行有归属的脚本，仅返回 stdout 并在结束后回收。"""
+    value, _, _ = manager
+    job_id = uuid.uuid4().hex
+    fields = {
+        "job_id": job_id,
+        "cursor": {"key": "baseline"},
+        "scheduled_for": "2030-06-01T00:01:00Z",
+        "script": """test ! -e /home/user/workspace/projects/demo/a.txt || exit 9
+printf 'ignored diagnostic' >&2
+printf '%s' "$YUXI_CHECK_CURSOR"
+""",
+    }
+    digest = hashlib.sha256(fields["script"].encode()).hexdigest()
+    monkeypatch.setattr(
+        SandboxRepository,
+        "scheduled_check_owner",
+        lambda _repo, _job_id, owner, script_digest: "one" if owner == "live" and script_digest == digest else None,
+    )
+    before = {container["id"] for container in value.list_containers()["containers"]}
+    with pytest.raises(SandboxConflictError, match="租约已失效"):
+        value.check_schedule_script(owner="stale", **fields)
+    with pytest.raises(SandboxConflictError, match="租约已失效"):
+        value.check_schedule_script(owner="live", **{**fields, "script": "printf test"})
+    assert value.check_schedule_script(owner="live", **fields) == {
+        "output": '{"key": "baseline"}',
+        "exit_code": 0,
+        "truncated": False,
+    }
+    assert {container["id"] for container in value.list_containers()["containers"]} == before

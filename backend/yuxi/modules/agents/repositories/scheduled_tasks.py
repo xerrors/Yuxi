@@ -4,13 +4,22 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
+from yuxi.modules.agents.models.scheduled_tasks import (
+    CHECK_OCCURRENCE_STATUSES,
+    REGISTERED_OCCURRENCE_STATUSES,
+    ScheduledAgentJob,
+    ScheduledAgentRun,
+    scheduled_display_trigger,
+    scheduled_execution_status,
+    scheduled_occurrence_phase,
+    scheduled_occurrence_source,
+)
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.identity.models import User
@@ -84,9 +93,12 @@ class ScheduledAgentRepository:
         return stmt
 
     async def lock_creation_owner(self, uid: str) -> User | None:
-        """在创建事务内锁定活动账号，与账号删除后的任务清理串行。"""
+        """串行确认同用户的创建请求，并与账号删除后的任务清理互斥。"""
         return await self.db.scalar(
-            select(User).where(User.uid == uid, User.is_deleted == 0).with_for_update(read=True).execution_options(populate_existing=True)
+            select(User)
+            .where(User.uid == uid, User.is_deleted == 0)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
         )
 
     async def get_job_by_creation_request(
@@ -108,13 +120,14 @@ class ScheduledAgentRepository:
         return job
 
     async def list_run_history(
-        self, job_id: str, uid: str, *, limit: int, offset: int
+        self, job_id: str, uid: str, *, limit: int, offset: int, kind: str = "all"
     ) -> tuple[list[tuple[ScheduledAgentRun, AgentInput | None, AgentTurn | None, AgentRun | None]], int]:
         """在任务归属边界内分页读取全部触发记录和当前执行事实。"""
         conditions = (
             ScheduledAgentRun.job_id == job_id,
             ScheduledAgentJob.uid == str(uid),
             ScheduledAgentJob.deleted_at.is_(None),
+            *_history_conditions(kind),
         )
         total = await self.db.scalar(
             select(func.count(ScheduledAgentRun.id))
@@ -134,7 +147,7 @@ class ScheduledAgentRepository:
         )
         return list(result.all()), int(total or 0)
 
-    async def recent_run_summaries(self, uid: str, session: Session, job_id: str | None, limit: int) -> list[dict]:
+    async def recent_run_summaries(self, uid: str, session: Session, job_id: str | None, limit: int, *, kind: str = "all") -> list[dict]:
         """只投影同一可见范围内的运行摘要和本次结果消息位置。"""
         job, occurrence = ScheduledAgentJob, ScheduledAgentRun
         result_run = aliased(AgentRun)
@@ -145,6 +158,7 @@ class ScheduledAgentRepository:
                 occurrence.id.label("occurrence_id"),
                 occurrence.scheduled_for,
                 occurrence.trigger,
+                occurrence.occurrence_key,
                 occurrence.status.label("occurrence_status"),
                 AgentInput.status.label("input_status"),
                 AgentTurn.status.label("turn_status"),
@@ -167,6 +181,7 @@ class ScheduledAgentRepository:
                 job.agent_slug == session.agent_id,
                 occurrence.project_id == session.project_id,
                 occurrence.agent_slug == session.agent_id,
+                *_history_conditions(kind),
             )
             .order_by(occurrence.scheduled_for.desc(), occurrence.id.desc())
             .limit(limit)
@@ -182,7 +197,9 @@ class ScheduledAgentRepository:
                     "name": row.name,
                     "occurrence_id": row.occurrence_id,
                     "scheduled_for": format_utc_datetime(row.scheduled_for),
-                    "trigger": row.trigger,
+                    "trigger": scheduled_display_trigger(row.trigger, row.occurrence_key),
+                    "source": scheduled_occurrence_source(row.trigger),
+                    "phase": scheduled_occurrence_phase(row.occurrence_status, row.trigger, row.occurrence_key),
                     "status": scheduled_execution_status(row.occurrence_status, row.input_status, row.turn_status, row.run_status),
                     "thread_id": row.thread_id,
                     "input_id": row.input_id,
@@ -270,9 +287,11 @@ class ScheduledAgentRepository:
                 ScheduledAgentJob.enabled.is_(True),
                 ScheduledAgentJob.deleted_at.is_(None),
                 ScheduledAgentJob.next_run_at <= now,
+                or_(ScheduledAgentJob.ends_at.is_(None), ScheduledAgentJob.ends_at > now),
+                or_(ScheduledAgentJob.max_trigger_count.is_(None), ScheduledAgentJob.trigger_count < ScheduledAgentJob.max_trigger_count),
             )
             .order_by(ScheduledAgentJob.next_run_at.asc(), ScheduledAgentJob.id.asc())
-            .with_for_update(skip_locked=True)
+            .with_for_update(skip_locked=True, of=ScheduledAgentJob)
             .limit(1)
         )
 
@@ -285,7 +304,7 @@ class ScheduledAgentRepository:
             .where(
                 ScheduledAgentRun.job_id == job_id,
                 or_(
-                    ScheduledAgentRun.status == "dispatching",
+                    ScheduledAgentRun.status.in_(("checking", "dispatching")),
                     and_(
                         ScheduledAgentRun.status == "submitted",
                         or_(
@@ -305,6 +324,14 @@ class ScheduledAgentRepository:
             .limit(1)
         )
         return run_id is not None
+
+    async def has_occurrence(self, job_id: str, key: str) -> bool:
+        """在计划行锁下核对已登记的外部事件身份。"""
+        return bool(
+            await self.db.scalar(
+                select(ScheduledAgentRun.id).where(ScheduledAgentRun.job_id == job_id, ScheduledAgentRun.occurrence_key == key)
+            )
+        )
 
     async def add_run(self, run: ScheduledAgentRun) -> ScheduledAgentRun:
         """新增执行记录并 flush。"""
@@ -332,6 +359,13 @@ class ScheduledAgentRepository:
         )
         return list(result.scalars().all())
 
+    async def cancel_automatic_checks(self, job_id: str, *, include_manual: bool = False) -> None:
+        """计划锁内撤销未登记触发的检查，即使随后恢复计划也不重启旧检查。"""
+        statement = update(ScheduledAgentRun).where(ScheduledAgentRun.job_id == job_id, ScheduledAgentRun.status == "checking")
+        if not include_manual:
+            statement = statement.where(ScheduledAgentRun.trigger == "scheduled")
+        await self.db.execute(statement.values(status="check_cancelling", error_message="计划已暂停或删除"))
+
     async def delete_job(self, job: ScheduledAgentJob) -> None:
         """软删除任务，保留执行记录。"""
         job.enabled = False
@@ -343,3 +377,13 @@ class ScheduledAgentRepository:
 async def delete_user_schedules(db: AsyncSession, *, uid: str) -> None:
     """账号删除事务移除其任务定义，历史由外键级联清理。"""
     await db.execute(delete(ScheduledAgentJob).where(ScheduledAgentJob.uid == uid))
+
+
+def _history_conditions(kind: str) -> tuple:
+    """页面和工具在分页前按同一组事实筛选历史。"""
+    if kind == "all":
+        return ()
+    run = ScheduledAgentRun
+    if kind == "check":
+        return (run.status.in_(CHECK_OCCURRENCE_STATUSES),)
+    return (or_(run.status.in_(REGISTERED_OCCURRENCE_STATUSES), run.trigger == "script", run.occurrence_key.startswith("script:")),)

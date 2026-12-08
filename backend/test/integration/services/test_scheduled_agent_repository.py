@@ -361,7 +361,7 @@ async def test_this_session_dispatch_rechecks_exact_root_binding(sessions, inval
     if invalid == "workdir":
         assert "工作目录已不存在或不可访问" in summary["error_message"]
     async with sessions() as db:
-        assert (await db.get(ScheduledAgentRun, occurrence.id)).status == "failed"
+        assert (await db.get(ScheduledAgentRun, occurrence.id)).status == "dispatch_failed"
         assert await db.scalar(select(func.count()).select_from(AgentInput)) == 0
         assert await db.scalar(select(func.count()).select_from(AgentInputReceipt)) == 0
         assert await db.scalar(select(func.count()).select_from(Session)) == (2 if invalid == "member" else 1)
