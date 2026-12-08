@@ -16,9 +16,12 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.agents.runtime.sandbox import UserSandboxBackend
 from yuxi.modules.agents.runtime.sandbox.container import SandboxRunnerClient
 from yuxi.modules.agents.runtime.sandbox.download import download_sandbox_directory
+from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.options import remote_skill_source_policy
 from yuxi.modules.extensions.skills.package import is_valid_skill_slug
-from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
+from yuxi.modules.workspace.filesystem import Workspace
+from yuxi.modules.workspace.paths import ensure_user_workspace
+from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, workspace_scope_from_runtime_path
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 CONTROL_SEQUENCE_RE = re.compile(r"\x1B\][^\x07]*(?:\x07|\x1B\\)|\x1B[\(\)][A-Za-z0-9]")
@@ -166,9 +169,6 @@ class _RemoteSkillRequest:
     @classmethod
     def create(cls, uid: str) -> _RemoteSkillRequest:
         """为操作者创建独占目录，并使用部署所选的获取执行器。"""
-        from yuxi.modules.workspace.filesystem import Workspace
-        from yuxi.modules.workspace.paths import ensure_user_workspace
-
         backend = UserSandboxBackend(uid=uid)
         request_id = f"remote-skill-{uuid.uuid4().hex}"
         home = f"{WORKSPACE_PATH}/.remote-skills/{request_id}"
@@ -214,7 +214,7 @@ class _RemoteSkillRequest:
         await await_io(
             asyncio.to_thread(
                 download_sandbox_directory,
-                self.backend,
+                WorkspaceFileBackend(uid=self.backend.id),
                 remote_dir,
                 target_dir,
                 empty_message="skills CLI 未生成预期的技能目录",
@@ -223,7 +223,8 @@ class _RemoteSkillRequest:
 
     async def cleanup(self) -> None:
         """只移除本请求的临时文件，不暂停或销毁用户环境。"""
-        await await_io(asyncio.to_thread(self.backend.delete_authorized_path, self.home, root=WORKSPACE_PATH))
+        workspace = Workspace(self.backend.id)
+        await await_io(asyncio.to_thread(workspace.delete_authorized_path, workspace_scope_from_runtime_path(self.home), root="/"))
 
 
 def _normalize_source(source: str, allowed_hosts: list[str]) -> str:

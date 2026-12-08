@@ -1,4 +1,4 @@
-"""真实 HTTP、worker 与 Cube 验证知识库失败和搜索结果语义。"""
+"""真实 HTTP、worker 与沙盒验证知识库失败和 Workspace 搜索。"""
 
 import asyncio
 import json
@@ -35,6 +35,7 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
     provider_id = f"p2-replay-{suffix[:8]}"
     slug = f"p2-tools-{suffix[:8]}"
     guest_path = f"/tmp/yuxi-p2-{suffix}.txt"
+    guest_content = f"needle GUEST_ONLY_{suffix}\n"
     observed = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -48,13 +49,21 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
                     observed[message["tool_call_id"]] = message["content"]
             workdir = re.search(r"当前 Project Workdir 为 ([^，\s]+)", json.dumps(request["messages"], ensure_ascii=False)).group(1)
             mounted_path = f"{workdir}/matches.txt"
-            script = f"from pathlib import Path; [Path(p).write_text('needle\\nneedle\\n') for p in {[mounted_path, guest_path]!r}]"
+            script = "\n".join(
+                [
+                    "from pathlib import Path",
+                    f"Path({mounted_path!r}).write_text('needle\\nneedle\\n')",
+                    f"guest = Path({guest_path!r})",
+                    f"guest.write_text({guest_content!r})",
+                    f"assert guest.read_text() == {guest_content!r}",
+                ]
+            )
             calls = [
                 ("execute", {"command": "python3 -c " + shlex.quote(script)}),
                 ("grep", {"pattern": "needle", "path": mounted_path, "max_count": 2, "output_mode": "content"}),
-                ("grep", {"pattern": "needle", "path": guest_path, "max_count": 2, "output_mode": "content"}),
-                ("grep", {"pattern": "needle", "path": mounted_path, "max_count": 1, "output_mode": "content"}),
-                ("grep", {"pattern": "needle", "path": guest_path, "max_count": 1, "output_mode": "content"}),
+                ("grep", {"pattern": "needle", "path": workdir, "glob": "matches.txt", "max_count": 1, "output_mode": "content"}),
+                ("grep", {"pattern": "needle", "path": guest_path, "output_mode": "content"}),
+                ("load_plugin", {"plugin_id": "knowledge-base"}),
                 ("query_kb", {"kb_id": "p2-unavailable-kb", "query_text": "needle"}),
             ]
             step = len(observed)
@@ -111,8 +120,7 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
                             "tools": [],
                             "knowledges": [],
                             "mcps": [],
-                            "skills": ["knowledge-base"],
-                            "preload_skills": ["knowledge-base"],
+                            "plugins": ["knowledge-base"],
                         }
                     },
                 },
@@ -137,10 +145,14 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
             assert turn["status"] == "completed", turn
             assert "P2_CONSISTENCY_OK" in output_text(turn["yuxi"]["output"])
             assert set(observed) == {f"call-p2-{index}" for index in range(6)}
-            for index, count, truncated in [(1, 2, False), (2, 2, False), (3, 1, True), (4, 1, True)]:
+            assert "Command succeeded with exit code 0" in observed["call-p2-0"]
+            for index, count, truncated in [(1, 2, False), (2, 1, True)]:
                 text = str(observed[f"call-p2-{index}"])
+                assert f"{workdir}/matches.txt" in text, text
                 assert text.count("needle") == count, text
                 assert ("matches above are valid but incomplete" in text) is truncated, text
+            denied = str(observed["call-p2-3"])
+            assert denied == f"Access denied for '{guest_path}'", denied
             knowledge_error = str(observed["call-p2-5"])
             assert "Knowledge tool failed (404)" in knowledge_error, knowledge_error
             assert "资源不存在或不可见" in knowledge_error, knowledge_error

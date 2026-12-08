@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import os
 import uuid
-from unittest.mock import AsyncMock
-from yuxi.modules.agents.runtime.context import BaseContext
 from typing import Annotated, Any, TypedDict
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,14 +16,15 @@ from langgraph.graph.message import add_messages
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from yuxi.api.routers.public_v1.agents import public_agents_router
-from yuxi.api.dependencies.auth import get_db, get_required_user
 import yuxi.modules.agents.services.compression as context_compression_service
-from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.api.dependencies.auth import get_db, get_required_user
+from yuxi.api.routers.public_v1.agents import public_agents_router
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
+from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.workspace.models import Project
+from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.identity.models import User
+from yuxi.modules.workspace.models import Project
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -83,7 +83,7 @@ async def test_compress_thread_persists_canonical_checkpoint_through_http(
                 project_id=project_id,
                 agent_id="main",
                 status="active",
-                config_snapshot={"model": "test:model", "summary_threshold": 200},
+                config_snapshot={"model": "test:model", "summary_threshold": 200, "tool_approval_mode": "default"},
             )
         )
         await db.commit()
@@ -136,7 +136,6 @@ async def test_compress_thread_persists_canonical_checkpoint_through_http(
     monkeypatch.setattr(context_compression_service, "get_agent_backend", lambda _backend_id: Agent())
     monkeypatch.setattr(context_compression_service, "ensure_session_workdir_available", workdir)
     monkeypatch.setattr(context_compression_service, "prepare_agent_runtime_context", AsyncMock())
-    monkeypatch.setattr(context_compression_service, "create_agent_composite_backend", lambda _context: object())
     monkeypatch.setattr(
         context_compression_service,
         "create_summary_middleware_from_context",

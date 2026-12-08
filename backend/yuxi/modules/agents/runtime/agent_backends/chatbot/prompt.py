@@ -33,8 +33,9 @@ def build_prompt_with_context(context):
 当前 Project Workdir 为 {workdir_path}，也是默认工作目录：
 - {workdir_path}/uploads/：用户上传文件的建议目录；Agent 可以覆盖，但非必要不修改原文件
 - 根据用户要求和项目结构，将产物保存在当前 Project Workdir 中合适的位置
-- /home/user/workspace/：当前用户的整个 UserWorkspace；可以读取其他 Project 目录作为参考
-- /home/user/skills/：当前用户已授权共享/内置 Skill 的只读目录
+- /home/user/workspace/：文件工具可读写当前用户的工作区，可以读取其他 Project 目录作为参考
+- /home/user/skills/：已授权的共享和内置 Skill，只读。使用 read_file 读取说明
+- /tmp 等只在沙盒内可见的路径通过 execute 访问
 - /home/user/workspace/agents/skills/：当前用户的个人 Skill 持久目录；~/.agents/skills 指向这里
   安装个人 Skill 使用 execute 执行 `npx -y skills add <source> -g -y`，后续运行自动发现；需要沙盒允许网络访问
 - 未经用户明确要求，不得在当前 Project Workdir 之外创建、修改、移动或删除文件

@@ -19,7 +19,7 @@ MAX_FILE_BYTES = 100 * 1024 * 1024
 
 
 class RuntimeFiles:
-    """Workspace 可写，共享 Skill 投影只读；其他路径交给 VM。"""
+    """Workspace 可写，共享 Skill 投影只读。"""
 
     def __init__(self, uid: str, *, workdir_path: str | None = None):
         """身份由运行上下文或认证层提供。"""
@@ -28,7 +28,7 @@ class RuntimeFiles:
         self._workdir_root = f"/{normalize_workdir_path(workdir_path)}" if workdir_path else None
 
     def route(self, path: str):
-        """只按受信挂载前缀路由，不存在或链接错误不能回退到 VM。"""
+        """只映射当前用户 Workspace 与授权 Skill 投影。"""
         normalized = normalize_runtime_path(path)
         for prefix, root, readonly in (
             (WORKSPACE_PATH, user_workspace_dir(self.uid), False),
@@ -37,36 +37,33 @@ class RuntimeFiles:
             if normalized == prefix or normalized.startswith(prefix.rstrip("/") + "/"):
                 relative = normalized[len(prefix) :].lstrip("/")
                 return normalized, root, tuple(PurePosixPath(relative).parts), readonly
-        return None
+        raise PermissionError("path is outside the user mounts")
 
     def scope(self, path: str) -> str:
         """把 Workspace 虚拟路径转换为公开文件 API 的 scope。"""
-        route = self.route(path)
-        if route is None or route[3]:
+        _, _, parts, readonly = self.route(path)
+        if readonly:
             raise PermissionError("path is outside the user Workspace")
-        return "/" + "/".join(route[2])
+        return "/" + "/".join(parts)
 
     def require_readable_file(self, path: str) -> None:
         """在运行时挂载内校验可读取的普通文件，不复制内容。"""
-        route = self.route(path)
-        if route is None:
-            raise PermissionError("path is outside the user mounts")
-        _, root, parts, _ = route
+        _, root, parts, _ = self.route(path)
         with open_regular_file_fd(root, parts):
             pass
 
     def read(self, path: str, max_bytes: int = MAX_FILE_BYTES) -> bytes:
         """普通文件有界读取，共享 Skill 同样拒绝链接。"""
-        normalized, root, parts, readonly = self.route(path)
+        _, root, parts, readonly = self.route(path)
         if not readonly:
-            return self.workspace.read_authorized_file(self.scope(normalized), max_bytes)
+            return self.workspace.read_authorized_file("/" + "/".join(parts), max_bytes)
         with open_regular_file_fd(root, parts) as (fd, info):
             if info.st_size > max_bytes:
-                raise ValueError("file exceeds transfer limit")
+                raise FileTransferLimitError("file exceeds transfer limit")
             with os.fdopen(os.dup(fd), "rb") as source:
                 content = source.read(max_bytes + 1)
             if len(content) > max_bytes:
-                raise ValueError("file exceeds transfer limit")
+                raise FileTransferLimitError("file exceeds transfer limit")
             return content
 
     def write(self, path: str, content: bytes, *, overwrite: bool) -> None:
@@ -80,19 +77,11 @@ class RuntimeFiles:
             root=self._write_root(scope),
         )
 
-    def upload_from_path(self, path: str, source_path: str) -> None:
-        """从服务临时文件发布到当前用户 Workspace。"""
-        scope = self.scope(path)
-        self.workspace.upload_authorized_file_from_path(scope, source_path, root=self._write_root(scope))
-
     def download_to_path(self, path: str, target_path: str, max_bytes: int) -> int:
         """将当前用户挂载中的普通文件有界导出到服务临时文件。"""
-        route = self.route(path)
-        if route is None:
-            raise PermissionError("path is outside the user mounts")
-        normalized, root, parts, readonly = route
+        _, root, parts, readonly = self.route(path)
         if not readonly:
-            return self.workspace.download_authorized_file_to_path(self.scope(normalized), target_path, max_bytes)
+            return self.workspace.download_authorized_file_to_path("/" + "/".join(parts), target_path, max_bytes)
         with open_regular_file_fd(root, parts) as (source_fd, info):
             if info.st_size > max_bytes:
                 raise FileTransferLimitError("file exceeds transfer limit")
@@ -143,6 +132,15 @@ class RuntimeFiles:
                 if entry["is_dir"]:
                     pending.append((entry["path"], depth + 1))
         return sorted(entries, key=lambda item: item["path"])
+
+    def file_size(self, path: str) -> int | None:
+        """返回普通文件大小，目录交给调用方遍历。"""
+        _, root, parts, _ = self.route(path)
+        try:
+            with open_regular_file_fd(root, parts) as (_, info):
+                return info.st_size
+        except IsADirectoryError:
+            return None
 
     def _write_root(self, scope: str) -> str:
         """写入当前 Workdir 时要求目录仍存在，其他 Workspace 路径沿用自身权限。"""

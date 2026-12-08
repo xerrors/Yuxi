@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 
 from yuxi.modules.extensions.tools.builtin.file_context import resolve_file_context
 from yuxi.modules.extensions.tools.registry import tool
-from yuxi.modules.workspace.runtime_paths import normalize_artifact_path
+from yuxi.modules.workspace.filesystem import Workspace
+from yuxi.modules.workspace.runtime_paths import normalize_artifact_path, runtime_workdir_path, workspace_scope_from_runtime_path
 
 
 class PresentArtifactsInput(BaseModel):
@@ -28,7 +29,7 @@ PRESENT_ARTIFACTS_DESCRIPTION = """
 3. 这些文件需要支持下载或预览
 
 注意事项：
-1. 可以传入当前 Project Workdir、User Data 或已授权 Skills 中的普通文件
+1. 可以传入当前用户 Workspace 中的普通文件
 2. 不要传入中间过程文件，只有真正需要给用户看的结果文件才调用
 3. 可以一次传多个文件
 """
@@ -48,7 +49,10 @@ def present_artifacts(
 ) -> Command:
     """登记当前用户可见的普通文件，使前端展示给用户。"""
     try:
-        normalized_paths = [_normalize_presented_artifact_path(filepath, runtime) for filepath in filepaths]
+        uid, workdir_relative_path = resolve_file_context(runtime)
+        workspace = Workspace(uid)
+        workdir_path = runtime_workdir_path(workdir_relative_path)
+        normalized_paths = [_normalize_presented_artifact_path(filepath, workspace, workdir_path) for filepath in filepaths]
     except ValueError as exc:
         return Command(update={"messages": [ToolMessage(content=f"Error: {exc}", tool_call_id=tool_call_id, status="error")]})
 
@@ -60,18 +64,12 @@ def present_artifacts(
     )
 
 
-def _normalize_presented_artifact_path(filepath: str, runtime: ToolRuntime) -> str:
-    """校验交付物属于当前用户可见的普通文件。"""
-    from yuxi.modules.agents.runtime.sandbox.backend import UserSandboxBackend
-
-    runtime_context = runtime.context
-    uid, workdir_relative_path = resolve_file_context(runtime)
-
-    normalized_path = normalize_artifact_path(getattr(runtime_context, "workdir_path", None), filepath)
-    backend = UserSandboxBackend(
-        uid=str(uid),
-        workdir_path=workdir_relative_path,
-    )
-    if not backend.regular_file_exists(normalized_path):
-        raise ValueError(f"文件不存在或不是普通文件: {filepath}")
+def _normalize_presented_artifact_path(filepath: str, workspace: Workspace, workdir_path: str) -> str:
+    """校验交付物是当前 Workspace 中的可读取普通文件。"""
+    normalized_path = normalize_artifact_path(workdir_path, filepath)
+    try:
+        scope = workspace_scope_from_runtime_path(normalized_path)
+        workspace.stat_readable_file(scope)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"文件不存在或不是普通文件: {filepath}") from exc
     return normalized_path

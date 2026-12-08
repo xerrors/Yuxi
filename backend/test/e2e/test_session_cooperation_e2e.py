@@ -40,6 +40,7 @@ from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.modules.agents.runtime.sandbox import UserSandboxBackend, get_sandbox_provider
+from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.system.options import system_options
 from yuxi.modules.system.repositories.options import get_option
 from yuxi.modules.system.services.options import invalidate_option_cache
@@ -229,7 +230,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         assert child_turn.status_code == 200 and output_text(child_turn.json()["yuxi"]["output"]) == OUTPUT
         assert json.loads(child["config_snapshot"])["system_prompt"].count("用户工作区 agents/AGENTS.md") == 0
         provider = get_sandbox_provider()
-        backend = UserSandboxBackend(uid=uid, workdir_path=root["workdir_path"])
+        backend = WorkspaceFileBackend(uid=uid, workdir_path=root["workdir_path"])
         missing_path = path + ".missing.txt"
         for read_result in [await asyncio.to_thread(backend.read, missing_path), await backend.aread(missing_path)]:
             assert read_result.error == f"File '{missing_path}' not found"
@@ -239,9 +240,10 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             assert read_result.error is None and read_result.file_data["content"] == "write then read verified"
         temporary = f"/tmp/cooperation-{uuid.uuid4().hex}"
         if sandbox_backend == "cube":
+            sandbox = UserSandboxBackend(uid=uid, workdir_path=root["workdir_path"])
             connection = await asyncio.to_thread(provider.get, uid)
             assert connection is not None
-            assert (await asyncio.to_thread(backend.execute, f"printf transient > {temporary}")).exit_code == 0
+            assert (await asyncio.to_thread(sandbox.execute, f"printf transient > {temporary}")).exit_code == 0
         # 两种后端都保留 Project 文件；持久 VM 额外保留同一 /tmp 与执行身份。
         for target in (thread_id, child["thread_id"]):
             compressed = await e2e_client.post(f"/api/v1/agents/sessions/{target}/compress", headers=e2e_headers)
@@ -249,14 +251,14 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             preserved = await backend.aread(path)
             assert preserved.error is None and preserved.file_data["content"] == "cooperation verified"
             if sandbox_backend == "cube":
-                preserved = await asyncio.to_thread(backend.execute, f"cat {temporary}")
+                preserved = await asyncio.to_thread(sandbox.execute, f"cat {temporary}")
                 assert preserved.exit_code == 0 and preserved.output == "transient"
                 assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
         if sandbox_backend == "cube":
-            preserved = await asyncio.to_thread(backend.execute, f"cat {path} && cat {temporary}")
+            preserved = await asyncio.to_thread(sandbox.execute, f"cat {path} && cat {temporary}")
             assert preserved.exit_code == 0 and preserved.output == "cooperation verifiedtransient"
             assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
-            assert (await asyncio.to_thread(backend.execute, f"rm -- {temporary}")).exit_code == 0
+            assert (await asyncio.to_thread(sandbox.execute, f"rm -- {temporary}")).exit_code == 0
         else:
             async with asyncio.timeout(30):
                 while True:

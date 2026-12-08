@@ -138,4 +138,4 @@ def _platform_tool_names() -> set[str]:
         YuxiMemoryMiddleware(""),
         PluginLoaderMiddleware(),
     )
-    return {tool.name for middleware in middlewares for tool in middleware.tools}
+    return {tool.name for middleware in middlewares for tool in middleware.tools} | {"execute"}
