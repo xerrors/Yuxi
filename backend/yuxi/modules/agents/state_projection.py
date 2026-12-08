@@ -37,6 +37,9 @@ def build_pending_interrupt_payload(interrupts: list, thread_id: str) -> dict[st
         return {"status": "cooperation_waiting", "thread_id": thread_id, "waits": waits}
 
     payload = coerced_items[0]
+    if payload.get("kind") == "browser_takeover":
+        return {**payload, "thread_id": thread_id, "status": "browser_takeover_required"}
+
     approval = _build_tool_approval_payload(payload)
     if approval is not None:
         return {"status": "human_approval_required", "approval": approval, "thread_id": thread_id}

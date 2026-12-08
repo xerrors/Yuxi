@@ -6,29 +6,50 @@ import json
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from psycopg import sql
-from sqlalchemy import text, update
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
+from psycopg import AsyncConnection, sql
+from psycopg.rows import dict_row
+from sqlalchemy import select, text, update
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from test.integration.support.module_audit import isolated_audit_store, serve_http
+from test.support.postgres import postgres_dsn
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.extensions.devices import devices
+from yuxi.api.routers.public_v1.agents import public_agents_router
+from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.definitions import DEFAULT_SHARE_CONFIG
+from yuxi.modules.agents.repositories.turn import AgentTurnRepository
+from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services import turns
+from yuxi.modules.agents.services.execution import build_pending_interrupt_payload
+from yuxi.modules.extensions.plugins.abridge import browser_view, managed_browser, takeover
 from yuxi.modules.sandbox.cube import provider as cube_provider
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
-from yuxi.modules.extensions.plugins.abridge import browser_view, managed_browser
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import BrowserBinding
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
+from yuxi.modules.extensions.plugins.abridge.takeover_tool import request_browser_takeover
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.repositories.login_sessions import LoginSessionRepository
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.workspace.models import Project
+from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import DomainError, StateConflictError, UpstreamError
 
@@ -95,6 +116,8 @@ async def gateway(monkeypatch):
             state.mode = "human"
         elif action == "release":
             state.mode = "agent"
+            if getattr(state, "drop_release_reply", False):
+                raise RuntimeError("fixture dropped the response after release")
         elif action == "disconnect":
             connections.pop(connection)
             loop.call_soon_threadsafe(state.disconnected.set)
@@ -125,6 +148,7 @@ async def gateway(monkeypatch):
     app = FastAPI()
     app.add_exception_handler(DomainError, domain_error_handler)
     app.include_router(devices, prefix="/api")
+    app.include_router(public_agents_router, prefix="/api")
     async with isolated_audit_store(monkeypatch) as (_, sessions):
         async with sessions() as db:
             schema = await db.scalar(text("SELECT current_schema()"))
@@ -200,6 +224,7 @@ async def gateway(monkeypatch):
             async with serve_http(app) as http:
                 yield SimpleNamespace(
                     http=http,
+                    schema=schema,
                     url=str(http.base_url).replace("http://", "ws://").rstrip("/") + VIEW,
                     tokens=tokens,
                     sessions=sessions,
@@ -517,3 +542,261 @@ async def test_first_frame_deadline_and_binary_budget(gateway, monkeypatch):
                     await ws.recv()
                 except ConnectionClosed as closed:
                     assert closed.rcvd.code == 1008
+
+
+class TakeoverGraphState(TypedDict, total=False):
+    """由工具写入的恢复结果。"""
+
+    result: dict
+
+
+@pytest_asyncio.fixture
+async def app_takeover(gateway, monkeypatch, tmp_path):
+    """以真实 APP Key、PG checkpoint 及现有托管浏览器网关建立等待点。"""
+    monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
+    (user_workspace_dir("end-user") / "projects/takeover").mkdir(parents=True)
+    settings = AbridgeConnection("http://bridge.internal", "https://bridge.example", True, allow_shadow_managed_browser=True)
+    monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(managed_browser, "get_sandbox_provider", lambda: gateway.provider)
+
+    key = "yxkey_browser_takeover_fixture"
+    app_id = "fixture-app"
+    uid = "end-user"
+    thread_id = "app-takeover-thread"
+    turn_id = "app-takeover-turn"
+    run_id = "app-takeover-interrupted"
+    async with gateway.sessions() as db:
+        app_key = APIKey(
+            key_hash=hashlib.sha256(key.encode()).hexdigest(),
+            key_prefix="yxkey_",
+            name="takeover",
+            user_id=gateway.owner.id,
+            access_level="agents",
+            app_id=app_id,
+            created_by=gateway.owner.uid,
+        )
+        db.add_all(
+            [
+                app_key,
+                UserSandbox(uid=uid, generation=7, sandbox_id="cube-owner", state="running", envd_token="fixture", operation_id="app"),
+                Agent(
+                    slug="takeover-agent",
+                    backend_id="ChatbotAgent",
+                    name="Takeover fixture",
+                    created_by=gateway.owner.uid,
+                    share_config=DEFAULT_SHARE_CONFIG.copy(),
+                    visibility="shared",
+                ),
+                Project(
+                    id="takeover-project", uid=uid, selection_status="implicit", directory_mode="managed", workdir_path="projects/takeover"
+                ),
+            ]
+        )
+        await db.flush()
+        session = Session(
+            thread_id=thread_id,
+            uid=uid,
+            app_id=app_id,
+            agent_id="takeover-agent",
+            project_id="takeover-project",
+            config_snapshot={"model": "test:chat", "tool_approval_mode": "default"},
+        )
+        db.add(session)
+        await db.flush()
+        turn = AgentTurn(id=turn_id, thread_id=thread_id, uid=uid, app_id=app_id, status="running", current_run_id=run_id)
+        run = AgentRun(
+            id=run_id,
+            thread_id=thread_id,
+            runtime_scope_id=thread_id,
+            agent_slug="takeover-agent",
+            uid=uid,
+            app_id=app_id,
+            api_key_id=app_key.id,
+            turn_id=turn_id,
+            session_record_id=session.id,
+            input_payload={},
+            status="interrupted",
+            run_type="chat",
+        )
+        db.add(turn)
+        await db.flush()
+        db.add(run)
+        await db.commit()
+        scope = ActorScope(uid=uid, app_id=app_id, api_key_id=app_key.id)
+
+    async def tool_node(_state):
+        """运行真实 aBridge 工具，中断由 PostgreSQL saver 持久化。"""
+        runtime = SimpleNamespace(context=SimpleNamespace(actor_scope=scope))
+        result = await request_browser_takeover.coroutine(reason="请登录测试页面", runtime=runtime)
+        return {"result": result}
+
+    async def deliver(new_run_id):
+        """从独立事务确认投递前已提交原轮次的继续执行。"""
+        async with gateway.sessions() as db:
+            assert (await db.get(AgentRun, new_run_id)).status == "pending"
+        return True
+
+    monkeypatch.setattr(turns, "deliver", deliver)
+    async with await AsyncConnection.connect(
+        postgres_dsn(), autocommit=True, prepare_threshold=0, row_factory=dict_row, options=f"-csearch_path={gateway.schema}"
+    ) as connection:
+        saver = AsyncPostgresSaver(connection)
+        await saver.setup()
+        builder = StateGraph(TakeoverGraphState)
+        builder.add_node("browser", tool_node)
+        builder.add_edge(START, "browser")
+        builder.add_edge("browser", END)
+        graph = builder.compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": thread_id}}
+        result = await graph.ainvoke({}, config)
+        interrupt = build_pending_interrupt_payload(result["__interrupt__"], thread_id)
+        assert interrupt["status"] == "browser_takeover_required"
+        waitpoint = takeover.takeover_waitpoint(interrupt, run_id, turn_id)
+        async with gateway.sessions() as db:
+            repo = AgentTurnRepository(db)
+            await repo.set_waiting(await repo.get(turn_id, for_update=True), run_id=run_id, waitpoint=waitpoint)
+            await db.commit()
+        yield SimpleNamespace(
+            gateway=gateway,
+            graph=graph,
+            config=config,
+            waitpoint=waitpoint,
+            turn_id=turn_id,
+            run_id=run_id,
+            app_key_id=scope.api_key_id,
+            headers={"Authorization": "Bearer " + key, "X-End-User-Id": "external-user"},
+            public=f"/api/v1/agents/sessions/{thread_id}/turns/{turn_id}",
+            viewer=f"/api/devices/browser-takeover/{turn_id}/{waitpoint['id']}",
+        )
+
+
+@pytest.mark.parametrize("failure", ["none", "resume", "release-reply"])
+async def test_app_takeover_authorizes_redeems_once_and_resumes_same_turn(app_takeover, monkeypatch, failure):
+    """真实 HTTP 与 PG 上核对同一身份、兑换并发、二进制画面和原检查点恢复。"""
+    app = app_takeover
+    http = app.gateway.http
+    snapshot = await http.get(app.public, headers=app.headers)
+    assert snapshot.status_code == 200, snapshot.text
+    waitpoint = snapshot.json()["yuxi"]["waitpoint"]
+    assert waitpoint["kind"] == "browser_takeover" and waitpoint["run_id"] == app.run_id
+    assert waitpoint["reason"] == "请登录测试页面" and "browser" not in waitpoint
+    assert not urlsplit(waitpoint["url"]).fragment
+    authorize_url = app.public + "/browser-takeover/authorize"
+    request = {"waitpoint_id": waitpoint["id"]}
+    denied = await http.post(authorize_url, json=request, headers={**app.headers, "X-End-User-Id": "different-user"})
+    assert denied.status_code == 404
+    without_end_user = await http.post(authorize_url, json=request, headers={"Authorization": app.headers["Authorization"]})
+    assert without_end_user.status_code == 422
+    authorized = await http.post(authorize_url, json=request, headers=app.headers)
+    assert authorized.status_code == 200, authorized.text
+    assert authorized.headers["cache-control"] == "no-store"
+    ticket = urlsplit(authorized.json()["url"]).fragment.removeprefix("ticket=")
+    wrong_ticket = await http.post(app.viewer + "/redeem", json={"ticket": "0" * 64, "viewer_token": "9" * 64})
+    assert wrong_ticket.status_code == 403
+
+    async def redeem(token):
+        """兑换响应由真实数据库事务决定。"""
+        return await http.post(app.viewer + "/redeem", json={"ticket": ticket, "viewer_token": token})
+
+    tokens = ["1" * 64, "2" * 64]
+    # 两个 HTTP 请求都先读到 requested，再争用实际事务锁。
+    barrier = asyncio.Barrier(2)
+    original_lock = AgentTurnRepository.lock_browser_takeovers
+
+    async def synchronize(repo, uid):
+        """固定需要在锁里刷新 Turn 的竞态顺序。"""
+        async with asyncio.timeout(3):
+            await barrier.wait()
+        await original_lock(repo, uid)
+
+    with monkeypatch.context() as race:
+        race.setattr(AgentTurnRepository, "lock_browser_takeovers", synchronize)
+        responses = await asyncio.gather(*(redeem(token) for token in tokens))
+    assert sorted(response.status_code for response in responses) == [204, 409]
+    token = tokens[next(index for index, response in enumerate(responses) if response.status_code == 204)]
+    assert (await redeem(token)).status_code == 204
+    assert (await http.post(authorize_url, json=request, headers=app.headers)).status_code == 409
+    auth = {"Authorization": "Bearer " + token}
+    premature_complete = await http.post(app.viewer + "/complete", headers=auth)
+    assert premature_complete.status_code == 409 and premature_complete.json()["detail"]["code"] == "browser_takeover_not_returned"
+
+    url = str(http.base_url).replace("http://", "ws://").rstrip("/") + app.viewer + "/view"
+    async with connect(url, origin=ORIGIN) as websocket:
+        await websocket.send(json.dumps({"token": token}))
+        ready = json.loads(await websocket.recv())
+        assert ready["mode"] == "agent" and "token" not in ready
+        assert await websocket.recv() == b"RFB 003.008\n"
+        body = {key: ready[key] for key in ("instance_id", "connection_id")}
+
+        async def control(action, data=body):
+            """通过产品接管端点操作当前 WebSocket。"""
+            return await http.post(app.viewer + "/control", json={**data, "action": action}, headers={"Authorization": "Bearer " + token})
+
+        stale = await control("takeover", {**body, "connection_id": "stale"})
+        assert stale.status_code == 409
+        premature = await control("release")
+        assert premature.status_code == 409
+        taken = await control("takeover")
+        assert taken.status_code == 200 and taken.json()["mode"] == "requesting", taken.text
+        app.gateway.state.drained = True
+        assert (await control("status")).json()["mode"] == "human"
+        if failure == "resume":
+            original_resume = turns.resume_turn
+
+            async def fail_first(**kwargs):
+                """模拟交还已提交而恢复入口暂时失败。"""
+                monkeypatch.setattr(turns, "resume_turn", original_resume)
+                raise UpstreamError("恢复投递暂不可用")
+
+            monkeypatch.setattr(turns, "resume_turn", fail_first)
+        app.gateway.state.drop_release_reply = failure == "release-reply"
+        released = await control("release")
+        if failure != "none":
+            assert released.status_code == 503 and app.gateway.state.mode == "agent"
+        else:
+            assert released.status_code == 200 and released.json()["mode"] == "agent", released.text
+
+    # 来宾已交还而回执丢失时，重连确认 agent 状态，再消费等待点。
+    if failure == "release-reply":
+        assert (await http.post(app.viewer + "/complete", headers=auth)).status_code == 409
+        async with connect(url, origin=ORIGIN) as websocket:
+            await websocket.send(json.dumps({"token": token}))
+            assert json.loads(await websocket.recv())["mode"] == "agent"
+    # 断开原观看连接后照样恢复或确认既有回执，不重复消费等待点。
+    assert (await http.post(app.viewer + "/complete", headers=auth)).status_code == 204
+    assert (await http.post(app.viewer + "/complete", headers=auth)).status_code == 204
+    async with app.gateway.sessions() as db:
+        turn = await db.get(AgentTurn, app.turn_id)
+        assert turn.status == "running" and turn.waitpoint is None and turn.current_run_id != app.run_id
+        restored = (await db.scalars(select(AgentRun).where(AgentRun.resume_from_run_id == app.run_id))).all()
+        assert len(restored) == 1
+        run = restored[0]
+        assert (
+            run.id == turn.current_run_id
+            and run.resume_from_run_id == app.run_id
+            and run.turn_id == app.turn_id
+            and run.api_key_id == app.app_key_id
+        )
+        message = await db.get(Message, run.input_message_id)
+        resume = message.extra_metadata["resume"]
+        assert resume == {"status": "returned"}
+    assert (await app.graph.ainvoke(Command(resume=resume), app.config))["result"] == {"status": "returned"}
+
+
+async def test_app_takeover_link_expires_five_minutes_after_publication(app_takeover, monkeypatch):
+    """正确 APP 的未兑换票据在五分钟边界被拒绝，原任务仍等待。"""
+    app = app_takeover
+    authorize_url = app.public + "/browser-takeover/authorize"
+    request = {"waitpoint_id": app.waitpoint["id"]}
+    deadline = app.waitpoint["expires_at"]
+    monkeypatch.setattr(takeover, "_now", lambda: deadline - 1)
+    authorized = await app.gateway.http.post(authorize_url, json=request, headers=app.headers)
+    assert authorized.status_code == 200 and authorized.json()["expires_at"] == deadline
+    ticket = urlsplit(authorized.json()["url"]).fragment.removeprefix("ticket=")
+    monkeypatch.setattr(takeover, "_now", lambda: deadline)
+    result = await app.gateway.http.post(app.viewer + "/redeem", json={"ticket": ticket, "viewer_token": "3" * 64})
+    assert result.status_code == 409 and result.json()["detail"]["code"] == "browser_takeover_expired"
+    async with app.gateway.sessions() as db:
+        turn = await db.get(AgentTurn, app.turn_id)
+        assert turn.status == "waiting" and turn.waitpoint["browser"]["phase"] == "requested"
+        assert await db.scalar(select(AgentRun.id).where(AgentRun.resume_from_run_id == app.run_id)) is None

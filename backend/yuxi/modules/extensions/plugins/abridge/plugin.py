@@ -3,6 +3,7 @@
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.extensions.mcp.config import BuiltinMCP
 from yuxi.modules.extensions.plugins.abridge.prompt import DEVICE_TOOLS_PROMPT
+from yuxi.modules.extensions.plugins.abridge.takeover_tool import request_browser_takeover
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
 from yuxi.modules.models.messages import append_system_prompt
 from yuxi.shared.errors import StateConflictError
@@ -16,6 +17,7 @@ class AbridgePlugin(YuxiPlugin):
     description = "操作已授权设备的浏览器、桌面和文件，并展示设备画面。"
     entry_skill = "abridge"
     skills = ("abridge", "chat-widgets")
+    tools = (request_browser_takeover,)
     mcps = (
         BuiltinMCP(
             slug="abridge",

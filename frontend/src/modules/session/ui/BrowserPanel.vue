@@ -31,7 +31,7 @@
           {{ statusText }}
         </span>
         <a-button
-          v-if="!writable && controlBusy !== 'release'"
+          v-if="!writable && !retryRelease && controlBusy !== 'release'"
           shape="round"
           type="primary"
           :disabled="phase !== 'ready' || Boolean(controlBusy) || (takeoverChosen && mode === 'requesting')"
@@ -41,13 +41,13 @@
           {{ mode === 'human' ? '恢复控制' : '取得控制权' }}
         </a-button>
         <a-button
-          v-if="phase === 'ready' && mode === 'human'"
+          v-if="phase === 'ready' && (mode === 'human' || retryRelease)"
           shape="round"
           :disabled="Boolean(controlBusy)"
           :loading="controlBusy === 'release'"
           title="将浏览器控制权交还给 Agent"
           @click="control('release')"
-        >停止控制</a-button>
+        >{{ viewerApi ? '交还给智能体' : '停止控制' }}</a-button>
       </div>
       <a-button
         type="text"
@@ -73,14 +73,17 @@ import { useUserStore } from '@/modules/identity'
 const RFB = noVNC.default ?? noVNC
 const props = defineProps({
   active: { type: Boolean, default: false },
-  threadId: { type: String, default: null }
+  threadId: { type: String, default: null },
+  viewerApi: { type: Object, default: null }
 })
 const user = useUserStore()
+const api = computed(() => props.viewerApi ?? devicesApi)
 const screen = ref(null)
 const phase = ref('idle')
 const mode = ref('agent')
 const error = ref('')
 const controlBusy = ref('')
+const retryRelease = ref(false)
 const provisioning = ref(false)
 const requiresConnection = ref(false)
 const takeoverChosen = ref(false)
@@ -126,6 +129,7 @@ function disconnect() {
   phase.value = 'idle'
   mode.value = 'agent'
   controlBusy.value = ''
+  retryRelease.value = false
   provisioning.value = false
   requiresConnection.value = false
   error.value = ''
@@ -162,10 +166,10 @@ async function connect(provision = false) {
   requestAbort = new AbortController()
   const signal = requestAbort.signal
   try {
-    if (provision) {
+    if (provision && !props.viewerApi) {
       // 总期限包含 POST、轮询间隔和 GET，不随 connecting 响应重新计时。
       provisionDeadline = setTimeout(() => fail('连接浏览器超时，请重试', true), 60000)
-      let result = await devicesApi.connectSandboxBrowser({ signal })
+      let result = await api.value.connectSandboxBrowser({ signal })
       while (current() && result?.status !== 'ready') {
         // 登记已完成但扩展尚未上线时，状态 GET 返回 offline。
         if (!['connecting', 'offline'].includes(result?.status)) {
@@ -173,13 +177,13 @@ async function connect(provision = false) {
         }
         await waitForBrowserPoll(signal)
         if (!current()) return
-        result = await devicesApi.getSandboxBrowser({ signal })
+        result = await api.value.getSandboxBrowser({ signal })
       }
     }
     if (!current()) return
     clearTimeout(provisionDeadline)
     provisioning.value = false
-    transport = devicesApi.openSandboxBrowserViewer({
+    transport = api.value.openSandboxBrowserViewer({
       onReady(socket, ready) {
         if (!current()) return
         lease = ready
@@ -203,7 +207,7 @@ async function connect(provision = false) {
       },
       onError: (cause) => fail(
         cause.code === 'sandbox_busy' ? '环境正在操作，请稍后重试' : cause.message,
-        cause.code === 'browser_view_not_ready'
+        !props.viewerApi && cause.code === 'browser_view_not_ready'
       ),
       onClose: () => fail('浏览器观看已断开，请重新连接；接管状态不会自动解除')
     })
@@ -220,6 +224,7 @@ async function control(action) {
   controlBusy.value = action
   clearTimeout(pollTimer)
   error.value = ''
+  if (action === 'release' && props.viewerApi) retryRelease.value = true
   if (action !== 'status') {
     takeoverChosen.value = action === 'takeover'
     writable.value = false
@@ -227,7 +232,7 @@ async function control(action) {
     currentRfb.focusOnClick = false
   }
   try {
-    const result = await devicesApi.controlSandboxBrowser({
+    const result = await api.value.controlSandboxBrowser({
       instance_id: lease.instance_id, connection_id: lease.connection_id, action
     }, { signal: requestAbort.signal })
     if (generation !== currentGeneration) return
@@ -263,7 +268,11 @@ function schedulePoll() {
   }
 }
 
-watch([() => props.active, () => props.threadId, () => user.token, () => user.userId], disconnect, { flush: 'sync' })
+watch([
+  () => props.active, () => props.threadId, () => props.viewerApi,
+  () => props.viewerApi ? null : user.token,
+  () => props.viewerApi ? null : user.userId
+], disconnect, { flush: 'sync' })
 onMounted(() => { if (props.active) void connect() })
 onDeactivated(disconnect)
 onBeforeUnmount(disconnect)

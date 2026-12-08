@@ -45,6 +45,12 @@ const router = createRouter({
       ]
     },
     {
+      path: '/browser-takeover/:turnId/:waitpointId',
+      name: 'BrowserTakeover',
+      component: () => import('../../pages/BrowserTakeoverView.vue'),
+      meta: { requiresAuth: false }
+    },
+    {
       path: '/login',
       name: 'login',
       component: () => import('../../pages/LoginView.vue'),
@@ -212,6 +218,7 @@ router.beforeEach((to) => {
 
 // 已有凭据的身份恢复仍在导航跟踪之后，服务异常沿用 App 的重试界面。
 router.beforeResolve(async (to) => {
+  if (to.name === 'BrowserTakeover') return
   const requiresAdmin = to.matched.some((record) => record.meta.requiresAdmin)
   const isDashboard = to.name === 'SystemManage' && ['overview', 'feedback'].includes(to.query.tab)
   const requiresSuperAdmin = isDashboard || to.matched.some((record) => record.meta.requiresSuperAdmin)
