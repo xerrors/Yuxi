@@ -16,13 +16,10 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import SCHEDULED_SCRIPT_RESULT, build_chat_input_message
 from yuxi.modules.agents.models.cooperation import CooperationRuntime
-from yuxi.modules.agents.models.scheduled_tasks import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
 from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
-from yuxi.modules.agents.runtime.sandbox.script_check import SCRIPT_TIMEOUT_SECONDS, read_check_script
 from yuxi.modules.agents.runtime.tool_approval import normalize_tool_approval_mode
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.input_config import configured_agent_context, resolve_agent_run_model_spec
@@ -31,6 +28,9 @@ from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.background_jobs.dispatch import BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS, dispatch_job, register_job_in_session
 from yuxi.modules.identity.models import User
+from yuxi.modules.schedules.models import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
+from yuxi.modules.schedules.script_execution import SCRIPT_TIMEOUT_SECONDS, read_check_script
 from yuxi.modules.workspace.paths import normalize_workdir_path
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
 from yuxi.modules.workspace.services.bindings import resolve_session_workdir_binding

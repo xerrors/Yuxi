@@ -10,6 +10,8 @@ import pytest
 from yuxi.modules.sandbox.cube.adapter import Environment, connect_events
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.managed_process import CommandIdentity, ProcessProbeResult
+from yuxi.modules.schedules import script_execution
+from yuxi.shared.errors import StateConflictError
 
 
 @pytest.fixture
@@ -129,3 +131,32 @@ def test_stale_managed_command_cannot_reach_a_new_cube_generation():
     identity = CommandIdentity("a" * 32, "one", "thread")
     ref = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": "b" * 32, "pgid": 4242}
     assert value.probe_managed(identity, ref, "cancelled") == ProcessProbeResult("unknown")
+
+
+async def test_scheduled_script_rechecks_cube_ownership_after_prepare(provider, monkeypatch, tmp_path):
+    """恢复 Cube 的等待期间撤销计划时，执行端不得发送启动请求。"""
+    allowed = True
+    started = tmp_path / "started"
+
+    def prepare(*args):
+        """模拟环境准备期间从另一个请求暂停任务。"""
+        nonlocal allowed
+        allowed = False
+        return Environment("fixture", "", "")
+
+    def stream_internal_command(*args, **kwargs):
+        """启动请求的落盘回执用于观察真实传输边界。"""
+        started.touch()
+        raise AssertionError("暂停后不应发送启动请求")
+
+    monkeypatch.setattr(provider, "_ensure", prepare)
+    monkeypatch.setattr(provider.adapter, "stream_internal_command", stream_internal_command)
+    monkeypatch.setattr(script_execution, "scheduled_check_owner", lambda *args: "fixture" if allowed else None)
+    monkeypatch.setattr(script_execution, "get_sandbox_provider", lambda: provider)
+    context = SimpleNamespace(
+        job_id="job", worker_id="owner", payload={"uid": "fixture", "cursor": None, "scheduled_for": "2030-01-01T00:00:00Z"}
+    )
+
+    with pytest.raises(StateConflictError, match="租约已失效"):
+        await script_execution.run_check_script(context, "printf harmless")
+    assert not started.exists()

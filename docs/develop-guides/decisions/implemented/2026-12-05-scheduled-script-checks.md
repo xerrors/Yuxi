@@ -4,7 +4,7 @@
 
 类型：simplification
 
-Owner：backend/yuxi/modules/agents/services/scheduled_tasks.py
+Owner：backend/yuxi/modules/schedules/script_checks.py
 
 ## 问题
 

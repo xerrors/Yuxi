@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：backend/yuxi/modules/agents/services/scheduled_tasks.py
+Owner：backend/yuxi/modules/schedules/service.py
 
 ## 问题
 
@@ -12,7 +12,7 @@ Owner：backend/yuxi/modules/agents/services/scheduled_tasks.py
 
 ### 实现方案
 
-定时任务的每次触发都向一个 Agent 会话提交输入，因此定义、触发记录和运行历史归入 Agent 域。模型、仓储和用例分别放在该域三个对应目录的 `scheduled_tasks.py` 中。页面和 worker 直接使用调度服务。定时任务部署插件封装任务管理工具和一个入口 Skill。用户在智能体配置中选择插件，对话内加载后才向模型披露工具。创建从持久 Run 和个人会话读取用户、项目和智能体，使用 Turn ID 与工具调用 ID 生成稳定创建键。更新、暂停、删除按任务 ID 查询并锁定当前用户、项目、智能体范围内的同一行。任务定义与页面共用定时任务服务和 PostgreSQL，具体用法见[智能体配置](../../../agents/agents-config.md#定时运行)。
+计划定义、触发记录、调度和脚本检查归入 `modules/schedules`。页面和 worker 直接调用计划服务。计划触发复用 Agent 域的会话和 Input 用例。定时任务部署插件提供管理工具和入口 Skill。用户在智能体配置中选择插件，对话内加载后才向模型披露工具。创建从持久 Run 和个人会话读取用户、项目和智能体，使用 Turn ID 与工具调用 ID 生成稳定创建键。更新、暂停、删除按任务 ID 查询并锁定当前用户、项目、智能体范围内的同一行。页面和工具共用 PostgreSQL 中的任务定义，具体用法见[智能体配置](../../../agents/agents-config.md#定时运行)。
 
 创建采用默认审批。编辑「始终信任」任务可能把用户批准的旧指令替换成新指令，因此这类任务在页面编辑或恢复。用户在任务页面手动触发一次执行。暂停与软删除均可通过工具完成。定时任务没有应用归属，工具在写入前检查当前个人执行身份及 worker 租约，应用或 Key 发起的运行无法写入。
 

@@ -14,7 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-import yuxi.modules.agents.services.scheduled_tasks as service
+import yuxi.modules.schedules.service as service
 from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime
@@ -22,18 +22,18 @@ from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services.inputs import accept_message
-from yuxi.modules.agents.services.scheduled_tasks import _claim_due_run, _create_run_record
 from yuxi.modules.agents.services.scheduler import recover_pending_dispatches
 from yuxi.modules.identity.models import Department, User
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
+from yuxi.modules.schedules.service import _claim_due_run, _create_run_record
 from yuxi.modules.workspace.models import Project
 from yuxi.shared.datetime import utc_now
 

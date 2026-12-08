@@ -25,8 +25,8 @@ from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import send_openai_sse_response, serve_replay_handler
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
 from yuxi.modules.agents.services.memory_history import MemoryHistoryService
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
 

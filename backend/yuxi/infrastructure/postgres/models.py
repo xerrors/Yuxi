@@ -16,7 +16,7 @@ MODEL_MODULES = (
     "yuxi.modules.agents.models.session_commands",
     "yuxi.modules.agents.models.messages",
     "yuxi.modules.agents.models.feedback",
-    "yuxi.modules.agents.models.scheduled_tasks",
+    "yuxi.modules.schedules.models",
     "yuxi.modules.workspace.models",
     "yuxi.modules.identity.models",
     "yuxi.modules.extensions.skills.models",

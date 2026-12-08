@@ -9,13 +9,13 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-import yuxi.modules.agents.services.scheduled_tasks as service
+import yuxi.modules.schedules.service as service
 from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.identity.models import User
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.workspace.models import Project
 from yuxi.shared.errors import InvalidInputError, StateConflictError
 
@@ -194,12 +194,12 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
     from yuxi.modules.agents.models.inputs import AgentInput
     from yuxi.modules.agents.models.messages import Message
     from yuxi.modules.agents.models.runs import AgentRun
-    from yuxi.modules.agents.repositories.sandbox import SandboxRepository
     from yuxi.modules.agents.repositories.sessions import SessionRepository
     from yuxi.modules.agents.services import input_config, inputs, scheduler
-    from yuxi.modules.agents.services import scheduled_script_checks as checks
     from yuxi.modules.agents.services.execution import _input_graph_messages
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
+    from yuxi.modules.schedules import script_checks as checks
+    from yuxi.modules.schedules.repository import scheduled_check_owner
     from yuxi.modules.workspace.paths import user_workspace_dir
     from yuxi.workers import background_jobs as worker
 
@@ -298,18 +298,16 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
             background.lease_expires_at = background.started_at + timedelta(minutes=5)
             assert background.timeout_seconds == 30
 
-        sandbox_repo = SandboxRepository()
-        monkeypatch.setattr(
-            sandbox_repo,
-            "connect",
-            lambda: psycopg.connect(postgres_conninfo(os.environ["POSTGRES_URL"]), row_factory=dict_row, options=f"-csearch_path={schema}"),
-        )
-        assert sandbox_repo.scheduled_check_owner(check_id, "fixture-owner", background.payload["digest"]) == user.uid
-        assert sandbox_repo.scheduled_check_owner(check_id, "fixture-owner", "0" * 64) is None
+        def connect():
+            """用真实同步连接读取隔离的计划和作业租约。"""
+            return psycopg.connect(postgres_conninfo(os.environ["POSTGRES_URL"]), row_factory=dict_row, options=f"-csearch_path={schema}")
+
+        assert scheduled_check_owner(connect, check_id, "fixture-owner", background.payload["digest"]) == user.uid
+        assert scheduled_check_owner(connect, check_id, "fixture-owner", "0" * 64) is None
         async with sessions.begin() as db:
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": False})
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": True})
-        assert sandbox_repo.scheduled_check_owner(check_id, "fixture-owner", background.payload["digest"]) is None
+        assert scheduled_check_owner(connect, check_id, "fixture-owner", background.payload["digest"]) is None
         async with sessions.begin() as db:
             assert not await service.ScheduledAgentRepository(db).has_active_run(job["id"])
             background = await db.get(BackgroundJobRecord, check_id)

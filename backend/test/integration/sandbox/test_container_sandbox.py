@@ -23,6 +23,7 @@ from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, Sa
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.schedules import repository as schedule_repository
 from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
 
@@ -762,9 +763,9 @@ printf '%s' "$YUXI_CHECK_CURSOR"
     }
     digest = hashlib.sha256(fields["script"].encode()).hexdigest()
     monkeypatch.setattr(
-        SandboxRepository,
+        schedule_repository,
         "scheduled_check_owner",
-        lambda _repo, _job_id, owner, script_digest: "one" if owner == "live" and script_digest == digest else None,
+        lambda _connect, _job_id, owner, script_digest: "one" if owner == "live" and script_digest == digest else None,
     )
     before = {container["id"] for container in value.list_containers()["containers"]}
     with pytest.raises(SandboxConflictError, match="租约已失效"):

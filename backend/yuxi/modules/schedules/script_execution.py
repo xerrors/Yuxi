@@ -7,7 +7,8 @@ import threading
 from contextlib import suppress
 
 from yuxi.infrastructure.filesystem import await_io
-from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
+from yuxi.modules.sandbox.environment import get_sandbox_provider
+from yuxi.modules.schedules.repository import scheduled_check_owner
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.shared.errors import InvalidInputError, StateConflictError, UpstreamError
 
@@ -63,7 +64,7 @@ async def run_check_script(context, script: str) -> tuple[str, int, bool]:
 
     def require_check_owner() -> None:
         """Cube 准备或连接后，在发送启动请求前重新确认计划检查权。"""
-        owner = provider.repository.scheduled_check_owner(context.job_id, context.worker_id, digest)
+        owner = scheduled_check_owner(provider.repository.connect, context.job_id, context.worker_id, digest)
         if cancelled.is_set() or owner != uid:
             raise StateConflictError("计划检查作业租约已失效")
 

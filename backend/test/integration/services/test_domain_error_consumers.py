@@ -16,11 +16,11 @@ from test.integration.support.module_audit import isolated_audit_store
 from yuxi.infrastructure.redis import create_arq_redis_pool
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.services import scheduled_tasks as service
 from yuxi.modules.identity.models import User
+from yuxi.modules.schedules import service
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now
@@ -92,7 +92,7 @@ async def test_scheduled_dispatch_distinguishes_domain_rejection_from_transient_
 
         async with sessions() as observer:
             run = await observer.get(ScheduledAgentRun, "domain-run")
-            assert run.status == ("dispatching" if transient else "failed")
+            assert run.status == ("dispatching" if transient else "dispatch_failed")
             assert run.error_message == (None if transient else "智能体不存在或不可访问")
             assert run.dispatch_failures == (1 if transient else 0)
             assert run.retry_after == (now + timedelta(seconds=30) if transient else None)
@@ -107,7 +107,7 @@ async def test_scheduled_dispatch_distinguishes_domain_rejection_from_transient_
             async with sessions() as observer:
                 run = await observer.get(ScheduledAgentRun, "domain-run")
                 assert run.dispatch_failures == attempt
-                assert run.status == ("dispatching" if attempt == 2 else "failed")
+                assert run.status == ("dispatching" if attempt == 2 else "dispatch_failed")
         assert await service.recover_scheduled_dispatches() == 0
         async with sessions() as observer:
             run = await observer.get(ScheduledAgentRun, "domain-run")

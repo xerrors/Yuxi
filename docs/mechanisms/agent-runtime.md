@@ -126,7 +126,7 @@ worker 在 PostgreSQL 事务中领取到期的任务，保存一次触发的指�
 
 定义和会话绑定由 Agent 域管理。每次新建和首次新建后复用沿用任务自身的执行位置；指定当前会话时，后端从工具调用者解析本人、项目、智能体与活动根会话。页面按用户归属查询，Agent 工具进一步限定当前项目和智能体。
 
-计划定义的 `schedule_enabled` 保存用户开关，`status`、`stop_reason` 和下次时间反映当前可调度状态。截止时间内没有剩余排期时，计划显示已结束。任务详情可分别查看检查和已登记执行。`GET /api/scheduled-tasks/{job_id}/runs` 按用户归属查询，支持 `kind=all|check|execution`、`limit`（1–100，默认 10）和非负 `offset`。页面与工具在分页前使用同一阶段筛选。命中并登记的记录归入执行视图。历史缺少阶段信息的记录保留在全部视图中。未知、其他用户及已软删除任务均返回 404。新记录可能使相邻 offset 页移动，刷新从第一页重读。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/scheduled_tasks.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
+计划定义的 `schedule_enabled` 保存用户开关，`status`、`stop_reason` 和下次时间反映当前可调度状态。截止时间内没有剩余排期时，计划显示已结束。任务详情可分别查看检查和已登记执行。`GET /api/scheduled-tasks/{job_id}/runs` 按用户归属查询，支持 `kind=all|check|execution`、`limit`（1–100，默认 10）和非负 `offset`。页面与工具在分页前使用同一阶段筛选。命中并登记的记录归入执行视图。历史缺少阶段信息的记录保留在全部视图中。未知、其他用户及已软删除任务均返回 404。新记录可能使相邻 offset 页移动，刷新从第一页重读。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/schedules/repository.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
 
 ## 恢复和失败
 

@@ -9,7 +9,7 @@ from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.shared.errors import DomainError
 
 _CLEARABLE_SCHEDULE_FIELDS = ("check_script_path", "max_trigger_count", "ends_at")
@@ -131,7 +131,7 @@ async def upsert_scheduled_task(
 
     更新时按 ID 修改所填字段。返回任务 ID 和计划摘要。配置脚本时，摘要中的下次计划时间表示下次检查时间。
     """
-    from yuxi.modules.agents.services.scheduled_tasks import build_stable_id, create_scheduled_job, update_scheduled_job
+    from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, update_scheduled_job
 
     changes = {
         "name": name,
@@ -175,7 +175,7 @@ async def upsert_scheduled_task(
 @tool(args_schema=ScheduleTarget)
 async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     """暂停新定时检查和触发，已经登记计次的执行继续投递。"""
-    from yuxi.modules.agents.services.scheduled_tasks import update_scheduled_job
+    from yuxi.modules.schedules.service import update_scheduled_job
 
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         job = await update_scheduled_job(db=db, user=user, job_id=job_id, data={"enabled": False}, agent_session=session)
@@ -187,7 +187,7 @@ async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
 @tool(args_schema=ScheduleTarget)
 async def delete_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     """软删除指定任务，停止后续定时触发，保留已经产生的会话与执行记录。"""
-    from yuxi.modules.agents.services.scheduled_tasks import delete_scheduled_job
+    from yuxi.modules.schedules.service import delete_scheduled_job
 
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         if not await delete_scheduled_job(db=db, user=user, job_id=job_id, agent_session=session):

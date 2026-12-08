@@ -14,16 +14,17 @@ from yuxi.api.routers.schedules import scheduled_agents
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.inputs import AgentInput
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.input import AgentInputRepository
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
-from yuxi.modules.agents.services import input_config, inputs, scheduled_tasks
-from yuxi.modules.agents.services.scheduled_tasks import build_stable_id
+from yuxi.modules.agents.services import input_config, inputs
 from yuxi.modules.identity.models import Department, User
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.schedules import service as scheduled_tasks
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
+from yuxi.modules.schedules.service import build_stable_id
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now

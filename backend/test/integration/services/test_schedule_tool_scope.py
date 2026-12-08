@@ -15,13 +15,13 @@ from test.integration.support.postgres_schema import create_isolated_manager, dr
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
-from yuxi.modules.agents.services.scheduled_tasks import build_stable_id, create_scheduled_job, run_scheduled_job_now, update_scheduled_job
 from yuxi.modules.extensions.plugins.schedules import tools as schedules
 from yuxi.modules.identity.models import Department, User
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
+from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, run_scheduled_job_now, update_scheduled_job
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now

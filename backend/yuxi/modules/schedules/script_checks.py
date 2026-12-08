@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
-from yuxi.modules.agents.runtime.sandbox.script_check import read_check_script, run_check_script
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
+from yuxi.modules.schedules.script_execution import read_check_script, run_check_script
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import InvalidInputError
 from yuxi.shared.hashing import json_intent_hash

@@ -10,7 +10,10 @@ from sqlalchemy.orm import aliased
 
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import (
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.identity.models import User
+from yuxi.modules.schedules.models import (
     CHECK_OCCURRENCE_STATUSES,
     REGISTERED_OCCURRENCE_STATUSES,
     ScheduledAgentJob,
@@ -20,9 +23,6 @@ from yuxi.modules.agents.models.scheduled_tasks import (
     scheduled_occurrence_phase,
     scheduled_occurrence_source,
 )
-from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.identity.models import User
 from yuxi.shared.datetime import format_utc_datetime, utc_now
 
 
@@ -377,6 +377,31 @@ class ScheduledAgentRepository:
 async def delete_user_schedules(db: AsyncSession, *, uid: str) -> None:
     """账号删除事务移除其任务定义，历史由外键级联清理。"""
     await db.execute(delete(ScheduledAgentJob).where(ScheduledAgentJob.uid == uid))
+
+
+def scheduled_check_owner(connect, job_id: str, owner: str, script_digest: str) -> str | None:
+    """在执行器入口复核作业租约和当前仍可执行的计划检查。"""
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT users.uid
+            FROM background_jobs AS job
+            JOIN users ON users.uid = job.payload->>'uid'
+            JOIN scheduled_agent_runs AS occurrence ON occurrence.id = job.payload->>'run_id'
+            JOIN scheduled_agent_jobs AS plan ON plan.id = occurrence.job_id AND plan.uid = users.uid
+            WHERE job.id = %s AND job.worker_id = %s AND job.type = 'scheduled_script_check'
+              AND job.status = 'running' AND job.cancel_requested = 0
+              AND job.lease_expires_at > CURRENT_TIMESTAMP AND users.is_deleted = 0
+              AND job.started_at + job.timeout_seconds * INTERVAL '1 second' > CURRENT_TIMESTAMP
+              AND occurrence.status = 'checking' AND plan.deleted_at IS NULL
+              AND plan.check_script_path = job.payload->>'path'
+              AND plan.check_script_digest = job.payload->>'digest' AND plan.check_script_digest = %s
+              AND (plan.max_trigger_count IS NULL OR plan.trigger_count < plan.max_trigger_count)
+              AND (occurrence.trigger = 'manual' OR (plan.enabled AND (plan.ends_at IS NULL OR plan.ends_at > CURRENT_TIMESTAMP)))
+            """,
+            (job_id, owner, script_digest),
+        ).fetchone()
+    return row["uid"] if row else None
 
 
 def _history_conditions(kind: str) -> tuple:

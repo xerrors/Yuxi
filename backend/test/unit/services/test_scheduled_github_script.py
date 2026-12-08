@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from yuxi.modules.agents.services.scheduled_script_checks import parse_check_output
+from yuxi.modules.schedules.script_checks import parse_check_output
 
 SCRIPT = Path(__file__).resolve().parents[3] / "yuxi/modules/extensions/plugins/schedules/skills/scheduled-tasks/github-check.sh"
 STAMP = "2030-06-01T12:00:00Z"

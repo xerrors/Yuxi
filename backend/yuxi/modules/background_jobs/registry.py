@@ -56,7 +56,7 @@ JOB_DEFINITIONS = {
     for definition in (
         JobDefinition(
             "scheduled_script_check",
-            "yuxi.modules.agents.services.scheduled_script_checks",
+            "yuxi.modules.schedules.script_checks",
             "check_schedule_script",
             success_function="finish_schedule_script",
             failure_function="fail_schedule_script",
