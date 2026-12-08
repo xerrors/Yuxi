@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -29,9 +29,34 @@ class AgentTurnRepository:
         await self.db.flush()
         return turn
 
-    async def get(self, turn_id: str) -> AgentTurn | None:
+    async def get(self, turn_id: str, *, for_update: bool = False) -> AgentTurn | None:
         """按 ID 读取 Turn。"""
-        return await self.db.get(AgentTurn, turn_id)
+        return await self.db.get(
+            AgentTurn, turn_id, populate_existing=for_update, with_for_update={"key_share": True} if for_update else None
+        )
+
+    async def lock_browser_takeovers(self, uid: str) -> None:
+        """串行化同一沙盒用户首次兑换，锁在事务提交时释放。"""
+        await self.db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"browser-takeover:{uid}"},
+        )
+
+    async def has_active_browser_takeover(self, uid: str, turn_id: str) -> bool:
+        """判断同一沙盒上是否有相邻 Turn 正在控制浏览器。"""
+        browser = AgentTurn.waitpoint["browser"]
+        result = await self.db.scalar(
+            select(AgentTurn.id)
+            .where(
+                AgentTurn.uid == uid,
+                AgentTurn.id != turn_id,
+                AgentTurn.status == "waiting",
+                AgentTurn.waitpoint["kind"].as_string() == "browser_takeover",
+                browser["phase"].as_string().in_(("viewing", "returning")),
+            )
+            .limit(1)
+        )
+        return result is not None
 
     async def get_trace_id(self, turn_id: str) -> str | None:
         """读取本轮执行段已固化的 Trace，不借用其他轮次。"""

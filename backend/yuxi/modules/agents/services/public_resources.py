@@ -14,6 +14,13 @@ def public_run_error_message(message: str | None) -> str | None:
     return PUBLIC_RUN_FAILURE
 
 
+def public_waitpoint(waitpoint: dict | None) -> dict | None:
+    """浏览器接管只公开操作说明、入口路径和有效期。"""
+    if waitpoint and waitpoint.get("kind") == "browser_takeover":
+        return {key: waitpoint[key] for key in ("id", "run_id", "kind", "reason", "url", "expires_at")}
+    return waitpoint
+
+
 def turn_core(turn, run, *, started_at: datetime | None, status: str | None = None) -> dict:
     """从明确 Turn 与 Run 生成公开核心，不掩盖取消清理。"""
     if status is None:
@@ -43,7 +50,7 @@ def session_resource(session, turn, run, queued_count, last_active_at, unread, *
             "status": turn_status(turn, run),
             "current_run_id": turn.current_run_id,
             "result_run_id": turn.result_run_id,
-            "waitpoint": turn.waitpoint,
+            "waitpoint": public_waitpoint(turn.waitpoint),
         }
     status = current["status"] if current else "idle"
     if status == "queued" or (queued_count and not session.queue_paused and status in {"idle", "completed", "failed", "cancelled"}):

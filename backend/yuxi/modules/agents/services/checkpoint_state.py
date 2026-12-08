@@ -56,6 +56,7 @@ async def get_agent_state_view(
             await db.commit()
             checkpoint_id, values, interrupts = await _read_checkpoint_state(uid=current_uid, thread_id=thread_id)
             interrupt_payload = build_pending_interrupt_payload(interrupts, thread_id) if interrupts else None
+        interrupt_payload = _public_interrupt(interrupt_payload)
         response = {"agent_state": extract_agent_state(_projection_values(values))}
         if latest_run and latest_run.status == "interrupted" and interrupt_payload:
             turn = await AgentTurnRepository(db).get_for_scope(
@@ -88,6 +89,13 @@ async def get_agent_state_view(
     raise ResourceNotFoundError("对话线程不存在")
 
 
+def _public_interrupt(interrupt: dict | None) -> dict | None:
+    """状态面板不暴露 APP Key 快照和来宾绑定。"""
+    if interrupt and interrupt.get("kind") == "browser_takeover":
+        return {key: value for key, value in interrupt.items() if key != "browser"}
+    return interrupt
+
+
 def build_agent_state_projection(
     values: Any,
     interrupt_payload: dict | None = None,
@@ -101,7 +109,7 @@ def build_agent_state_projection(
     if run_id is not None:
         payload["run_id"] = str(run_id)
     if interrupt_payload:
-        payload["interrupt"] = json.loads(json.dumps(interrupt_payload, ensure_ascii=False, default=str))
+        payload["interrupt"] = json.loads(json.dumps(_public_interrupt(interrupt_payload), ensure_ascii=False, default=str))
     return payload
 
 

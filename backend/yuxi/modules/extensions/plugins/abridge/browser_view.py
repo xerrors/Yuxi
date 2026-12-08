@@ -18,6 +18,7 @@ from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.sandbox.repositories.environments import registered_sandbox
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import read_binding
+from yuxi.modules.extensions.plugins.abridge.managed_browser import managed_view_registration
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.extensions.plugins.abridge.service import personal_devices
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError, UpstreamError
@@ -73,11 +74,13 @@ async def stream_browser_view(
     ready: Callable[[dict], Awaitable[None]],
     receive: Callable[[], Awaitable[bytes]],
     send: Callable[[bytes], Awaitable[None]],
+    authorize: Callable[..., Awaitable[BrowserViewIdentity]] | None = None,
 ) -> None:
     """建立私有连接，限量转发二进制，并在授权窗口内续租或断流。"""
     provider = get_sandbox_provider()
+    authorize = authorize or authorize_browser_view
     async with asyncio.timeout(AUTHORIZE_SECONDS):
-        identity = await authorize_browser_view(uid)
+        identity = await authorize(uid)
         state = await _guest(provider, identity, "connect")
     try:
         async with asyncio.timeout(REVALIDATE_SECONDS):
@@ -96,7 +99,7 @@ async def stream_browser_view(
         ) as upstream:
             # 握手可能耗时，向浏览器宣告 ready 前重新核对完整授权和 guest 实例。
             async with asyncio.timeout(AUTHORIZE_SECONDS):
-                current = await _renew(provider, identity, state, reauthenticate)
+                current = await _renew(provider, identity, state, reauthenticate, authorize=authorize)
             await ready(current.model_dump())
 
             async def client_to_guest():
@@ -122,7 +125,7 @@ async def stream_browser_view(
                     recheck = renewals % GRANT_RECHECK_EVERY == 0
                     async with asyncio.timeout(AUTHORIZE_SECONDS if recheck else REVALIDATE_SECONDS):
                         await asyncio.sleep(REVALIDATE_SECONDS / 2)
-                        await _renew(provider, identity, state, reauthenticate, recheck_grant=recheck)
+                        await _renew(provider, identity, state, reauthenticate, recheck_grant=recheck, authorize=authorize)
 
             tasks = [asyncio.create_task(job()) for job in (client_to_guest, guest_to_client, renew_lease)]
             try:
@@ -145,7 +148,12 @@ async def stream_browser_view(
 
 
 async def control_browser_view(
-    uid: str, instance_id: str, connection_id: str, action: Literal["status", "takeover", "release"]
+    uid: str,
+    instance_id: str,
+    connection_id: str,
+    action: Literal["status", "takeover", "release"],
+    *,
+    authorize: Callable[..., Awaitable[BrowserViewIdentity]] | None = None,
 ) -> BrowserViewState:
     """控制请求只能操作 guest 已有的连接，不能创建会话或指定目标 VM。"""
     expected = BrowserViewState(instance_id=instance_id, connection_id=connection_id, mode="agent")
@@ -153,10 +161,10 @@ async def control_browser_view(
         if action == "status":
             # 状态轮询只核对本人登记与当前绑定；设备授权由接管、交还和观看流定期复查。
             async with asyncio.timeout(REVALIDATE_SECONDS):
-                identity = await bound_identity(uid)
+                identity = await (authorize or bound_identity)(uid)
                 return await _guest(get_sandbox_provider(), identity, action, expected)
         async with asyncio.timeout(HANDOFF_SECONDS):
-            identity = await authorize_browser_view(uid)
+            identity = await (authorize or authorize_browser_view)(uid)
             return await _guest(get_sandbox_provider(), identity, action, expected)
     except TimeoutError:
         raise UpstreamError("浏览器查看服务暂时不可用", code="browser_view_unavailable") from None
@@ -190,7 +198,19 @@ async def bound_identity(uid: str) -> BrowserViewIdentity:
         raise StateConflictError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
     if not settings.configured:
         raise StateConflictError("aBridge 未配置", code="browser_view_not_ready")
-    binding = await read_binding(ActorScope(uid=uid, app_id=None), settings)
+    return await _bound_view(ActorScope(uid=uid, app_id=None), settings, sandbox)
+
+
+async def managed_view_identity(scope: ActorScope) -> BrowserViewIdentity:
+    """按 APP Key 作用域校验托管浏览器登记。"""
+    async with pg_manager.get_async_session_context() as db:
+        settings, sandbox = await managed_view_registration(db, scope)
+    return await _bound_view(scope, settings, sandbox)
+
+
+async def _bound_view(scope: ActorScope, settings: AbridgeConnection, sandbox) -> BrowserViewIdentity:
+    """核对当前运行实例对应已登记、在线且未暂停的浏览器。"""
+    binding = await read_binding(scope, settings)
     if binding is None:
         raise StateConflictError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
     binding.require_available()
@@ -200,15 +220,23 @@ async def bound_identity(uid: str) -> BrowserViewIdentity:
         or binding.installation_id != hashlib.sha256(sandbox.sandbox_id.encode()).hexdigest()
     ):
         raise StateConflictError("当前浏览器绑定未就绪", code="browser_view_not_ready")
-    return BrowserViewIdentity(uid, sandbox.identity, settings, binding.device_id, binding.revision)
+    return BrowserViewIdentity(scope.uid, sandbox.identity, settings, binding.device_id, binding.revision)
 
 
-async def _renew(provider, identity: BrowserViewIdentity, state: BrowserViewState, reauthenticate, *, recheck_grant: bool = True):
+async def _renew(
+    provider,
+    identity: BrowserViewIdentity,
+    state: BrowserViewState,
+    reauthenticate,
+    *,
+    recheck_grant: bool = True,
+    authorize=None,
+):
     """JWT 撤销、设备撤权和实例更替都必须先于 guest 续租确认。"""
     if await reauthenticate() != identity.uid:
         raise PermissionDeniedError("浏览器查看登录身份已改变", code="browser_view_forbidden")
     if recheck_grant:
-        await authorize_browser_view(identity.uid, expected=identity)
+        await (authorize or authorize_browser_view)(identity.uid, expected=identity)
     try:
         return await _guest(provider, identity, "heartbeat", state)
     except StateConflictError as exc:

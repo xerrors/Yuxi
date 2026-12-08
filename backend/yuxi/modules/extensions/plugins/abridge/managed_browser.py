@@ -21,6 +21,7 @@ from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, c
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.modules.identity.services.public_auth import DEFAULT_END_USER_ID
 from yuxi.modules.sandbox.context import sandbox_run_owner
 from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox, registered_sandbox
@@ -79,6 +80,26 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
     if instance.state == "running" and binding.status == "online":
         return PersonalBrowserStatus(status="ready")
     return PersonalBrowserStatus(status="offline")
+
+
+async def managed_view_registration(db, scope: ActorScope) -> tuple[AbridgeConnection, RegisteredSandbox]:
+    """复核 APP 当前凭据和既有 Cube 登记，不创建或更换环境。"""
+    settings = await managed_view_settings(db, scope)
+    sandbox = await registered_sandbox(db, scope.uid)
+    if get_sandbox_provider().backend != "cube" or sandbox is None or sandbox.state != "running":
+        raise StateConflictError("请先连接 APP 终端用户的沙盒浏览器", code="browser_view_not_ready")
+    return settings, sandbox
+
+
+async def managed_view_settings(db, scope: ActorScope) -> AbridgeConnection:
+    """复核终端身份和托管授权，交还后的任务恢复无需在线 VM。"""
+    if scope.app_id is None:
+        raise PermissionDeniedError("浏览器接管需要 APP 终端身份")
+    actor = await UserRepository(db).get_by_uid(scope.uid)
+    if actor is None or actor.end_user_id == DEFAULT_END_USER_ID:
+        raise PermissionDeniedError("浏览器接管需要显式终端用户身份")
+    settings, _ = await _authorized_settings(db, scope, None)
+    return settings
 
 
 async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> str:

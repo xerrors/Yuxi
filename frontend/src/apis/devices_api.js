@@ -12,11 +12,15 @@ function browserLease(data) {
 }
 
 /** 首帧认证完成后同步交接已打开的连接，后续二进制帧只交给 noVNC。 */
-function openSandboxBrowserViewer({ onReady, onError, onClose }) {
+function openSandboxBrowserViewer(
+  { onReady, onError, onClose },
+  path = '/api/devices/sandbox-browser/view',
+  getToken = getApiToken
+) {
   if (typeof WebSocket === 'undefined') throw new Error('当前浏览器不支持 WebSocket，请更换浏览器')
-  const token = getApiToken()
+  const token = getToken()
   if (!token) throw new Error('请先登录后连接浏览器')
-  const url = new URL('/api/devices/sandbox-browser/view', window.location.origin)
+  const url = new URL(path, window.location.origin)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   const socket = new WebSocket(url.href)
   socket.binaryType = 'arraybuffer'
@@ -52,7 +56,7 @@ function openSandboxBrowserViewer({ onReady, onError, onClose }) {
   }
   socket.onopen = () => {
     if (closed) return
-    if (getApiToken() !== token) {
+    if (getToken() !== token) {
       fail('登录身份已变化，请重新连接')
       return
     }
@@ -83,19 +87,45 @@ function openSandboxBrowserViewer({ onReady, onError, onClose }) {
   return { disconnect }
 }
 
+/** 将控制响应限定为调用时的观看连接。 */
+async function controlViewer(path, { instance_id, connection_id, action }, options, requiresAuth = true) {
+  const lease = browserLease(await apiPost(path, { instance_id, connection_id, action }, options, requiresAuth))
+  if (lease.instance_id !== instance_id || lease.connection_id !== connection_id) {
+    throw new Error('浏览器观看连接已失效，请重新连接')
+  }
+  return lease
+}
+
 export const devicesApi = {
   list: (options) => apiGet('/api/devices', options),
   getSandboxBrowser: (options) => apiGet('/api/devices/sandbox-browser', options),
   connectSandboxBrowser: (options) => apiPost('/api/devices/sandbox-browser', {}, options),
   openSandboxBrowserViewer,
-  /** 控制请求复用普通 HTTP 认证，并拒绝其他观看连接的状态。 */
-  async controlSandboxBrowser({ instance_id, connection_id, action }, options) {
-    const lease = browserLease(await apiPost(
-      '/api/devices/sandbox-browser/control', { instance_id, connection_id, action }, options
-    ))
-    if (lease.instance_id !== instance_id || lease.connection_id !== connection_id) {
-      throw new Error('浏览器观看连接已失效，请重新连接')
+  controlSandboxBrowser: (body, options) => controlViewer('/api/devices/sandbox-browser/control', body, options)
+}
+
+/** 只在外部接管页使用兑换后的观看凭据。 */
+export function createBrowserTakeoverApi(turnId, waitpointId, getToken, { onReturning, onReturned, isReturning }) {
+  const path = `/api/devices/browser-takeover/${encodeURIComponent(turnId)}/${encodeURIComponent(waitpointId)}`
+  const credentials = () => ({ Authorization: `Bearer ${getToken()}` })
+  const complete = async () => {
+    await apiPost(`${path}/complete`, {}, { headers: credentials() }, false)
+    onReturned()
+  }
+  return {
+    complete,
+    redeem: (ticket, options) => apiPost(`${path}/redeem`, { ticket, viewer_token: getToken() }, options, false),
+    openSandboxBrowserViewer: (handlers) => openSandboxBrowserViewer(handlers, `${path}/view`, getToken),
+    async controlSandboxBrowser(body, options) {
+      if (body.action === 'release') onReturning()
+      const lease = await controlViewer(`${path}/control`, body, {
+        ...options,
+        ...(body.action === 'release' ? { signal: undefined } : {}),
+        headers: credentials()
+      }, false)
+      if (body.action === 'release' && lease.mode === 'agent') onReturned()
+      if (body.action === 'status' && lease.mode === 'agent' && isReturning()) await complete()
+      return lease
     }
-    return lease
   }
 }

@@ -15,6 +15,7 @@ from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.cooperation_notifications import notify_turn_state, notify_user_intervention
+from yuxi.modules.agents.services.public_resources import public_waitpoint
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
 from yuxi.modules.agents.services.run_creation import create_resume_run
 from yuxi.modules.agents.services.run_lifecycle import settle_waiting_cancel
@@ -243,7 +244,7 @@ async def get_turn_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: s
         "status": turn.status,
         "current_run_id": turn.current_run_id,
         "result_run_id": turn.result_run_id,
-        "waitpoint": turn.waitpoint,
+        "waitpoint": public_waitpoint(turn.waitpoint),
         "cancellation_pending": turn.status == "cancelling",
         "runs": [serialize_public_run(run, input_ids[run.id]) for run in runs],
         "output": output,
@@ -308,7 +309,7 @@ async def list_turn_page(
             "yuxi": {
                 "current_run_id": turn.current_run_id,
                 "result_run_id": turn.result_run_id,
-                "waitpoint": turn.waitpoint,
+                "waitpoint": public_waitpoint(turn.waitpoint),
             },
         }
         for turn, run in rows[:limit]
@@ -326,6 +327,11 @@ def _validate_resume_response(waitpoint: dict, response: dict) -> dict:
     """将结构化回答或审批核对为 LangGraph resume payload。"""
     if not isinstance(response, dict):
         raise InvalidInputError("恢复响应必须是对象")
+    if waitpoint["kind"] == "browser_takeover":
+        if response != {"type": "browser_takeover"} or waitpoint.get("browser", {}).get("phase") != "returned":
+            raise StateConflictError("浏览器尚未交还")
+        return {"status": "returned"}
+
     if waitpoint["kind"] == "answer":
         if response.get("type") != "answer" or not isinstance(response.get("answers"), list):
             raise InvalidInputError("等待点需要 answer 响应")

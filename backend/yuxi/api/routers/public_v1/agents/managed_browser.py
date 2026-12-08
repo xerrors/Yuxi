@@ -1,13 +1,47 @@
 """APP 终端用户的托管浏览器入口。"""
 
-from fastapi import APIRouter, Depends, Response
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import PublicError
 from yuxi.modules.extensions.plugins.abridge.managed_browser import ManagedBrowserStatus, provision_managed_browser
+from yuxi.modules.extensions.plugins.abridge.takeover import TakeoverTarget, authorize_takeover
 
 router = APIRouter(responses=PUBLIC_ERRORS)
+
+
+class BrowserTakeoverAuthorization(BaseModel):
+    """外部 APP 确认原等待点，终端身份由请求认证注入。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    waitpoint_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class BrowserTakeoverLink(BaseModel):
+    """仅返回给完成终端身份确认的 APP 后端。"""
+
+    url: str
+    expires_at: int
+
+
+@router.post("/sessions/{thread_id}/turns/{turn_id}/browser-takeover/authorize", response_model=BrowserTakeoverLink)
+async def authorize_managed_browser_takeover(
+    thread_id: str,
+    turn_id: str,
+    body: BrowserTakeoverAuthorization,
+    response: Response,
+    end_user_id: Annotated[str, Header(alias="X-End-User-Id", min_length=1)],
+    context: PublicAgentContext = Depends(require_public_context),
+) -> BrowserTakeoverLink:
+    """验证 APP 和当前终端身份后签发剩余时间内可兑换一次的链接。"""
+    response.headers["Cache-Control"] = "no-store"
+    result = await authorize_takeover(context.scope, thread_id, TakeoverTarget(turn_id, body.waitpoint_id))
+    return BrowserTakeoverLink(**result)
 
 
 @router.post(

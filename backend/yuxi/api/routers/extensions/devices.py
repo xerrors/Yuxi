@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 
@@ -20,10 +21,22 @@ from yuxi.modules.extensions.plugins.abridge.managed_browser import (
     provision_personal_browser,
 )
 from yuxi.modules.extensions.plugins.abridge.service import personal_devices
+from yuxi.modules.extensions.plugins.abridge.takeover import (
+    TakeoverTarget,
+    authorize_takeover_viewer,
+    bind_takeover_connection,
+    complete_takeover,
+    control_takeover,
+    get_takeover_viewer,
+    redeem_takeover,
+)
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError, UpstreamError
 
 devices = APIRouter(prefix="/devices", tags=["devices"])
+
+_TAKEOVER_PATH = "/browser-takeover/{turn_id}/{waitpoint_id}"
+_TAKEOVER_ID = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
 
 
 @devices.get("")
@@ -66,9 +79,112 @@ async def sandbox_browser_control(body: BrowserViewControl, user: User = Depends
         raise HTTPException(503, detail={"code": exc.code, "message": exc.message}) from None
 
 
+class TakeoverRedemption(BaseModel):
+    """票据和浏览器在首次 POST 前生成的回复重试证明。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ticket: str = Field(pattern=r"^[a-f0-9]{64}$")
+    viewer_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@devices.post(_TAKEOVER_PATH + "/redeem", status_code=204)
+async def redeem_app_browser_takeover(turn_id: _TAKEOVER_ID, waitpoint_id: _TAKEOVER_ID, body: TakeoverRedemption) -> Response:
+    """原子兑换 APP 确认过的单次浏览器链接。"""
+    await redeem_takeover(TakeoverTarget(turn_id, waitpoint_id), body.ticket, body.viewer_token)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@devices.post(_TAKEOVER_PATH + "/control", response_model=BrowserViewState)
+async def control_app_browser_takeover(
+    turn_id: _TAKEOVER_ID,
+    waitpoint_id: _TAKEOVER_ID,
+    body: BrowserViewControl,
+    authorization: Annotated[str | None, Header()] = None,
+) -> BrowserViewState:
+    """仅操作本次兑换产生的观看连接。"""
+    try:
+        return await control_takeover(
+            TakeoverTarget(turn_id, waitpoint_id), _takeover_token(authorization), body.instance_id, body.connection_id, body.action
+        )
+    except UpstreamError as exc:
+        raise HTTPException(503, detail={"code": exc.code, "message": exc.message}) from None
+
+
+@devices.post(_TAKEOVER_PATH + "/complete", status_code=204)
+async def complete_app_browser_takeover(
+    turn_id: _TAKEOVER_ID, waitpoint_id: _TAKEOVER_ID, authorization: Annotated[str | None, Header()] = None
+) -> Response:
+    """复用原会话确认已经交还的任务恢复结果。"""
+    await complete_takeover(TakeoverTarget(turn_id, waitpoint_id), _takeover_token(authorization))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+def _takeover_token(authorization: str | None) -> str:
+    """从接管页的 Bearer 请求头读取当前浏览器证明。"""
+    if authorization is None or not authorization.startswith("Bearer ") or len(authorization) != 71:
+        raise PermissionDeniedError("浏览器接管会话无效")
+    return authorization[7:]
+
+
+@devices.websocket(_TAKEOVER_PATH + "/view")
+async def app_browser_takeover_view(websocket: WebSocket, turn_id: _TAKEOVER_ID, waitpoint_id: _TAKEOVER_ID) -> None:
+    """使用已兑换的会话证明观看对应 APP 的托管浏览器。"""
+    target = TakeoverTarget(turn_id, waitpoint_id)
+
+    async def stream(token, ready, receive, send):
+        """只有已确认连接才允许画面和输入通过。"""
+        viewer = await get_takeover_viewer(target, token)
+        if viewer.browser["phase"] == "returned":
+            raise StateConflictError("控制权已经交还")
+        connection = None
+
+        async def authenticate() -> str:
+            """续租时确认当前 APP 和同一条观看连接。"""
+            current = await get_takeover_viewer(target, token, connection=connection)
+            return current.scope.uid
+
+        async def authorize(uid, *, expected=None):
+            """使用等待点保存的 APP 身份核对绑定。"""
+            return await authorize_takeover_viewer(viewer, uid, expected=expected)
+
+        async def publish(data: dict) -> None:
+            """先绑定控制目标，再把 ready 帧交给 noVNC。"""
+            nonlocal connection
+            connection = BrowserViewState.model_validate(data)
+            await bind_takeover_connection(viewer, connection)
+            await ready(data)
+
+        await stream_browser_view(
+            viewer.scope.uid, reauthenticate=authenticate, ready=publish, receive=receive, send=send, authorize=authorize
+        )
+
+    await _serve_browser_socket(websocket, stream)
+
+
 @devices.websocket("/sandbox-browser/view")
 async def sandbox_browser_view(websocket: WebSocket) -> None:
-    """JWT 只从首帧读取；完成认证后才允许二进制 RFB 转发。"""
+    """以产品 JWT 认证本人浏览器的观看请求。"""
+
+    async def stream(token, ready, receive, send):
+        """产品入口沿用现有身份校验。"""
+
+        async def authenticate() -> str:
+            """每次使用新数据库会话核对 JWT。"""
+            async with pg_manager.get_async_session_context() as db:
+                user = await get_current_user(request=websocket, authorization="Bearer " + token, db=db)
+                user = await get_required_user(user=user)
+                user = await require_product_user(request=websocket, user=user)
+                return str(user.uid)
+
+        uid = await authenticate()
+        await stream_browser_view(uid, reauthenticate=authenticate, ready=ready, receive=receive, send=send)
+
+    await _serve_browser_socket(websocket, stream)
+
+
+async def _serve_browser_socket(websocket: WebSocket, stream: Callable[..., Awaitable[None]]) -> None:
+    """两个入口共用 Origin、首帧凭据、二进制转发及关闭协议。"""
     if websocket.query_params or not _browser_view_origin_allowed(websocket):
         await websocket.close(code=1008)
         return
@@ -83,14 +199,6 @@ async def sandbox_browser_view(websocket: WebSocket) -> None:
         if not isinstance(payload, dict) or set(payload) != {"token"} or not isinstance(payload["token"], str) or not payload["token"]:
             raise ValueError
         token = payload["token"]
-
-        async def authenticate() -> str:
-            """每次使用新数据库会话，复用 HTTP 的 JWT 撤销和产品权限判断。"""
-            async with pg_manager.get_async_session_context() as db:
-                user = await get_current_user(request=websocket, authorization="Bearer " + token, db=db)
-                user = await get_required_user(user=user)
-                user = await require_product_user(request=websocket, user=user)
-                return str(user.uid)
 
         async def receive() -> bytes:
             """拒绝认证后的文本帧，保持浏览器与 RFB 之间的二进制协议。"""
@@ -107,8 +215,7 @@ async def sandbox_browser_view(websocket: WebSocket) -> None:
             await websocket.send_json(state)
             streaming = True
 
-        uid = await authenticate()
-        await stream_browser_view(uid, reauthenticate=authenticate, ready=ready, receive=receive, send=websocket.send_bytes)
+        await stream(token, ready, receive, websocket.send_bytes)
     except WebSocketDisconnect:
         return
     except HTTPException:
