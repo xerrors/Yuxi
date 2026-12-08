@@ -114,9 +114,11 @@ class ScheduledAgentJob(Base):
 
     def can_trigger(self, now: datetime, *, manual: bool) -> bool:
         """已有时点的触发资格。手动运行只绕过自动排期窗口与暂停。"""
-        return not (self.deleted_at is not None or self.trigger_limit_reached) and (
-            manual or (self.enabled and (self.ends_at is None or self.ends_at > now))
-        )
+        if self.deleted_at is not None or self.trigger_limit_reached:
+            return False
+        if manual:
+            return True
+        return self.enabled and (self.ends_at is None or self.ends_at > now)
 
     def register_trigger(self, occurrence: "ScheduledAgentRun") -> None:
         """调用方持有计划锁，在同一事务内登记触发并消耗一次额度。"""

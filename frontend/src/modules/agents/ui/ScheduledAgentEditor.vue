@@ -33,6 +33,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['change', 'save-script'])
 
+const MAX_TRIGGER_COUNT = 2_147_483_647
 const defaultSchedule = {
   frequency: 'daily',
   time: '09:00',
@@ -159,17 +160,30 @@ const availableDayOptions = computed(() => dayOptions.slice(0, daysInSelectedMon
 
 const editor = ref(null)
 const showErrors = ref(false)
+const checkScriptPath = computed(() => form.checkScriptPath.trim() || null)
+
 const errors = computed(() => {
   const result = {}
   if (!form.name.trim()) result.name = '请输入任务名称'
   if (!form.prompt.trim()) result.prompt = '请输入任务描述'
   if (!form.agent_slug) result.agent = '请选择执行智能体'
 
-  const path = form.checkScriptPath.trim()
-  if (path && (!path.endsWith('.sh') || path.split('/').some(part => !part || part === '.' || part === '..') || /[\\:]/.test(path) || path.includes('\0'))) {
+  const path = checkScriptPath.value
+  if (
+    path &&
+    (!path.endsWith('.sh') ||
+      path.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[\\:]/.test(path) ||
+      path.includes('\0'))
+  ) {
     result.checkScriptPath = '请输入个人空间内的相对 .sh 路径'
   }
-  if (form.maxTriggerCount != null && (!Number.isInteger(form.maxTriggerCount) || form.maxTriggerCount < 1 || form.maxTriggerCount > 2147483647)) {
+
+  const triggerLimit = form.maxTriggerCount
+  if (
+    triggerLimit != null &&
+    (!Number.isInteger(triggerLimit) || triggerLimit < 1 || triggerLimit > MAX_TRIGGER_COUNT)
+  ) {
     result.maxTriggerCount = '最大执行次数须为正整数'
   }
   if (form.frequency === 'weekly' && !form.weekdays.length) result.weekdays = '请至少选择一个执行日'
@@ -206,7 +220,6 @@ async function validatedPayload() {
   return null
 }
 
-const checkScriptPath = computed(() => form.checkScriptPath.trim() || null)
 defineExpose({ validatedPayload, checkScriptPath })
 
 function serializeForm() {
@@ -505,7 +518,7 @@ function changeFrequency(frequency) {
             inputmode="numeric"
             placeholder="不限次数"
             :min="1"
-            :max="2147483647"
+            :max="MAX_TRIGGER_COUNT"
             :controls="false"
             :status="visibleErrors.maxTriggerCount ? 'error' : undefined"
             :aria-invalid="Boolean(visibleErrors.maxTriggerCount)"

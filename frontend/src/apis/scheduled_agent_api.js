@@ -2,14 +2,27 @@ import { apiDelete, apiGet, apiPost, apiRequest } from './base'
 
 /** 读写回执共用计划投影要求。 */
 function isPlan(job) {
-  if (!job?.id || typeof job.enabled !== 'boolean' ||
-    !['id', 'name', 'prompt', 'agent_slug'].every(key => typeof job[key] === 'string') ||
-    !['at', 'ends_at', 'cron_expression', 'next_run_at', 'next_run_at_local', 'timezone']
-      .every(key => job[key] == null || typeof job[key] === 'string')) return false
+  if (!job?.id || typeof job.enabled !== 'boolean') return false
 
-  return Boolean(job.at || job.cron_expression) &&
-    (job.check_script_path == null || typeof job.check_script_path === 'string') &&
-    (job.max_trigger_count == null || (Number.isInteger(job.max_trigger_count) && job.max_trigger_count > 0))
+  const textFields = ['id', 'name', 'prompt', 'agent_slug']
+  if (!textFields.every((key) => typeof job[key] === 'string')) return false
+  if (!job.at && !job.cron_expression) return false
+
+  const optionalTextFields = [
+    'at',
+    'ends_at',
+    'cron_expression',
+    'next_run_at',
+    'next_run_at_local',
+    'timezone',
+    'check_script_path'
+  ]
+  if (!optionalTextFields.every((key) => job[key] == null || typeof job[key] === 'string')) {
+    return false
+  }
+
+  const triggerLimit = job.max_trigger_count
+  return triggerLimit == null || (Number.isInteger(triggerLimit) && triggerLimit > 0)
 }
 
 function requireSavedPlan(job) {
@@ -24,8 +37,11 @@ export const scheduledAgentApi = {
     if (!Array.isArray(result?.jobs) || !result.jobs.every(isPlan)) throw new Error('计划任务列表响应格式无效')
     return result
   },
-  history: (jobId, { limit = 10, offset = 0, kind = 'all' } = {}) =>
-    apiGet(`/api/scheduled-tasks/${encodeURIComponent(jobId)}/runs?limit=${limit}&offset=${offset}${kind === 'all' ? '' : `&kind=${encodeURIComponent(kind)}`}`),
+  history(jobId, { limit = 10, offset = 0, kind = 'all' } = {}) {
+    const query = new URLSearchParams({ limit, offset })
+    if (kind !== 'all') query.set('kind', kind)
+    return apiGet(`/api/scheduled-tasks/${encodeURIComponent(jobId)}/runs?${query}`)
+  },
   create: (payload) => apiPost('/api/scheduled-tasks', payload).then(requireSavedPlan),
   update: (jobId, payload) =>
     apiRequest(`/api/scheduled-tasks/${jobId}`, {

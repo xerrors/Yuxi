@@ -45,9 +45,10 @@ class TaskQuery(ScheduleToolInput):
 
 @tool(args_schema=TaskQuery)
 async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, limit: int = 20, offset: int = 0) -> dict:
-    """列出当前项目和智能体的任务，包括已暂停、已结束和从未运行的任务。指定 job_id 可查看完整指令。
+    """列出当前项目和智能体的计划任务，指定 job_id 时返回完整指令。
 
-    trigger_count 是累计登记的执行次数，max_trigger_count 是次数上限。配置脚本时，next_run_at_local 是下次检查时间。
+    列表包含暂停、结束和从未运行的任务。trigger_count 是累计登记次数，max_trigger_count 是次数上限。
+    配置脚本时，next_run_at_local 是下次检查时间。
     """
     async with _schedule_caller(runtime) as (db, user, session, _):
         repo = ScheduledAgentRepository(db)
@@ -64,43 +65,24 @@ async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, 
 
 
 class ScheduleChanges(ScheduleToolInput):
-    """创建需要完整计划，更新仅填写要修改的字段。"""
+    """创建、修改或恢复计划任务的参数。"""
 
-    job_id: str | None = Field(None, min_length=1, max_length=64, description="更新时必填，创建时省略")
+    job_id: str | None = Field(None, min_length=1, max_length=64, description="已有任务的 ID")
     name: str | None = Field(None, max_length=255, description="任务名称")
-    prompt: str | None = Field(None, max_length=32_000, description="每次触发时交给智能体的完整指令")
-    cron_expression: str | None = Field(None, max_length=100, description="周期任务的五段 cron，与 at 互斥")
-    at: str | None = Field(
-        None, max_length=64, description="单次任务的将来时间，使用带偏移的 ISO 8601，如 2027-01-10T09:30:00+08:00，与 cron_expression 互斥"
-    )
-    timezone: str | None = Field(
-        None, max_length=64, description="IANA 时区，如 Asia/Shanghai。周期任务必填，单次计划省略时保留已有 IANA 时区，否则使用 at 的偏移"
-    )
+    prompt: str | None = Field(None, max_length=32_000, description="触发后交给智能体的完整指令")
+
+    cron_expression: str | None = Field(None, max_length=100, description="周期计划的五段 cron")
+    at: str | None = Field(None, max_length=64, description="单次计划的将来时间")
+    timezone: str | None = Field(None, max_length=64, description="IANA 时区，如 Asia/Shanghai")
     target: Literal["new", "new_once", "this_session"] | None = Field(
         None,
-        description=("new 每次新建；new_once 复用专属会话；this_session 沿用当前会话。创建时默认新建，编辑时省略保留绑定"),
+        description="new 每次新建。new_once 复用专属会话。this_session 沿用当前会话。",
     )
-    ends_at: str | None = Field(
-        None,
-        max_length=64,
-        description="自动触发的可选结束时间，使用带 UTC 偏移的 ISO 8601。编辑时省略保留原值，传 null 清空结束时间。",
-    )
-    check_script_path: str | None = Field(
-        None,
-        max_length=1024,
-        description="个人空间相对 .sh 路径。检查命中才触发执行。编辑时省略保留原值，传 null 移除脚本。",
-    )
-    max_trigger_count: int | None = Field(
-        None,
-        ge=1,
-        le=2**31 - 1,
-        strict=True,
-        description=(
-            "累计执行次数上限。登记执行时计一次，后续执行结果不影响计数。脚本空输出、检查失败和重复事件不计。"
-            "创建时省略或传 null 表示不限次数。编辑时省略保留原值，传 null 清空上限。"
-        ),
-    )
-    resume: bool = Field(False, description="显式恢复暂停任务时填 true；普通编辑保留启停状态")
+
+    ends_at: str | None = Field(None, max_length=64, description="自动触发的截止时间")
+    check_script_path: str | None = Field(None, max_length=1024, description="个人空间内的 .sh 相对路径")
+    max_trigger_count: int | None = Field(None, ge=1, le=2**31 - 1, strict=True, description="累计登记的执行次数上限")
+    resume: bool = Field(False, description="传 true 恢复暂停的任务")
 
     @model_serializer(mode="wrap")
     def serialize_arguments(self, serialize: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -127,13 +109,23 @@ async def upsert_scheduled_task(
     max_trigger_count: int | None | EllipsisType = ...,
     ends_at: str | None | EllipsisType = ...,
 ) -> dict:
-    """在当前项目为当前智能体安排单次或周期计划任务，可由沙盒脚本判断是否触发。创建须给出名称、完整指令和执行计划。
+    """为当前项目和智能体创建、修改或恢复计划任务，返回任务 ID 和摘要。
 
-    更新时按 ID 修改所填字段。返回任务 ID 和计划摘要。配置脚本时，摘要中的下次计划时间表示下次检查时间。
+    创建时填写 name、prompt 和排期，省略 job_id。target 默认是 new，max_trigger_count 默认不限。
+    更新时填写 job_id，只传要改的字段。普通编辑保留启停状态，恢复任务时传 resume=true。
+
+    单次排期填 at，周期排期填 cron_expression 和 timezone。at 与 cron_expression 互斥。
+    at 和 ends_at 使用带 UTC 偏移的 ISO 8601，如 2027-01-10T09:30:00+08:00。
+    单次计划省略 timezone 时，沿用已有 IANA 时区或使用 at 的偏移。
+
+    ends_at、check_script_path、max_trigger_count 在编辑时省略保留原值，传 null 清空。
+    配置脚本后，条件命中才触发，摘要的下次计划时间表示下次检查。
+    登记执行时计一次，执行结果不影响计数。
+    脚本空输出、检查失败和重复事件不计。
     """
     from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, update_scheduled_job
 
-    changes = {
+    fields = {
         "name": name,
         "prompt": prompt,
         "cron_expression": cron_expression,
@@ -144,7 +136,12 @@ async def upsert_scheduled_task(
         "max_trigger_count": max_trigger_count,
         "ends_at": ends_at,
     }
-    data = {key: value for key, value in changes.items() if value is not ... and (value is not None or key in _CLEARABLE_SCHEDULE_FIELDS)}
+    data = {}
+    for field, value in fields.items():
+        if value is ... or (value is None and field not in _CLEARABLE_SCHEDULE_FIELDS):
+            continue
+        data[field] = value
+
     async with _schedule_caller(runtime, write=True) as (db, user, session, turn_id):
         if job_id is None:
             if resume:
@@ -200,14 +197,17 @@ class RecentRuns(ScheduleToolInput):
 
     job_id: str | None = Field(None, min_length=1, max_length=64)
     limit: int = Field(5, ge=1, le=20)
-    kind: Literal["all", "check", "execution"] = Field("all", description="execution 查已登记执行，check 查脚本检查，all 查全部记录")
+    kind: Literal["all", "check", "execution"] = Field("all", description="记录类型")
 
 
 @tool(args_schema=RecentRuns)
 async def list_recent_scheduled_runs(
     runtime: ToolRuntime, job_id: str | None = None, limit: int = 5, kind: Literal["all", "check", "execution"] = "all"
 ) -> dict:
-    """查看当前项目和智能体的近期记录。查询运行结果时传 kind=execution，查询条件检查时传 kind=check。"""
+    """查看当前项目和智能体的近期计划记录。
+
+    kind=execution 查已登记执行，kind=check 查脚本检查，kind=all 查全部记录。
+    """
     async with _schedule_caller(runtime) as (db, user, session, _):
         return {"runs": await ScheduledAgentRepository(db).recent_run_summaries(user.uid, session, job_id, limit, kind=kind)}
 
