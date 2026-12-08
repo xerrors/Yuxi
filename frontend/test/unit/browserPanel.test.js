@@ -1,0 +1,501 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { setImmediate } from 'node:timers/promises'
+import test from 'node:test'
+import { compileScript, parse } from 'vue/compiler-sfc'
+import { createRenderer, h, nextTick, reactive } from 'vue'
+import { createTestServer } from '../helpers/createTestServer.js'
+
+/** 运行完整 SFC 和真实 API，只替换浏览器连接、RFB 及 HTTP 服务端。 */
+async function mountBrowser(t, { mode = 'agent', active = true, websocket = true, needsConnection = false } = {}) {
+  const sockets = [], viewers = [], requests = []
+  const user = reactive({ token: 'fixture-token', userId: 'user-a' })
+  const props = reactive({ active, threadId: 'thread-a' })
+  class Socket extends EventTarget {
+    constructor(url) { super(); this.url = url; this.readyState = 0; this.sent = []; sockets.push(this) }
+    send(data) { this.sent.push(data) }
+    close() { this.readyState = 3 }
+    emit(type, data) {
+      if (type === 'open') this.readyState = 1
+      this[`on${type}`]?.({ data })
+      this.dispatchEvent(new Event(type))
+    }
+  }
+  class Viewer extends EventTarget {
+    constructor(target, socket) {
+      super()
+      assert.ok(target, 'RFB 必须在已挂载目标中创建')
+      assert.equal(socket.readyState, 1, 'RFB 只能接收已打开的 socket')
+      this.socket = socket
+      this.frames = []
+      this.focusCount = 0
+      this.disconnected = false
+      socket.onmessage = event => this.frames.push(event.data)
+      viewers.push(this)
+    }
+    focus() { this.focusCount++ }
+    disconnect() { this.disconnected = true; this.socket.close() }
+  }
+  let reply = payload => ({ ...payload, mode })
+  let browserReply = () => ({ status: 'ready' })
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : undefined
+    requests.push({ url, body, options })
+    const data = url.endsWith('/control') ? await reply(body) : await browserReply(options)
+    return data instanceof Response ? data : Response.json(data)
+  })
+  const previousWindow = globalThis.window
+  const previousSocket = globalThis.WebSocket
+  globalThis.window = { location: { origin: 'https://yuxi.example' } }
+  globalThis.WebSocket = websocket ? Socket : undefined
+  globalThis.__browserPanelTest = { user, Viewer }
+  const server = await createTestServer({
+    configFile: false,
+    server: { middlewareMode: true },
+    resolve: { alias: {
+      '@/apis': fileURLToPath(new URL('../../src/apis', import.meta.url)),
+      '@/modules/identity': 'virtual:browser-user',
+      '@novnc/novnc/lib/rfb': 'virtual:browser-rfb'
+    } },
+    plugins: [{
+      name: 'browser-boundaries',
+      enforce: 'pre',
+      resolveId(id) {
+        if (id.startsWith('virtual:browser-') || id === 'ant-design-vue') return '\0' + id
+      },
+      load(id) {
+        if (id === '\0virtual:browser-user') return 'export const useUserStore = () => globalThis.__browserPanelTest.user'
+        if (id === '\0virtual:browser-rfb') return 'export default globalThis.__browserPanelTest.Viewer'
+        if (id === '\0ant-design-vue') return 'export const message = { error() {} }'
+        if (id === '\0virtual:browser-panel') {
+          return compileScript(parse(readFileSync(new URL('../../src/modules/session/ui/BrowserPanel.vue', import.meta.url), 'utf8')).descriptor, {
+            id: 'browser-panel-test', inlineTemplate: true
+          }).content
+        }
+      }
+    }]
+  })
+  let app
+  t.after(async () => {
+    app?.unmount()
+    t.mock.timers.reset()
+    await server.close()
+    globalThis.window = previousWindow
+    globalThis.WebSocket = previousSocket
+    delete globalThis.__browserPanelTest
+  })
+  const { configureApiAuth } = await server.ssrLoadModule('/src/apis/auth_context.js')
+  configureApiAuth({ getToken: () => user.token })
+  const { devicesApi } = await server.ssrLoadModule('/src/apis/devices_api.js')
+  const { default: Panel } = await server.ssrLoadModule('virtual:browser-panel')
+  const node = type => ({ type, children: [], props: {}, parent: null })
+  const renderer = createRenderer({
+    createElement: node,
+    createText: text => ({ ...node('text'), text }),
+    createComment: () => node('comment'),
+    insert(child, parent, anchor) {
+      if (child.parent) child.parent.children.splice(child.parent.children.indexOf(child), 1)
+      child.parent = parent
+      const index = anchor ? parent.children.indexOf(anchor) : -1
+      if (index < 0) parent.children.push(child)
+      else parent.children.splice(index, 0, child)
+    },
+    remove(child) { child.parent?.children.splice(child.parent.children.indexOf(child), 1) },
+    setText: (node, text) => { node.text = text },
+    setElementText: (node, text) => { node.text = text; node.children = [] },
+    parentNode: node => node.parent,
+    nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1],
+    patchProp: (node, key, old, value) => { node.props[key] = value }
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  app = renderer.createApp({ render: () => h(Panel, props) })
+  app.component('a-button', { setup: (_, { attrs, slots }) => () => h('button', attrs, slots.default?.()) })
+  const host = node('root')
+  app.mount(host)
+  const settle = async () => { await setImmediate(); await nextTick() }
+  const text = node => (node.text || '') + node.children.map(text).join('')
+  const find = (node, predicate) => predicate(node) ? node : node.children.map(child => find(child, predicate)).find(Boolean)
+  const button = label => find(host, node => node.type === 'button' && (node.props['aria-label'] || text(node).trim()) === label)
+  const click = async label => {
+    const target = button(label)
+    assert.ok(target, `缺少按钮：${label}`)
+    assert.ok(!target.props.disabled, `按钮不可用：${label}`)
+    target.props.onClick()
+    await settle()
+  }
+  const ready = (readyMode = mode) => {
+    const socket = sockets.at(-1)
+    socket.emit('open')
+    socket.emit('message', JSON.stringify({ instance_id: 'instance-a', connection_id: `connection-${sockets.length}`, mode: readyMode }))
+    viewers.at(-1).dispatchEvent(new Event('connect'))
+    return viewers.at(-1)
+  }
+  const failHandshake = async (error) => {
+    sockets.at(-1).emit('open')
+    sockets.at(-1).emit('message', JSON.stringify({ error }))
+    await settle()
+  }
+  if (needsConnection) {
+    await failHandshake({ code: 'browser_view_not_ready', message: '请先连接本人的沙盒浏览器' })
+  }
+  return {
+    devicesApi, user, props, sockets, viewers, requests, ready, failHandshake, settle, click, button,
+    text: () => text(host),
+    setReply: fn => { reply = fn },
+    setBrowserReply: fn => { browserReply = fn },
+    unmount: () => app.unmount(),
+    tick: async (milliseconds = 2000) => { t.mock.timers.tick(milliseconds); await settle() }
+  }
+}
+
+test('只读 → requesting → 服务端确认 human 才输入，结束接管立即只读', async t => {
+  const view = await mountBrowser(t)
+  assert.equal(view.requests.length, 0, '打开面板不自动创建浏览器')
+  assert.equal(view.viewers.length, 0, 'ready 前不创建 RFB')
+  assert.match(view.text(), /正在连接观看画面/)
+  assert.equal(view.button('取得控制权').props.disabled, true)
+  const rfb = view.ready()
+  await view.settle()
+  assert.doesNotMatch(view.text(), /正在连接观看画面/)
+  assert.equal(view.button('取得控制权').props.disabled, false)
+  assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/devices/sandbox-browser/view')
+  assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'fixture-token' }])
+  assert.equal(rfb.viewOnly, true)
+  assert.equal(rfb.focusOnClick, false)
+  assert.equal(rfb.scaleViewport, true)
+  assert.equal(rfb.resizeSession, false)
+  assert.equal(rfb.clipViewport, false)
+  assert.equal(rfb.background, 'var(--gray-25)')
+  const frame = new Uint8Array([82, 70, 66]).buffer
+  view.sockets[0].emit('message', frame)
+  assert.deepEqual(rfb.frames, [frame], 'JSON ready 后二进制帧直接交给 RFB')
+
+  const pending = Promise.withResolvers()
+  view.setReply(() => pending.promise)
+  await view.click('取得控制权')
+  assert.equal(rfb.viewOnly, true)
+  assert.equal(rfb.focusCount, 0)
+  await view.tick()
+  assert.equal(view.requests.length, 1, '接管 HTTP 进行中不发送 status')
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'requesting' })
+  await view.settle()
+  assert.match(view.text(), /等待 Agent 当前操作结束，只读/)
+  assert.equal(view.button('停止控制'), undefined, '排空期间不能提供必然失败的交还')
+  assert.equal(rfb.viewOnly, true)
+  view.setReply(payload => ({ ...payload, mode: 'human' }))
+  await view.tick()
+  assert.equal(rfb.viewOnly, false)
+  assert.equal(rfb.focusCount, 1)
+  assert.match(view.text(), /你正在控制/)
+  await view.tick(5000)
+  assert.equal(rfb.focusCount, 1, '普通轮询不抢焦点')
+  const release = Promise.withResolvers()
+  view.setReply(() => release.promise)
+  await view.click('停止控制')
+  assert.equal(rfb.viewOnly, true, 'release 发送前关闭输入')
+  release.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
+  await view.settle()
+  assert.match(view.text(), /仅观看/)
+  assert.deepEqual(view.requests.map(item => item.body.action), ['takeover', 'status', 'status', 'release'])
+  for (const request of view.requests) {
+    assert.equal(request.url, '/api/devices/sandbox-browser/control')
+    assert.equal(request.options.headers.Authorization, 'Bearer fixture-token')
+    assert.equal(request.body.instance_id, 'instance-a')
+    assert.equal(request.body.connection_id, 'connection-1')
+  }
+})
+
+test('接管失败与状态查询失败都撤销本地输入，迟到 human 不会自动恢复', async t => {
+  const view = await mountBrowser(t)
+  const rfb = view.ready()
+  await view.settle()
+  view.setReply(() => { throw new Error('控制请求失败') })
+  await view.click('取得控制权')
+  assert.equal(rfb.viewOnly, true)
+  assert.match(view.text(), /控制请求失败/)
+  view.setReply(payload => ({ ...payload, mode: 'human' }))
+  await view.tick(5000)
+  assert.equal(rfb.viewOnly, true)
+  assert.equal(rfb.focusCount, 0)
+  await view.click('恢复控制')
+  assert.equal(rfb.viewOnly, false)
+  view.setReply(() => { throw new Error('状态失联') })
+  await view.tick(5000)
+  assert.equal(rfb.viewOnly, true)
+  view.setReply(payload => ({ ...payload, mode: 'human' }))
+  await view.tick(5000)
+  assert.equal(rfb.viewOnly, true)
+})
+
+test('等待交接时两秒轮询，空闲时五秒轮询', async t => {
+  const view = await mountBrowser(t)
+  view.ready()
+  await view.settle()
+  await view.tick(2000)
+  assert.equal(view.requests.length, 0, '空闲状态两秒内不查询')
+  await view.tick(3000)
+  assert.deepEqual(view.requests.map(item => item.body.action), ['status'])
+  const pending = Promise.withResolvers()
+  view.setReply(() => pending.promise)
+  await view.click('取得控制权')
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'requesting' })
+  await view.settle()
+  await view.tick(2000)
+  assert.deepEqual(view.requests.map(item => item.body.action), ['status', 'takeover', 'status'])
+})
+
+test('human 重连必须明确恢复接管；断开和隐藏不 release、不重连、不轮询', async t => {
+  const view = await mountBrowser(t, { mode: 'human' })
+  const rfb = view.ready()
+  await view.settle()
+  await view.tick()
+  assert.equal(rfb.viewOnly, true)
+  const pending = Promise.withResolvers()
+  view.setReply(() => pending.promise)
+  await view.click('恢复控制')
+  assert.equal(rfb.viewOnly, true)
+  assert.match(view.text(), /等待 Agent 当前操作结束，只读/)
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'human' })
+  await view.settle()
+  assert.equal(rfb.viewOnly, false)
+  await view.click('断开观看')
+  assert.equal(rfb.disconnected, true)
+  assert.equal(rfb.viewOnly, true)
+  const count = view.requests.length
+  await view.tick()
+  assert.equal(view.requests.length, count)
+  await view.click('重新连接')
+  const next = view.ready()
+  await view.settle()
+  assert.equal(next.viewOnly, true)
+  assert.equal(next.focusCount, 0)
+  view.props.active = false
+  await view.settle()
+  assert.equal(next.disconnected, true)
+  view.props.active = true
+  await view.settle()
+  await view.tick()
+  assert.equal(view.sockets.length, 2, '重新显示不悄悄旋转租约')
+  assert.equal(view.requests.some(item => item.body.action === 'release'), false)
+})
+
+test('切换 Thread、账号与卸载撤销连接，旧响应和旧 RFB 回调不能恢复输入', async t => {
+  const view = await mountBrowser(t)
+  const rfb = view.ready()
+  await view.settle()
+  const pending = Promise.withResolvers()
+  view.setReply(() => pending.promise)
+  await view.click('取得控制权')
+  view.props.threadId = 'thread-b'
+  await view.settle()
+  assert.equal(rfb.disconnected, true)
+  assert.equal(view.requests[0].options.signal.aborted, true)
+  await view.click('重新连接')
+  const next = view.ready()
+  await view.settle()
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'human' })
+  rfb.dispatchEvent(new Event('disconnect'))
+  await view.settle()
+  assert.equal(next.viewOnly, true)
+  assert.equal(next.disconnected, false)
+  assert.equal(next.focusCount, 0)
+  view.user.token = 'other-token'
+  view.user.userId = 'user-b'
+  assert.equal(next.disconnected, true, '账号变化同步关闭输入')
+  await view.settle()
+  await view.click('重新连接')
+  const last = view.ready()
+  await view.settle()
+  assert.deepEqual(last.socket.sent.map(JSON.parse), [{ token: 'other-token' }])
+  view.unmount()
+  assert.equal(last.disconnected, true)
+  assert.equal(view.requests.some(item => item.body.action === 'release'), false)
+})
+
+test('握手错误、超时及未知模式可恢复，只有连接浏览器按钮触发创建', async t => {
+  const view = await mountBrowser(t)
+  view.sockets[0].emit('open')
+  view.sockets[0].emit('message', JSON.stringify({ error: '当前部署不支持浏览器画面' }))
+  await view.settle()
+  assert.match(view.text(), /当前部署不支持浏览器画面/)
+  assert.equal(view.viewers.length, 0)
+  assert.equal(view.requests.length, 0)
+  await view.click('重新连接')
+  view.sockets[1].emit('message', JSON.stringify({ instance_id: 'i', connection_id: 'c', mode: 'unknown' }))
+  await view.settle()
+  assert.match(view.text(), /浏览器状态响应无效/)
+  await view.click('重新连接')
+  t.mock.timers.tick(15000)
+  await view.settle()
+  assert.match(view.text(), /浏览器连接超时/)
+  assert.equal(view.sockets[2].readyState, 3)
+  assert.equal(view.button('连接浏览器'), undefined, '超时只能重试观看')
+  await view.click('重新连接')
+  await view.failHandshake({ code: 'browser_view_not_ready', message: '请先连接本人的沙盒浏览器' })
+  assert.equal(view.button('重新连接'), undefined)
+  assert.equal(view.requests.length, 0, '未就绪时仍要用户明确连接')
+  await view.click('连接浏览器')
+  assert.equal(view.requests.length, 1)
+  assert.equal(view.requests[0].url, '/api/devices/sandbox-browser')
+  assert.deepEqual(view.requests[0].body, {})
+  assert.equal(view.sockets.length, 5)
+  await view.failHandshake({ code: 'sandbox_busy', message: '环境正在操作，请重试' })
+  assert.equal(view.button('连接浏览器'), undefined, '启动完成后画面忙只重试观看')
+  await view.click('重新连接')
+  assert.equal(view.requests.length, 1, '重试观看不重复提交启动请求')
+})
+
+test('环境忙时只重试观看，恢复后保持只读', async t => {
+  const view = await mountBrowser(t, { mode: 'human' })
+  await view.failHandshake({ status: 409, code: 'sandbox_busy', message: '环境正在操作，请重试' })
+  assert.match(view.text(), /环境正在操作，请稍后重试/)
+  assert.equal(view.button('连接浏览器'), undefined)
+  await view.click('重新连接')
+  assert.equal(view.requests.length, 0, '重试观看不得创建或唤醒环境')
+  assert.equal(view.ready().viewOnly, true)
+})
+
+test('普通 status 与用户控制串行，错租约或未知控制模式不能开放输入', async t => {
+  const view = await mountBrowser(t)
+  const rfb = view.ready()
+  await view.settle()
+  const pending = Promise.withResolvers()
+  view.setReply(() => pending.promise)
+  await view.tick(5000)
+  assert.equal(view.button('取得控制权').props.disabled, true)
+  await view.tick(5000)
+  assert.equal(view.requests.length, 1)
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
+  await view.settle()
+  view.setReply(() => ({ instance_id: 'instance-a', connection_id: 'wrong', mode: 'human' }))
+  await view.click('取得控制权')
+  assert.equal(rfb.viewOnly, true)
+  assert.match(view.text(), /观看连接已失效/)
+  view.setReply(payload => ({ ...payload, mode: 'unexpected' }))
+  await view.click('取得控制权')
+  assert.equal(rfb.viewOnly, true)
+  assert.match(view.text(), /状态响应无效/)
+})
+
+test('创建等待中切换账号不会在新账号下建立旧观看连接', async t => {
+  const view = await mountBrowser(t, { needsConnection: true })
+  const pending = Promise.withResolvers()
+  t.mock.method(view.devicesApi, 'connectSandboxBrowser', () => pending.promise)
+  await view.click('连接浏览器')
+  view.user.token = ''
+  pending.resolve({ status: 'ready' })
+  await view.settle()
+  assert.equal(view.sockets.length, 1)
+  assert.match(view.text(), /观看已断开/)
+})
+
+test('HTTP 202 后只查询状态，ready 前不开 WS，离线启动状态也有界等待', async t => {
+  const view = await mountBrowser(t, { needsConnection: true })
+  const replies = [
+    Response.json({ status: 'connecting' }, { status: 202 }),
+    { status: 'offline' }, { status: 'connecting' }, { status: 'ready' }
+  ]
+  view.setBrowserReply(() => replies.shift())
+  await view.click('连接浏览器')
+  assert.equal(view.sockets.length, 1)
+  assert.match(view.text(), /正在连接浏览器/)
+  for (let index = 0; index < 2; index++) {
+    await view.tick(1000)
+    assert.equal(view.sockets.length, 1)
+    assert.match(view.text(), /正在连接浏览器/)
+  }
+  await view.tick(1000)
+  assert.equal(view.sockets.length, 2)
+  assert.deepEqual(view.requests.map(item => item.options.method), ['POST', 'GET', 'GET', 'GET'])
+  assert.ok(view.requests.every(item => item.url === '/api/devices/sandbox-browser'))
+  assert.ok(view.requests.every(item => item.options.headers.Authorization === 'Bearer fixture-token'))
+  assert.equal(view.ready().viewOnly, true)
+})
+
+for (const cancel of ['disconnect', 'hide', 'thread', 'account', 'unmount']) {
+  test(`连接状态查询中 ${cancel} 取消请求，迟到 ready 不建 WS 也不继续轮询`, async t => {
+    const view = await mountBrowser(t, { needsConnection: true })
+    const pending = Promise.withResolvers()
+    view.setBrowserReply(options => options.method === 'POST' ? { status: 'connecting' } : pending.promise)
+    await view.click('连接浏览器')
+    await view.tick(1000)
+    assert.equal(view.requests.length, 2)
+    const signal = view.requests.at(-1).options.signal
+    if (cancel === 'disconnect') await view.click('断开观看')
+    if (cancel === 'hide') view.props.active = false
+    if (cancel === 'thread') view.props.threadId = 'thread-b'
+    if (cancel === 'account') view.user.token = 'other-token'
+    if (cancel === 'unmount') view.unmount()
+    // 组件 props 要等父级重渲染才更新，撤权断言前先让出一次调度。
+    if (cancel === 'hide' || cancel === 'thread') await view.settle()
+    assert.equal(signal.aborted, true)
+    pending.resolve({ status: 'ready' })
+    await view.settle()
+    await view.tick(60000)
+    assert.equal(view.sockets.length, 1)
+    assert.equal(view.requests.length, 2)
+    assert.doesNotMatch(view.text(), /连接浏览器超时/)
+  })
+}
+
+for (const stage of ['post', 'get', 'poll']) {
+  test(`连接总期限包含 ${stage} 等待，超时后明确失败且旧响应不能恢复连接`, async t => {
+    const view = await mountBrowser(t, { needsConnection: true })
+    const pending = Promise.withResolvers()
+    view.setBrowserReply(options => {
+      if (stage === 'post' || (stage === 'get' && options.method === 'GET')) return pending.promise
+      return { status: 'connecting' }
+    })
+    await view.click('连接浏览器')
+    await view.tick(1000)
+    const count = view.requests.length
+    await view.tick(59000)
+    assert.match(view.text(), /连接浏览器超时/)
+    assert.ok(view.button('连接浏览器'))
+    assert.equal(view.requests.at(-1).options.signal.aborted, true)
+    pending.resolve({ status: 'ready' })
+    await view.settle()
+    await view.tick(60000)
+    assert.equal(view.sockets.length, 1)
+    assert.equal(view.requests.length, count)
+  })
+}
+
+test('终止的连接状态关闭轮询，保持原 WebSocket 次数', async t => {
+  const view = await mountBrowser(t, { needsConnection: true })
+  view.setBrowserReply(options => ({ status: options.method === 'POST' ? 'connecting' : 'revoked' }))
+  await view.click('连接浏览器')
+  await view.tick(1000)
+  assert.match(view.text(), /浏览器尚未就绪/)
+  await view.tick(60000)
+  assert.equal(view.sockets.length, 1)
+  assert.equal(view.requests.length, 2)
+  assert.equal(view.requests.at(-1).options.signal.aborted, true)
+})
+
+for (const [error, expected] of [
+  [{ status: 409, code: 'browser_view_upgrade_required', message: '运行环境需要升级浏览器查看组件' }, '运行环境需要升级浏览器查看组件'],
+  [{ status: 503, code: 'browser_view_unavailable' }, '浏览器观看连接失败']
+]) {
+  test(`WS 结构化 error 显示文案并关闭连接：${expected}`, async t => {
+    const view = await mountBrowser(t)
+    view.sockets[0].emit('open')
+    view.sockets[0].emit('message', JSON.stringify({ error }))
+    await view.settle()
+    assert.ok(view.text().includes(expected))
+    assert.doesNotMatch(view.text(), /\[object Object\]/)
+    assert.equal(view.sockets[0].readyState, 3)
+    assert.equal(view.viewers.length, 0)
+    await view.tick(15000)
+    assert.ok(view.text().includes(expected), '握手期限不能覆盖已报告的业务错误')
+  })
+}
+
+test('不支持 WebSocket 时提供明确不可用提示且不发送请求', async t => {
+  const view = await mountBrowser(t, { websocket: false })
+  assert.match(view.text(), /请使用支持 WebSocket 的浏览器/)
+  assert.equal(view.button('连接浏览器'), undefined)
+  assert.equal(view.sockets.length, 0)
+  assert.equal(view.requests.length, 0)
+})

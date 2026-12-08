@@ -3,6 +3,12 @@ ARG CUBE_USER_IMAGE
 FROM ${CUBE_USER_IMAGE}
 
 COPY --from=abridge-browser-client / /opt/yuxi-managed-browser/
+COPY browser_view.py browser_handoff.mjs install_browser_view.py /opt/yuxi-browser-view-build/
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth x11vnc openbox \
+    && rm -rf /var/lib/apt/lists/* \
+    && uv pip install --python /usr/local/bin/python3 --break-system-packages websockets==15.0.1 \
+    && python3 -I /opt/yuxi-browser-view-build/install_browser_view.py /opt/yuxi-managed-browser
 
 RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
     && test -f /opt/yuxi-managed-browser/extension/connection.html \
