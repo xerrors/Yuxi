@@ -4,20 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import ContextVar
-from pathlib import PurePosixPath
 
-from deepagents.middleware._utils import append_to_system_message
-from deepagents.middleware.skills import SKILLS_SYSTEM_PROMPT
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 
 from yuxi.modules.extensions.plugins.base import is_plugin_active
 from yuxi.modules.extensions.plugins.registry import get_plugin
 from yuxi.modules.extensions.skills.resolved import RuntimeSkill
+from yuxi.modules.models.messages import append_system_prompt
 from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, SHARED_SKILLS_PATH
 
 # 单次模型请求固定实际注入的 Skill 来源；重试不能以刷新后的权限替代此事实。
 injected_skill_identity: ContextVar[dict[str, dict] | None] = ContextVar("injected_skill_identity", default=None)
-_SKILL_SOURCES = [f"{SHARED_SKILLS_PATH}/", f"{PERSONAL_SKILLS_PATH}/"]
 
 
 class SkillsMiddleware(AgentMiddleware):
@@ -44,7 +41,7 @@ class SkillsMiddleware(AgentMiddleware):
             if preloaded_skills:
                 prompt_sections.append(self._build_preloaded_skills_section(preloaded_skills, runtime_context))
             if prompt_sections:
-                system_message = append_to_system_message(getattr(request, "system_message", None), "\n\n".join(prompt_sections))
+                system_message = append_system_prompt(request.system_message, "\n\n".join(prompt_sections))
                 request = request.override(system_message=system_message)
 
         identity = {slug: dict(metadata) for slug, metadata in (snapshot or {}).get("skill_metadata", {}).items()}
@@ -64,32 +61,18 @@ class SkillsMiddleware(AgentMiddleware):
             sections.append(f'<preloaded_skill slug="{slug}">\n{content}\n</preloaded_skill>')
         return "\n\n".join(sections)
 
-    def _format_skills_locations(self, sources: list[str]) -> str:
-        """格式化 skills 位置信息"""
-        locations = []
-        for i, source_path in enumerate(sources):
-            name = PurePosixPath(source_path.rstrip("/")).name.capitalize()
-            suffix = " (higher priority)" if i == len(sources) - 1 else ""
-            locations.append(f"**{name} Skills**: `{source_path}`{suffix}")
-        return "\n".join(locations)
-
-    def _format_skills_list(self, skills_meta: list[RuntimeSkill]) -> str:
-        """格式化 skills 列表"""
-        if not skills_meta:
-            return f"(No skills available yet. You can create skills in {' or '.join(_SKILL_SOURCES)})"
-
-        lines = []
+    def _build_skills_section(self, skills_meta: list[RuntimeSkill]) -> str:
+        """列出按需披露的 Skill 和读取入口。"""
+        lines = [
+            "## Skills",
+            "Read the full instructions when a Skill is relevant to the task.",
+            "Use `read_file` with the listed absolute path and `limit=1000` for both shared and personal Skills.",
+            "If the output is truncated, continue reading with `offset`.",
+            f"Shared Skills under `{SHARED_SKILLS_PATH}/` are read-only. Personal Skills are under `{PERSONAL_SKILLS_PATH}/`.",
+            "Use absolute paths for supporting files and scripts.",
+            "",
+        ]
         for skill in skills_meta:
             lines.append(f"- **{skill['name']}**: {skill['description']}")
             lines.append(f"  -> Read `{skill['path']}` for full instructions")
         return "\n".join(lines)
-
-    def _build_skills_section(self, skills_meta: list[RuntimeSkill]) -> str:
-        """构建 skills 提示段"""
-        skills_locations = self._format_skills_locations(_SKILL_SOURCES)
-        skills_list = self._format_skills_list(skills_meta)
-        return SKILLS_SYSTEM_PROMPT.format(
-            skills_locations=skills_locations,
-            skills_load_warnings="",
-            skills_list=skills_list,
-        )

@@ -78,9 +78,10 @@ async def test_skills_prompt_uses_effective_skills_at_request_level():
             "skill_metadata": {},
             "preloaded_skills": [],
             "preloaded_skill_contents": {},
-            "effective_skills": ["alpha"],
+            "effective_skills": ["alpha", "beta"],
             "runtime_skills": {
                 "alpha": _runtime_skill("alpha", name="Alpha", description="alpha desc"),
+                "beta": _runtime_skill("beta") | {"path": "/home/user/workspace/agents/skills/beta/SKILL.md"},
                 "configured-only": _runtime_skill("configured-only", name="Configured Only", description="should not appear"),
             },
         },
@@ -111,6 +112,11 @@ async def test_skills_prompt_uses_effective_skills_at_request_level():
     assert result == "ok"
     assert "base" in prompt_text
     assert "Alpha" in prompt_text
+    assert "Read `/home/user/skills/alpha/SKILL.md`" in prompt_text
+    assert "Read `/home/user/workspace/agents/skills/beta/SKILL.md`" in prompt_text
+    assert "Use `read_file` with the listed absolute path and `limit=1000` for both shared and personal Skills." in prompt_text
+    assert "continue reading with `offset`" in prompt_text
+    assert "Shared Skills under `/home/user/skills/` are read-only." in prompt_text
     assert "Configured Only" not in prompt_text
     assert context.system_prompt == "context base"
     assert not hasattr(context, "_skills_prompt_injected")

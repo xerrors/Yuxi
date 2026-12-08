@@ -151,7 +151,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             request.state, effective_messages, compacted_messages, cutoff_index
         )
         if overflow_triggered:
-            clipped_messages, _ = await _aclip_overflow_tail(
+            clipped_messages, clipped_tail = await _aclip_overflow_tail(
                 preserved_messages,
                 self._backend,
                 keep=self._lc_helper.keep,
@@ -159,10 +159,14 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
                 token_counter=self.token_counter,
                 large_tool_results_prefix=self._large_tool_results_prefix,
             )
-            preserved_messages = [
-                _reindex_saved_media(original, clipped) if original is not clipped and isinstance(original, ToolMessage) else clipped
-                for original, clipped in zip(preserved_messages, clipped_messages, strict=True)
-            ]
+            if not clipped_tail:
+                # 单条结果也可能挤满较小的模型窗口，即使整批还没触发 SDK 裁剪。
+                preserved_messages = await self._compact_messages(preserved_messages, overflow=True)
+            else:
+                preserved_messages = [
+                    _reindex_saved_media(original, clipped) if original is not clipped and isinstance(original, ToolMessage) else clipped
+                    for original, clipped in zip(preserved_messages, clipped_messages, strict=True)
+                ]
         file_path = new_event["file_path"]
         response = await handler(request.override(messages=[*new_messages, *preserved_messages]))
         return ExtendedModelResponse(
@@ -186,8 +190,12 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         event = self._build_summary_event(state, cutoff_index, new_messages[0], file_path)
         return new_messages, preserved, event, session_id
 
-    async def _compact_messages(self, messages: list[AnyMessage]) -> list[AnyMessage]:
+    async def _compact_messages(self, messages: list[AnyMessage], *, overflow: bool = False) -> list[AnyMessage]:
         """压缩过大的工具结果及文件写入参数，保持消息顺序和标识不变。"""
+        limit = self.tool_result_offload_token_limit
+        # 模型已明确超限时，大预览也可能占满保留的最近几条消息。
+        if overflow and limit is not None:
+            limit = min(limit, DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT)
         compacted: list[AnyMessage] = []
         modified = False
         for message in messages:
@@ -197,12 +205,12 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             elif (
                 isinstance(message, ToolMessage)
                 and getattr(message, "additional_kwargs", {}).get(_TOOL_RESULT_SAVED_MARKER) is not True
-                and _should_offload_tool_message(message, self.tool_result_offload_token_limit)
+                and _should_offload_tool_message(message, limit)
             ):
                 updated = await _replace_tool_message_content(
                     message,
                     backend=self._backend,
-                    tool_result_token_limit=self.tool_result_offload_token_limit,
+                    tool_result_token_limit=limit,
                     large_tool_results_prefix=self._large_tool_results_prefix,
                 )
             compacted.append(updated)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
-from deepagents.middleware._utils import append_to_system_message
 from langchain.agents.middleware.types import AgentMiddleware, ContextT, ModelRequest, ModelResponse, ResponseT
 from langchain_core.tools import StructuredTool
 from langgraph.prebuilt.tool_node import ToolRuntime
@@ -16,6 +15,7 @@ from yuxi.modules.agents.services.memory import (
     remember_memory,
     search_thread_messages,
 )
+from yuxi.modules.models.messages import append_system_prompt
 
 MEMORY_SYSTEM_PROMPT = """## 用户级 Memory
 
@@ -57,7 +57,7 @@ class YuxiMemoryMiddleware(AgentMiddleware[Any, ContextT, ResponseT]):
         request: ModelRequest[ContextT],
         handler: Callable[[ModelRequest[ContextT]], ModelResponse[ResponseT]],
     ) -> ModelResponse[ResponseT]:
-        request = request.override(system_message=append_to_system_message(request.system_message, self.system_prompt))
+        request = request.override(system_message=append_system_prompt(request.system_message, self.system_prompt))
         return handler(request)
 
     async def awrap_model_call(
@@ -65,7 +65,7 @@ class YuxiMemoryMiddleware(AgentMiddleware[Any, ContextT, ResponseT]):
         request: ModelRequest[ContextT],
         handler: Callable[[ModelRequest[ContextT]], Awaitable[ModelResponse[ResponseT]]],
     ) -> ModelResponse[ResponseT]:
-        request = request.override(system_message=append_to_system_message(request.system_message, self.system_prompt))
+        request = request.override(system_message=append_system_prompt(request.system_message, self.system_prompt))
         return await handler(request)
 
     @staticmethod
