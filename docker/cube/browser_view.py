@@ -27,7 +27,6 @@ MAX_RESPONSE = 4096
 MAX_FRAME = 65536
 MAX_CLIPBOARD = 65536
 LEASE_SECONDS = 15
-BINDING_FIELDS = {"device_id", "revision", "browser_origin"}
 X11_LOCK_DIRECTORY = Path("/tmp")
 X11_SOCKET_DIRECTORY = Path("/tmp/.X11-unix")
 QUIET = logging.getLogger("browser-view")
@@ -36,11 +35,14 @@ QUIET.addHandler(logging.NullHandler())
 QUIET.propagate = False
 
 
+RUNTIME_READY = "runtime.ready"
+
+
 class ViewError(Exception):
-    """拒绝无效协议、过期租约或未确认的交接。"""
+    """拒绝无效协议、过期租约或未确认的输入控制状态。"""
 
     def __init__(self, message: str, code: str | None = None):
-        """code 只区分连接与绑定失效，不携带任何诊断信息。"""
+        """code 只区分连接和租约错误，不携带任何诊断信息。"""
         super().__init__(message)
         self.code = code
 
@@ -325,16 +327,14 @@ class RFBParser:
 
 
 class Lease:
-    """连接的短期权限；不拥有扩展的持久 human 状态。"""
+    """连接的短期人工输入权限。"""
 
-    def __init__(self, binding: dict):
+    def __init__(self):
         """为新连接创建不可复用的身份与私有票据。"""
         self.connection_id = secrets.token_urlsafe(24)
         self.token = secrets.token_urlsafe(32)
-        self.binding = binding
         self.deadline = time.monotonic() + LEASE_SECONDS
         self.enabled = False
-        self.takeover_requested = False
         self.epoch = 0
         self.websocket = None
         self.rfb = None
@@ -342,7 +342,6 @@ class Lease:
     def disable(self):
         """先关闭输入门，再排队释放该连接已按下的键和按钮。"""
         self.enabled = False
-        self.takeover_requested = False
         self.epoch += 1
         if self.rfb is not None:
             self.rfb.release_inputs()
@@ -401,33 +400,28 @@ class RFBSession:
 
 
 class Viewer:
-    """拥有单个 viewer 连接、私有 IPC 和扩展交接时序。"""
+    """拥有单个 viewer 连接、私有 IPC 和人工键鼠租约。"""
 
     def __init__(self, home: Path):
         """为本次 sidecar 进程创建独立身份。"""
         self.home = home
         self.instance_id = secrets.token_urlsafe(24)
         self.lease = None
-        self.handoff_lock = asyncio.Lock()
 
     async def request(self, request: dict) -> dict:
-        """逐次核对绑定与租约，只有 connect 回传一次性连接票据。"""
+        """只操作当前连接。人工键鼠租约独立于自动化工具。"""
         if not isinstance(request, dict):
             raise ViewError("invalid request")
         action = request.get("action")
-        binding = request.get("binding")
-        if not isinstance(action, str) or action not in {
-            "connect",
-            "status",
-            "takeover",
-            "release",
-            "heartbeat",
-            "disconnect",
-        }:
+        if not isinstance(action, str) or action not in {"connect", "status", "takeover", "release", "heartbeat", "disconnect"}:
             raise ViewError("invalid action")
-        self.check_binding(binding)
+        fields = {"action"} if action == "connect" else {"action", "instance_id", "connection_id"}
+        if set(request) != fields:
+            raise ViewError("invalid request fields")
         if action == "connect":
-            lease = Lease(binding)
+            if not (self.home / RUNTIME_READY).is_file():
+                raise ViewError("browser not started", code="browser_not_started")
+            lease = Lease()
             old = self.lease
             self.lease = lease
             if old is not None:
@@ -436,112 +430,31 @@ class Viewer:
             lease = self.lease
             if lease is None:
                 raise ViewError("connection not found", code="connection_not_found")
-            if request.get("instance_id") != self.instance_id:
+            if request["instance_id"] != self.instance_id:
                 raise ViewError("stale instance", code="stale_instance")
-            if request.get("connection_id") != lease.connection_id or not self.live(
-                lease
-            ):
+            if request["connection_id"] != lease.connection_id or not self.live(lease):
                 raise ViewError("stale connection", code="stale_connection")
-            if binding != lease.binding:
-                raise ViewError("binding changed", code="stale_binding")
         if action == "heartbeat":
             lease.deadline = time.monotonic() + LEASE_SECONDS
-        if action in {"takeover", "release", "disconnect"}:
+        if action == "disconnect":
+            await self.drop(lease)
+        elif action == "release":
             lease.disable()
             if lease.rfb is not None:
                 await asyncio.wait_for(lease.rfb.writer.drain(), 1)
-        epoch = lease.epoch
-        if action == "disconnect":
-            await self.drop(lease)
-        command = action if action in {"takeover", "release"} else "status"
-        try:
-            mode = await self.handoff(command, lease, epoch)
-            self.check_binding(binding)
-        except (
-            ViewError,
-            OSError,
-            ValueError,
-            TimeoutError,
-            RecursionError,
-            asyncio.CancelledError,
-        ):
-            if self.lease is lease and lease.epoch == epoch:
-                lease.disable()
-            raise
-        if action != "disconnect" and (not self.live(lease) or lease.epoch != epoch):
-            raise ViewError("stale connection", code="stale_connection")
-        if action == "release" and mode != "agent":
-            raise ViewError("handoff unconfirmed", code="handoff_unconfirmed")
-        if action == "takeover":
-            if mode not in {"requesting", "human"}:
-                # 排空超时后扩展回到 agent：保持只读，并让调用方区分于服务故障。
-                raise ViewError("handoff unconfirmed", code="handoff_unconfirmed")
-            lease.takeover_requested = True
-        if mode == "human" and lease.takeover_requested and not lease.enabled:
+        elif action == "takeover" and not lease.enabled:
             lease.epoch += 1
             lease.enabled = True
-        elif mode != "human" and lease.enabled:
-            lease.disable()
+        if action != "disconnect" and not self.live(lease):
+            raise ViewError("stale connection", code="stale_connection")
         result = {
             "instance_id": self.instance_id,
             "connection_id": lease.connection_id,
-            "mode": mode,
+            "mode": "human" if lease.enabled else "agent",
         }
         if action == "connect":
             result["token"] = lease.token
         return result
-
-    async def handoff(self, action: str, lease: Lease, epoch: int) -> str:
-        """串行化交接副作用；status 不等待在途接管，允许心跳续租。"""
-        async with asyncio.timeout(35):
-            if action == "status":
-                reply = await unix_json(
-                    self.home / "control.sock",
-                    {"action": "handoff", "command": {"action": action}},
-                )
-            else:
-                async with self.handoff_lock:
-                    self.check_binding(lease.binding)
-                    if not self.live(lease) or lease.epoch != epoch:
-                        raise ViewError("stale connection", code="stale_connection")
-                    reply = await unix_json(
-                        self.home / "control.sock",
-                        {"action": "handoff", "command": {"action": action}},
-                    )
-        if (
-            not isinstance(reply, dict)
-            or reply.get("status") == "failed"
-            or not isinstance(reply.get("mode"), str)
-            or reply["mode"] not in {"agent", "requesting", "human"}
-        ):
-            raise ViewError("handoff failed")
-        return reply["mode"]
-
-    def check_binding(self, binding):
-        """严格比较绑定三元组，禁止 bool 冒充 revision；不读取或输出多余凭据。"""
-        if (
-            not isinstance(binding, dict)
-            or set(binding) != BINDING_FIELDS
-            or type(binding.get("revision")) is not int
-            or binding["revision"] < 1
-            or any(
-                not isinstance(binding.get(key), str) or not binding[key]
-                for key in ("device_id", "browser_origin")
-            )
-        ):
-            raise ViewError("invalid binding")
-        fd = os.open(self.home / "binding.json", os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as source:
-            raw = source.read(MAX_REQUEST + 1)
-        if len(raw) > MAX_REQUEST:
-            raise ViewError("invalid binding file")
-        stored = json.loads(raw)
-        if (
-            not isinstance(stored, dict)
-            or type(stored.get("revision")) is not int
-            or {key: stored.get(key) for key in BINDING_FIELDS} != binding
-        ):
-            raise ViewError("binding changed", code="stale_binding")
 
     def live(self, lease: Lease) -> bool:
         """在每次输入与身份验证处执行硬租约边界。"""
@@ -576,11 +489,6 @@ class Viewer:
                 headers[0].encode(), ("Bearer " + lease.token).encode()
             )
         )
-        if valid:
-            try:
-                self.check_binding(lease.binding)
-            except (ViewError, OSError, ValueError, RecursionError):
-                valid = False
         if not valid:
             return connection.respond(401, "unauthorized\n")
         # 在 HTTP 升级前占位；即使握手随后失败，关闭监听也会撤销此票据。
@@ -702,10 +610,6 @@ class Viewer:
                 while not stopping.is_set() and os.getppid() == parent_pid:
                     lease = self.lease
                     if lease is not None and lease.token:
-                        try:
-                            self.check_binding(lease.binding)
-                        except (ViewError, OSError, ValueError, RecursionError):
-                            lease.deadline = 0
                         if not self.live(lease):
                             await self.drop(lease)
                     try:
@@ -719,7 +623,7 @@ class Viewer:
             path.unlink(missing_ok=True)
 
 
-def managed_home() -> Path:
+def managed_home(*, create: bool = False) -> Path:
     """仅使用专用系统账号的私有 home，忽略可注入的 HOME。"""
     account = pwd.getpwnam("managed-browser")
     home = Path(account.pw_dir)
@@ -731,7 +635,10 @@ def managed_home() -> Path:
         or info.st_mode & 0o077
     ):
         raise ViewError("private account required")
+    # 兼容现有 Cube 内的浏览器 Profile。运行不读取 aBridge 的设备凭据。
     state = home / ".local/state/abridge-client-browser"
+    if create:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = state.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
         raise ViewError("private state required")
@@ -771,7 +678,11 @@ async def unix_json(path: Path, request: dict) -> dict:
 def main() -> int:
     """固定 serve/request CLI；请求与票据只通过私有 stdin/stdout。"""
     try:
-        home = managed_home()
+        try:
+            home = managed_home()
+        except FileNotFoundError:
+            sys.stdout.buffer.write(b'{"error":"browser_not_started"}\n')
+            return 1
         if len(sys.argv) == 3 and sys.argv[1] == "serve":
             asyncio.run(Viewer(home).run(int(sys.argv[2])))
             return 0
@@ -783,9 +694,11 @@ def main() -> int:
         request = json.loads(raw)
         if not isinstance(request, dict):
             raise ViewError("invalid request")
-        reply = asyncio.run(
-            asyncio.wait_for(unix_json(home / "view.sock", request), 40)
-        )
+        try:
+            reply = asyncio.run(asyncio.wait_for(unix_json(home / "view.sock", request), 3))
+        except (FileNotFoundError, ConnectionRefusedError):
+            sys.stdout.buffer.write(b'{"error":"browser_not_started"}\n')
+            return 1
         sys.stdout.buffer.write(json_bytes(reply))
         return 1 if reply.get("status") == "failed" else 0
     except (ViewError, OSError, ValueError, KeyError, TimeoutError, RecursionError):

@@ -10,13 +10,13 @@ from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.extensions.plugins.abridge.browser_view import (
+from yuxi.modules.agents.services.sandbox_browser import (
     BrowserViewIdentity,
     BrowserViewState,
     control_browser_view,
-    managed_view_identity,
+    read_browser_identity,
+    require_named_app_actor,
 )
-from yuxi.modules.extensions.plugins.abridge.managed_browser import managed_view_registration, managed_view_settings
 from yuxi.modules.identity.security import require_configured_jwt_secret
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, ResourceNotFoundError, StateConflictError
@@ -61,13 +61,10 @@ def takeover_waitpoint(interrupt: dict, run_id: str, turn_id: str | None) -> dic
 
 
 def describe_browser(identity: BrowserViewIdentity, api_key_id: int) -> dict:
-    """仅记录本次接管允许访问的 APP 凭据和绑定版本。"""
+    """固定原 APP 凭据和本次使用的 Cube 实例。"""
     return {
         "api_key_id": api_key_id,
         "sandbox": list(identity.sandbox),
-        "device_id": identity.device_id,
-        "revision": identity.revision,
-        "origin": identity.settings.public_origin,
     }
 
 
@@ -82,7 +79,7 @@ async def authorize_takeover(scope: ActorScope, thread_id: str, target: Takeover
         _require_redeemable(waitpoint)
         if waitpoint["browser"]["phase"] != "requested":
             raise StateConflictError("接管链接已兑换", code="browser_takeover_redeemed")
-        await managed_view_registration(db, _browser_scope(turn, waitpoint))
+        await require_named_app_actor(db, _browser_scope(turn, waitpoint))
     return {"url": f"{_url(target)}#ticket={_ticket(target)}", "expires_at": waitpoint["expires_at"]}
 
 
@@ -105,7 +102,7 @@ async def redeem_takeover(target: TakeoverTarget, ticket: str, viewer_token: str
             return
         _require_redeemable(waitpoint)
         scope = _browser_scope(turn, waitpoint)
-        await managed_view_registration(db, scope)
+        await require_named_app_actor(db, scope)
         if await repo.has_active_browser_takeover(scope.uid, target.turn_id):
             raise StateConflictError("该浏览器已有接管会话", code="browser_takeover_busy")
         # 在同一事务登记消费与会话，URL 票据以后不能创建第二个会话。
@@ -122,17 +119,17 @@ async def get_takeover_viewer(target: TakeoverTarget, token: str, *, connection:
         viewer = _viewer_from_turn(turn, target, token)
         if connection:
             _require_connection(viewer, connection.instance_id, connection.connection_id)
-        await managed_view_registration(db, viewer.scope)
+        await require_named_app_actor(db, viewer.scope)
         return viewer
 
 
-async def authorize_takeover_viewer(viewer: TakeoverViewer, uid: str, *, expected=None) -> BrowserViewIdentity:
-    """观看和输入只发送给最初登记的实例和设备绑定。"""
+async def authorize_takeover_viewer(viewer: TakeoverViewer, uid: str) -> BrowserViewIdentity:
+    """观看和输入只发送给任务最初使用的 Cube 实例。"""
     if uid != viewer.scope.uid:
         raise PermissionDeniedError("浏览器接管身份已改变")
-    identity = await managed_view_identity(viewer.scope)
-    if describe_browser(identity, viewer.scope.api_key_id) != viewer.browser["binding"] or (expected is not None and identity != expected):
-        raise StateConflictError("托管浏览器绑定已更换", code="browser_view_changed")
+    identity = await read_browser_identity(uid)
+    if list(identity.sandbox) != viewer.browser["binding"]["sandbox"]:
+        raise StateConflictError("托管浏览器所在的 Cube 已更换", code="browser_view_changed")
     return identity
 
 
@@ -187,7 +184,7 @@ async def complete_takeover(target: TakeoverTarget, token: str) -> None:
         viewer = _viewer_from_turn(turn, target, token)
         if viewer.browser["phase"] != "returned":
             raise StateConflictError("浏览器尚未交还", code="browser_takeover_not_returned")
-        await managed_view_settings(db, viewer.scope)
+        await require_named_app_actor(db, viewer.scope)
         await resume_turn(
             db=db,
             scope=viewer.scope,
@@ -229,9 +226,9 @@ async def _record_phase(viewer: TakeoverViewer, instance_id: str, connection_id:
 async def _control(viewer: TakeoverViewer, instance_id: str, connection_id: str, action) -> BrowserViewState:
     """复用来宾输入交接，APP 只替换浏览器授权来源。"""
 
-    async def authorize(uid: str, *, expected=None):
-        """避免把个人设备授权用于 APP 路径。"""
-        return await authorize_takeover_viewer(viewer, uid, expected=expected)
+    async def authorize(uid: str):
+        """控制当前等待点固定的 Cube。"""
+        return await authorize_takeover_viewer(viewer, uid)
 
     return await control_browser_view(viewer.scope.uid, instance_id, connection_id, action, authorize=authorize)
 

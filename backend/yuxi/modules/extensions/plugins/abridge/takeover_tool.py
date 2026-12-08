@@ -6,8 +6,9 @@ from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
+from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
-from yuxi.modules.extensions.plugins.abridge.browser_view import managed_view_identity
+from yuxi.modules.agents.services.sandbox_browser import require_named_app_actor, require_started_browser
 from yuxi.modules.extensions.plugins.abridge.takeover import describe_browser
 from yuxi.shared.errors import DomainError
 
@@ -35,7 +36,9 @@ async def request_browser_takeover(reason: str, runtime: ToolRuntime) -> dict:
         raise ToolException("浏览器接管链接需要 APP 托管浏览器")
     try:
         get_public_url()
-        identity = await managed_view_identity(scope)
+        async with pg_manager.get_async_session_context() as db:
+            await require_named_app_actor(db, scope)
+        identity = await require_started_browser(scope.uid)
     except ValueError as exc:
         raise ToolException("浏览器接管需要配置 YUXI_PUBLIC_URL") from exc
     except DomainError as exc:

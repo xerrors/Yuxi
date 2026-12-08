@@ -21,11 +21,11 @@ ln -sT /home/user/workspace/agents/skills /home/user/.agents/skills
 
 ## 原生执行节点
 
-在专用执行节点以管理员运行 `docker/cube/setup-node.sh` 安装 Cube，上传 `Dockerfile.user` 和 `build-template.sh` 到 `/opt/yuxi-cube` 后运行后者。安装脚本会将该节点的 SELinux 设为 permissive。脚本只用于专用执行节点，不能运行在 Yuxi 应用容器或用户 VM。普通账号 UID/GID 固定 1000，与 API/worker 文件身份一致，禁用 sudo。模板更新只影响新建实例；现有实例采用下文的显式重建流程，并先确认 Home 文件的保留需求。
+在专用执行节点以管理员运行 `docker/cube/setup-node.sh` 安装 Cube，上传 `Dockerfile.user`、`browser_runtime.py`、`browser_view.py` 和 `build-template.sh` 到 `/opt/yuxi-cube` 后运行后者。安装脚本会将该节点的 SELinux 设为 permissive。脚本只用于专用执行节点，不能运行在 Yuxi 应用容器或用户 VM。普通账号 UID/GID 固定 1000，与 API/worker 文件身份一致，禁用 sudo。模板更新只影响新建实例；现有实例采用下文的显式重建流程，并先确认 Home 文件的保留需求。
 
 默认开发工具链为 Node 24、npm/npx、Python 3.13.15、pip、venv、uv/uvx 0.12.6 和 Git。`python`、`python3`、`pip`、`pip3` 指向模板提供的 Python 3.13；Ubuntu 的 `/usr/bin/python3` 保留供系统和内部文件操作使用。项目优先通过 `uv venv` 和 `uv pip install --python .venv/bin/python <package>` 安装依赖，其他 Python 版本由 uv 在用户 Home 中按需管理。
 
-模板预装 `curl wget jq ripgrep file zip unzip`、Noto CJK 和 Poppler PDF 工具。默认 Python 提供固定版本的 Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL；uv 新建的独立虚拟环境仍按项目声明依赖。Playwright 配套的 Chromium 和系统库在模板构建时安装，浏览器缓存位于 `/home/user/.cache/ms-playwright`，普通账号可直接通过 `python -m playwright` 或 `playwright` 使用。默认执行无头浏览器，不启动桌面、VNC 或常驻浏览器服务；包和浏览器需配套升级，实际能力由普通用户的截图、下载及 PDF 产物回读验证。
+模板预装 `curl wget jq ripgrep file zip unzip`、Noto CJK 和 Poppler PDF 工具。默认 Python 提供固定版本的 Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL；uv 新建的独立虚拟环境仍按项目声明依赖。Playwright 配套的 Chromium 和系统库在模板构建时安装，浏览器缓存位于 `/home/user/.cache/ms-playwright`，普通账号可直接通过 `python -m playwright` 或 `playwright` 使用。普通自动化命令默认使用无头浏览器，托管窗口由用户显式启动；包和浏览器需配套升级，实际能力由普通用户的截图、下载及 PDF 产物回读验证。
 
 Skills 页的推荐区提供“浏览器与网页自动化”分组，可按需安装 Vercel [agent-browser](https://github.com/vercel-labs/agent-browser) 或 Microsoft [playwright-cli](https://github.com/microsoft/playwright-cli) 官方 Skill。Skill 提供操作指南，所需 CLI 和浏览器依赖按上游指南安装在用户 VM；预装的 Python Playwright 不提供这两个 CLI。
 
@@ -54,6 +54,14 @@ SANDBOX_IDLE_SECONDS=300
 先按本页准备执行节点，再按[快速开始](../intro/quick-start.md)启动应用。更新应用镜像或内置定义时，按[共享内容更新](./deployment.md#共享内容更新与失败重试)停止消费者、执行 app-init 后恢复服务，使用该环境原有的 Compose 与环境文件。
 
 Runner 启动检查控制面、模板及代理。`/api/system/ready` 仍是业务核心依赖门槛；用户在「个人空间 → 设备与运行环境」查看实例状态和磁盘用量。Runner 为候选命令读取用户已保存的环境变量，已启动的进程沿用原环境；保存与验证语义见[用户 Agent 环境变量](./configuration.md#用户-agent-环境变量)。不要把管理密钥放入用户环境或 Skill。
+
+## Cube 浏览器窗口
+
+在会话侧栏打开「浏览器」，点击「连接浏览器」启动或唤醒本人 Cube 中的 Chromium。画面就绪后点击「启用键鼠」。智能体通过 [aBridge](abridge.md#cube-托管浏览器) 等自动化入口操作同一 Chromium 时，用户仍可使用键鼠。页面变化后，智能体需要重新观察再继续。关闭面板或连接断开会撤销该连接的输入。重新打开时默认只读。
+
+标准 Cube 模板已包含浏览器、显示和观看组件。首次使用从专用账户启动，不需要配置 aBridge。aBridge 可作为可选适配层登记同一份浏览器资料。没有安装原生组件的现有 VM 需要升级模板后才能观看。重建前按下文核对浏览器资料的备份需求。
+
+Cube 数据代理需能将 VM 私有端口 `6081` 路由到观看服务。仅 Yuxi 网关使用该端口。使用自定义反代时，为 `/api/devices/cube-browser/view` 和 `/api/devices/browser-takeover/{turn_id}/{waitpoint_id}/view` 开启 WebSocket 升级。公开页面来源需与 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 一致。
 
 ## 当前机器的嵌套开发节点
 

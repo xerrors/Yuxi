@@ -149,17 +149,17 @@ async function mountBrowser(t, { mode = 'agent', active = true, websocket = true
   }
 }
 
-test('只读 → requesting → 服务端确认 human 才输入，结束接管立即只读', async t => {
+test('只读时等待 Cube 允许键鼠，停用键鼠时立即只读', async t => {
   const view = await mountBrowser(t)
   assert.equal(view.requests.length, 0, '打开面板不自动创建浏览器')
   assert.equal(view.viewers.length, 0, 'ready 前不创建 RFB')
   assert.match(view.text(), /正在连接观看画面/)
-  assert.equal(view.button('取得控制权').props.disabled, true)
+  assert.equal(view.button('启用键鼠').props.disabled, true)
   const rfb = view.ready()
   await view.settle()
   assert.doesNotMatch(view.text(), /正在连接观看画面/)
-  assert.equal(view.button('取得控制权').props.disabled, false)
-  assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/devices/sandbox-browser/view')
+  assert.equal(view.button('启用键鼠').props.disabled, false)
+  assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/devices/cube-browser/view')
   assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'fixture-token' }])
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.focusOnClick, false)
@@ -173,33 +173,29 @@ test('只读 → requesting → 服务端确认 human 才输入，结束接管�
 
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('取得控制权')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.focusCount, 0)
   await view.tick()
   assert.equal(view.requests.length, 1, '接管 HTTP 进行中不发送 status')
-  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'requesting' })
+  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'human' })
   await view.settle()
-  assert.match(view.text(), /等待 Agent 当前操作结束，只读/)
-  assert.equal(view.button('停止控制'), undefined, '排空期间不能提供必然失败的交还')
-  assert.equal(rfb.viewOnly, true)
   view.setReply(payload => ({ ...payload, mode: 'human' }))
-  await view.tick()
   assert.equal(rfb.viewOnly, false)
   assert.equal(rfb.focusCount, 1)
-  assert.match(view.text(), /你正在控制/)
+  assert.match(view.text(), /键鼠已启用/)
   await view.tick(5000)
   assert.equal(rfb.focusCount, 1, '普通轮询不抢焦点')
   const release = Promise.withResolvers()
   view.setReply(() => release.promise)
-  await view.click('停止控制')
+  await view.click('停用键鼠')
   assert.equal(rfb.viewOnly, true, 'release 发送前关闭输入')
   release.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
   await view.settle()
   assert.match(view.text(), /仅观看/)
-  assert.deepEqual(view.requests.map(item => item.body.action), ['takeover', 'status', 'status', 'release'])
+  assert.deepEqual(view.requests.map(item => item.body.action), ['takeover', 'status', 'release'])
   for (const request of view.requests) {
-    assert.equal(request.url, '/api/devices/sandbox-browser/control')
+    assert.equal(request.url, '/api/devices/cube-browser/control')
     assert.equal(request.options.headers.Authorization, 'Bearer fixture-token')
     assert.equal(request.body.instance_id, 'instance-a')
     assert.equal(request.body.connection_id, 'connection-1')
@@ -211,14 +207,14 @@ test('接管失败与状态查询失败都撤销本地输入，迟到 human 不�
   const rfb = view.ready()
   await view.settle()
   view.setReply(() => { throw new Error('控制请求失败') })
-  await view.click('取得控制权')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /控制请求失败/)
   view.setReply(payload => ({ ...payload, mode: 'human' }))
   await view.tick(5000)
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.focusCount, 0)
-  await view.click('恢复控制')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, false)
   view.setReply(() => { throw new Error('状态失联') })
   await view.tick(5000)
@@ -228,24 +224,7 @@ test('接管失败与状态查询失败都撤销本地输入，迟到 human 不�
   assert.equal(rfb.viewOnly, true)
 })
 
-test('等待交接时两秒轮询，空闲时五秒轮询', async t => {
-  const view = await mountBrowser(t)
-  view.ready()
-  await view.settle()
-  await view.tick(2000)
-  assert.equal(view.requests.length, 0, '空闲状态两秒内不查询')
-  await view.tick(3000)
-  assert.deepEqual(view.requests.map(item => item.body.action), ['status'])
-  const pending = Promise.withResolvers()
-  view.setReply(() => pending.promise)
-  await view.click('取得控制权')
-  pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'requesting' })
-  await view.settle()
-  await view.tick(2000)
-  assert.deepEqual(view.requests.map(item => item.body.action), ['status', 'takeover', 'status'])
-})
-
-test('human 重连必须明确恢复接管；断开和隐藏不 release、不重连、不轮询', async t => {
+test('重连默认只读，隐藏面板关闭当前连接', async t => {
   const view = await mountBrowser(t, { mode: 'human' })
   const rfb = view.ready()
   await view.settle()
@@ -253,9 +232,9 @@ test('human 重连必须明确恢复接管；断开和隐藏不 release、不重
   assert.equal(rfb.viewOnly, true)
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('恢复控制')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, true)
-  assert.match(view.text(), /等待 Agent 当前操作结束，只读/)
+  assert.match(view.text(), /正在启用键鼠/)
   pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'human' })
   await view.settle()
   assert.equal(rfb.viewOnly, false)
@@ -286,7 +265,7 @@ test('切换 Thread、账号与卸载撤销连接，旧响应和旧 RFB 回调�
   await view.settle()
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('取得控制权')
+  await view.click('启用键鼠')
   view.props.threadId = 'thread-b'
   await view.settle()
   assert.equal(rfb.disconnected, true)
@@ -337,7 +316,7 @@ test('握手错误、超时及未知模式可恢复，只有连接浏览器按�
   assert.equal(view.requests.length, 0, '未就绪时仍要用户明确连接')
   await view.click('连接浏览器')
   assert.equal(view.requests.length, 1)
-  assert.equal(view.requests[0].url, '/api/devices/sandbox-browser')
+  assert.equal(view.requests[0].url, '/api/devices/cube-browser')
   assert.deepEqual(view.requests[0].body, {})
   assert.equal(view.sockets.length, 5)
   await view.failHandshake({ code: 'sandbox_busy', message: '环境正在操作，请重试' })
@@ -363,115 +342,60 @@ test('普通 status 与用户控制串行，错租约或未知控制模式不能
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
   await view.tick(5000)
-  assert.equal(view.button('取得控制权').props.disabled, true)
+  assert.equal(view.button('启用键鼠').props.disabled, true)
   await view.tick(5000)
   assert.equal(view.requests.length, 1)
   pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
   await view.settle()
   view.setReply(() => ({ instance_id: 'instance-a', connection_id: 'wrong', mode: 'human' }))
-  await view.click('取得控制权')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /观看连接已失效/)
   view.setReply(payload => ({ ...payload, mode: 'unexpected' }))
-  await view.click('取得控制权')
+  await view.click('启用键鼠')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /状态响应无效/)
 })
 
-test('创建等待中切换账号不会在新账号下建立旧观看连接', async t => {
+test('显式启动只调用 Cube，ready 前不开新的观看连接', async t => {
   const view = await mountBrowser(t, { needsConnection: true })
   const pending = Promise.withResolvers()
-  t.mock.method(view.devicesApi, 'connectSandboxBrowser', () => pending.promise)
-  await view.click('连接浏览器')
-  view.user.token = ''
-  pending.resolve({ status: 'ready' })
-  await view.settle()
-  assert.equal(view.sockets.length, 1)
-  assert.match(view.text(), /观看已断开/)
-})
-
-test('HTTP 202 后只查询状态，ready 前不开 WS，离线启动状态也有界等待', async t => {
-  const view = await mountBrowser(t, { needsConnection: true })
-  const replies = [
-    Response.json({ status: 'connecting' }, { status: 202 }),
-    { status: 'offline' }, { status: 'connecting' }, { status: 'ready' }
-  ]
-  view.setBrowserReply(() => replies.shift())
+  view.setBrowserReply(() => pending.promise)
   await view.click('连接浏览器')
   assert.equal(view.sockets.length, 1)
   assert.match(view.text(), /正在连接浏览器/)
-  for (let index = 0; index < 2; index++) {
-    await view.tick(1000)
-    assert.equal(view.sockets.length, 1)
-    assert.match(view.text(), /正在连接浏览器/)
-  }
-  await view.tick(1000)
+  pending.resolve({ status: 'ready' })
+  await view.settle()
   assert.equal(view.sockets.length, 2)
-  assert.deepEqual(view.requests.map(item => item.options.method), ['POST', 'GET', 'GET', 'GET'])
-  assert.ok(view.requests.every(item => item.url === '/api/devices/sandbox-browser'))
-  assert.ok(view.requests.every(item => item.options.headers.Authorization === 'Bearer fixture-token'))
+  assert.deepEqual(view.requests.map(item => [item.options.method, item.url]), [['POST', '/api/devices/cube-browser']])
   assert.equal(view.ready().viewOnly, true)
 })
 
-for (const cancel of ['disconnect', 'hide', 'thread', 'account', 'unmount']) {
-  test(`连接状态查询中 ${cancel} 取消请求，迟到 ready 不建 WS 也不继续轮询`, async t => {
-    const view = await mountBrowser(t, { needsConnection: true })
-    const pending = Promise.withResolvers()
-    view.setBrowserReply(options => options.method === 'POST' ? { status: 'connecting' } : pending.promise)
-    await view.click('连接浏览器')
-    await view.tick(1000)
-    assert.equal(view.requests.length, 2)
-    const signal = view.requests.at(-1).options.signal
-    if (cancel === 'disconnect') await view.click('断开观看')
-    if (cancel === 'hide') view.props.active = false
-    if (cancel === 'thread') view.props.threadId = 'thread-b'
-    if (cancel === 'account') view.user.token = 'other-token'
-    if (cancel === 'unmount') view.unmount()
-    // 组件 props 要等父级重渲染才更新，撤权断言前先让出一次调度。
-    if (cancel === 'hide' || cancel === 'thread') await view.settle()
-    assert.equal(signal.aborted, true)
-    pending.resolve({ status: 'ready' })
-    await view.settle()
-    await view.tick(60000)
-    assert.equal(view.sockets.length, 1)
-    assert.equal(view.requests.length, 2)
-    assert.doesNotMatch(view.text(), /连接浏览器超时/)
-  })
-}
-
-for (const stage of ['post', 'get', 'poll']) {
-  test(`连接总期限包含 ${stage} 等待，超时后明确失败且旧响应不能恢复连接`, async t => {
-    const view = await mountBrowser(t, { needsConnection: true })
-    const pending = Promise.withResolvers()
-    view.setBrowserReply(options => {
-      if (stage === 'post' || (stage === 'get' && options.method === 'GET')) return pending.promise
-      return { status: 'connecting' }
-    })
-    await view.click('连接浏览器')
-    await view.tick(1000)
-    const count = view.requests.length
-    await view.tick(59000)
-    assert.match(view.text(), /连接浏览器超时/)
-    assert.ok(view.button('连接浏览器'))
-    assert.equal(view.requests.at(-1).options.signal.aborted, true)
-    pending.resolve({ status: 'ready' })
-    await view.settle()
-    await view.tick(60000)
-    assert.equal(view.sockets.length, 1)
-    assert.equal(view.requests.length, count)
-  })
-}
-
-test('终止的连接状态关闭轮询，保持原 WebSocket 次数', async t => {
+test('切换账号会取消正在等待的 Cube 启动', async t => {
   const view = await mountBrowser(t, { needsConnection: true })
-  view.setBrowserReply(options => ({ status: options.method === 'POST' ? 'connecting' : 'revoked' }))
+  const pending = Promise.withResolvers()
+  view.setBrowserReply(() => pending.promise)
   await view.click('连接浏览器')
-  await view.tick(1000)
-  assert.match(view.text(), /浏览器尚未就绪/)
-  await view.tick(60000)
+  const signal = view.requests[0].options.signal
+  view.user.token = 'other-token'
+  assert.equal(signal.aborted, true)
+  pending.resolve({ status: 'ready' })
+  await view.settle()
   assert.equal(view.sockets.length, 1)
-  assert.equal(view.requests.length, 2)
-  assert.equal(view.requests.at(-1).options.signal.aborted, true)
+})
+
+test('Cube 启动超时后可以重试，旧响应无法建立观看连接', async t => {
+  const view = await mountBrowser(t, { needsConnection: true })
+  const pending = Promise.withResolvers()
+  view.setBrowserReply(() => pending.promise)
+  await view.click('连接浏览器')
+  await view.tick(60000)
+  assert.match(view.text(), /连接浏览器超时/)
+  assert.ok(view.button('连接浏览器'))
+  assert.equal(view.requests[0].options.signal.aborted, true)
+  pending.resolve({ status: 'ready' })
+  await view.settle()
+  assert.equal(view.sockets.length, 1)
 })
 
 for (const [error, expected] of [

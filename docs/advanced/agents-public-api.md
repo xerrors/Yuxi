@@ -53,6 +53,8 @@ Yuxi 要求创建与提交携带幂等键，每次仅接收一个事件，图片
 
 ## 启动托管浏览器
 
+外部应用用绑定 APP 的 Key 和显式 `X-End-User-Id` 调用 `POST /api/v1/agents/cube-browser` 启动当前终端用户的原生 Chromium。接口返回 `{"status":"ready"}`。此接口只需要支持原生浏览器的 Cube 模板。要让 Agent 使用 aBridge 浏览器工具，再按下文登记设备。
+
 部署启用 [aBridge Cube 托管浏览器](abridge.md#cube-托管浏览器)后，使用 APP Key 调用 `POST /api/v1/agents/managed-browser`。有指定终端身份时携带 `X-End-User-Id`，省略时使用该 APP 的默认身份。后续 Agent 调用使用同一 APP 和终端用户。排队或等待审批期间休眠时，Worker 可恢复当前 VM 的既有绑定。首次连接、VM 重建或绑定丢失后需要调用此接口。请求无需 body。
 
 `200` 返回 `{"device_id":"<设备 ID>","status":"ready"}`，表示 aBridge 报告浏览器在线可用，且当前 Cube 确认同一设备和绑定版本正在运行。两侧状态尚未收敛时返回 `202`，响应包含 `device_id` 和状态 `connecting`，可用同一请求重试。首次创建或恢复 Cube 的耗时另计。
@@ -67,7 +69,7 @@ Yuxi 要求创建与提交携带幂等键，每次仅接收一个事件，图片
 
 ## 请求终端用户接管托管浏览器
 
-使用支持观看的 Cube 模板和已加载的 aBridge 插件。发起任务时明确传入终端用户的 `X-End-User-Id`。Agent 调用 `request_browser_takeover` 后，Turn 进入 `requires_action`。`yuxi.session.turn.waiting` 事件和 Turn 详情中的 `waitpoint` 都提供 `kind=browser_takeover`、`id`、`url`、`reason` 和 Unix 秒 `expires_at`。URL 指向 Yuxi 的接管页，从等待点发布起五分钟内可兑换一次。
+使用支持原生浏览器的 Cube 模板。Agent 可通过已加载的 aBridge 插件调用接管工具，aBridge 连接器离线时仍可调用。发起任务时明确传入终端用户的 `X-End-User-Id`。Agent 调用 `request_browser_takeover` 后，Turn 进入 `requires_action`。`yuxi.session.turn.waiting` 事件和 Turn 详情中的 `waitpoint` 都提供 `kind=browser_takeover`、`id`、`url`、`reason` 和 Unix 秒 `expires_at`。URL 指向 Yuxi 的接管页，从等待点发布起五分钟内可兑换一次。
 
 外部应用展示「接管浏览器」按钮，并把点击交给自己的登录流程。应用后端从已登录会话取得终端用户 ID，再请求以下接口。用等待点对应的 Session、Turn 和等待点 ID 作为目标。
 
@@ -79,9 +81,9 @@ curl -X POST 'https://yuxi.example.com/api/v1/agents/sessions/<session-id>/turns
   -d '{"waitpoint_id":"<waitpoint-id>"}'
 ```
 
-接口核对 App 与终端用户归属，返回带兑换票据的 `url` 和原 `expires_at`。应用后端把当前用户重定向到返回的 URL，并保留 URL 片段。App Key 留在后端。用户点击「打开浏览器」时才消费票据，随后可以接管。兑换后的观看会话随等待点结束而失效，同一浏览器标签刷新可重连。
+接口核对 App 与终端用户归属，返回带兑换票据的 `url` 和原 `expires_at`。应用后端把当前用户重定向到返回的 URL，并保留 URL 片段。App Key 留在后端。用户点击「打开浏览器」时才消费票据，点击「开始操作」启用键鼠。观看和键鼠走 Yuxi 与 Cube 的原生链路。兑换后的观看会话随等待点结束而失效，同一浏览器标签刷新可重连。
 
-用户点击「交还给智能体」后，Yuxi 等待来宾确认交还，再在同一 Turn 中创建恢复 Run。交还时遇到网络错误，可以刷新接管页重试已确认的交还。外部应用继续订阅原 Session，或查询原 Turn 的状态和结果。链接过期或用户关闭页面时，Turn 仍在等待。放弃该操作可调用原 Turn 的取消事件。
+用户点击「交还给智能体」后，Yuxi 等待来宾确认已停用这个连接的键鼠，再在同一 Turn 中创建恢复 Run。交还时遇到网络错误，可以刷新接管页重试已确认的交还。外部应用继续订阅原 Session，或查询原 Turn 的状态和结果。链接过期或用户关闭页面时，Turn 仍在等待。放弃该操作可调用原 Turn 的取消事件。
 
 ## Session、Thread、Turn、Run 与 Input
 

@@ -128,9 +128,11 @@ def tool_allowed(context, name: str, state: dict, mcp_policy: dict[str, set[str]
             continue
         owned_names = {tool.name for tool in getattr(plugin, "tools", [])}
         plugin_tool_names.update(owned_names)
-        if is_plugin_active(plugin, context, state) and set(plugin.mcp_slugs()).issubset(mcp_policy):
-            allowed_tools.update(owned_names)
-            allowed_mcps.update(plugin.mcp_slugs())
+        if is_plugin_active(plugin, context, state):
+            servers = set(plugin.mcp_slugs())
+            if not plugin.requires_all_mcps or servers.issubset(mcp_policy):
+                allowed_tools.update(owned_names)
+                allowed_mcps.update(servers)
     source = sources.get(name)
     if source is not None:
         return source.server in allowed_mcps and source.server in mcp_policy and source.raw_name not in mcp_policy[source.server]

@@ -19,9 +19,8 @@ from yuxi.modules.extensions.plugins.abridge.browser_enrollment import (
 from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, require_browser_client, start_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.identity.models import User
-from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
-from yuxi.modules.identity.services.public_auth import DEFAULT_END_USER_ID
+from yuxi.modules.identity.services.public_auth import require_live_app_actor
 from yuxi.modules.sandbox.context import sandbox_run_owner
 from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox, registered_sandbox
@@ -80,26 +79,6 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
     if instance.state == "running" and binding.status == "online":
         return PersonalBrowserStatus(status="ready")
     return PersonalBrowserStatus(status="offline")
-
-
-async def managed_view_registration(db, scope: ActorScope) -> tuple[AbridgeConnection, RegisteredSandbox]:
-    """复核 APP 当前凭据和既有 Cube 登记，不创建或更换环境。"""
-    settings = await managed_view_settings(db, scope)
-    sandbox = await registered_sandbox(db, scope.uid)
-    if get_sandbox_provider().backend != "cube" or sandbox is None or sandbox.state != "running":
-        raise StateConflictError("请先连接 APP 终端用户的沙盒浏览器", code="browser_view_not_ready")
-    return settings, sandbox
-
-
-async def managed_view_settings(db, scope: ActorScope) -> AbridgeConnection:
-    """复核终端身份和托管授权，交还后的任务恢复无需在线 VM。"""
-    if scope.app_id is None:
-        raise PermissionDeniedError("浏览器接管需要 APP 终端身份")
-    actor = await UserRepository(db).get_by_uid(scope.uid)
-    if actor is None or actor.end_user_id == DEFAULT_END_USER_ID:
-        raise PermissionDeniedError("浏览器接管需要显式终端用户身份")
-    settings, _ = await _authorized_settings(db, scope, None)
-    return settings
 
 
 async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> str:
@@ -241,18 +220,7 @@ async def _require_actor(db, scope: ActorScope) -> User:
         raise PermissionDeniedError("托管浏览器用户不可用")
     if actor.user_kind == "human" and scope.app_id is None and scope.api_key_id is None:
         return actor
-    if actor.user_kind != "end_user" or actor.app_id != scope.app_id:
-        raise PermissionDeniedError("托管浏览器用户不可用")
-    if not scope.app_id or not scope.api_key_id:
-        raise PermissionDeniedError("托管浏览器需要当前 APP 凭据")
-    owner = await users.get_by_id(actor.owner_user_id)
-    if owner is None or owner.user_kind != "human" or owner.is_deleted or owner.is_login_locked():
-        raise PermissionDeniedError("托管浏览器 APP 所有者不可用")
-    access = await APIKeyRepository(db).get_accessible(api_key_id=scope.api_key_id, requester_user_id=owner.id, is_superadmin=False)
-    key = access.api_key
-    if key is None or not key.is_valid() or key.app_id != scope.app_id or key.access_level not in {"agents", "full"}:
-        raise PermissionDeniedError("托管浏览器 APP Key 不可用")
-    return actor
+    return await require_live_app_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
 
 
 async def _installation_access(

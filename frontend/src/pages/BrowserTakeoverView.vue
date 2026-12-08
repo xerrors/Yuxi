@@ -9,7 +9,7 @@
       <p v-if="finished" role="status">智能体将继续执行原任务。可以返回发起任务的应用。</p>
       <p v-else-if="error" class="takeover-error" role="alert">{{ error }}</p>
       <p v-else-if="!ticket">请从发起任务的应用确认身份并打开接管链接。</p>
-      <p v-else>打开浏览器画面后，点击「取得控制权」开始操作。</p>
+      <p v-else>打开浏览器画面后，点击「开始操作」启用键鼠。</p>
       <a-button v-if="retryCompletion && !finished" type="primary" :loading="busy" @click="retryCompletion">
         重试交还
       </a-button>

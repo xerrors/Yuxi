@@ -35,15 +35,14 @@ from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.definitions import DEFAULT_SHARE_CONFIG
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services import sandbox_browser as browser_view
 from yuxi.modules.agents.services import turns
 from yuxi.modules.agents.services.execution import build_pending_interrupt_payload
-from yuxi.modules.extensions.plugins.abridge import browser_view, managed_browser, takeover
+from yuxi.modules.extensions.plugins.abridge import managed_browser, takeover
 from yuxi.modules.sandbox.cube import provider as cube_provider
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
-from yuxi.modules.extensions.plugins.abridge.browser_enrollment import BrowserBinding
-from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
 from yuxi.modules.extensions.plugins.abridge.takeover_tool import request_browser_takeover
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.repositories.login_sessions import LoginSessionRepository
@@ -55,8 +54,8 @@ from yuxi.shared.errors import DomainError, StateConflictError, UpstreamError
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.self_managed_resources]
 ORIGIN = "https://yuxi.example"
-VIEW = "/api/devices/sandbox-browser/view"
-CONTROL = "/api/devices/sandbox-browser/control"
+VIEW = "/api/devices/cube-browser/view"
+CONTROL = "/api/devices/cube-browser/control"
 
 
 @pytest_asyncio.fixture
@@ -67,24 +66,12 @@ async def gateway(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "browser-view-fixture-secret-at-least-32-characters")
     monkeypatch.setenv("YUXI_INSTANCE_ID", "browser-view-fixture")
     monkeypatch.setattr(browser_view, "REVALIDATE_SECONDS", 0.8)
-    binding = BrowserBinding(
-        installation_id=hashlib.sha256(b"cube-owner").hexdigest(),
-        revision=4,
-        device_id="device-owner",
-        status="online",
-        key_issued=True,
-    )
-    grant = {"id": "device-owner", "status": "online", "paused": False, "capabilities": ["browser"]}
-    settings = AbridgeConnection("http://bridge.internal", "https://bridge.example", True)
-    monkeypatch.setattr(browser_view, "connection_settings", AsyncMock(return_value=settings))
-    monkeypatch.setattr(browser_view, "read_binding", AsyncMock(return_value=binding))
-    monkeypatch.setattr(browser_view, "personal_devices", AsyncMock(return_value={"state": "ready", "devices": [grant]}))
-
+    # 任何触达 aBridge 都会让此测试失败，包括外部 APP 接管。
+    monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(side_effect=AssertionError("aBridge must be optional")))
+    monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(side_effect=AssertionError("aBridge must be optional")))
     calls = []
     connections = {}
-    state = SimpleNamespace(
-        instance="instance-one", mode="agent", drained=False, failure=None, wire_headers=[], disconnected=asyncio.Event()
-    )
+    state = SimpleNamespace(instance="instance-one", mode="agent", failure=None, wire_headers=[], disconnected=asyncio.Event())
     loop = asyncio.get_running_loop()
 
     def guest(environment, **kwargs):
@@ -92,12 +79,16 @@ async def gateway(monkeypatch):
         assert environment.sandbox_id == "cube-owner" and environment.envd_token == "fixture"
         kwargs["before_start"]()
         assert kwargs["user"] == "managed-browser" and kwargs["command"] == "/usr/local/bin/python3"
-        assert kwargs["arguments"] == ["-I", "/opt/yuxi-managed-browser/browser_view.py", "request"]
+        if kwargs["arguments"][1] == "/opt/yuxi-browser/browser_runtime.py":
+            action = kwargs["arguments"][-1]
+            assert action in {"start", "status"}
+            calls.append({"action": action})
+            return 0, b'{"status":"ready"}'
+        assert kwargs["arguments"] == ["-I", "/opt/yuxi-browser/browser_view.py", "request"]
         payload = json.loads(kwargs["stdin_data"])
-        assert payload["binding"] == {"device_id": "device-owner", "revision": 4, "browser_origin": "https://bridge.example"}
-        assert not {"device_id", "revision", "browser_origin"}.intersection(payload)
         action = payload["action"]
-        assert kwargs["timeout"] == (45 if action in {"takeover", "release"} else 4)
+        assert set(payload) == ({"action"} if action == "connect" else {"action", "instance_id", "connection_id"})
+        assert kwargs["timeout"] == 4
         calls.append(payload)
         if state.failure == "legacy":
             return 2, b""
@@ -107,12 +98,10 @@ async def gateway(monkeypatch):
         if action == "connect":
             connection = "connection-" + str(len(connections) + 1)
             connections[connection] = state.instance
+            state.mode = "agent"
         elif payload["instance_id"] != state.instance or connections.get(connection) != state.instance:
             return 1, b'{"error":{"code":"stale_instance"}}'
         if action == "takeover":
-            state.mode = "requesting"
-            state.drained = False
-        elif action == "status" and state.mode == "requesting" and state.drained:
             state.mode = "human"
         elif action == "release":
             state.mode = "agent"
@@ -120,6 +109,7 @@ async def gateway(monkeypatch):
                 raise RuntimeError("fixture dropped the response after release")
         elif action == "disconnect":
             connections.pop(connection)
+            state.mode = "agent"
             loop.call_soon_threadsafe(state.disconnected.set)
         result = {"instance_id": state.instance, "connection_id": connection, "mode": state.mode}
         if action == "connect":
@@ -218,7 +208,7 @@ async def gateway(monkeypatch):
                     "additional_headers": {"e2b-traffic-access-token": "traffic-private-secret"},
                 }
 
-            adapter = SimpleNamespace(run_guest_program=guest, browser_view_endpoint=endpoint)
+            adapter = SimpleNamespace(run_guest_program=guest, browser_view_endpoint=endpoint, state=lambda _: "running")
             provider = CubeSandboxProvider(adapter, repository)
             monkeypatch.setattr(browser_view, "get_sandbox_provider", lambda: provider)
             async with serve_http(app) as http:
@@ -229,8 +219,6 @@ async def gateway(monkeypatch):
                     tokens=tokens,
                     sessions=sessions,
                     owner=owner,
-                    binding=binding,
-                    grant=grant,
                     calls=calls,
                     state=state,
                     provider=provider,
@@ -238,8 +226,18 @@ async def gateway(monkeypatch):
                 )
 
 
+async def test_native_browser_start_works_with_abridge_unavailable(gateway):
+    """个人入口从本地 Cube 启动 Chromium，不依赖设备登记或 aBridge 登录。"""
+    headers = {"Authorization": "Bearer " + gateway.tokens["owner"]}
+    response = await gateway.http.post("/api/devices/cube-browser", headers=headers)
+    assert response.status_code == 200 and response.json() == {"status": "ready"}, response.text
+    response = await gateway.http.get("/api/devices/cube-browser", headers=headers)
+    assert response.status_code == 200 and response.json() == {"status": "ready"}, response.text
+    assert gateway.calls == [{"action": "start"}, {"action": "status"}]
+
+
 async def test_ws_and_control_share_product_auth_and_do_not_expose_private_endpoints(gateway, caplog):
-    """首帧认证后先 ready 再 RFB；控制只作用已有连接，断流不归还 human。"""
+    """首帧认证后先 ready 再 RFB；控制只作用已有连接，断流撤销键鼠。"""
     headers = {"Authorization": "Bearer " + gateway.tokens["owner"]}
     body = {"instance_id": "instance-one", "connection_id": "absent", "action": "takeover"}
     before = await gateway.http.post(CONTROL, headers=headers, json=body)
@@ -253,15 +251,7 @@ async def test_ws_and_control_share_product_auth_and_do_not_expose_private_endpo
         assert await ws.recv() == b"RFB 003.008\n"
         await ws.send(b"\x00\xffopaque-rfb\x01")
         assert await ws.recv() == b"\x00\xffopaque-rfb\x01"
-        for action, mode, drained in (
-            ("takeover", "requesting", False),
-            ("status", "requesting", False),
-            ("status", "human", True),
-            ("release", "agent", True),
-            ("takeover", "requesting", False),
-            ("status", "human", True),
-        ):
-            gateway.state.drained = drained
+        for action, mode in (("takeover", "human"), ("status", "human"), ("release", "agent"), ("takeover", "human")):
             result = await gateway.http.post(CONTROL, headers=headers, json={**body, **ready, "action": action, "mode": "injected"})
             assert result.status_code == 422
             result = await gateway.http.post(
@@ -273,7 +263,7 @@ async def test_ws_and_control_share_product_auth_and_do_not_expose_private_endpo
         await asyncio.sleep(0.5)
         assert sum(call["action"] == "heartbeat" for call in gateway.calls) >= 2
     await asyncio.wait_for(gateway.state.disconnected.wait(), 2)
-    assert gateway.state.mode == "human"
+    assert gateway.state.mode == "agent"
     assert gateway.calls[-1]["action"] == "disconnect"
     assert gateway.state.wire_headers
     assert "guest-private-secret" not in caplog.text
@@ -310,14 +300,8 @@ async def test_browser_connect_does_not_publish_running_when_cube_stays_paused(g
     monkeypatch.setattr(adapter, "state", lambda _environment: "paused", raising=False)
     monkeypatch.setattr(adapter, "connect", lambda _environment: SimpleNamespace(close=lambda: None), raising=False)
     monkeypatch.setattr(cube_provider, "workspace_mutation", lambda _uid: nullcontext())
-    monkeypatch.setattr(managed_browser, "get_sandbox_provider", lambda: gateway.provider)
-    monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(return_value=gateway.binding))
-    settings = AbridgeConnection("http://bridge.internal", "https://bridge.example", True)
-    monkeypatch.setattr(managed_browser, "_installation_access", AsyncMock(return_value=(settings, "owner")))
-    monkeypatch.setattr(managed_browser, "require_browser_client", AsyncMock(side_effect=UpstreamError("来宾未就绪")))
-
     headers = {"Authorization": "Bearer " + gateway.tokens["owner"]}
-    response = await gateway.http.post("/api/devices/sandbox-browser", headers=headers)
+    response = await gateway.http.post("/api/devices/cube-browser", headers=headers)
 
     with gateway.repository.connect() as connection:
         row = gateway.repository.environment(connection, "owner")
@@ -338,6 +322,8 @@ async def test_view_success_cannot_touch_a_changed_environment(gateway, monkeypa
     def run_then_change(environment, **kwargs):
         """在真实执行返回与活动更新时间之间发布竞争状态。"""
         result = run(environment, **kwargs)
+        if kwargs["arguments"][-1] != "request":
+            return result
         with gateway.repository.connect() as connection:
             connection.execute(
                 "UPDATE user_sandboxes SET state=%s,generation=%s,last_active_at=%s WHERE uid='owner'",
@@ -422,10 +408,8 @@ async def test_malicious_target_fields_never_reach_guest(gateway, target):
     assert response.status_code == 422 and gateway.calls == []
 
 
-@pytest.mark.parametrize(
-    "change", ["jwt", "deleted", "grant", "capability", "binding", "generation", "guest_instance", "unavailable", "timeout"]
-)
-async def test_stream_fails_closed_on_revocation_or_identity_change(gateway, monkeypatch, change):
+@pytest.mark.parametrize("change", ["jwt", "deleted", "generation", "guest_instance", "unavailable"])
+async def test_stream_fails_closed_on_revocation_or_identity_change(gateway, change):
     """既有流在授权窗口内终止，且不会继续发送已撤销的 RFB 字节。"""
     async with connect(gateway.url, origin=ORIGIN, proxy=None) as ws:
         await ws.send(json.dumps({"token": gateway.tokens["owner"]}))
@@ -440,27 +424,12 @@ async def test_stream_fails_closed_on_revocation_or_identity_change(gateway, mon
             async with gateway.sessions() as db:
                 await db.execute(update(User).where(User.id == gateway.owner.id).values(is_deleted=1))
                 await db.commit()
-        elif change == "grant":
-            gateway.grant["id"] = "different"
-        elif change == "capability":
-            gateway.grant["capabilities"] = []
-        elif change == "binding":
-            gateway.binding.revision += 1
         elif change == "generation":
             async with gateway.sessions() as db:
                 await db.execute(update(UserSandbox).where(UserSandbox.uid == "owner").values(generation=8))
                 await db.commit()
         elif change == "guest_instance":
             gateway.state.instance = "restarted"
-        elif change == "timeout":
-            monkeypatch.setattr(browser_view, "AUTHORIZE_SECONDS", 0.8)
-            monkeypatch.setattr(browser_view, "GRANT_RECHECK_EVERY", 1)
-
-            async def hung_grant(uid):
-                """上游无响应也不能无限使用已过期的授权窗口。"""
-                await asyncio.Future()
-
-            monkeypatch.setattr(browser_view, "personal_devices", hung_grant)
         else:
             gateway.state.failure = change
         async with asyncio.timeout(2):
@@ -514,10 +483,6 @@ async def test_control_reauthorizes_and_maps_stale_and_legacy_guest_errors(gatew
         result = await gateway.http.post(CONTROL, headers=headers, json=body)
         assert result.status_code == status and message in result.json()["detail"]["message"]
         assert "guest-private-secret" not in result.text
-    gateway.grant["capabilities"] = []
-    before = len(gateway.calls)
-    assert (await gateway.http.post(CONTROL, headers=headers, json=body | {"action": "takeover"})).status_code == 403
-    assert len(gateway.calls) == before
 
 
 async def test_first_frame_deadline_and_binary_budget(gateway, monkeypatch):
@@ -555,10 +520,6 @@ async def app_takeover(gateway, monkeypatch, tmp_path):
     """以真实 APP Key、PG checkpoint 及现有托管浏览器网关建立等待点。"""
     monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     (user_workspace_dir("end-user") / "projects/takeover").mkdir(parents=True)
-    settings = AbridgeConnection("http://bridge.internal", "https://bridge.example", True, allow_shadow_managed_browser=True)
-    monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(return_value=settings))
-    monkeypatch.setattr(managed_browser, "get_sandbox_provider", lambda: gateway.provider)
-
     key = "yxkey_browser_takeover_fixture"
     app_id = "fixture-app"
     uid = "end-user"
@@ -737,8 +698,7 @@ async def test_app_takeover_authorizes_redeems_once_and_resumes_same_turn(app_ta
         premature = await control("release")
         assert premature.status_code == 409
         taken = await control("takeover")
-        assert taken.status_code == 200 and taken.json()["mode"] == "requesting", taken.text
-        app.gateway.state.drained = True
+        assert taken.status_code == 200 and taken.json()["mode"] == "human", taken.text
         assert (await control("status")).json()["mode"] == "human"
         if failure == "resume":
             original_resume = turns.resume_turn

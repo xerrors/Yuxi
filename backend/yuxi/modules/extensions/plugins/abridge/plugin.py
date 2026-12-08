@@ -14,10 +14,11 @@ class AbridgePlugin(YuxiPlugin):
 
     plugin_id = "abridge"
     name = "aBridge 设备"
-    description = "操作已授权设备的浏览器、桌面和文件，并展示设备画面。"
+    description = "操作已授权设备，并在需要登录或人工输入时请求用户接管 Cube 浏览器。"
     entry_skill = "abridge"
     skills = ("abridge", "chat-widgets")
     tools = (request_browser_takeover,)
+    requires_all_mcps = False
     mcps = (
         BuiltinMCP(
             slug="abridge",

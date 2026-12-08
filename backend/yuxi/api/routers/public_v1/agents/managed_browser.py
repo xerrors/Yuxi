@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import PublicError
+from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.services.sandbox_browser import CubeBrowserStatus, require_named_app_actor, start_browser
 from yuxi.modules.extensions.plugins.abridge.managed_browser import ManagedBrowserStatus, provision_managed_browser
 from yuxi.modules.extensions.plugins.abridge.takeover import TakeoverTarget, authorize_takeover
 
@@ -42,6 +44,17 @@ async def authorize_managed_browser_takeover(
     response.headers["Cache-Control"] = "no-store"
     result = await authorize_takeover(context.scope, thread_id, TakeoverTarget(turn_id, body.waitpoint_id))
     return BrowserTakeoverLink(**result)
+
+
+@router.post("/cube-browser", response_model=CubeBrowserStatus)
+async def start_app_cube_browser(
+    end_user_id: Annotated[str, Header(alias="X-End-User-Id", min_length=1)],
+    context: PublicAgentContext = Depends(require_public_context),
+) -> CubeBrowserStatus:
+    """显式启动具名终端用户的原生 Chromium。"""
+    async with pg_manager.get_async_session_context() as db:
+        await require_named_app_actor(db, context.scope)
+    return await start_browser(context.scope.uid)
 
 
 @router.post(
