@@ -81,6 +81,15 @@ class SandboxRepository:
             row,
         )
 
+    def touch_running_environment(self, connection, uid: str, expected: tuple[int, str]) -> bool:
+        """仅为仍在运行的同一 VM 刷新活动时间，不覆盖生命周期状态。"""
+        result = connection.execute(
+            "UPDATE user_sandboxes SET last_active_at=GREATEST(last_active_at, now()) "
+            "WHERE uid=%s AND generation=%s AND sandbox_id=%s AND state='running'",
+            (uid, *expected),
+        )
+        return result.rowcount == 1
+
     def active_runs(self, connection, uid: str) -> list[dict]:
         """供设备状态页面展示仍在执行或收尾的 Run。"""
         return connection.execute(

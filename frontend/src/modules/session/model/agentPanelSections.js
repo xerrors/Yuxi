@@ -30,6 +30,7 @@ export const shouldPollAgentPanelFilesystem = ({
 }
 
 export const START_SECTION = { key: 'start', type: 'start', title: '开始' }
+export const BROWSER_SECTION = { key: 'browser', type: 'browser', title: '浏览器' }
 export const FILE_TREE_SECTION = { key: 'file-tree', type: 'file-tree', title: '工作区文件' }
 export const WORKSPACE_TREE_SECTION = { key: 'workspace-tree', type: 'workspace-tree', title: '个人空间文件' }
 export const COOPERATION_SECTION = { key: 'cooperation', type: 'cooperation', title: '协作详情' }

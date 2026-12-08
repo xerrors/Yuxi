@@ -9,7 +9,7 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yuxi.modules.extensions.plugins.abridge.client import AbridgeAuth, abridge_http_client
 from yuxi.modules.extensions.plugins.abridge.options import connection_settings
@@ -81,6 +81,7 @@ class Device(BaseModel):
     kind: Literal["computer", "browser"]
     status: Literal["online", "offline"]
     paused: bool = False
+    capabilities: list[str] = Field(default_factory=list)
     platform: str | None = None
     last_seen: float | None = None
 

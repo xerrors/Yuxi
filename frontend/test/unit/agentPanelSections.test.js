@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  BROWSER_SECTION,
   FILE_TREE_SECTION,
   START_SECTION,
   WORKSPACE_TREE_SECTION,
@@ -18,6 +19,14 @@ test('同一子线程重复打开时更新已有 Section 而不新增', () => {
   const second = upsertAgentPanelSection(first, { ...section, title: '研究助手' })
   assert.equal(second.length, 2)
   assert.equal(second[1].title, '研究助手')
+})
+
+test('浏览器入口复用唯一标签，关闭最后一个浏览器标签回到开始页', () => {
+  const sections = upsertAgentPanelSection([BROWSER_SECTION], BROWSER_SECTION)
+  assert.deepEqual(sections, [{ key: 'browser', type: 'browser', title: '浏览器' }])
+  assert.deepEqual(closeAgentPanelSection(sections, 'browser', 'browser'), {
+    sections: [START_SECTION], activeKey: 'start'
+  })
 })
 
 test('关闭活动 Tab 后激活相邻项', () => {

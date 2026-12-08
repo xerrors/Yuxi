@@ -51,6 +51,10 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
 如果你在 aBridge 只授权了指定设备，请在那里把新设备加入授权范围。撤销过平台授权的账号，需要在 aBridge 显式重新授权。
 
+在会话侧栏的开始页打开「浏览器」，可以观看同一 Chromium 窗口，包括地址栏和标签。需要手动登录或填写表单时，点击「取得控制权」。面板等智能体已开始的操作结束，再开放输入。点击「停止控制」后，智能体需要重新观察当前标签才能继续操作。关闭侧栏或网络断开会结束当前查看连接，浏览器保留人工控制状态。重新打开后默认只读，可恢复控制或显式交还。
+
+查看与控制要求使用当前产品登录，并且 aBridge 平台连接允许访问该浏览器的浏览器能力。浏览器暂停、设备撤权、登录失效或 VM 更换会关闭观看。出现查看组件升级提示时，请管理员检查当前 VM 的模板。
+
 如果创建环境失败，请管理员核对 Cube 节点空间和模板。故障排除后，在运行环境的“环境操作”菜单中选择“重建环境”，核对清除范围后确认。
 
 外部 APP 通过 [Agents Public API](agents-public-api.md#启动托管浏览器)启动所属终端用户的浏览器。部署需要以下条件。
@@ -76,7 +80,9 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      --writable-layer-size 2G --expose-port 49983 --probe 49983 --probe-path /health
    ```
 
-   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。已有 VM 按下节安装同一构建的客户端。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
+   查看窗口还需要 Cube 数据代理可将内部端口 `6081` 路由到来宾的查看服务。保持该端口在私有数据路径内，浏览器仅连接 Yuxi 的 WebSocket 网关。使用自定义反向代理时，为 `/api/devices/sandbox-browser/view` 开启 WebSocket 升级。公开页面来源需与 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 匹配。
+
+   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。已有 VM 按下节安装同一构建的客户端。完整窗口查看使用含查看组件的新模板。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
 3. 从 Cube 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。aBridge 客户端使用该地址兑换票据和建立浏览器连接。Cube 默认拒绝访问私网地址。API 和 Worker 从已配置的内部服务 URL 调用登记和 MCP。隔离测试环境如需使用 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
 4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后通过私有 stdin 将一次性票据交给来宾客户端。就绪要求扩展已经连通，且 aBridge 确认同一设备和登记版本在线。
 
