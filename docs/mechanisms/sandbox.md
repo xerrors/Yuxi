@@ -34,7 +34,9 @@ Container 模式的部署、挂载、资源限制和能力差异见[Container �
 
 个人空间可删除对话的工作目录或其上级目录。删除文件后，Project 绑定和对话消息仍可读取。会话打开时检查绑定路径，目录缺失或不可访问时停用发送和恢复执行，并显示原因。后端在执行入口校验同一绑定，托管目录只在新建隐式 Project 时创建。同一路径恢复有效目录后，重新打开原对话即可继续。打开个人空间会初始化默认 `agents/` 目录。直接绑定该路径的 Project 也按路径恢复规则处理。
 
-`runtime/sandbox/backend.py` 保持现有文件和 execute 工具返回协议。`modules/workspace/runtime_files.py` 将共享路径交给宿主文件边界，拒绝 symlink 越界；其他路径通过固定普通账号的受追踪进程访问。Cube v0.7.3 的 HTTP 文件接口不能证明普通用户权限，因此不使用该接口；读写、编辑和搜索均由 VM 内核执行权限边界。模型不能指定执行账号。
+`ls`、`read_file`、`glob` 和 `grep` 直接读取当前用户的 Workspace 和已授权的 `/home/user/skills` 投影。`write_file` 和 `edit_file` 只能写 Workspace。`runtime/workspace_files.py` 负责文件工具协议，`modules/workspace/runtime_files.py` 校验挂载范围并拒绝符号链接。文件操作不创建容器，也不唤醒 VM。
+
+`CommandMiddleware` 单独注册 `execute`。默认模式下，执行命令前需要用户审批。命令在当前项目目录运行，完成后返回输出和退出码。访问沙盒内的 `/tmp` 或其他未挂载路径时使用该工具。需要在对话里展示的文件应先复制到当前 Workdir。
 
 共享 Workspace 是用户工作文件，不是 Home 的备份。成果登记、预览和下载继续读取 Workspace 的最新文件；Home 中的成果需要先复制到 Workspace。个人 Skills 位于 Workspace 的 `agents/skills`，共享投影只包含用户获授权的来源。管理页远程 Skill CLI 在操作者 VM 的请求专属目录中运行，宿主安装边界校验发布文件，只清理该请求目录。
 

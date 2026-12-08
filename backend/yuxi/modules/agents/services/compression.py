@@ -15,7 +15,7 @@ from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError
 from yuxi.modules.agents.runtime.context import DEFAULT_SUMMARY_THRESHOLD_K, BaseContext, prepare_agent_runtime_context
 from yuxi.modules.agents.runtime.middlewares import create_summary_middleware_from_context
 from yuxi.modules.agents.runtime.middlewares.token_usage import TOKEN_USAGE_CONTEXT_FIELDS
-from yuxi.modules.agents.runtime.sandbox.backend import create_agent_composite_backend
+from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backend
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.checkpoint_state import refresh_state_projection_after_compression
 from yuxi.modules.agents.services.thread_access import require_thread
@@ -102,7 +102,7 @@ async def _compress_agent_checkpoint(*, agent, context: BaseContext) -> dict[str
     graph = await agent.get_graph(context=context)
     compressor = create_summary_middleware_from_context(
         context,
-        backend=create_agent_composite_backend(context),
+        backend=create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path),
     )
     state_repository = AgentStateRepository(
         graph,

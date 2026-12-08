@@ -25,8 +25,8 @@ from test.e2e.e2e_helpers import (
     delete_agent,
     output_text,
     postgres_dsn,
-    wait_for_consumed_input,
     wait_for_blocked_response,
+    wait_for_consumed_input,
 )
 from test.e2e.e2e_helpers import (
     public_message as _message,
@@ -39,7 +39,7 @@ from test.e2e.e2e_helpers import (
 )
 from test.live_api_cleanup import make_test_session_title
 from test.support.public_events import read_events
-from yuxi.modules.agents.runtime.sandbox import UserSandboxBackend
+from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.agents.services.tracing import get_langfuse_client
 from yuxi.modules.agents.services.transport import get_redis_client
 from yuxi.modules.workspace.paths import user_workspace_dir
@@ -1281,10 +1281,10 @@ async def test_attachment_reads_live_bytes_across_backends(e2e_client, e2e_heade
         [attachment] = (await e2e_client.get(f"/api/v1/agents/sessions/{thread_id}/attachments", headers=e2e_headers)).json()["attachments"]
         path = str(attachment["original_path"])
         assert path.startswith(f"/home/user/workspace/{workdir_path}/uploads/")
-        sandbox = UserSandboxBackend(uid=uid, workdir_path=workdir_path)
-        assert sandbox.read(path).file_data["content"] == content
+        files = WorkspaceFileBackend(uid=uid, workdir_path=workdir_path)
+        assert files.read(path).file_data["content"] == content
         edited = f"edited {uuid.uuid4()}"
-        assert sandbox.edit(path, content, edited).error is None
+        assert files.edit(path, content, edited).error is None
         artifact = await e2e_client.get(attachment["original_artifact_url"], headers=e2e_headers)
         assert artifact.status_code == 200 and artifact.text.strip() == edited
         received = await e2e_client.get(f"/api/v1/agents/sessions/{thread_id}/inputs/{accepted.json()['input_id']}", headers=e2e_headers)
@@ -1298,7 +1298,7 @@ async def test_attachment_reads_live_bytes_across_backends(e2e_client, e2e_heade
         restored = next(item for item in history["data"] if item["id"] == user_item["id"])
         assert restored["yuxi"]["delivery_status"] == "complete"
         assert restored == {**user_item, "yuxi": {**user_item["yuxi"], "delivery_status": "complete"}}
-        another_backend = UserSandboxBackend(uid=uid, workdir_path=workdir_path)
+        another_backend = WorkspaceFileBackend(uid=uid, workdir_path=workdir_path)
         assert another_backend.read(path).file_data["content"] == edited
 
         removed = await e2e_client.delete(f"/api/v1/agents/sessions/{thread_id}/attachments/{attachment['file_id']}", headers=e2e_headers)

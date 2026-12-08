@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shlex
 import threading
 import time
 import uuid
@@ -10,9 +11,11 @@ from datetime import datetime
 
 import httpx
 import pytest
+
+from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir, workspace_uid_dirname
-from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, SHARED_SKILLS_PATH
+from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH
 from yuxi.shared.errors import StateConflictError
 
 pytestmark = [pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -65,11 +68,11 @@ def test_concurrent_first_use_and_home_files_wake_original_vm(resources, monkeyp
         "-H 'Content-Type: application/json' -d '{\"accessToken\":\"untrusted-reset-attempt\"}' http://127.0.0.1:49983/init",
     )
     assert denied == "401"
-    assert backend.write("/etc/cube-test-protected", "forbidden").error
-    assert backend.write("/home/user/config-test.txt", "home-persisted").error is None
+    assert backend.execute("printf forbidden > /etc/cube-test-protected").exit_code != 0
+    run(backend, "printf home-persisted > ~/config-test.txt")
     provider.adapter.pause(reference)
     assert provider.adapter.state(reference).lower() == "paused"
-    assert backend.read("/home/user/config-test.txt").file_data["content"] == "home-persisted"
+    assert run(backend, "cat ~/config-test.txt") == "home-persisted"
     assert provider.adapter.state(reference).lower() == "running"
     assert run(backend, "test ! -L ~/workspace && cd ~/workspace && pwd -P") == WORKSPACE_PATH
     assert provider.status(uid)["active_operations"] == 0
@@ -85,15 +88,16 @@ def test_shared_workspace_skills_pause_and_rebuild(resources, monkeypatch):
     personal.mkdir(parents=True)
     (personal / "SKILL.md").write_text("personal-persisted")
     path = f"{WORKSPACE_PATH}/latest.txt"
-    assert backend.write(path, "first").error is None
+    files = WorkspaceFileBackend(uid=uid)
+    assert files.write(path, "first").error is None
     run(backend, "python3 -m venv ~/.venv && ~/.venv/bin/pip -q install six==1.17.0", timeout=180)
     assert run(backend, f"cat {SHARED_SKILLS_PATH}/shared/SKILL.md") == "before-sleep"
     assert backend.execute(f"printf forbidden > {SHARED_SKILLS_PATH}/shared/SKILL.md").exit_code != 0
     reference = provider.get(uid)
     provider.adapter.pause(reference)
-    assert backend.edit(path, "first", "latest").error is None
+    assert files.edit(path, "first", "latest").error is None
     (shared / "SKILL.md").write_text("after-sleep")
-    assert backend.read(path).file_data["content"] == "latest"
+    assert files.read(path).file_data["content"] == "latest"
     assert provider.adapter.state(reference).lower() == "paused"
     time.sleep(45)
     assert run(backend, f"cat {path}; echo; ~/.venv/bin/python -c 'import six; print(six.__version__)'").splitlines() == [
@@ -322,12 +326,12 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
         assert client.post(path + "/verify", headers=headers).json()["variables"][0]["matches"]
         assert provider.status(uid)["state"] == "running"
         assert provider.get(uid).sandbox_id == reference.sandbox_id
-        assert backend.upload_files([("/home/user/.bash_profile", b"export LAB_ENV=overridden\n")])[0].error is None
+        run(backend, "echo export LAB_ENV=overridden > ~/.bash_profile")
         mismatch = client.post(path + "/verify", headers=headers)
         assert mismatch.status_code == 200, mismatch.text
         assert mismatch.json()["variables"] == [{"key": "LAB_ENV", "matches": False}]
         assert latest not in mismatch.text and "overridden" not in mismatch.text
-        assert backend.upload_files([("/home/user/.bash_profile", b"")])[0].error is None
+        run(backend, ": > ~/.bash_profile")
         assert client.put(path, headers=headers, json={"env": {}}).status_code == 200
         assert run(backend, 'test -z "${LAB_ENV+x}"') == ""
         assert not provider.status(uid)["active_operations"]
@@ -335,8 +339,8 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
 
 def test_run_snapshot_keeps_values_across_commands_while_verification_reads_latest(resources):
     """真实 VM 输出固定快照，HTTP 验证读取新值，退出上下文后读取新配置。"""
-    from yuxi.modules.agents.runtime.sandbox import sandbox_run_env
     from yuxi.modules.agents.repositories.environment import AgentEnvRepository
+    from yuxi.modules.agents.runtime.sandbox import sandbox_run_env
 
     uid, password, provider, backend = resources
     base = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:5050")
@@ -373,19 +377,11 @@ def test_http_env_verification_rejects_configuration_changed_during_probe(resour
         headers = {"Authorization": "Bearer " + login.json()["access_token"]}
         path = "/api/user/agent-env"
         assert client.put(path, headers=headers, json={"env": {"LAB_ENV": "before"}}).status_code == 200
-        assert (
-            backend.upload_files(
-                [
-                    (
-                        "/home/user/.bash_profile",
-                        b"printf ready > ~/workspace/probe-started.tmp && "
-                        b"mv ~/workspace/probe-started.tmp ~/workspace/probe-started.txt; "
-                        b"while [ ! -f ~/workspace/probe-release ]; do sleep .1; done\n",
-                    )
-                ]
-            )[0].error
-            is None
+        profile = (
+            "printf ready > ~/workspace/probe-started.tmp && mv ~/workspace/probe-started.tmp ~/workspace/probe-started.txt; "
+            "while [ ! -f ~/workspace/probe-release ]; do sleep .1; done"
         )
+        run(backend, f"printf %s {shlex.quote(profile)} > ~/.bash_profile")
         workspace = user_workspace_dir(uid)
         with ThreadPoolExecutor(1) as executor:
             future = executor.submit(client.post, path + "/verify", headers=headers)
@@ -405,7 +401,7 @@ def test_http_env_verification_rejects_configuration_changed_during_probe(resour
 
 
 def test_cancel_ignores_blocking_user_shell_startup(resources):
-    """阻塞的用户 profile 不能阻断目标进程组取消和文件工具。"""
+    """阻塞的用户 profile 不能阻断目标进程组取消。"""
     uid, _, provider, backend = resources
     reference = provider.get(uid)
     cancelled = threading.Event()
@@ -440,16 +436,18 @@ def test_cancel_ignores_blocking_user_shell_startup(resources):
     time.sleep(0.3)
     assert (workspace / "blocked-profile.txt").read_bytes() == before
     assert not provider.status(uid)["active_operations"]
-    assert backend.read("/home/user/.bash_profile").file_data["content"] == "sleep 60\n"
-    assert backend.upload_files([("/home/user/.bash_profile", b"")])[0].error is None
+    code, output = provider.adapter.run_guest_program(
+        reference, user="user", command="/bin/sh", arguments=["-c", "cat ~/.bash_profile && : > ~/.bash_profile"], timeout=5
+    )
+    assert (code, output) == (0, b"sleep 60\n")
     assert run(backend, "printf recovered") == "recovered"
 
 
 def test_timeout_and_crashed_executor_cleanup_preserve_other_commands(resources):
     """真实子进程崩溃后从持久句柄清理，超时不留下普通子进程。"""
+    import signal
     import subprocess
     import sys
-    import signal
 
     uid, _, provider, backend = resources
     provider.get(uid)
@@ -494,7 +492,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
     workspace_file = f"{WORKSPACE_PATH}/rebuild-persisted.txt"
     home_file = "/home/user/replacement.txt"
     original = provider.get(uid)
-    assert backend.write(workspace_file, "workspace-persisted").error is None
+    assert WorkspaceFileBackend(uid=uid).write(workspace_file, "workspace-persisted").error is None
     with provider.repository.user_lock(uid) as conn:
         row = provider.repository.environment(conn, uid)
         generation = row["generation"]
@@ -520,7 +518,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
         assert not rebuilt.json()["rebuild_required"]
         replacement = provider.get(uid)
         assert replacement.sandbox_id != original.sandbox_id
-        assert backend.write(home_file, "replacement-persisted").error is None
+        run(backend, f"printf replacement-persisted > {home_file}")
         provider.adapter.pause(replacement)
 
         for rejected_generation in (generation, generation + 1):
@@ -564,7 +562,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
     )
     assert (code, output) == (3, b"private-input-example\n")
     assert run(backend, f"cat {workspace_file}") == "workspace-persisted"
-    assert backend.read(home_file).file_data["content"] == "replacement-persisted"
+    assert run(backend, f"cat {home_file}") == "replacement-persisted"
 
 
 def test_guest_program_receives_stdin_eof(resources):
@@ -616,8 +614,7 @@ def test_vm_cannot_read_other_user_or_control_credentials(resources):
             "/var/log/envd.log",
             "/proc/1/environ",
         ):
-            result = backend.read(path)
-            assert result.error and result.file_data is None, path
+            assert backend.execute(f"cat {shlex.quote(path)} >/dev/null").exit_code != 0, path
         output = run(backend, "env")
         assert reference.envd_token not in output
         if reference.traffic_token:
@@ -682,13 +679,17 @@ def test_environment_clearing_children_are_stopped_and_vm_files_use_kernel_permi
     before = path.read_bytes()
     time.sleep(0.3)
     assert path.read_bytes() == before
-    assert backend.read("/var/log/envd.log").error
-    assert backend.upload_files([("/etc/cube-protected.txt", b"forbidden")])[0].error
+    assert backend.execute("cat /var/log/envd.log >/dev/null").exit_code != 0
+    assert backend.execute("printf forbidden > /etc/cube-protected.txt").exit_code != 0
     data = b"file-byte-content\n" * 65536
-    assert backend.upload_files([("/home/user/large.bin", data)])[0].error is None
-    assert backend.download_files(["/home/user/large.bin"])[0].content == data
-    assert backend.write("/home/user/large.bin", "must-not-overwrite").error
-    assert backend.download_files(["/home/user/large.bin"])[0].content == data
+    files = WorkspaceFileBackend(uid=uid)
+    target = f"{WORKSPACE_PATH}/large.bin"
+    assert files.upload_files([(target, data)])[0].error is None
+    assert run(backend, f"sha256sum {target}").split()[0] == hashlib.sha256(data).hexdigest()
+    run(backend, f"cp {target} ~/large.bin")
+    assert files.write("/home/user/large.bin", "must-not-overwrite").error
+    assert run(backend, "sha256sum ~/large.bin").split()[0] == hashlib.sha256(data).hexdigest()
+    assert files.download_files([target])[0].content == data
     assert not provider.status(uid)["active_operations"]
 
 

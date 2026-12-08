@@ -52,15 +52,18 @@ PY""",
     assert json.loads((root / "python-result.json").read_text()) == {"python": [3, 13], "six": "1.17.0"}
 
 
-def test_guest_search_reports_partial_results(resources):
-    """真实 Cube 的 Home 搜索保留截断信号与完整结果。"""
-    _, _, _, backend = resources
-    path = "/home/user/search-check.txt"
+def test_workspace_search_reports_partial_results(resources):
+    """真实 Cube 写入 Workspace 后搜索保留截断信号与完整结果。"""
+    from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
+
+    uid, _, _, backend = resources
+    files = WorkspaceFileBackend(uid=uid)
+    path = "/home/user/workspace/search-check.txt"
     written = backend.execute(f"printf 'needle\\nneedle\\nneedle\\n' > {path}")
     assert written.exit_code == 0, written.output
-    partial = backend.grep("needle", path, max_count=2)
+    partial = files.grep("needle", path, max_count=2)
     assert partial.error is None and partial.truncated
     assert partial.matches == [{"path": path, "line": i, "text": "needle"} for i in (1, 2)]
-    complete = backend.grep("needle", path, max_count=3)
+    complete = files.grep("needle", path, max_count=3)
     assert complete.error is None and not complete.truncated
     assert len(complete.matches) == 3

@@ -20,12 +20,13 @@ from yuxi.modules.agents.runtime.middlewares import (
     create_tool_media_middleware,
 )
 from yuxi.modules.agents.runtime.middlewares.authorization import RuntimeAuthorizationMiddleware
+from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
 from yuxi.modules.agents.runtime.middlewares.cooperation import create_cooperation_middleware
 from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
 from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware, PluginMiddleware
 from yuxi.modules.agents.runtime.middlewares.skills import SkillsMiddleware
-from yuxi.modules.agents.runtime.sandbox.backend import create_agent_composite_backend
 from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware, normalize_tool_approval_mode
+from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backend
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
 from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
@@ -43,17 +44,14 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
     tool_media_middleware = create_tool_media_middleware(context)
     if tool_media_middleware:
         middlewares.append(tool_media_middleware)
-    middlewares.extend(
-        [
-            SteerMiddleware(),
-            create_agent_filesystem_middleware(
-                getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024,
-                backend=backend,
-            ),
-            SkillsMiddleware(),
-            PluginLoaderMiddleware(),
-        ]
-    )
+    middlewares.append(SteerMiddleware())
+
+    token_limit = getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024
+    middlewares.append(create_agent_filesystem_middleware(token_limit, backend=backend))
+    if cleanup_model is None:
+        middlewares.append(CommandMiddleware())
+
+    middlewares.extend([SkillsMiddleware(), PluginLoaderMiddleware()])
     selected_plugins = set(getattr(context, "plugins", []))
     middlewares.extend(PluginMiddleware(plugin) for plugin in get_plugins() if plugin.plugin_id in selected_plugins)
     memory_middleware = None if cleanup_model else await create_memory_middleware(context)
@@ -117,7 +115,7 @@ class ChatbotAgent(BaseAgent):
             if not getattr(context, "_runtime_prepared", False):
                 raise ValueError("构图需要已准备的 Context")
             await sync_agent_context_skills(context)
-            backend = create_agent_composite_backend(context)
+            backend = create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path)
             model = load_chat_model(
                 fully_specified_name=resolve_chat_model_spec(context.model),
                 session_id=context.thread_id,
@@ -128,9 +126,9 @@ class ChatbotAgent(BaseAgent):
             middlewares = await _build_middlewares(context, backend)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
-        for tool in tools:
-            if tool.name in context.middleware_tool_names or tool.name in context.plugin_tool_names:
-                raise RuntimeError(f"工具名冲突：本地工具 {tool.name} 与中间件工具同名")
+            for tool in tools:
+                if tool.name in context.middleware_tool_names or tool.name in context.plugin_tool_names:
+                    raise RuntimeError(f"工具名冲突：本地工具 {tool.name} 与中间件工具同名")
         return create_agent(
             model=model,
             tools=tools,
