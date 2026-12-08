@@ -420,6 +420,7 @@ async def update_scheduled_job(
         if script_path:
             _, script_digest = await read_check_script(job.uid, script_path)
         if (script_path, script_digest) != (job.check_script_path, job.check_script_digest):
+            await repo.cancel_checks(job.id, reason="检查脚本已更改", include_manual=True)
             if script_path != job.check_script_path and script_digest != job.check_script_digest:
                 job.check_cursor = None
             job.check_script_path = script_path
@@ -446,7 +447,7 @@ async def update_scheduled_job(
         raise InvalidInputError("结束时间须晚于单次执行时间")
     job.ends_at = ends_at
     if job.enabled and not enabled:
-        await repo.cancel_automatic_checks(job.id)
+        await repo.cancel_checks(job.id, reason="计划已暂停或删除")
     job.enabled = enabled
     job.updated_at = now
     await db.flush()
@@ -459,7 +460,7 @@ async def delete_scheduled_job(*, job_id: str, user: User, db: AsyncSession, age
     job = await repo.get_job(job_id, str(user.uid), lock=True, agent_session=agent_session)
     if not job:
         return False
-    await repo.cancel_automatic_checks(job.id, include_manual=True)
+    await repo.cancel_checks(job.id, reason="计划已暂停或删除", include_manual=True)
     await repo.delete_job(job)
     return True
 

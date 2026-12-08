@@ -318,6 +318,28 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
             assert (await db.get(ScheduledAgentRun, queued_check.id)).status == "check_cancelled"
             assert (await db.get(ScheduledAgentJob, job["id"])).trigger_count == 0
             assert not cursors
+
+        async def change_script_during_check(context, script):
+            """保存期间换掉脚本再换回，旧检查的结果仍应作废。"""
+            path = workspace / "check.sh"
+            for source in ("# replacement script\n", script):
+                path.write_text(source)
+                async with sessions.begin() as db:
+                    await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"check_script_path": "check.sh"})
+            return event("stale", 100), 0, False
+
+        async with sessions() as db:
+            stale_check = await service.run_scheduled_job_now(job_id=job["id"], request_id="stale-check", user=user, db=db)
+        with monkeypatch.context() as during_check:
+            during_check.setattr(checks, "run_check_script", change_script_during_check)
+            await worker.process_background_job({"worker_id": "script-test"}, published[-1])
+        async with sessions() as db:
+            occurrence = await db.get(ScheduledAgentRun, stale_check["id"])
+            stored = await db.get(ScheduledAgentJob, job["id"])
+            assert occurrence.status == "check_cancelled"
+            assert occurrence.error_message == "检查脚本已更改"
+            assert (stored.trigger_count, stored.check_cursor) == (0, None)
+
         (workspace / "check.sh").unlink()
         (workspace / "check.sh").symlink_to(tmp_path / "outside.sh")
         for index, (status, count, cursor) in enumerate(

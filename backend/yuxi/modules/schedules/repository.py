@@ -359,12 +359,12 @@ class ScheduledAgentRepository:
         )
         return list(result.scalars().all())
 
-    async def cancel_automatic_checks(self, job_id: str, *, include_manual: bool = False) -> None:
-        """计划锁内撤销未登记触发的检查，即使随后恢复计划也不重启旧检查。"""
+    async def cancel_checks(self, job_id: str, *, reason: str, include_manual: bool = False) -> None:
+        """计划锁内撤销未登记触发的检查，防止旧检查恢复。"""
         statement = update(ScheduledAgentRun).where(ScheduledAgentRun.job_id == job_id, ScheduledAgentRun.status == "checking")
         if not include_manual:
             statement = statement.where(ScheduledAgentRun.trigger == "scheduled")
-        await self.db.execute(statement.values(status="check_cancelling", error_message="计划已暂停或删除"))
+        await self.db.execute(statement.values(status="check_cancelling", error_message=reason))
 
     async def delete_job(self, job: ScheduledAgentJob) -> None:
         """软删除任务，保留执行记录。"""
