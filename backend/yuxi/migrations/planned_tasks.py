@@ -42,6 +42,7 @@ async def upgrade(manager) -> None:
                 text("""
                 ALTER TABLE scheduled_agent_runs
                     ALTER COLUMN project_id DROP NOT NULL,
+                    ADD COLUMN script_event_content TEXT,
                     ADD CONSTRAINT ck_scheduled_agent_runs_bound_project CHECK (target <> 'this_session' OR project_id IS NOT NULL)
                 """)
             )

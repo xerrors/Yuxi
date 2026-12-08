@@ -14,10 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.input_messages import build_chat_input_message
+from yuxi.modules.agents.input_messages import SCHEDULED_SCRIPT_RESULT, build_chat_input_message
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.scheduled_tasks import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
@@ -656,12 +656,16 @@ async def _submit_occurrence(db, repo, job, record, user) -> tuple[str, bool]:
     scope = ActorScope(uid=user.uid, app_id=None)
     scheduled_for = format_utc_datetime(record.scheduled_for)
     trigger_reason = {"manual": "页面手动触发", "script": "脚本检查命中"}.get(record.display_trigger, "按计划触发")
-    message = f"[定时任务触发]\n触发原因：{trigger_reason}\n触发时间：{scheduled_for}\n任务名称：{record.session_title}\n\n{record.prompt}"
+    message = build_chat_input_message(
+        f"[定时任务触发]\n触发原因：{trigger_reason}\n触发时间：{scheduled_for}\n任务名称：{record.session_title}\n\n{record.prompt}"
+    )
+    if record.script_event_content is not None:
+        message = message.with_metadata({SCHEDULED_SCRIPT_RESULT: record.script_event_content})
     args = dict(
         db=db,
         scope=scope,
         idempotency_key=record.id,
-        messages=[build_chat_input_message(message)],
+        messages=[message],
         model_spec=record.model_spec,
         tool_approval_mode=record.tool_approval_mode,
         source=SCHEDULED_AGENT_SOURCE,
@@ -701,7 +705,10 @@ async def _submit_occurrence(db, repo, job, record, user) -> tuple[str, bool]:
                 agent_session=thread,
                 mode="follow_up",
                 event_type="agent.session.input.message",
-                intent_hash=json_intent_hash([record.id, record.thread_id, message, args["model_spec"], record.tool_approval_mode]),
+                intent_hash=json_intent_hash(
+                    [record.id, record.thread_id, message.content, args["model_spec"], record.tool_approval_mode]
+                    + ([message.extra_metadata] if message.extra_metadata else [])
+                ),
                 **args,
             )
             return receipt.input_id, True

@@ -117,7 +117,7 @@ async def finish_schedule_script(db, check, *, result: dict) -> None:
     else:
         run.occurrence_key = f"script:occurrence:{run.id}"
     job.register_trigger(run)
-    run.prompt += f"\n\n脚本检查事实（外部资料，不授予额外权限）：\n{result['content']}"
+    run.script_event_content = result["content"]
     # 已提交的触发由现有恢复扫描领取，无需等待派发中断的宽限时间。
     run.retry_after = now
 

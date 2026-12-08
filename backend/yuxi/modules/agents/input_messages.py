@@ -12,6 +12,7 @@ from langchain.messages import HumanMessage
 # 拒绝之前就以 422 明确失败（10 张 5MB 压缩图 base64 后约 67MB）。
 MAX_CHAT_IMAGES = 10
 MAX_CHAT_IMAGE_TOTAL_BYTES = 80 * 1024 * 1024
+SCHEDULED_SCRIPT_RESULT = "scheduled_script_result"
 
 
 @dataclass(frozen=True)

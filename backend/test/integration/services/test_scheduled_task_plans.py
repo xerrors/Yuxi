@@ -185,15 +185,20 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
     import os
 
     import psycopg
+    from langchain_core.messages import convert_to_openai_messages
     from psycopg.rows import dict_row
     from sqlalchemy import func
 
     from yuxi.infrastructure.postgres.connection import postgres_conninfo
+    from yuxi.modules.agents.input_messages import restore_chat_input_message
     from yuxi.modules.agents.models.inputs import AgentInput
+    from yuxi.modules.agents.models.messages import Message
     from yuxi.modules.agents.models.runs import AgentRun
     from yuxi.modules.agents.repositories.sandbox import SandboxRepository
-    from yuxi.modules.agents.services import input_config, inputs
+    from yuxi.modules.agents.repositories.sessions import SessionRepository
+    from yuxi.modules.agents.services import input_config, inputs, scheduler
     from yuxi.modules.agents.services import scheduled_script_checks as checks
+    from yuxi.modules.agents.services.execution import _input_graph_messages
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
     from yuxi.modules.workspace.paths import user_workspace_dir
     from yuxi.workers import background_jobs as worker
@@ -348,7 +353,8 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
                     (workspace / "check.sh").write_text("# fixture script\n")
                     await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"max_trigger_count": 2})
                 if status == "dispatching":
-                    assert occurrence.prompt.endswith("sample result")
+                    assert occurrence.prompt == fields["prompt"]
+                    assert occurrence.script_event_content == "sample result"
                     assert occurrence.trigger == "scheduled" and occurrence.display_trigger == "script"
                     # 模拟会话已完成，以便检验下一轮检查和游标。最后一次保留给派发器。
                     if count == 1:
@@ -372,9 +378,26 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": False})
         result = await service.dispatch_scheduled_run(scheduled_run_id=run.id)
         assert result["input_id"] and result["thread_id"]
-        async with sessions() as db:
+        async with sessions.begin() as db:
             item = await db.get(AgentInput, result["input_id"])
             assert item.source == "scheduled_agent" and item.external_id == run.id
+            thread = await SessionRepository(db).lock_session_by_thread_id(result["thread_id"])
+            assert await scheduler.claim_next_input(db=db, agent_session=thread)
+            message = await db.scalar(select(Message).where(Message.source_input_id == item.id))
+            restored = restore_chat_input_message(
+                content=message.content,
+                image_content=message.image_content,
+                metadata={**message.extra_metadata, "message_id": message.id},
+            )
+            instruction, tool_call, tool_result = convert_to_openai_messages(_input_graph_messages(restored, []))
+            assert instruction["role"] == "user" and instruction["content"].endswith(fields["prompt"])
+            assert "sample result" not in instruction["content"]
+            assert tool_result == {
+                "role": "tool",
+                "name": "scheduled_script_result",
+                "tool_call_id": tool_call["tool_calls"][0]["id"],
+                "content": "sample result",
+            }
             repo = service.ScheduledAgentRepository(db)
             scope = SimpleNamespace(project_id=None, agent_id="script-agent")
             [execution] = await repo.recent_run_summaries(user.uid, scope, job["id"], 1, kind="execution")
@@ -431,12 +454,12 @@ async def test_plan_migration_preserves_existing_schedule():
                     await conn.execute(
                         text("""
                 SELECT cron_expression, check_script_path, scheduled_agent_runs.id, scheduled_agent_runs.status,
-                       scheduled_agent_jobs.project_id, scheduled_agent_runs.project_id
+                       scheduled_agent_jobs.project_id, scheduled_agent_runs.project_id, script_event_content
                 FROM scheduled_agent_jobs JOIN scheduled_agent_runs ON job_id = scheduled_agent_jobs.id
             """)
                     )
                 ).one()
-            ) == ("0 7 * * *", None, "run", "dispatch_failed", "stored-project", "stored-project")
+            ) == ("0 7 * * *", None, "run", "dispatch_failed", "stored-project", "stored-project", None)
             for table in ("scheduled_agent_jobs", "scheduled_agent_runs"):
                 with pytest.raises(IntegrityError, match="bound_project"):
                     async with conn.begin_nested():

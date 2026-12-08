@@ -205,6 +205,7 @@ class ScheduledAgentRun(Base):
     agent_slug = Column(String(64), nullable=False)
     session_title = Column(String(255), nullable=False)
     prompt = Column(Text, nullable=False)
+    script_event_content = Column(Text, nullable=True)
     tool_approval_mode = Column(String(32), nullable=False)
     model_spec = Column(String(512), nullable=True)
     status = Column(String(32), nullable=False, default="dispatching")
