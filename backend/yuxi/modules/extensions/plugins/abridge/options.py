@@ -23,10 +23,10 @@ abridge_options = Option(
             },
             {
                 "key": "allow_shadow_managed_browser",
-                "label": "允许 APP 终端用户使用托管浏览器",
+                "label": "允许 APP 终端用户登记 aBridge 浏览器",
                 "type": "boolean",
                 "default": False,
-                "help": "允许 APP 终端用户通过 Agents Public API 启动 Cube 浏览器并通过 aBridge 插件使用它。",
+                "help": "允许 APP 终端用户通过 Agents Public API 登记 Cube 浏览器，供 aBridge 浏览器工具使用。",
             },
         ],
     },

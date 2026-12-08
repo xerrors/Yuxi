@@ -74,7 +74,7 @@ Windows 下的 Docker Desktop 不支持启动 Cube。可以选择 Container；�
 ```bash
 test -e /dev/kvm && echo "KVM available"
 sudo bash docker/cube/setup-node.sh
-sudo cp docker/cube/Dockerfile.user docker/cube/build-template.sh /opt/yuxi-cube/
+sudo cp docker/cube/{Dockerfile.user,browser_runtime.py,browser_view.py,build-template.sh} /opt/yuxi-cube/
 sudo bash /opt/yuxi-cube/build-template.sh
 curl --fail http://127.0.0.1:3000/health
 ```

@@ -6,7 +6,7 @@ async (page) => {
   const actions = []
   const connections = []
   const onSocket = socket => {
-    if (!socket.url().includes('/api/devices/sandbox-browser/view')) return
+    if (!socket.url().includes('/api/devices/cube-browser/view')) return
     check(new URL(socket.url()).search === '', '观看 URL 不得携带 token')
     const connection = { authenticated: false, binary: false }
     connections.push(connection)
@@ -19,7 +19,7 @@ async (page) => {
     socket.on('framereceived', ({ payload }) => { if (typeof payload !== 'string') connection.binary = true })
   }
   const onRequest = request => {
-    if (request.url().endsWith('/api/devices/sandbox-browser/control')) actions.push(request.postDataJSON().action)
+    if (request.url().endsWith('/api/devices/cube-browser/control')) actions.push(request.postDataJSON().action)
   }
   page.on('websocket', onSocket)
   page.on('request', onRequest)
@@ -38,20 +38,20 @@ async (page) => {
     if (await panel.getByRole('button', { name: '重新连接', exact: true }).isVisible()) {
       await panel.getByRole('button', { name: '重新连接', exact: true }).click()
     }
-    await panel.getByText(/^(仅观看|已保留控制权，当前只读)$/).waitFor()
+    await panel.getByText('仅观看', { exact: true }).waitFor()
     await panel.locator('canvas').waitFor({ state: 'visible' })
-    await panel.getByRole('button', { name: /^(取得控制权|恢复控制)$/ }).click()
-    await panel.getByText('你正在控制', { exact: true }).waitFor({ timeout: 60000 })
+    await panel.getByRole('button', { name: '启用键鼠' }).click()
+    await panel.getByText('键鼠已启用', { exact: true }).waitFor({ timeout: 60000 })
     await page.screenshot({ path: '/tmp/yuxi-browser-human.png', animations: 'disabled' })
     const releases = actions.filter(action => action === 'release').length
     await page.getByRole('button', { name: '隐藏侧边栏', exact: true }).click()
     await page.getByRole('button', { name: '打开侧边栏', exact: true }).click()
     await panel.getByRole('button', { name: '重新连接', exact: true }).click()
-    await panel.getByText('已保留控制权，当前只读', { exact: true }).waitFor()
+    await panel.getByText('仅观看', { exact: true }).waitFor()
     check(actions.filter(action => action === 'release').length === releases, '隐藏或重连偷偷交还控制权')
-    await panel.getByRole('button', { name: '恢复控制', exact: true }).click()
-    await panel.getByText('你正在控制', { exact: true }).waitFor({ timeout: 60000 })
-    await panel.getByRole('button', { name: '停止控制', exact: true }).click()
+    await panel.getByRole('button', { name: '启用键鼠', exact: true }).click()
+    await panel.getByText('键鼠已启用', { exact: true }).waitFor({ timeout: 60000 })
+    await panel.getByRole('button', { name: '停用键鼠', exact: true }).click()
     await panel.getByText('仅观看', { exact: true }).waitFor()
     check(await panel.locator('canvas').isVisible(), '交还后远端画面消失')
     check(connections.length >= 1 && connections.every(connection => connection.authenticated && connection.binary), '观看未完成认证和二进制画面交付')

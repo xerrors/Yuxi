@@ -301,15 +301,18 @@ async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_missing_mcp_does_not_activate_plugin(context, monkeypatch):
-    """未连接是可观察失败，不保存虚假的激活成功。"""
+@pytest.mark.parametrize("required", [True, False])
+async def test_missing_mcp_allows_local_tools_only_when_optional(context, monkeypatch, required):
+    """必需连接缺失时拒绝激活，可选连接缺失时仍可执行本地工具。"""
     monkeypatch.setattr(ExamplePlugin, "mcps", ("remote",))
+    monkeypatch.setattr(ExamplePlugin, "requires_all_mcps", required)
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={}))
     context.uid = "caller"
     context.mcp_unavailable["remote"] = "授权凭据不可用或已失效，请在扩展页面重新连接"
     model = RecordingModel(
         responses=[
             AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
+            *([AIMessage(content="", tool_calls=[{"name": "private_tool", "args": {}, "id": "local"}])] if not required else []),
             AIMessage(content="done"),
         ]
     )
@@ -322,10 +325,15 @@ async def test_missing_mcp_does_not_activate_plugin(context, monkeypatch):
         ],
     )
     result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
-    assert not result.get("activated_plugins")
     message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
-    assert message.status == "error" and "remote" in message.content
-    assert "扩展页面重新连接" in message.content
+    assert "remote" in message.content
+    if required:
+        assert not result.get("activated_plugins")
+        assert message.status == "error" and "扩展页面重新连接" in message.content
+    else:
+        assert result["activated_plugins"] == ["example"] and message.status == "success"
+        reply = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "local")
+        assert reply.status == "success" and "private_tool" in model.requests[1]
 
 
 @pytest.mark.asyncio

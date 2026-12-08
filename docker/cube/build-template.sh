@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在 Cube 执行节点运行，先把 Dockerfile.user 上传到 /opt/yuxi-cube/。
+# 在 Cube 执行节点运行，先把 Dockerfile.user、browser_runtime.py 和 browser_view.py 上传到 /opt/yuxi-cube/。
 set -euo pipefail
 cd /opt/yuxi-cube
 cube_template_alias=${CUBE_TEMPLATE_ID:-yuxi-user}

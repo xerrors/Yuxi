@@ -34,11 +34,11 @@
           v-if="!writable && !retryRelease && controlBusy !== 'release'"
           shape="round"
           type="primary"
-          :disabled="phase !== 'ready' || Boolean(controlBusy) || (takeoverChosen && mode === 'requesting')"
+          :disabled="phase !== 'ready' || Boolean(controlBusy)"
           :loading="controlBusy === 'takeover'"
           @click="control('takeover')"
         >
-          {{ mode === 'human' ? '恢复控制' : '取得控制权' }}
+          {{ viewerApi ? '开始操作' : '启用键鼠' }}
         </a-button>
         <a-button
           v-if="phase === 'ready' && (mode === 'human' || retryRelease)"
@@ -47,12 +47,12 @@
           :loading="controlBusy === 'release'"
           title="将浏览器控制权交还给 Agent"
           @click="control('release')"
-        >{{ viewerApi ? '交还给智能体' : '停止控制' }}</a-button>
+        >{{ viewerApi ? '交还给智能体' : '停用键鼠' }}</a-button>
       </div>
       <a-button
         type="text"
         shape="circle"
-        :title="mode === 'human' ? '断开观看，保留控制权' : '断开观看'"
+        title="断开观看"
         aria-label="断开观看"
         @click="disconnect"
       >
@@ -96,9 +96,8 @@ const idleTitle = computed(() => {
 const statusText = computed(() => {
   if (phase.value === 'connecting') return '仅观看'
   if (controlBusy.value === 'release') return '正在交还控制权，只读'
-  if (controlBusy.value === 'takeover' || mode.value === 'requesting') return '等待 Agent 当前操作结束，只读'
-  if (writable.value) return '你正在控制'
-  return mode.value === 'human' ? '已保留控制权，当前只读' : '仅观看'
+  if (controlBusy.value === 'takeover') return '正在启用键鼠'
+  return writable.value ? '键鼠已启用' : '仅观看'
 })
 let generation = 0
 let transport = null
@@ -135,20 +134,6 @@ function disconnect() {
   error.value = ''
 }
 
-/** 轮询间隔同时受取消信号约束，取消后不残留定时器继续查询。 */
-function waitForBrowserPoll(signal) {
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', finish)
-      resolve()
-    }
-    const timer = setTimeout(finish, 1000)
-    if (signal.aborted) finish()
-    else signal.addEventListener('abort', finish, { once: true })
-  })
-}
-
 /** 初次打开仅观看，只有明确按钮操作才创建或唤醒浏览器。 */
 async function connect(provision = false) {
   if (!props.active || unsupported) return
@@ -169,16 +154,8 @@ async function connect(provision = false) {
     if (provision && !props.viewerApi) {
       // 总期限包含 POST、轮询间隔和 GET，不随 connecting 响应重新计时。
       provisionDeadline = setTimeout(() => fail('连接浏览器超时，请重试', true), 60000)
-      let result = await api.value.connectSandboxBrowser({ signal })
-      while (current() && result?.status !== 'ready') {
-        // 登记已完成但扩展尚未上线时，状态 GET 返回 offline。
-        if (!['connecting', 'offline'].includes(result?.status)) {
-          throw new Error('浏览器尚未就绪，请检查连接状态后重试')
-        }
-        await waitForBrowserPoll(signal)
-        if (!current()) return
-        result = await api.value.getSandboxBrowser({ signal })
-      }
+      const result = await api.value.startCubeBrowser({ signal })
+      if (result?.status !== 'ready') throw new Error('浏览器尚未就绪，请重试')
     }
     if (!current()) return
     clearTimeout(provisionDeadline)
@@ -209,7 +186,7 @@ async function connect(provision = false) {
         cause.code === 'sandbox_busy' ? '环境正在操作，请稍后重试' : cause.message,
         !props.viewerApi && cause.code === 'browser_view_not_ready'
       ),
-      onClose: () => fail('浏览器观看已断开，请重新连接；接管状态不会自动解除')
+      onClose: () => fail('浏览器观看已断开，请重新连接')
     })
   } catch (cause) {
     fail(cause.message || '连接浏览器失败，请重试', provisioning.value)
@@ -263,8 +240,7 @@ async function control(action) {
 function schedulePoll() {
   clearTimeout(pollTimer)
   if (props.active && phase.value === 'ready') {
-    const waiting = Boolean(controlBusy.value) || mode.value === 'requesting'
-    pollTimer = setTimeout(() => void control('status'), waiting ? 2000 : 5000)
+    pollTimer = setTimeout(() => void control('status'), 5000)
   }
 }
 

@@ -36,5 +36,5 @@ sudo env MIRROR= CUBE_PROXY_COREDNS_IMAGE="$cube_dns_image" bash "$cube_install"
     exit 1
 }
 curl --fail --silent --show-error http://127.0.0.1:3000/health
-sudo cp docker/cube/Dockerfile.user /opt/yuxi-cube/Dockerfile.user
+sudo cp docker/cube/{Dockerfile.user,browser_runtime.py,browser_view.py} /opt/yuxi-cube/
 sudo bash docker/cube/build-template.sh

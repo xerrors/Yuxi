@@ -6,7 +6,7 @@ function browserLease(data) {
   if (
     typeof data?.instance_id !== 'string' || !data.instance_id ||
     typeof data?.connection_id !== 'string' || !data.connection_id ||
-    !['agent', 'requesting', 'human'].includes(data.mode)
+    !['agent', 'human'].includes(data.mode)
   ) throw new Error('浏览器状态响应无效，请重新连接')
   return { instance_id: data.instance_id, connection_id: data.connection_id, mode: data.mode }
 }
@@ -14,7 +14,7 @@ function browserLease(data) {
 /** 首帧认证完成后同步交接已打开的连接，后续二进制帧只交给 noVNC。 */
 function openSandboxBrowserViewer(
   { onReady, onError, onClose },
-  path = '/api/devices/sandbox-browser/view',
+  path = '/api/devices/cube-browser/view',
   getToken = getApiToken
 ) {
   if (typeof WebSocket === 'undefined') throw new Error('当前浏览器不支持 WebSocket，请更换浏览器')
@@ -100,8 +100,9 @@ export const devicesApi = {
   list: (options) => apiGet('/api/devices', options),
   getSandboxBrowser: (options) => apiGet('/api/devices/sandbox-browser', options),
   connectSandboxBrowser: (options) => apiPost('/api/devices/sandbox-browser', {}, options),
+  startCubeBrowser: (options) => apiPost('/api/devices/cube-browser', {}, options),
   openSandboxBrowserViewer,
-  controlSandboxBrowser: (body, options) => controlViewer('/api/devices/sandbox-browser/control', body, options)
+  controlSandboxBrowser: (body, options) => controlViewer('/api/devices/cube-browser/control', body, options)
 }
 
 /** 只在外部接管页使用兑换后的观看凭据。 */

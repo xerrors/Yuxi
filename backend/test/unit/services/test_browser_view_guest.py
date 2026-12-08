@@ -3,7 +3,6 @@
 import asyncio
 import importlib.util
 import io
-import json
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +18,6 @@ SPEC = importlib.util.spec_from_file_location("browser_view_guest", MODULE)
 view = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(view)
 
-BINDING = {"device_id": "test-device", "revision": 7, "browser_origin": "https://browser.example.test"}
 VERSION = b"RFB 003.008\n"
 NEGOTIATION = VERSION + b"\x01\x01"
 KEY_DOWN = struct.pack("!BBHI", 4, 1, 0, 0x61)
@@ -60,52 +58,23 @@ class Writer:
 def socket_home():
     """Linux Unix socket 路径限长，使用明确的短临时私有目录。"""
     with TemporaryDirectory(prefix="view-", dir="/tmp") as directory:
-        yield Path(directory)
+        home = Path(directory)
+        (home / view.RUNTIME_READY).touch()
+        yield home
 
 
 @pytest.fixture
 async def guest(socket_home):
-    """用私有 Unix supervisor 回读实际 JSON，模拟扩展的持久模式。"""
-    (socket_home / "binding.json").write_text(json.dumps(BINDING))
+    """只运行本地 viewer。不安装 aBridge，也不建立扩展 socket。"""
     service = view.Viewer(socket_home)
-    control = SimpleNamespace(mode="agent", commands=[], wait_takeover=None, started=asyncio.Event(), on_release=None, failed=False)
-
-    async def supervisor(reader, writer):
-        """按固定 handoff 协议应答，允许测试暂停真实在途请求。"""
-        try:
-            request = json.loads(await reader.readline())
-            assert set(request) == {"action", "command"} and request["action"] == "handoff"
-            assert set(request["command"]) == {"action"}
-            action = request["command"]["action"]
-            control.commands.append(action)
-            if action == "takeover":
-                control.mode = "requesting"
-                control.started.set()
-                if control.wait_takeover is not None:
-                    await control.wait_takeover.wait()
-                control.mode = "human"
-            elif action == "release":
-                if control.on_release is not None:
-                    control.on_release()
-                control.mode = "agent"
-            else:
-                assert action == "status"
-            reply = {"status": "failed"} if control.failed else {"mode": control.mode}
-            writer.write(json.dumps(reply).encode() + b"\n")
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    async with await asyncio.start_unix_server(supervisor, path=socket_home / "control.sock"):
-        yield service, control
-        if service.lease is not None:
-            await service.drop(service.lease)
+    yield service
+    if service.lease is not None:
+        await service.drop(service.lease)
 
 
 def command(action, connection=None, **changes):
     """构造不含票据的后续控制请求。"""
-    request = {"binding": dict(BINDING), "action": action}
+    request = {"action": action}
     if connection:
         request.update({key: connection[key] for key in ("instance_id", "connection_id")})
     request.update(changes)
@@ -122,10 +91,18 @@ def rfb_session(service):
     return session, writer
 
 
+async def test_viewer_cannot_open_before_chromium_is_ready(guest):
+    """仅显示服务就绪时，不能创建租约或返回空桌面。"""
+    (guest.home / view.RUNTIME_READY).unlink()
+    with pytest.raises(view.ViewError) as exc:
+        await guest.request(command("connect"))
+    assert exc.value.code == "browser_not_started" and guest.lease is None
+
+
 @pytest.mark.parametrize("chunk_size", [1, 2, 7, 4096])
 async def test_fragmented_read_only_allows_settings_frames_but_never_input_or_clipboard(guest, chunk_size):
     """任意切片不改变只读输入边界或记录对齐。"""
-    service, _ = guest
+    service = guest
     await service.request(command("connect"))
     session, writer = rfb_session(service)
     data = PIXEL_FORMAT + FRAME_REQUEST + KEY_DOWN + POINTER_DOWN + CLIPBOARD + FRAME_REQUEST
@@ -192,28 +169,18 @@ def test_extensions_are_not_negotiated_and_max_clipboard_is_discarded():
     assert list(parser.feed(FRAME_REQUEST, None)) == [(3, FRAME_REQUEST, None)]
 
 
-async def test_durable_human_is_read_only_until_explicit_takeover_and_release_flushes_input(guest):
-    """human 属于扩展；viewer 必须单独确认控制权并先释放按下状态。"""
-    service, control = guest
-    control.mode = "human"
-    connection = await service.request(command("connect"))
-    assert set(connection) == {"instance_id", "connection_id", "mode", "token"}
-    assert connection["mode"] == "human" and not service.lease.enabled
-    session, writer = rfb_session(service)
+async def test_input_works_without_abridge_and_release_flushes_keys(guest):
+    """虚拟机只依赖当前连接权限，无需扩展或设备凭据。"""
+    assert not (guest.home / "control.sock").exists()
+    connection = await guest.request(command("connect"))
+    assert connection["mode"] == "agent" and not guest.lease.enabled
+    session, writer = rfb_session(guest)
     session.forward(KEY_DOWN + POINTER_DOWN)
     assert writer.data == b""
-    takeover = await service.request(command("takeover", connection))
-    assert set(takeover) == {"instance_id", "connection_id", "mode"}
+    assert (await guest.request(command("takeover", connection)))["mode"] == "human"
     session.forward(KEY_DOWN + POINTER_DOWN + CLIPBOARD)
     assert writer.data == KEY_DOWN + POINTER_DOWN
-
-    def check_release_order():
-        """扩展收到 release 之前，本地必须已关门并排队 key/button up。"""
-        assert not service.lease.enabled
-        assert writer.data == KEY_DOWN + POINTER_DOWN + KEY_UP + POINTER_UP
-
-    control.on_release = check_release_order
-    result = await service.request(command("release", connection))
+    result = await guest.request(command("release", connection))
     assert result["mode"] == "agent" and "token" not in result
     session.forward(KEY_DOWN + POINTER_DOWN)
     assert writer.data == KEY_DOWN + POINTER_DOWN + KEY_UP + POINTER_UP
@@ -222,7 +189,7 @@ async def test_durable_human_is_read_only_until_explicit_takeover_and_release_fl
 
 async def test_partial_read_only_or_released_input_cannot_cross_a_takeover(guest):
     """首字节收到时的授权不能被后来 takeover 追认。"""
-    service, _ = guest
+    service = guest
     connection = await service.request(command("connect"))
     session, writer = rfb_session(service)
     session.forward(KEY_DOWN[:3])
@@ -238,166 +205,19 @@ async def test_partial_read_only_or_released_input_cannot_cross_a_takeover(guest
     assert writer.data == KEY_DOWN
 
 
-async def test_takeover_waits_for_extension_while_heartbeat_continues(guest):
-    """在途扩展命令完成前不开放输入，心跳也不被交接串行锁阻塞。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    session, writer = rfb_session(service)
-    control.wait_takeover = asyncio.Event()
-    task = asyncio.create_task(service.request(command("takeover", connection)))
-    await control.started.wait()
-    session.forward(KEY_DOWN)
-    assert not writer.data and not task.done()
-    deadline = service.lease.deadline
-    heartbeat = await asyncio.wait_for(service.request(command("heartbeat", connection)), 1)
-    assert heartbeat["mode"] == "requesting" and "token" not in heartbeat
-    assert service.lease.deadline >= deadline
-    control.wait_takeover.set()
-    assert (await task)["mode"] == "human"
-    session.forward(KEY_DOWN)
-    assert writer.data == KEY_DOWN
-
-
-async def test_nonblocking_takeover_requires_confirmed_status_before_input(guest):
-    """慢动作返回 requesting 时只保留意图，状态确认 human 后才开放输入。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    original = service.handoff
-
-    async def handoff(action, lease, epoch):
-        if action == "takeover":
-            return "requesting"
-        return await original(action, lease, epoch)
-
-    service.handoff = handoff
-    result = await service.request(command("takeover", connection))
-    assert result["mode"] == "requesting"
-    assert not service.lease.enabled
-    control.mode = "human"
-    assert (await service.request(command("status", connection)))["mode"] == "human"
-    assert service.lease.enabled
-    renewed = await service.request(command("connect"))
-    assert renewed["mode"] == "human"
-    assert not service.lease.enabled
-
-
-async def test_rotation_during_takeover_cannot_enable_new_connection(guest):
-    """旧接管回执不能给刚旋转的租约授权。"""
-    service, control = guest
-    first = await service.request(command("connect"))
-    old = service.lease
-    session, writer = rfb_session(service)
-    control.wait_takeover = asyncio.Event()
-    task = asyncio.create_task(service.request(command("takeover", first)))
-    await control.started.wait()
-    second = await service.request(command("connect"))
-    control.wait_takeover.set()
-    with pytest.raises(view.ViewError, match="stale"):
-        await task
-    assert first["token"] != second["token"] and first["connection_id"] != second["connection_id"]
-    assert not old.token and writer.closed and not service.lease.enabled
-    session.forward(KEY_DOWN)
-    assert not writer.data
-    status = await service.request(command("status", second))
-    assert status["mode"] == "human" and not service.lease.enabled and "token" not in status
-
-
-async def test_release_during_pending_takeover_never_temporarily_enables_input(guest):
-    """release 先撤销代次，较晚返回的 takeover 不得重新开放。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    control.wait_takeover = asyncio.Event()
-    takeover = asyncio.create_task(service.request(command("takeover", connection)))
-    await control.started.wait()
-    release = asyncio.create_task(service.request(command("release", connection)))
-    await asyncio.sleep(0)
-    control.wait_takeover.set()
-    with pytest.raises(view.ViewError, match="stale"):
-        await takeover
-    assert (await release)["mode"] == "agent" and not service.lease.enabled
-
-
-async def test_supervisor_failure_is_fail_closed(guest):
-    """扩展失败不是 human 确认，不得开放 RFB 输入。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    control.failed = True
-    with pytest.raises(view.ViewError, match="handoff failed"):
-        await service.request(command("takeover", connection))
-    assert not service.lease.enabled
-
-
-async def test_status_failure_revokes_previously_confirmed_input(guest):
-    """无法确认扩展现状的心跳不保留旧的输入授权。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    await service.request(command("takeover", connection))
-    session, writer = rfb_session(service)
-    session.forward(KEY_DOWN)
-    control.failed = True
-    with pytest.raises(view.ViewError, match="handoff failed"):
-        await service.request(command("heartbeat", connection))
-    assert not service.lease.enabled and writer.data == KEY_DOWN + KEY_UP
-    session.forward(KEY_DOWN)
-    assert writer.data == KEY_DOWN + KEY_UP
-
-
-async def test_queued_old_release_cannot_change_new_connections_extension_mode(guest):
-    """取得交接锁之后再次验证租约，避免旧 release 跨连接产生副作用。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    await service.request(command("takeover", connection))
-    async with service.handoff_lock:
-        pending = asyncio.create_task(service.request(command("release", connection)))
-        await asyncio.sleep(0)
-        await service.request(command("connect"))
-    with pytest.raises(view.ViewError, match="stale"):
-        await pending
-    assert control.mode == "human" and "release" not in control.commands
-
-
 @pytest.mark.parametrize("action", ["status", "takeover", "release", "heartbeat", "disconnect"])
 @pytest.mark.parametrize("field", ["instance_id", "connection_id"])
 async def test_every_post_connect_request_requires_both_current_ids(guest, action, field):
     """任何后续动作都不能复用其它服务进程或连接的身份。"""
-    service, control = guest
+    service = guest
     connection = await service.request(command("connect"))
     with pytest.raises(view.ViewError, match="stale"):
         await service.request(command(action, connection, **{field: "old"}))
-    assert control.commands == ["status"]
-
-
-@pytest.mark.parametrize(
-    "changed",
-    [
-        dict(BINDING, revision=True),
-        dict(BINDING, revision=8),
-        dict(BINDING, device_id="other"),
-        dict(BINDING, browser_origin="https://other.example.test"),
-        dict(BINDING, extra=1),
-    ],
-)
-async def test_binding_requires_exact_values_and_revision_type(guest, changed):
-    """拒绝值、字段或 JSON 类型不一致的绑定。"""
-    service, control = guest
-    with pytest.raises(view.ViewError):
-        await service.request(command("connect", binding=changed))
-    assert not control.commands
-
-
-async def test_binding_file_is_reread_before_every_operation(guest):
-    """服务启动时的旧绑定缓存不能继续授权。"""
-    service, control = guest
-    connection = await service.request(command("connect"))
-    (service.home / "binding.json").write_text(json.dumps(dict(BINDING, revision=8)))
-    with pytest.raises(view.ViewError, match="binding changed"):
-        await service.request(command("takeover", connection))
-    assert control.commands == ["status"]
 
 
 async def test_expired_lease_blocks_input_and_cannot_be_renewed(guest):
     """超时是硬输入边界，不依赖定时清理是否已调度。"""
-    service, control = guest
+    service = guest
     connection = await service.request(command("connect"))
     await service.request(command("takeover", connection))
     session, writer = rfb_session(service)
@@ -409,26 +229,27 @@ async def test_expired_lease_blocks_input_and_cannot_be_renewed(guest):
         await service.request(command("heartbeat", connection))
     await service.drop(service.lease)
     assert writer.data == KEY_DOWN + POINTER_DOWN + KEY_UP + POINTER_UP
-    assert writer.closed and control.mode == "human" and "release" not in control.commands
+    assert writer.closed and not service.lease.enabled
 
 
-async def test_disconnect_releases_pressed_input_but_preserves_durable_human(guest):
-    """断线只撤销 viewer，不替用户把持久 human 模式切回 agent。"""
-    service, control = guest
+async def test_disconnect_releases_pressed_input_and_reopens_read_only(guest):
+    """断线撤销当前人工输入，接续观看默认只读。"""
+    service = guest
     connection = await service.request(command("connect"))
     await service.request(command("takeover", connection))
     session, writer = rfb_session(service)
     session.forward(KEY_DOWN + POINTER_DOWN)
     result = await service.request(command("disconnect", connection))
-    assert result["mode"] == "human" and "token" not in result
+    assert result["mode"] == "agent" and "token" not in result
     assert writer.data == KEY_DOWN + POINTER_DOWN + KEY_UP + POINTER_UP
-    assert writer.closed and not service.lease.token and "release" not in control.commands
+    assert writer.closed and not service.lease.token
+    assert (await service.request(command("connect")))["mode"] == "agent"
 
 
 @pytest.fixture
 async def websocket_guest(guest):
     """装配真实 WebSocket 与 Unix 字节流，仅替换外部 X11 服务。"""
-    service, control = guest
+    service = guest
     received = asyncio.Queue()
 
     async def rfb(reader, writer):
@@ -454,12 +275,12 @@ async def websocket_guest(guest):
             logger=view.QUIET,
         ) as server:
             port = server.sockets[0].getsockname()[1]
-            yield service, control, received, f"ws://127.0.0.1:{port}/view"
+            yield service, received, f"ws://127.0.0.1:{port}/view"
 
 
 async def test_websocket_auth_rotation_single_connection_and_binary_only(websocket_guest):
     """真实升级协议拒绝 URL token、无鉴权、第二连接与旋转后的旧票据。"""
-    service, _, received, url = websocket_guest
+    service, received, url = websocket_guest
     first = await service.request(command("connect"))
     header = {"Authorization": "Bearer " + first["token"]}
     for target, headers in [(url, {}), (url + "?token=" + first["token"], header), (url, {"Authorization": "Bearer wrong"})]:
@@ -491,10 +312,9 @@ async def test_websocket_auth_rotation_single_connection_and_binary_only(websock
             await ws.recv()
 
 
-async def test_serve_expires_socket_without_releasing_extension_and_exits_with_parent(guest, monkeypatch):
-    """运行真实 serve 循环，超时关闭 WS，父进程退出移除 IPC，不改变扩展 human。"""
-    service, control = guest
-    control.mode = "human"
+async def test_serve_expires_socket_and_exits_with_parent(guest, monkeypatch):
+    """运行真实 serve 循环，超时关闭 WS，父进程退出移除 IPC，撤销输入。"""
+    service = guest
     ready = asyncio.Event()
     endpoint = {}
     parent = [12345]
@@ -537,7 +357,6 @@ async def test_serve_expires_socket_without_releasing_extension_and_exits_with_p
                 with pytest.raises(ConnectionClosed):
                     await asyncio.wait_for(ws.recv(), 2)
             assert not service.lease.token and not service.lease.enabled
-            assert control.mode == "human" and "release" not in control.commands
             parent[0] += 1
             await asyncio.wait_for(task, 2)
             assert not (service.home / "view.sock").exists()
@@ -549,7 +368,7 @@ async def test_serve_expires_socket_without_releasing_extension_and_exits_with_p
 
 async def test_ipc_enforces_bounds_and_only_connect_response_contains_secret(guest):
     """真实 Unix IPC 的超限和非法 JSON 返回固定失败，不泄露票据。"""
-    service, _ = guest
+    service = guest
     path = service.home / "view.sock"
     async with await asyncio.start_unix_server(service.ipc, path=path, limit=view.MAX_REQUEST):
         first = await view.unix_json(path, command("connect"))
@@ -566,9 +385,9 @@ async def test_ipc_enforces_bounds_and_only_connect_response_contains_secret(gue
             assert first["token"].encode() not in raw
 
 
-async def test_ipc_reports_stable_codes_for_stale_connection_and_binding(guest):
+async def test_ipc_reports_stable_codes_for_stale_connection(guest):
     """失效的连接与绑定经 IPC 回传稳定错误码，其余失败仍不携带诊断信息。"""
-    service, _ = guest
+    service = guest
     path = service.home / "view.sock"
     async with await asyncio.start_unix_server(service.ipc, path=path, limit=view.MAX_REQUEST):
         first = await view.unix_json(path, command("connect"))
@@ -579,8 +398,6 @@ async def test_ipc_reports_stable_codes_for_stale_connection_and_binding(guest):
             "status": "failed",
             "error": "stale_instance",
         }
-        (service.home / "binding.json").write_text(json.dumps(dict(BINDING, revision=8)))
-        assert await view.unix_json(path, command("status", second)) == {"status": "failed", "error": "stale_binding"}
         assert await view.unix_json(path, {"action": "status"}) == {"status": "failed"}
 
 
@@ -689,48 +506,9 @@ def test_display_partial_start_failure_restores_environment_and_preserves_profil
     assert profile.read_bytes() == b"profile data"
 
 
-async def test_unconfirmed_release_keeps_input_disabled(guest, monkeypatch):
-    """扩展尚未确认 agent 的 release 不能报告完成。"""
-    service, _ = guest
-    connection = await service.request(command("connect"))
-    await service.request(command("takeover", connection))
-
-    async def requesting(*args):
-        """模拟未完成的扩展交接。"""
-        return {"mode": "requesting"}
-
-    monkeypatch.setattr(view, "unix_json", requesting)
-    with pytest.raises(view.ViewError, match="unconfirmed") as error:
-        await service.request(command("release", connection))
-    assert error.value.code == "handoff_unconfirmed"
-    assert not service.lease.enabled
-
-
-async def test_takeover_reverted_after_drain_timeout_stays_read_only(guest):
-    """排空超时后扩展回到 agent：不得开放输入，并回传稳定错误码。"""
-    service, _ = guest
-    connection = await service.request(command("connect"))
-    session, writer = rfb_session(service)
-    original = service.handoff
-
-    async def handoff(action, lease, epoch):
-        """模拟扩展在排空超时后回退到 agent。"""
-        if action == "takeover":
-            return "agent"
-        return await original(action, lease, epoch)
-
-    service.handoff = handoff
-    with pytest.raises(view.ViewError, match="unconfirmed") as error:
-        await service.request(command("takeover", connection))
-    assert error.value.code == "handoff_unconfirmed"
-    assert not service.lease.enabled
-    session.forward(KEY_DOWN + POINTER_DOWN)
-    assert writer.data == b""
-
-
 async def test_held_key_tracking_is_bounded_and_releases_each_key(guest):
     """大量不同 key-down 不能造成无界状态，已有按键在清理时全部释放。"""
-    service, _ = guest
+    service = guest
     connection = await service.request(command("connect"))
     await service.request(command("takeover", connection))
     session, writer = rfb_session(service)

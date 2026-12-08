@@ -14,7 +14,14 @@ from yuxi.api.cors import parse_cors_origins
 from yuxi.api.dependencies.auth import get_current_user, get_required_user, require_product_user
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
-from yuxi.modules.extensions.plugins.abridge.browser_view import BrowserViewState, control_browser_view, stream_browser_view
+from yuxi.modules.agents.services.sandbox_browser import (
+    BrowserViewState,
+    CubeBrowserStatus,
+    browser_status,
+    control_browser_view,
+    start_browser,
+    stream_browser_view,
+)
 from yuxi.modules.extensions.plugins.abridge.managed_browser import (
     PersonalBrowserStatus,
     personal_browser_status,
@@ -60,6 +67,18 @@ async def connect_sandbox_browser(response: Response, user: User = Depends(requi
     return result
 
 
+@devices.get("/cube-browser", response_model=CubeBrowserStatus)
+async def get_cube_browser(user: User = Depends(require_product_user)) -> CubeBrowserStatus:
+    """读取本人 Cube 的原生 Chromium 状态。"""
+    return await browser_status(str(user.uid))
+
+
+@devices.post("/cube-browser", response_model=CubeBrowserStatus)
+async def start_cube_browser(user: User = Depends(require_product_user)) -> CubeBrowserStatus:
+    """显式启动本人 Cube 里的窗口。"""
+    return await start_browser(str(user.uid))
+
+
 class BrowserViewControl(BaseModel):
     """仅允许客户端指定已有 guest 连接及控制动作。"""
 
@@ -70,7 +89,7 @@ class BrowserViewControl(BaseModel):
     action: Literal["status", "takeover", "release"]
 
 
-@devices.post("/sandbox-browser/control", response_model=BrowserViewState)
+@devices.post("/cube-browser/control", response_model=BrowserViewState)
 async def sandbox_browser_control(body: BrowserViewControl, user: User = Depends(require_product_user)) -> BrowserViewState:
     """产品 JWT 重新授权后操作本人已经打开的浏览器连接。"""
     try:
@@ -144,9 +163,9 @@ async def app_browser_takeover_view(websocket: WebSocket, turn_id: _TAKEOVER_ID,
             current = await get_takeover_viewer(target, token, connection=connection)
             return current.scope.uid
 
-        async def authorize(uid, *, expected=None):
-            """使用等待点保存的 APP 身份核对绑定。"""
-            return await authorize_takeover_viewer(viewer, uid, expected=expected)
+        async def authorize(uid):
+            """使用等待点保存的 APP 归属核对 Cube。"""
+            return await authorize_takeover_viewer(viewer, uid)
 
         async def publish(data: dict) -> None:
             """先绑定控制目标，再把 ready 帧交给 noVNC。"""
@@ -162,7 +181,7 @@ async def app_browser_takeover_view(websocket: WebSocket, turn_id: _TAKEOVER_ID,
     await _serve_browser_socket(websocket, stream)
 
 
-@devices.websocket("/sandbox-browser/view")
+@devices.websocket("/cube-browser/view")
 async def sandbox_browser_view(websocket: WebSocket) -> None:
     """以产品 JWT 认证本人浏览器的观看请求。"""
 
