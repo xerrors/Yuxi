@@ -105,6 +105,7 @@
                     </button>
                     <a-dropdown
                       :trigger="['click']"
+                      overlay-class-name="session-nav-dropdown"
                       :disabled="projectPendingId === group.project.id"
                     >
                       <template #overlay>
@@ -412,6 +413,7 @@ const confirmDeleteProject = (project) => {
     title: `删除项目“${project.name}”？`,
     icon: null,
     centered: true,
+    class: 'session-project-delete-modal',
     okText: '删除项目',
     okButtonProps: { danger: true },
     cancelText: '取消',

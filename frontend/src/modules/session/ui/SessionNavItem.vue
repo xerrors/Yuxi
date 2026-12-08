@@ -51,7 +51,7 @@
       </span>
     </button>
     <span class="session-actions" @click.stop @dblclick.stop>
-      <a-dropdown :trigger="['click']">
+      <a-dropdown :trigger="['click']" overlay-class-name="session-nav-dropdown">
         <template #overlay>
           <a-menu>
             <a-menu-item

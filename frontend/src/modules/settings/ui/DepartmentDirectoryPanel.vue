@@ -28,11 +28,10 @@
     </a-input>
 
     <ul class="department-directory-list">
-      <li>
+      <li class="department-item-row">
         <button
           type="button"
           class="department-item"
-          :class="{ active: selectedDepartmentId === null }"
           :aria-pressed="selectedDepartmentId === null"
           @click="emit('select', null)"
         >
@@ -44,42 +43,70 @@
         <button
           type="button"
           class="department-item"
-          :class="{ active: selectedDepartmentId === department.id }"
           :aria-pressed="selectedDepartmentId === department.id"
+          :aria-describedby="`department-count-${department.id}`"
           :disabled="!selectable"
           :title="selectable ? department.name : 'APP 终端用户不归属部门'"
           @click="emit('select', department.id)"
         >
           <Building2 :size="14" />
           <span class="department-item-name">{{ department.name }}</span>
-          <span class="department-item-count">{{ department.user_count ?? 0 }}</span>
         </button>
-        <span class="department-item-actions">
-          <a-tooltip title="编辑部门">
-            <a-button
-              type="text"
-              size="small"
-              class="lucide-icon-btn"
-              :aria-label="`编辑部门 ${department.name}`"
-              @click="showEditDepartmentModal(department)"
-            >
-              <SquarePen :size="13" />
-            </a-button>
-          </a-tooltip>
-          <a-tooltip :title="isDeleteDisabled(department) ? '默认部门不可删除' : '删除部门'">
-            <a-button
-              type="text"
-              size="small"
-              danger
-              class="lucide-icon-btn"
-              :disabled="isDeleteDisabled(department)"
-              :aria-label="`删除部门 ${department.name}`"
-              @click="confirmDeleteDepartment(department)"
-            >
-              <Trash2 :size="13" />
-            </a-button>
-          </a-tooltip>
-        </span>
+        <div class="department-item-meta">
+          <span :id="`department-count-${department.id}`" class="department-item-count">
+            {{ department.user_count ?? 0 }}
+          </span>
+          <ActionDropdown
+            :open="openDepartmentMenuId === department.id"
+            align="end"
+            :width="124"
+            @update:open="setDepartmentMenuOpen(department.id, $event)"
+          >
+            <template #trigger="{ open }">
+              <a-button
+                type="text"
+                size="small"
+                class="department-menu-button yuxi-table-action lucide-icon-btn"
+                :aria-label="`${department.name}操作`"
+                aria-haspopup="menu"
+                :aria-expanded="open"
+                @keydown.down.prevent="$event.currentTarget.click()"
+              >
+                <template #icon><Ellipsis :size="16" /></template>
+              </a-button>
+            </template>
+            <template #default="{ closeAndFocus }">
+              <div
+                role="menu"
+                :aria-label="`${department.name}操作`"
+                @keydown.up.prevent="moveDepartmentMenuFocus"
+                @keydown.down.prevent="moveDepartmentMenuFocus"
+                @keydown.tab="closeAndFocus"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="config-dropdown-item"
+                  @click="closeAndFocus(); showEditDepartmentModal(department)"
+                >
+                  <SquarePen :size="14" aria-hidden="true" />
+                  编辑部门
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="config-dropdown-item department-delete-action"
+                  :disabled="isDeleteDisabled(department)"
+                  :title="isDeleteDisabled(department) ? '默认部门不可删除' : undefined"
+                  @click="closeAndFocus(); confirmDeleteDepartment(department)"
+                >
+                  <Trash2 :size="14" aria-hidden="true" />
+                  删除部门
+                </button>
+              </div>
+            </template>
+          </ActionDropdown>
+        </div>
       </li>
     </ul>
 
@@ -173,8 +200,9 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { message, Modal, notification } from 'ant-design-vue'
 import { authApi, departmentApi } from '@/apis'
-import { Building2, Plus, Search, SquarePen, Trash2, Users } from '@lucide/vue'
+import { Building2, Ellipsis, Plus, Search, SquarePen, Trash2, Users } from '@lucide/vue'
 import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '@/modules/identity'
+import ActionDropdown from '@/shared/ui/ActionDropdown.vue'
 
 const props = defineProps({
   departments: { type: Array, default: () => [] },
@@ -187,6 +215,7 @@ const props = defineProps({
 const emit = defineEmits(['select', 'refresh'])
 
 const keyword = ref('')
+const openDepartmentMenuId = ref(null)
 const visibleDepartments = computed(() => {
   const trimmed = keyword.value.trim().toLowerCase()
   if (!trimmed) return props.departments
@@ -195,6 +224,20 @@ const visibleDepartments = computed(() => {
 
 /** 默认部门接收被删除部门的成员，始终禁止删除。 */
 const isDeleteDisabled = (department) => department.id === 1
+
+/** 同一时间只打开一个部门的操作菜单。 */
+function setDepartmentMenuOpen(departmentId, open) {
+  if (open) openDepartmentMenuId.value = departmentId
+  else if (openDepartmentMenuId.value === departmentId) openDepartmentMenuId.value = null
+}
+
+/** 在可用的部门操作之间移动焦点。 */
+function moveDepartmentMenuFocus(event) {
+  const items = [...event.currentTarget.querySelectorAll('button:not(:disabled)')]
+  const current = items.indexOf(document.activeElement)
+  const step = event.key === 'ArrowUp' ? -1 : 1
+  items[(current + step + items.length) % items.length]?.focus()
+}
 
 const form = reactive({
   visible: false,
@@ -403,37 +446,73 @@ const confirmDeleteDepartment = (department) => {
 .department-item-row {
   display: flex;
   align-items: center;
-  gap: 2px;
+  border-radius: 8px;
 
-  .department-item {
-    flex: 1;
-    min-width: 0;
+  &:hover:has(.department-item:not(:disabled)),
+  &:has(.department-menu-button:focus-visible),
+  &:has(.department-menu-button[aria-expanded='true']) {
+    background: var(--gray-50);
   }
 
-  .department-item-actions {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    opacity: 0;
+  &:has(.department-item[aria-pressed='true']) {
+    background: var(--main-30);
+    .department-item-count {
+      color: var(--main-color);
+    }
   }
 
-  &:hover .department-item-actions,
-  &:focus-within .department-item-actions {
-    opacity: 1;
+  &:hover,
+  &:has(:focus-visible),
+  &:has(.department-menu-button[aria-expanded='true']) {
+    .department-item-count {
+      opacity: 0;
+    }
+    .department-menu-button {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
 }
 
-@media (hover: none) {
-  .department-item-row .department-item-actions {
-    opacity: 1;
+.department-item-meta {
+  display: grid;
+  flex: none;
+  place-items: center;
+  margin-inline-end: 4px;
+
+  > * {
+    grid-area: 1 / 1;
+  }
+}
+
+.department-item-count {
+  padding-inline: 4px;
+  color: var(--gray-500);
+  font-size: 12px;
+}
+
+.department-menu-button {
+  opacity: 0;
+  pointer-events: none;
+  transition-property: background-color, color, box-shadow;
+}
+
+.department-delete-action {
+  color: var(--color-error-500);
+
+  &:disabled {
+    background: transparent;
+    color: var(--gray-400);
+    cursor: not-allowed;
   }
 }
 
 .department-item {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 8px;
-  width: 100%;
+  min-width: 0;
   padding: 6px 8px;
   border: 0;
   border-radius: 8px;
@@ -457,22 +536,10 @@ const confirmDeleteDepartment = (department) => {
     white-space: nowrap;
   }
 
-  .department-item-count {
-    flex: none;
-    color: var(--gray-500);
-    font-size: 12px;
-  }
-
-  &:hover:not(:disabled) {
-    background: var(--gray-50);
-  }
-
-  &.active {
-    background: var(--main-30);
+  &[aria-pressed='true'] {
     color: var(--main-color);
 
-    svg,
-    .department-item-count {
+    svg {
       color: var(--main-color);
     }
   }
@@ -481,8 +548,7 @@ const confirmDeleteDepartment = (department) => {
     color: var(--gray-400);
     cursor: not-allowed;
 
-    svg,
-    .department-item-count {
+    svg {
       color: var(--gray-400);
     }
   }
