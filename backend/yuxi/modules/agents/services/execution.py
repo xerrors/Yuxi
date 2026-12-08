@@ -7,13 +7,13 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
-from langchain.messages import AIMessage, HumanMessage, ToolMessage
+from langchain.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from yuxi.infrastructure.observability.langfuse import flush_langfuse
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.input_messages import SCHEDULED_SCRIPT_RESULT, AgentRunInputMessage
+from yuxi.modules.agents.input_messages import AgentRunInputMessage
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
@@ -67,22 +67,6 @@ def _with_attachment_context(message: HumanMessage, attachments: list[dict]) -> 
     else:
         content = [*message.content, {"type": "text", "text": context}]
     return message.model_copy(update={"content": content})
-
-
-def _input_graph_messages(message: AgentRunInputMessage, attachments: list[dict]) -> list[HumanMessage | AIMessage | ToolMessage]:
-    """把已完成的计划检查交给模型作为工具结果，保留原用户消息。"""
-    instruction = _with_attachment_context(message.require_langchain_message(), attachments)
-    event = message.extra_metadata.get(SCHEDULED_SCRIPT_RESULT)
-    if event is None:
-        return [instruction]
-
-    # 这组消息描述已完成的检查。稳定 ID 让重试覆盖同一组 checkpoint 消息。
-    call_id = f"schedule_check_{message.extra_metadata['message_id']}"
-    return [
-        instruction,
-        AIMessage(id=f"{call_id}_call", content="", tool_calls=[{"name": SCHEDULED_SCRIPT_RESULT, "args": {}, "id": call_id}]),
-        ToolMessage(id=f"{call_id}_result", name=SCHEDULED_SCRIPT_RESULT, content=event, tool_call_id=call_id),
-    ]
 
 
 def _build_langfuse_run_context(
@@ -389,16 +373,16 @@ async def stream_agent_execution(
             graph_input = Command(resume=resume_input)
             message_type = "resume"
         else:
+            graph_input = [message.require_langchain_message() for message in input_messages]
             message_type = input_messages[0].message_type
             message_ids = [message.extra_metadata["message_id"] for message in input_messages]
             attachments = await AttachmentRepository(db).for_messages(message_ids)
             attachment_paths = [item.path for records in attachments.values() for item in records]
             if attachment_paths:
                 await asyncio.to_thread(require_attachment_files, str(current_user.uid), attachment_paths)
-            graph_input = []
-            for message, message_id in zip(input_messages, message_ids, strict=True):
+            for position, message_id in enumerate(message_ids):
                 visible = [serialize_attachment(item, thread_id=thread_id) for item in attachments[message_id]]
-                graph_input.extend(_input_graph_messages(message, visible))
+                graph_input[position] = _with_attachment_context(graph_input[position], visible)
         langfuse_run = _build_langfuse_run_context(
             current_user=current_user,
             thread_id=thread_id,
