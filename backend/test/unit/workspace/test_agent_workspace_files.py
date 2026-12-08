@@ -6,8 +6,8 @@ import pytest
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.tools import tool
 
+from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
 from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend, create_agent_file_backend
 from yuxi.modules.workspace import filesystem, runtime_files
@@ -98,17 +98,14 @@ async def test_file_middleware_preserves_external_tools_when_archiving_messages(
     middleware = create_agent_filesystem_middleware(backend=backend)
     assert {item.name for item in middleware.tools} == {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
 
-    @tool
-    def execute(command: str) -> str:
-        """模拟由图装配的独立命令。"""
-        return command
-
+    commands = CommandMiddleware()
+    assert [item.name for item in commands.tools] == ["execute"]
     content = "long message " * 20000
-    request = ModelRequest(model=FakeListChatModel(responses=["ok"]), tools=[execute], messages=[HumanMessage(content=content)])
+    request = ModelRequest(model=FakeListChatModel(responses=["ok"]), tools=commands.tools, messages=[HumanMessage(content=content)])
 
     async def invoke(view):
         """核对实际发给模型的工具和消息视图。"""
-        assert view.tools == [execute]
+        assert view.tools == commands.tools
         assert len(view.messages[-1].content) < len(content)
         return ModelResponse(result=[AIMessage(content="ok")])
 

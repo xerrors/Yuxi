@@ -76,6 +76,7 @@ async def test_chatbot_graph_assembles_approval_with_current_project(monkeypatch
     )
 
     middlewares = await chatbot_graph._build_middlewares(context, object())
+    assert "execute" in context.middleware_tool_names
     approval = next(middleware for middleware in middlewares if hasattr(middleware, "interrupt_on"))
 
     assert _requires_approval(approval, "write_file", f"{PROJECT_ROOT}/report.md") is False

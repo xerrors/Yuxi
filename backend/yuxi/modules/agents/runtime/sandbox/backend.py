@@ -1,16 +1,24 @@
-"""同步沙盒命令执行，文件工具由 Workspace 提供。"""
+"""在用户的沙盒中执行命令。"""
 
 import asyncio
 import os
 import threading
-
-from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
+from dataclasses import dataclass
 
 from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, runtime_workdir_path
 
 
-class UserSandboxBackend(SandboxBackendProtocol):
+@dataclass(frozen=True)
+class CommandResult:
+    """沙盒返回的命令输出、退出码和截断标记。"""
+
+    output: str
+    exit_code: int
+    truncated: bool
+
+
+class UserSandboxBackend:
     """按当前用户和 Project Workdir 执行命令。"""
 
     def __init__(self, *, uid: str, workdir_path: str | None = None):
@@ -22,16 +30,11 @@ class UserSandboxBackend(SandboxBackendProtocol):
         self._provider = get_sandbox_provider()
         self._command_timeout_seconds = int(os.environ.get("SANDBOX_EXEC_TIMEOUT_SECONDS", "180"))
 
-    @property
-    def id(self) -> str:
-        """读取 Backend 身份不创建或唤醒环境；container 执行环境按 Run 创建，身份仍固定为用户。"""
-        return self._uid
-
-    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        """同步工具调用也登记可恢复命令句柄。"""
+    def execute(self, command: str, *, timeout: int | None = None) -> CommandResult:
+        """执行命令并等待结果。"""
         return self._execute(command, timeout, threading.Event())
 
-    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> CommandResult:
         """协程取消通知远端命令，并等待线程完成清理。"""
         cancelled = threading.Event()
         task = asyncio.create_task(asyncio.to_thread(self._execute, command, timeout, cancelled))
@@ -48,8 +51,8 @@ class UserSandboxBackend(SandboxBackendProtocol):
                 task.exception()
             raise
 
-    def _execute(self, command: str, timeout: int | None, cancelled: threading.Event) -> ExecuteResponse:
-        """每条命令有独立 cwd，协议错误以工具失败返回。"""
+    def _execute(self, command: str, timeout: int | None, cancelled: threading.Event) -> CommandResult:
+        """在指定工作目录执行命令，将执行异常转成失败结果。"""
         try:
             if not isinstance(command, str):
                 raise ValueError("command must be text")
@@ -65,7 +68,7 @@ class UserSandboxBackend(SandboxBackendProtocol):
                 cancelled,
                 workdir=self._workdir_path,
             )
-            return ExecuteResponse(output=output, exit_code=exit_code, truncated=truncated)
+            return CommandResult(output=output, exit_code=exit_code, truncated=truncated)
         except Exception as exc:
             message = str(exc) if str(exc) else "执行失败，请核对用户环境"
-            return ExecuteResponse(output=f"Error: {type(exc).__name__}: {message}", exit_code=1, truncated=False)
+            return CommandResult(output=f"Error: {type(exc).__name__}: {message}", exit_code=1, truncated=False)

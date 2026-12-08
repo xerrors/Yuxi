@@ -36,7 +36,7 @@ Container 模式的部署、挂载、资源限制和能力差异见[Container �
 
 `ls`、`read_file`、`glob` 和 `grep` 直接读取当前用户的 Workspace 和已授权的 `/home/user/skills` 投影。`write_file` 和 `edit_file` 只能写 Workspace。`runtime/workspace_files.py` 负责文件工具协议，`modules/workspace/runtime_files.py` 校验挂载范围并拒绝符号链接。文件操作不创建容器，也不唤醒 VM。
 
-`execute` 在构图时单独注册，沿用命令审批和同步返回协议。访问沙盒内的 `/tmp` 或其他未挂载路径时使用该工具。需要在对话里展示的文件应先复制到当前 Workdir。
+`CommandMiddleware` 单独注册 `execute`。默认模式下，执行命令前需要用户审批。命令在当前项目目录运行，完成后返回输出和退出码。访问沙盒内的 `/tmp` 或其他未挂载路径时使用该工具。需要在对话里展示的文件应先复制到当前 Workdir。
 
 共享 Workspace 是用户工作文件，不是 Home 的备份。成果登记、预览和下载继续读取 Workspace 的最新文件；Home 中的成果需要先复制到 Workspace。个人 Skills 位于 Workspace 的 `agents/skills`，共享投影只包含用户获授权的来源。管理页远程 Skill CLI 在操作者 VM 的请求专属目录中运行，宿主安装边界校验发布文件，只清理该请求目录。
 

@@ -40,10 +40,21 @@ class YuxiFilesystemMiddleware(FilesystemMiddleware):
             return await handler(request)
         return await super().awrap_tool_call(request, handler)
 
+    # SDK 会按文件后端的能力过滤同名工具。这里只采用它处理过的消息，保留各中间件注册的工具。
     def wrap_model_call(self, request, handler):
-        """仅委托 SDK 整理消息，工具列表由构图和授权中间件管理。"""
-        return super().wrap_model_call(request.override(tools=[]), lambda view: handler(request.override(messages=view.messages)))
+        """整理长消息和媒体内容。"""
+
+        def send_messages(processed):
+            """把整理后的消息交给后续中间件。"""
+            return handler(request.override(messages=processed.messages))
+
+        return super().wrap_model_call(request, send_messages)
 
     async def awrap_model_call(self, request, handler):
-        """保留大消息转存与媒体处理，不按文件后端能力过滤其他工具。"""
-        return await super().awrap_model_call(request.override(tools=[]), lambda view: handler(request.override(messages=view.messages)))
+        """异步整理长消息和媒体内容。"""
+
+        async def send_messages(processed):
+            """把整理后的消息交给后续中间件。"""
+            return await handler(request.override(messages=processed.messages))
+
+        return await super().awrap_model_call(request, send_messages)

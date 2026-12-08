@@ -1,4 +1,3 @@
-from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
 
@@ -21,11 +20,11 @@ from yuxi.modules.agents.runtime.middlewares import (
     create_tool_media_middleware,
 )
 from yuxi.modules.agents.runtime.middlewares.authorization import RuntimeAuthorizationMiddleware
+from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
 from yuxi.modules.agents.runtime.middlewares.cooperation import create_cooperation_middleware
 from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
 from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware, PluginMiddleware
 from yuxi.modules.agents.runtime.middlewares.skills import SkillsMiddleware
-from yuxi.modules.agents.runtime.sandbox.backend import UserSandboxBackend
 from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware, normalize_tool_approval_mode
 from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backend
 from yuxi.modules.extensions.plugins.registry import get_plugins
@@ -45,17 +44,14 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
     tool_media_middleware = create_tool_media_middleware(context)
     if tool_media_middleware:
         middlewares.append(tool_media_middleware)
-    middlewares.extend(
-        [
-            SteerMiddleware(),
-            create_agent_filesystem_middleware(
-                getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024,
-                backend=backend,
-            ),
-            SkillsMiddleware(),
-            PluginLoaderMiddleware(),
-        ]
-    )
+    middlewares.append(SteerMiddleware())
+
+    token_limit = getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024
+    middlewares.append(create_agent_filesystem_middleware(token_limit, backend=backend))
+    if cleanup_model is None:
+        middlewares.append(CommandMiddleware())
+
+    middlewares.extend([SkillsMiddleware(), PluginLoaderMiddleware()])
     selected_plugins = set(getattr(context, "plugins", []))
     middlewares.extend(PluginMiddleware(plugin) for plugin in get_plugins() if plugin.plugin_id in selected_plugins)
     memory_middleware = None if cleanup_model else await create_memory_middleware(context)
@@ -128,15 +124,11 @@ class ChatbotAgent(BaseAgent):
                 metadata={"yuxi_session_model": True},
             )
             middlewares = await _build_middlewares(context, backend)
-            execute = _create_execute_tool(context)
-            context.middleware_tool_names.add(execute.name)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
             for tool in tools:
                 if tool.name in context.middleware_tool_names or tool.name in context.plugin_tool_names:
                     raise RuntimeError(f"工具名冲突：本地工具 {tool.name} 与中间件工具同名")
-
-            tools.append(execute)
         return create_agent(
             model=model,
             tools=tools,
@@ -145,20 +137,3 @@ class ChatbotAgent(BaseAgent):
             state_schema=ChatBotState,
             checkpointer=get_langgraph_checkpointer(pg_manager),
         )
-
-
-def _create_execute_tool(context):
-    """复用 SDK 同步命令协议。SDK 要求同时构造 read_file，图中只注册它的 execute。"""
-    sandbox = UserSandboxBackend(uid=context.uid, workdir_path=context.workdir_relative_path)
-    sdk = FilesystemMiddleware(
-        backend=sandbox,
-        tools=["read_file", "execute"],
-        custom_tool_descriptions={
-            "execute": (
-                "Run a shell command in the project working directory and return combined stdout/stderr and the exit code. "
-                "Large output may be truncated. Use file tools for the Workspace and shared Skills. "
-                "Use this command tool for sandbox-only paths such as /tmp."
-            )
-        },
-    )
-    return next(tool for tool in sdk.tools if tool.name == "execute")
