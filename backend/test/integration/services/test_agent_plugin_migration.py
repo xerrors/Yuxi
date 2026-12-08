@@ -39,7 +39,8 @@ async def create_legacy_schema(manager):
             text("""
                 ALTER TABLE scheduled_agent_runs
                     DROP CONSTRAINT ck_scheduled_agent_runs_bound_project,
-                    ALTER COLUMN project_id SET NOT NULL
+                    ALTER COLUMN project_id SET NOT NULL,
+                    DROP COLUMN script_event_content
             """)
         )
         await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP CONSTRAINT ck_scheduled_agent_jobs_timing"))
