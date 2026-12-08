@@ -3,7 +3,6 @@
 import asyncio
 from typing import Annotated, NotRequired
 
-from deepagents.middleware._utils import append_to_system_message
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
@@ -17,6 +16,7 @@ from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools
 from yuxi.modules.extensions.plugins.base import YuxiPlugin, is_plugin_active
 from yuxi.modules.extensions.plugins.registry import get_plugin, get_plugins
 from yuxi.modules.extensions.tools.runtime import register_mcp_tools
+from yuxi.modules.models.messages import append_system_prompt
 from yuxi.shared.errors import PermissionDeniedError
 
 
@@ -133,7 +133,7 @@ class PluginLoaderMiddleware(AgentMiddleware):
                 "提及未启用或不可用的插件时说明原因，不能绕过加载与权限检查。",
             ]
             lines.extend(f"- {plugin.plugin_id}: {plugin.description}" for plugin in plugins)
-            request = request.override(system_message=append_to_system_message(request.system_message, "\n".join(lines)))
+            request = request.override(system_message=append_system_prompt(request.system_message, "\n".join(lines)))
         servers = [slug for slug in getattr(context, "mcps", []) if supports_direct_mcp_selection(slug)]
         for plugin in plugins:
             if is_plugin_active(plugin, context, request.state):

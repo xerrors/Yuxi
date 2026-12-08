@@ -44,6 +44,7 @@ class PostgresManager(metaclass=SingletonMeta):
         try:
             self.async_engine = create_async_engine(
                 db_url,
+                hide_parameters=True,
                 json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False),
                 json_deserializer=json.loads,
                 pool_pre_ping=True,

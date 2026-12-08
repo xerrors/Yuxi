@@ -3,7 +3,6 @@
 import json
 from typing import Annotated, Literal
 
-from deepagents.middleware._utils import append_to_system_message
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
@@ -15,6 +14,7 @@ from pydantic import Field
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.runtime.state import BaseState
+from yuxi.modules.models.messages import append_system_prompt
 from yuxi.modules.system.options import system_options
 from yuxi.shared.errors import InvalidOperationError
 
@@ -218,7 +218,7 @@ class CooperationMiddleware(AgentMiddleware):
             self._identity_prompt = "## 当前协作身份（运行时提供）\n" + json.dumps(identity, ensure_ascii=False)
             self._identity_run_id = context.run_id
         return await handler(
-            request.override(system_message=append_to_system_message(request.system_message, f"{PROMPT}\n\n{self._identity_prompt}"))
+            request.override(system_message=append_system_prompt(request.system_message, f"{PROMPT}\n\n{self._identity_prompt}"))
         )
 
     async def abefore_model(self, state, runtime):

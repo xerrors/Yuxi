@@ -481,6 +481,8 @@ async def test_model_return_rejects_revocation_without_resource_or_projection_wo
 class CapturingModel(BaseChatModel):
     """记录最终模型输入，避免把中间件完成报告当成事实。"""
 
+    # 与生产模型一样携带身份，独立执行图无需依赖 API 预热的 Redis 缓存。
+    metadata: dict = Field(default_factory=lambda: {"yuxi_provider_id": "fixture", "yuxi_model_spec": "fixture:model"})
     requests: list = Field(default_factory=list)
     bound_tools: list = Field(default_factory=list)
 

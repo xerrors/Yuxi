@@ -1,11 +1,10 @@
 """aBridge 设备操作插件。"""
 
-from deepagents.middleware._utils import append_to_system_message
-
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.extensions.mcp.config import BuiltinMCP
 from yuxi.modules.extensions.plugins.abridge.prompt import DEVICE_TOOLS_PROMPT
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
+from yuxi.modules.models.messages import append_system_prompt
 from yuxi.shared.errors import StateConflictError
 
 
@@ -32,7 +31,7 @@ class AbridgePlugin(YuxiPlugin):
 
     async def on_model_call(self, request, handler):
         """为已激活的设备能力补充沙盒边界与操作恢复约束。"""
-        request = request.override(system_message=append_to_system_message(request.system_message, DEVICE_TOOLS_PROMPT.strip()))
+        request = request.override(system_message=append_system_prompt(request.system_message, DEVICE_TOOLS_PROMPT.strip()))
         return await handler(request)
 
 
