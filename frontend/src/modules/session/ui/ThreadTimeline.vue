@@ -498,7 +498,7 @@ defineExpose({
 
 .session-loading {
   position: absolute;
-  top: 8px;
+  top: calc(var(--chat-top-inset, 0px) + 8px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 2;
@@ -597,6 +597,8 @@ defineExpose({
   display: flex;
   flex-direction: column;
   overflow-y: auto; /* Scroll is here now */
+  padding-top: var(--chat-top-inset, 0px);
+  scroll-padding-top: var(--chat-top-inset, 0px);
   overflow-anchor: none; /* 阅读位置由会话滚动控制器补偿。 */
   position: relative;
   transition:

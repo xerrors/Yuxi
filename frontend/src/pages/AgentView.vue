@@ -1,5 +1,5 @@
 <template>
-  <div class="agent-view" :class="{ 'sessions-pinned': sidebarCollapsed && sessionsPinned }">
+  <div class="agent-view">
     <SessionWorkspace
       ref="workspaceRef"
       class="agent-session-workspace"
@@ -22,8 +22,6 @@
 <script setup>
 import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { storeToRefs } from 'pinia'
-import { useChatUIStore } from '@/modules/session'
 import SessionWorkspace from '@/modules/session/ui/SessionWorkspace.vue'
 import SessionAgentPicker from '@/modules/agents/ui/SessionAgentPicker.vue'
 import { useAgentStore } from '@/modules/agents/model/agent'
@@ -39,7 +37,6 @@ const props = defineProps({
 const emit = defineEmits(['session-created'])
 const router = useRouter()
 const agentStore = useAgentStore()
-const { sidebarCollapsed, sessionsPinned } = storeToRefs(useChatUIStore())
 const workspaceRef = ref(null)
 const active = ref(true)
 const draftProjectId = computed(() => (props.threadId ? '' : props.projectId))
@@ -118,15 +115,5 @@ function handleThreadChange(id) {
   flex: 1;
   min-width: 0;
   width: auto;
-  margin-left: 0;
-  transition: margin-left 0.2s ease;
-}
-.agent-view.sessions-pinned > .agent-session-workspace {
-  margin-left: 250px;
-}
-@media (prefers-reduced-motion: reduce) {
-  .agent-session-workspace {
-    transition: none;
-  }
 }
 </style>

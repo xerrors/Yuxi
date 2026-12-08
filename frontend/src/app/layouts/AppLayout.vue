@@ -1,6 +1,6 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed, provide, watch } from 'vue'
-import { useMediaQuery } from '@vueuse/core'
+import { ref, onMounted, onUnmounted, computed, nextTick, provide, watch } from 'vue'
+import { useElementSize, useMediaQuery } from '@vueuse/core'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import {
   ClipboardList,
@@ -50,19 +50,35 @@ const settingsInitialTab = ref('')
 const route = useRoute()
 const router = useRouter()
 const isAgentView = computed(() => ['AgentComp', 'AgentCompWithThreadId'].includes(route.name))
-const { sidebarCollapsed, lastThreadId, sessionsPinned, sessionPeekOpen } = storeToRefs(chatUIStore)
+const { sidebarCollapsed: sidebarPreference, lastThreadId, sessionsAutoPin, sessionPeekOpen } =
+  storeToRefs(chatUIStore)
 const normalNavigationRef = ref(null)
-const sessionsVisible = computed(
-  () => !sidebarCollapsed.value || (isAgentView.value && (sessionsPinned.value || sessionPeekOpen.value))
-)
+const expandSidebarButton = ref(null)
+const collapseSidebarButton = ref(null)
+const sessionArea = ref(null)
+// 测量包含侧栏预留空间的宽度，固定后不会反向触发收起。
+const { width: sessionAreaWidth } = useElementSize(sessionArea, undefined, { box: 'border-box' })
 const compactViewport = useMediaQuery('(max-width: 767px)')
-watch(
-  compactViewport,
-  (compact) => {
-    if (compact) sidebarCollapsed.value = true
-  },
-  { immediate: true }
+const compactSidebarExpanded = ref(false)
+const sidebarCollapsed = computed(() =>
+  compactViewport.value ? !compactSidebarExpanded.value : sidebarPreference.value
 )
+const canPinSessions = computed(() => sessionAreaWidth.value >= 780)
+const sessionsDocked = computed(
+  () => sidebarCollapsed.value && isAgentView.value && canPinSessions.value && sessionsAutoPin.value
+)
+const sessionsVisible = computed(
+  () => !sidebarCollapsed.value || (isAgentView.value && (sessionsDocked.value || sessionPeekOpen.value))
+)
+
+watch(compactViewport, () => {
+  compactSidebarExpanded.value = false
+})
+watch(sidebarCollapsed, () => {
+  sessionPeekOpen.value = false
+  // 主栏尺寸已更新，首帧就按新宽度决定是否固定对话列表。
+  if (sessionArea.value) sessionAreaWidth.value = sessionArea.value.getBoundingClientRect().width
+}, { flush: 'post' })
 
 // Provide settings modal methods to child components
 const openSettingsModal = (tab) => {
@@ -225,10 +241,17 @@ const isNavItemActive = (item) => {
   return activePaths.some((path) => route.path === path || route.path.startsWith(`${path}/`))
 }
 
-const setSidebarCollapsed = (collapsed) => {
-  sidebarCollapsed.value = collapsed
-  sessionsPinned.value = false
-  sessionPeekOpen.value = false
+/** 主导航切换后，把键盘焦点交给新布局里的侧栏按钮。 */
+const setSidebarCollapsed = async (collapsed) => {
+  const previousToggle = collapsed ? collapseSidebarButton : expandSidebarButton
+  const nextToggle = collapsed ? expandSidebarButton : collapseSidebarButton
+  const focusedToggle = document.activeElement === previousToggle.value
+  if (compactViewport.value) compactSidebarExpanded.value = !collapsed
+  else sidebarPreference.value = collapsed
+  if (focusedToggle) {
+    await nextTick()
+    nextToggle.value?.focus()
+  }
 }
 
 const toggleSidebar = () => {
@@ -272,7 +295,7 @@ provide('settingsModal', {
 <template>
   <div
     class="app-layout"
-    :class="{ 'sidebar-collapsed': sidebarCollapsed }"
+    :class="{ 'sidebar-collapsed': sidebarCollapsed, 'agent-layout': isAgentView }"
   >
     <div class="header">
       <div class="sidebar-brand" @click.stop>
@@ -282,6 +305,7 @@ provide('settingsModal', {
         </router-link>
         <button
           v-else
+          ref="expandSidebarButton"
           type="button"
           class="brand-link brand-expand-button"
           aria-label="展开侧边栏"
@@ -301,6 +325,7 @@ provide('settingsModal', {
             <Search size="17" />
           </button>
           <button
+            ref="collapseSidebarButton"
             type="button"
             class="sidebar-header-action"
             aria-label="折叠侧边栏"
@@ -344,7 +369,6 @@ provide('settingsModal', {
             <SquarePen :size="16" aria-hidden="true" />
           </RouterLink>
         </div>
-
         <RouterLink
           v-for="(item, index) in secondaryNavItems"
           :key="index"
@@ -403,8 +427,18 @@ provide('settingsModal', {
         </div>
       </div>
     </div>
-    <main id="app-router-view">
-      <SessionNavigation v-if="sidebarCollapsed" panel :active="isAgentView" />
+    <main
+      id="app-router-view"
+      ref="sessionArea"
+      :class="{ 'session-area': isAgentView && sidebarCollapsed, 'sessions-docked': sessionsDocked }"
+    >
+      <SessionNavigation
+        v-if="sidebarCollapsed"
+        panel
+        :active="isAgentView"
+        :can-pin="canPinSessions"
+        :docked="sessionsDocked"
+      />
       <router-view v-slot="{ Component, route }">
         <keep-alive>
           <component
@@ -463,12 +497,26 @@ div.header,
 }
 
 #app-router-view {
+  --session-panel-width: 250px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+
+  &.session-area {
+    position: relative;
+  }
+
+  &.sessions-docked {
+    padding-inline-start: var(--session-panel-width);
+  }
+}
+
+.agent-layout > .header {
+  // 对话列表在两处之间切换，主栏和正文同一帧交接空间。
+  transition: none;
 }
 
 .header {
