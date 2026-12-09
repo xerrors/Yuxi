@@ -381,7 +381,7 @@ async def test_ipc_enforces_bounds_and_only_connect_response_contains_secret(gue
             raw = await reader.read()
             writer.close()
             await writer.wait_closed()
-            assert raw == b'{"status":"failed"}\n'
+            assert raw == b'{"status":"failed","error":{"code":"viewer_unavailable"}}\n'
             assert first["token"].encode() not in raw
 
 
@@ -393,12 +393,12 @@ async def test_ipc_reports_stable_codes_for_stale_connection(guest):
         first = await view.unix_json(path, command("connect"))
         await view.unix_json(path, command("status", first))
         second = await view.unix_json(path, command("connect"))
-        assert await view.unix_json(path, command("status", first)) == {"status": "failed", "error": "stale_connection"}
+        assert await view.unix_json(path, command("status", first)) == {"status": "failed", "error": {"code": "stale_connection"}}
         assert await view.unix_json(path, command("status", second, instance_id="old")) == {
             "status": "failed",
-            "error": "stale_instance",
+            "error": {"code": "stale_instance"},
         }
-        assert await view.unix_json(path, {"action": "status"}) == {"status": "failed"}
+        assert await view.unix_json(path, {"action": "status"}) == {"status": "failed", "error": {"code": "viewer_unavailable"}}
 
 
 @pytest.mark.parametrize("data", [b"x" * 8193, b"[]", b"{", b"[" * 2000 + b"]" * 2000])
@@ -410,7 +410,26 @@ def test_cli_rejects_bounded_invalid_stdin_without_tracebacks(monkeypatch, tmp_p
     monkeypatch.setattr(view.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))
     monkeypatch.setattr(view.sys, "stdout", SimpleNamespace(buffer=output))
     assert view.main() == 1
-    assert output.getvalue() == b'{"status":"failed"}\n'
+    assert output.getvalue() == b'{"status":"failed","error":{"code":"viewer_unavailable"}}\n'
+
+
+@pytest.mark.parametrize("missing", ["home", "socket"])
+def test_cli_reports_browser_not_started_with_the_ipc_error_shape(monkeypatch, socket_home, missing):
+    """CLI 的两条未启动路径使用与 IPC 相同的稳定错误结构。"""
+    output = io.BytesIO()
+
+    def home():
+        """仅替换账号目录读取，socket 路径仍由真实请求处理。"""
+        if missing == "home":
+            raise FileNotFoundError
+        return socket_home
+
+    monkeypatch.setattr(view, "managed_home", home)
+    monkeypatch.setattr(view.sys, "argv", [str(MODULE), "request"])
+    monkeypatch.setattr(view.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'{"action":"connect"}')))
+    monkeypatch.setattr(view.sys, "stdout", SimpleNamespace(buffer=output))
+    assert view.main() == 1
+    assert output.getvalue() == b'{"status":"failed","error":{"code":"browser_not_started"}}\n'
 
 
 def test_private_home_ignores_home_env_and_rejects_other_account_or_public_directory(monkeypatch, tmp_path):

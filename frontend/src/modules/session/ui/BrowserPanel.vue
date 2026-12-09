@@ -31,23 +31,22 @@
           {{ statusText }}
         </span>
         <a-button
-          v-if="!writable && !retryRelease && controlBusy !== 'release'"
+          v-if="!writable && !returning && !retryRelease && controlBusy !== 'release'"
           shape="round"
           type="primary"
           :disabled="phase !== 'ready' || Boolean(controlBusy)"
           :loading="controlBusy === 'takeover'"
           @click="control('takeover')"
         >
-          {{ viewerApi ? '开始操作' : '启用键鼠' }}
+          操作浏览器
         </a-button>
         <a-button
-          v-if="phase === 'ready' && (mode === 'human' || retryRelease)"
+          v-if="phase === 'ready' && (inputEnabled || returning || retryRelease)"
           shape="round"
           :disabled="Boolean(controlBusy)"
           :loading="controlBusy === 'release'"
-          title="将浏览器控制权交还给 Agent"
           @click="control('release')"
-        >{{ viewerApi ? '交还给智能体' : '停用键鼠' }}</a-button>
+        >{{ context === 'takeover' ? '交还给智能体' : '停止操作' }}</a-button>
       </div>
       <a-button
         type="text"
@@ -66,21 +65,24 @@
 import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Eye, Globe, LoaderCircle, MousePointer2, RefreshCw, Unplug } from '@lucide/vue'
 import noVNC from '@novnc/novnc/lib/rfb'
-import { devicesApi } from '@/apis/devices_api'
+import { personalBrowserApi } from '@/apis/devices_api'
 import { useUserStore } from '@/modules/identity'
 
 // noVNC 发布 CommonJS，Vite 开发预构建与 Rollup 对 default 的解包层级不同。
 const RFB = noVNC.default ?? noVNC
 const props = defineProps({
   active: { type: Boolean, default: false },
-  threadId: { type: String, default: null },
-  viewerApi: { type: Object, default: null }
+  contextKey: { type: String, default: null },
+  context: { type: String, required: true, validator: value => ['personal', 'takeover'].includes(value) },
+  // 接口契约见 devices_api 的 personalBrowserApi；状态通过显式 props 传入。
+  viewerApi: { type: Object, default: null },
+  returning: { type: Boolean, default: false }
 })
 const user = useUserStore()
-const api = computed(() => props.viewerApi ?? devicesApi)
+const api = computed(() => props.viewerApi ?? (props.context === 'personal' ? personalBrowserApi : null))
 const screen = ref(null)
 const phase = ref('idle')
-const mode = ref('agent')
+const inputEnabled = ref(false)
 const error = ref('')
 const controlBusy = ref('')
 const retryRelease = ref(false)
@@ -95,9 +97,10 @@ const idleTitle = computed(() => {
 })
 const statusText = computed(() => {
   if (phase.value === 'connecting') return '仅观看'
-  if (controlBusy.value === 'release') return '正在交还控制权，只读'
-  if (controlBusy.value === 'takeover') return '正在启用键鼠'
-  return writable.value ? '键鼠已启用' : '仅观看'
+  if (controlBusy.value === 'release') return props.context === 'takeover' ? '正在交还浏览器，仅观看' : '正在停止操作'
+  if (props.returning) return '等待确认交还，仅观看'
+  if (controlBusy.value === 'takeover') return '正在准备操作'
+  return writable.value ? '正在操作浏览器' : '仅观看'
 })
 let generation = 0
 let transport = null
@@ -126,7 +129,7 @@ function disconnect() {
   transport = null
   lease = null
   phase.value = 'idle'
-  mode.value = 'agent'
+  inputEnabled.value = false
   controlBusy.value = ''
   retryRelease.value = false
   provisioning.value = false
@@ -151,7 +154,8 @@ async function connect(provision = false) {
   requestAbort = new AbortController()
   const signal = requestAbort.signal
   try {
-    if (provision && !props.viewerApi) {
+    if (!api.value) throw new Error('浏览器观看接口未就绪')
+    if (provision && props.context === 'personal') {
       // 总期限包含 POST、轮询间隔和 GET，不随 connecting 响应重新计时。
       provisionDeadline = setTimeout(() => fail('连接浏览器超时，请重试', true), 60000)
       const result = await api.value.startCubeBrowser({ signal })
@@ -160,11 +164,11 @@ async function connect(provision = false) {
     if (!current()) return
     clearTimeout(provisionDeadline)
     provisioning.value = false
-    transport = api.value.openSandboxBrowserViewer({
+    transport = api.value.openViewer({
       onReady(socket, ready) {
         if (!current()) return
         lease = ready
-        mode.value = ready.mode
+        inputEnabled.value = ready.inputEnabled
         // noVNC 在握手回调内同步接管 socket，不能在此 await 丢失首个 RFB 帧。
         rfb = new RFB(screen.value, socket)
         rfb.viewOnly = true
@@ -184,7 +188,7 @@ async function connect(provision = false) {
       },
       onError: (cause) => fail(
         cause.code === 'sandbox_busy' ? '环境正在操作，请稍后重试' : cause.message,
-        !props.viewerApi && cause.code === 'browser_view_not_ready'
+        props.context === 'personal' && cause.code === 'browser_view_not_ready'
       ),
       onClose: () => fail('浏览器观看已断开，请重新连接')
     })
@@ -196,12 +200,13 @@ async function connect(provision = false) {
 /** 状态轮询与控制操作共用串行入口，不让旧 status 覆盖接管响应。 */
 async function control(action) {
   if (!props.active || phase.value !== 'ready' || controlBusy.value || !lease) return
+  if (action === 'takeover' && props.returning) return
   const currentGeneration = generation
   const currentRfb = rfb
   controlBusy.value = action
   clearTimeout(pollTimer)
   error.value = ''
-  if (action === 'release' && props.viewerApi) retryRelease.value = true
+  if (action === 'release') retryRelease.value = true
   if (action !== 'status') {
     takeoverChosen.value = action === 'takeover'
     writable.value = false
@@ -209,14 +214,17 @@ async function control(action) {
     currentRfb.focusOnClick = false
   }
   try {
-    const result = await api.value.controlSandboxBrowser({
+    const result = await api.value.controlViewer({
       instance_id: lease.instance_id, connection_id: lease.connection_id, action
-    }, { signal: requestAbort.signal })
+    }, { signal: action === 'release' ? undefined : requestAbort.signal })
     if (generation !== currentGeneration) return
     const wasWritable = !currentRfb.viewOnly
-    mode.value = result.mode
-    if (result.mode === 'agent') takeoverChosen.value = false
-    writable.value = result.mode === 'human' && takeoverChosen.value
+    inputEnabled.value = result.inputEnabled
+    if (!result.inputEnabled) {
+      takeoverChosen.value = false
+      retryRelease.value = false
+    }
+    writable.value = result.inputEnabled && takeoverChosen.value && !props.returning
     currentRfb.viewOnly = !writable.value
     currentRfb.focusOnClick = writable.value
     if (writable.value && !wasWritable) currentRfb.focus()
@@ -245,9 +253,9 @@ function schedulePoll() {
 }
 
 watch([
-  () => props.active, () => props.threadId, () => props.viewerApi,
-  () => props.viewerApi ? null : user.token,
-  () => props.viewerApi ? null : user.userId
+  () => props.active, () => props.contextKey, () => props.context, () => props.viewerApi,
+  () => props.context === 'personal' ? user.token : null,
+  () => props.context === 'personal' ? user.userId : null
 ], disconnect, { flush: 'sync' })
 onMounted(() => { if (props.active) void connect() })
 onDeactivated(disconnect)

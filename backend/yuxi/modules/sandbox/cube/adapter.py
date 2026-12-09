@@ -131,6 +131,14 @@ class CubeAdapter:
         on_created: Callable[[Environment], None],
     ) -> Environment:
         """挂载独立 Workspace 并在任何用户代码运行前保护 envd。"""
+        network = {
+            "allowPublicTraffic": True,
+            "denyOut": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
+        }
+        # 托管浏览器等来宾程序需要回到部署内的 aBridge；allowOut 优先于 denyOut，只放行显式列出的地址。
+        allow_out = [item.strip() for item in os.getenv("CUBE_ALLOW_OUT", "").split(",") if item.strip()]
+        if allow_out:
+            network["allowOut"] = allow_out
         data = self._control(
             "POST",
             "/sandboxes",
@@ -139,10 +147,7 @@ class CubeAdapter:
                 "templateID": self.config.template_id,
                 "timeout": -1,
                 "lifecycle": {"onTimeout": "pause", "autoResume": False},
-                "network": {
-                    "allowPublicTraffic": True,
-                    "denyOut": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
-                },
+                "network": network,
                 "metadata": {
                     "yuxi-sandbox": "true",
                     **metadata,

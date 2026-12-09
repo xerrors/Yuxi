@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { createSessionLinkNavigator, sessionLinkLocation } from '../../src/modules/session/model/sessionLinks.js'
+import { browserWindowUrl, createSessionLinkNavigator, sessionLinkLocation } from '../../src/modules/session/model/sessionLinks.js'
+
+test('浏览器链接使用独立页面，保留接管票据且不改写外部链接', () => {
+  const origin = 'https://yuxi.example'
+  assert.equal(browserWindowUrl('/browser', origin), `${origin}/browser`)
+  assert.equal(browserWindowUrl('/agent/thread-one?panel=browser', origin), `${origin}/browser`)
+  assert.equal(browserWindowUrl('/browser-takeover/turn-one/wait-one#ticket=proof', origin), `${origin}/browser-takeover/turn-one/wait-one#ticket=proof`)
+  assert.equal(browserWindowUrl('https://other.example/browser', origin), null)
+  assert.equal(browserWindowUrl('/agent/thread-one', origin), null)
+})
 
 test('根来源打开主页面，二级和三级来源都在所属根页面侧栏打开', () => {
   assert.deepEqual(sessionLinkLocation({ session_id: 'root', tree_root_session_id: 'root', parent_session_id: null }), {

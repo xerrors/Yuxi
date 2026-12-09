@@ -26,7 +26,7 @@ def access(monkeypatch):
         """单元测试不访问持久服务。"""
         yield None
 
-    provider = SimpleNamespace(backend="cube", run_guest_program=Mock(), run_browser_view_program=Mock())
+    provider = SimpleNamespace(backend="cube", run_guest_program=Mock(), run_on_running_instance=Mock())
     sandbox = AsyncMock(return_value=RegisteredSandbox(7, "cube-one", "running"))
     monkeypatch.setattr(browser_view.pg_manager, "get_async_session_context", database)
     monkeypatch.setattr(browser_view, "get_sandbox_provider", lambda: provider)
@@ -57,22 +57,25 @@ async def test_view_never_creates_or_wakes_a_sandbox(access, sandbox):
     [
         (2, b"", StateConflictError, "运行环境需要升级浏览器查看组件"),
         (127, b"", StateConflictError, "运行环境需要升级浏览器查看组件"),
-        (1, b'{"error":{"code":"stale_instance"}}', StateConflictError, "已失效"),
-        (1, b'{"error":{"code":"stale_connection"}}', StateConflictError, "已失效"),
-        (1, b'{"error":{"code":"stale_connection"}}', StateConflictError, "已失效"),
-        (1, b'{"error":{"code":"viewer_unavailable","message":"private-secret"}}', UpstreamError, "未确认"),
-        (1, b'{"error":{"code":"sandbox_busy"}}', UpstreamError, "未确认"),
+        (1, b'{"status":"failed","error":{"code":"stale_instance"}}', StateConflictError, "已失效"),
+        (1, b'{"status":"failed","error":{"code":"stale_connection"}}', StateConflictError, "已失效"),
+        (1, b'{"status":"failed","error":{"code":"browser_not_started"}}', StateConflictError, "请先连接"),
+        (1, b'{"status":"failed","error":{"code":"viewer_unavailable","message":"private-secret"}}', UpstreamError, "未确认"),
+        (1, b'{"status":"failed","error":{"code":"sandbox_busy"}}', UpstreamError, "未确认"),
+        # 只在 guest decoder 保留已部署旧 guest 的两种 string error 外壳。
+        (1, b'{"status":"failed","error":"stale_connection"}', StateConflictError, "已失效"),
+        (1, b'{"error":"browser_not_started"}', StateConflictError, "请先连接"),
         (0, b'{"token":"private-secret"}', UpstreamError, "未确认"),
         (0, b"[]", UpstreamError, "未确认"),
     ],
 )
 async def test_guest_errors_are_clear_and_never_echo_untrusted_output(access, code, output, error, message):
     """旧模板与失效连接是冲突，服务故障不泄露 guest 输出。"""
-    access.provider.run_browser_view_program.return_value = (code, output)
+    access.provider.run_on_running_instance.return_value = (code, output)
     with pytest.raises(error, match=message) as raised:
         await browser_view._guest(access.provider, access.identity, "connect")
     assert "private-secret" not in str(raised.value)
-    access.provider.run_browser_view_program.assert_called_once()
+    access.provider.run_on_running_instance.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -83,7 +86,7 @@ async def test_renewal_still_fails_closed_when_the_login_identity_changed(access
     with pytest.raises(PermissionDeniedError, match="登录身份已改变"):
         await browser_view._renew(access.provider, access.identity, state, AsyncMock(return_value="someone-else"))
 
-    access.provider.run_browser_view_program.assert_not_called()
+    access.provider.run_on_running_instance.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -106,13 +109,13 @@ async def test_start_uses_native_guest_and_current_instance(access):
 @pytest.mark.asyncio
 async def test_view_control_uses_native_ipc_without_device_binding(access):
     """已有 Yuxi 连接仅将当前实例、连接和操作交给 Cube。"""
-    access.provider.run_browser_view_program.return_value = (
+    access.provider.run_on_running_instance.return_value = (
         0,
         b'{"instance_id":"instance-one","connection_id":"connection-one","mode":"human"}',
     )
     result = await browser_view.control_browser_view("owner", "instance-one", "connection-one", "takeover")
     assert result.mode == "human"
-    args, kwargs = access.provider.run_browser_view_program.call_args
+    args, kwargs = access.provider.run_on_running_instance.call_args
     assert args == ("owner", (7, "cube-one"))
     assert kwargs["arguments"] == ["-I", "/opt/yuxi-browser/browser_view.py", "request"]
     assert json.loads(kwargs["stdin_data"]) == {"action": "takeover", "instance_id": "instance-one", "connection_id": "connection-one"}
@@ -122,7 +125,7 @@ async def test_view_control_uses_native_ipc_without_device_binding(access):
 async def test_guest_ticket_cannot_inject_websocket_headers(access):
     """私有票据仍是协议输入，换行不能进入出站 Authorization。"""
     payload = {"instance_id": "instance", "connection_id": "connection", "mode": "agent", "token": "secret\r\nInjected: value"}
-    access.provider.run_browser_view_program.return_value = (0, json.dumps(payload).encode())
+    access.provider.run_on_running_instance.return_value = (0, json.dumps(payload).encode())
     with pytest.raises(UpstreamError, match="未确认"):
         await browser_view._guest(access.provider, access.identity, "connect")
 
@@ -132,7 +135,7 @@ async def test_guest_cannot_replace_expected_instance_or_connection(access):
     """即使 guest 返回成功，也不能悄悄切换已有会话。"""
     expected = browser_view.BrowserViewState(instance_id="old", connection_id="connection", mode="agent")
     for changed in ({"instance_id": "new"}, {"connection_id": "new"}):
-        access.provider.run_browser_view_program.return_value = (0, json.dumps(expected.model_dump() | changed).encode())
+        access.provider.run_on_running_instance.return_value = (0, json.dumps(expected.model_dump() | changed).encode())
         with pytest.raises(StateConflictError, match="已失效"):
             await browser_view._guest(access.provider, access.identity, "heartbeat", expected)
 

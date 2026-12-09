@@ -278,7 +278,8 @@
       <BrowserPanel
         v-if="normalizedSections.some((section) => section.type === 'browser')"
         v-show="activeSection?.type === 'browser'"
-        :thread-id="threadId"
+        :context-key="threadId"
+        context="personal"
         :active="visible && componentActive && activeSection?.type === 'browser'"
       />
       <div

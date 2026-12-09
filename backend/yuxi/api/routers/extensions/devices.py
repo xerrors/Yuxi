@@ -14,6 +14,15 @@ from yuxi.api.cors import parse_cors_origins
 from yuxi.api.dependencies.auth import get_current_user, get_required_user, require_product_user
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
+from yuxi.modules.agents.services.browser_takeover import (
+    TakeoverTarget,
+    authorize_takeover_viewer,
+    bind_takeover_connection,
+    complete_takeover,
+    control_takeover,
+    get_takeover_viewer,
+    redeem_takeover,
+)
 from yuxi.modules.agents.services.sandbox_browser import (
     BrowserViewState,
     CubeBrowserStatus,
@@ -28,15 +37,6 @@ from yuxi.modules.extensions.plugins.abridge.managed_browser import (
     provision_personal_browser,
 )
 from yuxi.modules.extensions.plugins.abridge.service import personal_devices
-from yuxi.modules.extensions.plugins.abridge.takeover import (
-    TakeoverTarget,
-    authorize_takeover_viewer,
-    bind_takeover_connection,
-    complete_takeover,
-    control_takeover,
-    get_takeover_viewer,
-    redeem_takeover,
-)
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError, UpstreamError
 

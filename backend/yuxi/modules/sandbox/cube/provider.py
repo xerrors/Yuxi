@@ -212,7 +212,7 @@ class CubeSandboxProvider:
                 self.repository.save_environment(connection, row)
             return exit_code, output
 
-    def run_browser_view_program(
+    def run_on_running_instance(
         self,
         uid: str,
         expected: tuple[int, str],
@@ -224,7 +224,7 @@ class CubeSandboxProvider:
         stdin_data: bytes,
         touch_idle: bool,
     ) -> tuple[int, bytes]:
-        """对固定实例执行查看 IPC；普通环境操作不阻塞观看或续租。"""
+        """在固定代次/实例上执行有界内部命令；前后复核，不持生命周期锁、不创建或唤醒 VM。"""
         with self.repository.connect() as connection:
             check_instance = partial(self._browser_view_environment, connection, uid, expected)
             result = self._execute_guest_program(

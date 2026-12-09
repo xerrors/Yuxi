@@ -39,6 +39,7 @@ from yuxi.modules.agents.services.tracing import (
     get_trace_info,
     start_turn_observation,
 )
+from yuxi.modules.agents.takeover_payloads import BrowserTakeoverInterrupt
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.services.bindings import resolve_session_workdir_path
 from yuxi.shared.hashing import hash_id
@@ -226,7 +227,14 @@ def build_pending_interrupt_payload(interrupts: list, thread_id: str) -> dict[st
         return {"status": "cooperation_waiting", "thread_id": thread_id, "waits": waits}
     coerced = coerced_items[0]
     if coerced.get("kind") == "browser_takeover":
-        return {**coerced, "thread_id": thread_id, "status": "browser_takeover_required"}
+        payload: BrowserTakeoverInterrupt = {
+            "kind": "browser_takeover",
+            "reason": coerced["reason"],
+            "browser": coerced["browser"],
+            "thread_id": thread_id,
+            "status": "browser_takeover_required",
+        }
+        return payload
 
     approval_payload = _build_tool_approval_payload(coerced, thread_id)
     if approval_payload:
@@ -269,7 +277,7 @@ def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
 def _waitpoint_from_interrupt(interrupt: dict[str, Any], run_id: str, *, turn_id: str | None = None) -> dict:
     """为具体 interrupted Run 固定等待点和审批调用身份。"""
     if interrupt.get("status") == "browser_takeover_required":
-        from yuxi.modules.extensions.plugins.abridge.takeover import takeover_waitpoint
+        from yuxi.modules.agents.services.browser_takeover import takeover_waitpoint
 
         return takeover_waitpoint(interrupt, run_id, turn_id)
     if interrupt.get("status") == "cooperation_waiting":

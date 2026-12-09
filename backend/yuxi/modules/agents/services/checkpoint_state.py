@@ -14,6 +14,7 @@ from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services.cooperation import tree_snapshot
 from yuxi.modules.agents.services.execution import build_pending_interrupt_payload, extract_agent_state
+from yuxi.modules.agents.takeover_payloads import public_takeover_interrupt
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -92,7 +93,7 @@ async def get_agent_state_view(
 def _public_interrupt(interrupt: dict | None) -> dict | None:
     """状态面板不暴露 APP Key 快照和来宾绑定。"""
     if interrupt and interrupt.get("kind") == "browser_takeover":
-        return {key: value for key, value in interrupt.items() if key != "browser"}
+        return public_takeover_interrupt(interrupt)
     return interrupt
 
 

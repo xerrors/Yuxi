@@ -35,24 +35,24 @@ class AgentTurnRepository:
             AgentTurn, turn_id, populate_existing=for_update, with_for_update={"key_share": True} if for_update else None
         )
 
-    async def lock_browser_takeovers(self, uid: str) -> None:
-        """串行化同一沙盒用户首次兑换，锁在事务提交时释放。"""
+    async def acquire_browser_takeover_user_lock(self, uid: str) -> None:
+        """取得用户级接管事务锁，供兑换和控制串行化，提交时释放。"""
         await self.db.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"browser-takeover:{uid}"},
         )
 
-    async def has_active_browser_takeover(self, uid: str, turn_id: str) -> bool:
-        """判断同一沙盒上是否有相邻 Turn 正在控制浏览器。"""
+    async def has_active_browser_takeover(self, uid: str, turn_id: str, *, active_since: int) -> bool:
+        """判断同一沙盒上是否有相邻 Turn 仍在活动地控制浏览器。"""
         browser = AgentTurn.waitpoint["browser"]
         result = await self.db.scalar(
             select(AgentTurn.id)
             .where(
                 AgentTurn.uid == uid,
                 AgentTurn.id != turn_id,
-                AgentTurn.status == "waiting",
                 AgentTurn.waitpoint["kind"].as_string() == "browser_takeover",
                 browser["phase"].as_string().in_(("viewing", "returning")),
+                func.coalesce(browser["seen_at"].as_integer(), 0) >= active_since,
             )
             .limit(1)
         )
@@ -220,6 +220,14 @@ class AgentTurnRepository:
         await self.db.flush()
         return turn
 
+    async def set_takeover_waitpoint(self, turn: AgentTurn, *, run_id: str, waitpoint: dict) -> AgentTurn:
+        """在当前执行上发布浏览器接管入口，不改变 Turn 状态。"""
+        if turn.status != "running" or turn.current_run_id != run_id or not waitpoint:
+            raise ValueError("Turn 的接管目标与当前执行不一致")
+        turn.waitpoint = waitpoint
+        await self.db.flush()
+        return turn
+
     async def set_cancelling(self, turn: AgentTurn) -> AgentTurn:
         """保留执行清理期间的占用状态。"""
         if turn.status not in {"running", "waiting", "cancelling"}:
@@ -243,7 +251,8 @@ class AgentTurnRepository:
         now = utc_now()
         turn.status = status
         turn.result_run_id = result_run_id
-        turn.waitpoint = None
+        if status == "cancelled" or (turn.waitpoint or {}).get("kind") != "browser_takeover":
+            turn.waitpoint = None
         turn.finished_at = now
         if status == "cancelled":
             turn.cancelled_at = now

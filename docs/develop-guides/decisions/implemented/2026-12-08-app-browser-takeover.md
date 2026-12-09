@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：backend/yuxi/modules/extensions/plugins/abridge/takeover.py
+Owner：backend/yuxi/modules/agents/services/browser_takeover.py
 
 ## 问题
 
@@ -12,18 +12,20 @@ Owner：backend/yuxi/modules/extensions/plugins/abridge/takeover.py
 
 ### 实现方案
 
-aBridge 插件工具 `request_browser_takeover` 生成 LangGraph 中断。Run 收敛事务在 PostgreSQL Turn 的等待点保存五分钟期限和当前 Cube 实例。Public Session 的等待事件及快照投影同一个无票据 URL。APP 后端确认点击者后，使用 App Key 和同一终端用户 ID 请求授权 URL。票据按用途和等待点派生，使同一确认重试得到一致结果。
+aBridge 插件工具 `request_browser_takeover` 不中断执行，接管状态机由 agents 服务拥有。工具在当前 Turn 的等待点保存五分钟期限和当前 Cube 实例，持久化与公共投影只保存无票据 URL，并把带票据的链接作为工具结果返回，由智能体原样发给用户。发起任务的身份（产品登录、个人 API Key 或 APP Key）在 Turn 详情的认证边界取得同一个授权 URL，终端用户不需要持有 Yuxi 登录凭据；票据不进入持久状态或事件缓存。票据按用途和等待点派生，使同一请求重试得到一致结果。
 
-接管页面显式 POST 兑换票据，事务在每用户锁和当前 Turn 锁内登记浏览器证明的摘要。同一证明可以重试确认，另一浏览器不能再次兑换。观看和控制复用已有 Cube 网关，重新核对 APP 凭据、终端身份、Cube 实例和接管连接。点击交还先确认来宾已撤销这个连接的人工输入，再通过现有恢复事务消费等待点并投递同一个 Turn 的恢复 Run。来宾确认与任务恢复之间断线时，接管页凭原浏览器证明重试，已提交的恢复返回原结果。
+接管页面显式 POST 兑换票据，事务在每用户锁和当前 Turn 锁内登记浏览器证明的摘要。同一证明可以重试确认，另一浏览器不能再次兑换。观看和控制复用已有 Cube 网关，重新核对发起身份、Cube 实例和接管连接。点击交还先确认来宾已撤销这个连接的人工输入，只释放浏览器控制权，不恢复原轮次；用户回到会话回复后，任务在新的 Turn 中继续。来宾确认与交还之间断线时，接管页凭原浏览器证明重试。
+
+网页端不单独生成无凭据的浏览器页面链接；独立接管页面同时服务网页端和外部调用方。
 
 ## 替代方案
 
-将控制票据直接放入工具结果会让复制到日志或消息的链接自行授予权限。由外部 APP 独立驱动恢复会要求接入方理解来宾交还和 Run 重试的时序。
+让工具中断并把 Turn 置为等待、由界面交付链接，会把一次人工操作拆成暂停、等待和恢复三段，用户必须回到原轮次才能继续。恢复事务在来宾确认与投递之间断线时还需要额外的重试语义。
 
 ## 后果
 
-APP 后端负责在发出授权请求前确认其登录会话对应的终端用户。未兑换链接过期后仍保留等待点，APP 可以取消原 Turn。查看和控制要求当前已有匹配的 Cube 实例和正在运行的原生 Chromium。集成入口见 [Agents Public API](../../../advanced/agents-public-api.md#请求终端用户接管托管浏览器)。
+APP 后端负责确认登录会话对应的具名终端用户，并仅将授权链接交给该用户；个人 Key 只允许接管本人浏览器；产品登录身份只能接管本人浏览器。原身份必须持续有效。未兑换链接过期后仍保留等待点，调用方可以取消原 Turn。查看和控制要求当前已有匹配的 Cube 实例和正在运行的原生 Chromium。集成入口见 [Agents Public API](../../../advanced/agents-public-api.md#请求终端用户接管托管浏览器)。
 
 ## 验证
 
-- `test/integration/api/test_browser_view.py` 以有效和错误的终端身份请求链接，验证过期、并发兑换和旧连接拒绝。回读 PostgreSQL 中的原 Turn 和恢复 Run，再从持久检查点恢复工具。
+- `test/integration/api/test_browser_view.py` 以产品登录、个人 Key 和 APP Key 调用工具取得链接，验证过期、并发兑换和旧连接拒绝，并回读 PostgreSQL 确认交还后原 Turn 不产生恢复 Run。

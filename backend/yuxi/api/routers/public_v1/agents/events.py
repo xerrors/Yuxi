@@ -22,6 +22,7 @@ from yuxi.api.routers.public_v1.agents.schemas import (
 )
 from yuxi.api.sse import format_sse
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services.browser_takeover import authenticated_waitpoint
 from yuxi.modules.agents.services.inputs import accept_message
 from yuxi.modules.agents.services.public_resources import event_receipt
 from yuxi.modules.agents.services.subscriptions import stream_thread_events, validate_event_cursor
@@ -156,11 +157,16 @@ def public_stream_response(
             }
             yield format_sse(created, event=created["type"])
         async for cursor, event in stream_thread_events(scope=scope, thread_id=thread_id, after_cursor=after_cursor):
+            if event["type"] == "yuxi.session.turn.waiting":
+                event = {
+                    **event,
+                    "waitpoint": await authenticated_waitpoint(scope, thread_id, event["turn_id"], event["waitpoint"]),
+                }
             yield format_sse(event, event=event["type"], event_id=cursor)
 
     return StreamingResponse(
         events(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-store", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         status_code=201 if initial_event is not None else 200,
     )
