@@ -139,10 +139,18 @@ class Display:
             )
             os.close(write_fd)
             write_fd = -1
-            if (
-                not select.select([read_fd], [], [], 10)[0]
-                or os.read(read_fd, 32) != f"{self.number}\n".encode()
-            ):
+            # Xvfb 可能把显示号和换行分成两次写入，单次 read 会拿到不完整的片段。
+            deadline = time.monotonic() + 10
+            announced = b""
+            while not announced.endswith(b"\n"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+                    break
+                chunk = os.read(read_fd, 32)
+                if not chunk:
+                    break
+                announced += chunk
+            if announced != f"{self.number}\n".encode():
                 raise ViewError("display unavailable")
         finally:
             os.close(read_fd)
@@ -564,12 +572,12 @@ class Viewer:
                     raise ViewError("invalid request size")
                 reply = await self.request(json.loads(raw))
         except ViewError as exc:
-            reply = {"status": "failed"}
+            reply = {"status": "failed", "error": {"code": "viewer_unavailable"}}
             # 只有连接与绑定失效需要让调用方区分；其余失败保持无诊断信息。
             if exc.code:
-                reply["error"] = exc.code
+                reply["error"] = {"code": exc.code}
         except (OSError, ValueError, TimeoutError, RecursionError):
-            reply = {"status": "failed"}
+            reply = {"status": "failed", "error": {"code": "viewer_unavailable"}}
         try:
             writer.write(json_bytes(reply))
             await asyncio.wait_for(writer.drain(), 1)
@@ -681,7 +689,7 @@ def main() -> int:
         try:
             home = managed_home()
         except FileNotFoundError:
-            sys.stdout.buffer.write(b'{"error":"browser_not_started"}\n')
+            sys.stdout.buffer.write(b'{"status":"failed","error":{"code":"browser_not_started"}}\n')
             return 1
         if len(sys.argv) == 3 and sys.argv[1] == "serve":
             asyncio.run(Viewer(home).run(int(sys.argv[2])))
@@ -697,12 +705,12 @@ def main() -> int:
         try:
             reply = asyncio.run(asyncio.wait_for(unix_json(home / "view.sock", request), 3))
         except (FileNotFoundError, ConnectionRefusedError):
-            sys.stdout.buffer.write(b'{"error":"browser_not_started"}\n')
+            sys.stdout.buffer.write(b'{"status":"failed","error":{"code":"browser_not_started"}}\n')
             return 1
         sys.stdout.buffer.write(json_bytes(reply))
         return 1 if reply.get("status") == "failed" else 0
     except (ViewError, OSError, ValueError, KeyError, TimeoutError, RecursionError):
-        sys.stdout.buffer.write(b'{"status":"failed"}\n')
+        sys.stdout.buffer.write(b'{"status":"failed","error":{"code":"viewer_unavailable"}}\n')
         return 1
 
 

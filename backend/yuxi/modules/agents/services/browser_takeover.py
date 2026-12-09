@@ -1,13 +1,14 @@
-"""以 APP 终端身份兑换浏览器控制，并完成唯一的 Turn 等待点。"""
+"""以发起任务的身份兑换浏览器控制，并完成唯一的 Turn 等待点。"""
 
 import hashlib
 import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
-from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.sandbox_browser import (
@@ -15,14 +16,22 @@ from yuxi.modules.agents.services.sandbox_browser import (
     BrowserViewState,
     control_browser_view,
     read_browser_identity,
-    require_named_app_actor,
+)
+from yuxi.modules.agents.takeover_payloads import (
+    BrowserTakeoverBinding,
+    BrowserTakeoverInterrupt,
+    BrowserTakeoverState,
+    BrowserTakeoverWaitpoint,
 )
 from yuxi.modules.identity.security import require_configured_jwt_secret
+from yuxi.modules.identity.services.public_auth import require_live_takeover_actor
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, ResourceNotFoundError, StateConflictError
 from yuxi.shared.hashing import hash_id
 
 REDEMPTION_SECONDS = 300
+ACTIVITY_SECONDS = 90
+ACTIVITY_REFRESH_SECONDS = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,11 +49,11 @@ class TakeoverViewer:
     scope: ActorScope
     thread_id: str
     target: TakeoverTarget
-    browser: dict = field(repr=False)
+    browser: BrowserTakeoverState = field(repr=False)
     token: str = field(repr=False)
 
 
-def takeover_waitpoint(interrupt: dict, run_id: str, turn_id: str | None) -> dict:
+def takeover_waitpoint(interrupt: BrowserTakeoverInterrupt, run_id: str, turn_id: str | None) -> BrowserTakeoverWaitpoint:
     """在 Run 终态事务发布可访问的操作链接和五分钟兑换窗口。"""
     if turn_id is None:
         raise ValueError("浏览器接管缺少 Turn")
@@ -60,27 +69,69 @@ def takeover_waitpoint(interrupt: dict, run_id: str, turn_id: str | None) -> dic
     }
 
 
-def describe_browser(identity: BrowserViewIdentity, api_key_id: int) -> dict:
-    """固定原 APP 凭据和本次使用的 Cube 实例。"""
+def describe_browser(identity: BrowserViewIdentity, api_key_id: int | None) -> BrowserTakeoverBinding:
+    """固定发起任务的凭据和本次使用的 Cube 实例。"""
     return {
         "api_key_id": api_key_id,
         "sandbox": list(identity.sandbox),
     }
 
 
+async def authenticated_waitpoint(scope: ActorScope, thread_id: str, turn_id: str, waitpoint: dict | None) -> dict | None:
+    """仅在认证响应边界向发起身份交付票据；其他身份和已结束的等待不阻断状态查询。"""
+    if not waitpoint or waitpoint.get("kind") != "browser_takeover":
+        return waitpoint
+    try:
+        link = await authorize_takeover(scope, thread_id, TakeoverTarget(turn_id, waitpoint["id"]))
+    except PermissionDeniedError:
+        return waitpoint
+    except StateConflictError as exc:
+        if exc.code not in {"browser_takeover_closed", "browser_takeover_expired", "browser_takeover_redeemed"}:
+            raise
+        return waitpoint
+    return {**waitpoint, **link}
+
+
 async def authorize_takeover(scope: ActorScope, thread_id: str, target: TakeoverTarget) -> dict:
-    """只向同一 APP 和终端用户的后端回送确定性的单次兑换 URL。"""
-    if not scope.app_id or not scope.api_key_id:
-        raise PermissionDeniedError("浏览器接管确认需要 APP Key")
+    """仅向发起任务的原身份及其可见终端回送确定性的单次兑换 URL。"""
     async with pg_manager.get_async_session_context() as db:
         repo = AgentTurnRepository(db)
         turn = await repo.get_for_scope(turn_id=target.turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
+        await require_live_takeover_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
         waitpoint = _require_waitpoint(turn, target)
+        if scope.api_key_id != waitpoint["browser"]["binding"]["api_key_id"]:
+            raise PermissionDeniedError("浏览器接管需要发起任务的原身份")
         _require_redeemable(waitpoint)
         if waitpoint["browser"]["phase"] != "requested":
             raise StateConflictError("接管链接已兑换", code="browser_takeover_redeemed")
-        await require_named_app_actor(db, _browser_scope(turn, waitpoint))
     return {"url": f"{_url(target)}#ticket={_ticket(target)}", "expires_at": waitpoint["expires_at"]}
+
+
+async def publish_takeover(
+    scope: ActorScope, thread_id: str, turn_id: str, run_id: str, reason: str, binding: BrowserTakeoverBinding
+) -> dict:
+    """在当前执行上发布接管入口，并把带票据的链接交给发起身份。"""
+    async with pg_manager.get_async_session_context() as db:
+        repo = AgentTurnRepository(db)
+        turn = await repo.get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
+        if turn is None:
+            raise ResourceNotFoundError("接管请求不存在")
+        await repo.acquire_browser_takeover_user_lock(scope.uid)
+        turn = await repo.get(turn_id, for_update=True)
+        await require_live_takeover_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
+        current = turn.waitpoint or {}
+        if (
+            current.get("kind") == "browser_takeover"
+            and current.get("run_id") == run_id
+            and current.get("browser", {}).get("phase") in {"requested", "viewing", "returning"}
+            and _now() < current.get("expires_at", 0)
+        ):
+            target = TakeoverTarget(turn_id, current["id"])
+            return {"url": f"{_url(target)}#ticket={_ticket(target)}", "expires_at": current["expires_at"]}
+        waitpoint = takeover_waitpoint({"kind": "browser_takeover", "reason": reason, "browser": binding}, run_id, turn_id)
+        await repo.set_takeover_waitpoint(turn, run_id=run_id, waitpoint=waitpoint)
+        target = TakeoverTarget(turn_id, waitpoint["id"])
+        return {"url": f"{_url(target)}#ticket={_ticket(target)}", "expires_at": waitpoint["expires_at"]}
 
 
 async def redeem_takeover(target: TakeoverTarget, ticket: str, viewer_token: str) -> None:
@@ -92,34 +143,37 @@ async def redeem_takeover(target: TakeoverTarget, ticket: str, viewer_token: str
         repo = AgentTurnRepository(db)
         turn = await repo.get(target.turn_id)
         _require_waitpoint(turn, target)
-        await repo.lock_browser_takeovers(turn.uid)
+        await repo.acquire_browser_takeover_user_lock(turn.uid)
         turn = await repo.get(target.turn_id, for_update=True)
         waitpoint = _require_waitpoint(turn, target)
         browser = waitpoint["browser"]
+        scope = _browser_scope(turn, waitpoint)
+        await require_live_takeover_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
         if browser["phase"] != "requested":
             if not _matches_viewer_token(browser, digest):
                 raise StateConflictError("接管链接已兑换", code="browser_takeover_redeemed")
             return
         _require_redeemable(waitpoint)
-        scope = _browser_scope(turn, waitpoint)
-        await require_named_app_actor(db, scope)
-        if await repo.has_active_browser_takeover(scope.uid, target.turn_id):
+        if await repo.has_active_browser_takeover(scope.uid, target.turn_id, active_since=_now() - ACTIVITY_SECONDS):
             raise StateConflictError("该浏览器已有接管会话", code="browser_takeover_busy")
         # 在同一事务登记消费与会话，URL 票据以后不能创建第二个会话。
         turn.waitpoint = {
             **waitpoint,
-            "browser": {**browser, "phase": "viewing", "viewer_hash": digest},
+            "browser": {**browser, "phase": "viewing", "viewer_hash": digest, "seen_at": _now()},
         }
 
 
 async def get_takeover_viewer(target: TakeoverTarget, token: str, *, connection: BrowserViewState | None = None) -> TakeoverViewer:
-    """每次观看续租与控制前复核 APP 凭据、当前等待点和浏览器会话。"""
+    """每次观看续租与控制前复核原 Key、当前等待点和浏览器会话。"""
     async with pg_manager.get_async_session_context() as db:
-        turn = await AgentTurnRepository(db).get(target.turn_id)
+        repo = AgentTurnRepository(db)
+        turn = await repo.get(target.turn_id)
         viewer = _viewer_from_turn(turn, target, token)
         if connection:
             _require_connection(viewer, connection.instance_id, connection.connection_id)
-        await require_named_app_actor(db, viewer.scope)
+        await require_live_takeover_actor(db, uid=viewer.scope.uid, app_id=viewer.scope.app_id, api_key_id=viewer.scope.api_key_id)
+        if _needs_activity_refresh(viewer.browser):
+            turn.waitpoint = {**turn.waitpoint, "browser": {**viewer.browser, "seen_at": _now()}}
         return viewer
 
 
@@ -140,7 +194,11 @@ async def bind_takeover_connection(viewer: TakeoverViewer, state: BrowserViewSta
         current = _viewer_from_turn(turn, viewer.target, viewer.token)
         if current.browser["phase"] == "returned":
             raise StateConflictError("控制权已经交还")
-        browser = {**current.browser, "connection": [state.instance_id, state.connection_id]}
+        browser: BrowserTakeoverState = {
+            **current.browser,
+            "connection": [state.instance_id, state.connection_id],
+            "seen_at": _now(),
+        }
         if browser["phase"] == "returning" and state.mode == "agent":
             browser["phase"] = "returned"
         turn.waitpoint = {**turn.waitpoint, "browser": browser}
@@ -155,9 +213,7 @@ async def control_takeover(
     if action == "status":
         return await _control(viewer, instance_id, connection_id, action)
 
-    # 共享每用户接管锁，使之前的 takeover 不会在已确认 release 后迟到执行。
-    async with pg_manager.get_async_session_context() as db:
-        await AgentTurnRepository(db).lock_browser_takeovers(viewer.scope.uid)
+    async with serialize_browser_takeover(viewer.scope.uid):
         viewer = await get_takeover_viewer(target, token)
         _require_connection(viewer, instance_id, connection_id)
         if action == "release":
@@ -168,32 +224,36 @@ async def control_takeover(
 
 
 async def complete_takeover(target: TakeoverTarget, token: str) -> None:
-    """在已经交还后重试恢复，无需保留原观看连接。"""
-    from yuxi.modules.agents.services.turns import resume_turn
-
-    key = f"browser-takeover:{_hash_token(f'{target.waitpoint_id}:{token}')}"
+    """确认浏览器已经交还；任务由用户在会话中继续。"""
     async with pg_manager.get_async_session_context() as db:
         turn = await AgentTurnRepository(db).get(target.turn_id)
         if turn is None:
             raise ResourceNotFoundError("接管请求不存在")
-        receipt = await AgentInputReceiptRepository(db).get_for_scope(
-            uid=turn.uid, app_id=turn.app_id, thread_id=turn.thread_id, idempotency_key=key
-        )
-        if receipt is not None and receipt.turn_id == target.turn_id and receipt.event_type == "yuxi.session.input.resume":
-            return
         viewer = _viewer_from_turn(turn, target, token)
         if viewer.browser["phase"] != "returned":
             raise StateConflictError("浏览器尚未交还", code="browser_takeover_not_returned")
-        await require_named_app_actor(db, viewer.scope)
-        await resume_turn(
-            db=db,
-            scope=viewer.scope,
-            thread_id=viewer.thread_id,
-            turn_id=target.turn_id,
-            waitpoint_id=target.waitpoint_id,
-            idempotency_key=key,
-            response={"type": "browser_takeover"},
-        )
+        await require_live_takeover_actor(db, uid=viewer.scope.uid, app_id=viewer.scope.app_id, api_key_id=viewer.scope.api_key_id)
+
+
+@asynccontextmanager
+async def serialize_browser_takeover(uid: str) -> AsyncIterator[None]:
+    """只持有用户串行锁；阶段写入在独立事务提交，不等待此锁释放。"""
+    # 与兑换使用同一锁，防止旧 takeover 在已确认 release 后迟到执行。
+    async with pg_manager.get_async_session_context() as db:
+        await AgentTurnRepository(db).acquire_browser_takeover_user_lock(uid)
+        yield
+
+
+async def commit_takeover_phase(
+    viewer: TakeoverViewer, instance_id: str, connection_id: str, phase: Literal["returning", "returned"]
+) -> None:
+    """独立提交当前连接的交还阶段；返回后其他事务即可回读。"""
+    async with pg_manager.get_async_session_context() as db:
+        turn = await AgentTurnRepository(db).get(viewer.target.turn_id, for_update=True)
+        current = _viewer_from_turn(turn, viewer.target, viewer.token)
+        _require_connection(current, instance_id, connection_id)
+        if current.browser["phase"] != "returned":
+            turn.waitpoint = {**turn.waitpoint, "browser": {**current.browser, "phase": phase, "seen_at": _now()}}
 
 
 async def _release_takeover(viewer: TakeoverViewer, instance_id: str, connection_id: str) -> BrowserViewState:
@@ -201,26 +261,16 @@ async def _release_takeover(viewer: TakeoverViewer, instance_id: str, connection
     if viewer.browser["phase"] != "returned":
         state = await _control(viewer, instance_id, connection_id, "status")
         if state.mode == "human":
-            await _record_phase(viewer, instance_id, connection_id, "returning")
+            await commit_takeover_phase(viewer, instance_id, connection_id, "returning")
             state = await _control(viewer, instance_id, connection_id, "release")
             if state.mode != "agent":
                 raise StateConflictError("浏览器尚未确认交还")
         elif state.mode != "agent" or viewer.browser["phase"] != "returning":
             raise StateConflictError("请先取得浏览器控制权")
-        await _record_phase(viewer, instance_id, connection_id, "returned")
+        await commit_takeover_phase(viewer, instance_id, connection_id, "returned")
 
     await complete_takeover(viewer.target, viewer.token)
     return BrowserViewState(instance_id=instance_id, connection_id=connection_id, mode="agent")
-
-
-async def _record_phase(viewer: TakeoverViewer, instance_id: str, connection_id: str, phase: Literal["returning", "returned"]) -> None:
-    """只更新仍属于相同浏览器连接的交还阶段。"""
-    async with pg_manager.get_async_session_context() as db:
-        turn = await AgentTurnRepository(db).get(viewer.target.turn_id, for_update=True)
-        current = _viewer_from_turn(turn, viewer.target, viewer.token)
-        _require_connection(current, instance_id, connection_id)
-        if current.browser["phase"] != "returned":
-            turn.waitpoint = {**turn.waitpoint, "browser": {**current.browser, "phase": phase}}
 
 
 async def _control(viewer: TakeoverViewer, instance_id: str, connection_id: str, action) -> BrowserViewState:
@@ -233,6 +283,13 @@ async def _control(viewer: TakeoverViewer, instance_id: str, connection_id: str,
     return await control_browser_view(viewer.scope.uid, instance_id, connection_id, action, authorize=authorize)
 
 
+def _needs_activity_refresh(browser: BrowserTakeoverState) -> bool:
+    """观看续租按间隔写回活动时间，避免每次心跳都更新等待点。"""
+    if browser["phase"] not in {"viewing", "returning"}:
+        return False
+    return browser.get("seen_at", 0) <= _now() - ACTIVITY_REFRESH_SECONDS
+
+
 def _viewer_from_turn(turn, target: TakeoverTarget, token: str) -> TakeoverViewer:
     """恢复已兑换的接管范围，登录和设备凭据均由服务端复核。"""
     waitpoint = _require_waitpoint(turn, target)
@@ -242,7 +299,7 @@ def _viewer_from_turn(turn, target: TakeoverTarget, token: str) -> TakeoverViewe
     return TakeoverViewer(_browser_scope(turn, waitpoint), turn.thread_id, target, browser, token)
 
 
-def _matches_viewer_token(browser: dict, digest: str) -> bool:
+def _matches_viewer_token(browser: BrowserTakeoverState, digest: str) -> bool:
     """只匹配首次兑换者的凭据，后续连接可重连。"""
     return hmac.compare_digest(browser.get("viewer_hash", ""), digest)
 
@@ -253,29 +310,29 @@ def _require_connection(viewer: TakeoverViewer, instance_id: str, connection_id:
         raise StateConflictError("浏览器查看连接已改变", code="browser_view_changed")
 
 
-def _require_waitpoint(turn, target: TakeoverTarget) -> dict:
+def _require_waitpoint(turn, target: TakeoverTarget) -> BrowserTakeoverWaitpoint:
     """取消、归档后的等待以及相邻 Run 不能用原链接接管。"""
     if turn is None:
         raise ResourceNotFoundError("接管请求不存在")
     waitpoint = turn.waitpoint or {}
     if (
-        turn.status != "waiting"
+        turn.status in {"cancelling", "cancelled"}
         or waitpoint.get("kind") != "browser_takeover"
         or waitpoint.get("id") != target.waitpoint_id
         or waitpoint.get("run_id") != turn.current_run_id
     ):
         raise StateConflictError("浏览器接管等待已结束", code="browser_takeover_closed")
-    return waitpoint
+    return cast(BrowserTakeoverWaitpoint, waitpoint)
 
 
-def _require_redeemable(waitpoint: dict) -> None:
+def _require_redeemable(waitpoint: BrowserTakeoverWaitpoint) -> None:
     """只有首次兑换受链接期限限制，已兑换会话绑定待处理 Turn。"""
     if _now() >= waitpoint["expires_at"]:
         raise StateConflictError("浏览器接管链接已过期", code="browser_takeover_expired")
 
 
-def _browser_scope(turn, waitpoint: dict) -> ActorScope:
-    """沿用发起 Run 的 APP 凭据归属。"""
+def _browser_scope(turn, waitpoint: BrowserTakeoverWaitpoint) -> ActorScope:
+    """沿用发起 Run 的用户、APP 范围及原 Key。"""
     return ActorScope(uid=turn.uid, app_id=turn.app_id, api_key_id=waitpoint["browser"]["binding"]["api_key_id"])
 
 

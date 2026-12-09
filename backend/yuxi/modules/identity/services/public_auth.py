@@ -60,6 +60,22 @@ async def resolve_public_user(*, owner: User, api_key: APIKey | None, end_user_i
     return user
 
 
+async def require_live_takeover_actor(db: AsyncSession, *, uid: str, app_id: str | None, api_key_id: int | None) -> User:
+    """复核可转发接管的原身份；产品登录、APP 具名终端与个人 Key 各自复核。"""
+    if app_id:
+        return await require_live_app_actor(db, uid=uid, app_id=app_id, api_key_id=api_key_id, named=True)
+    actor = await UserRepository(db).get_by_uid(uid)
+    if actor is None or actor.user_kind != "human" or actor.is_deleted or actor.is_login_locked():
+        raise PermissionDeniedError("所属用户不可用")
+    if api_key_id is None:
+        return actor
+    access = await APIKeyRepository(db).get_accessible(api_key_id=api_key_id, requester_user_id=actor.id, is_superadmin=False)
+    key = access.api_key
+    if key is None or key.user_id != actor.id or key.app_id is not None or not key.is_valid() or key.access_level not in {"agents", "full"}:
+        raise PermissionDeniedError("原个人 API Key 不可用")
+    return actor
+
+
 async def require_live_app_actor(db: AsyncSession, *, uid: str, app_id: str | None, api_key_id: int | None, named: bool = False) -> User:
     """复核长期操作保存的终端身份和原 APP Key。"""
     if not app_id or api_key_id is None:

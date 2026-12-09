@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from yuxi.modules.agents.models.cooperation import cooperation_wait_record
+from yuxi.modules.agents.takeover_payloads import BrowserTakeoverInterrupt
 from yuxi.modules.agents.tool_results import json_safe
 
 if TYPE_CHECKING:
@@ -38,7 +39,14 @@ def build_pending_interrupt_payload(interrupts: list, thread_id: str) -> dict[st
 
     payload = coerced_items[0]
     if payload.get("kind") == "browser_takeover":
-        return {**payload, "thread_id": thread_id, "status": "browser_takeover_required"}
+        takeover: BrowserTakeoverInterrupt = {
+            "kind": "browser_takeover",
+            "reason": payload["reason"],
+            "browser": payload["browser"],
+            "thread_id": thread_id,
+            "status": "browser_takeover_required",
+        }
+        return takeover
 
     approval = _build_tool_approval_payload(payload)
     if approval is not None:

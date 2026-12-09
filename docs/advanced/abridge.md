@@ -67,6 +67,8 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      -t yuxi-user-managed-browser:local docker/cube
    ```
 
+   构建入口 `docker/cube/install_abridge_adapter.py` 只改造固定 0.5.5 发行物的 launcher/worker，生成供原生 runtime 使用的 `adapter.py`；写入前通过编译和 AST 形参检查核对运行接口，不执行第三方代码。浏览器查看服务由基础 Cube 模板提供。
+
    用 [Cube 节点](sandbox-operations.md#原生执行节点)的本地镜像仓库登记新版模板。
 
    ```bash

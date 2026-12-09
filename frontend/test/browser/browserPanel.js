@@ -1,5 +1,5 @@
 // 在已登录、已打开会话且后端 viewer 可用的页面执行；不会自动创建浏览器或向远端页面输入。
-// 首次环境需用户先点“连接浏览器”。场景结束时显式交还 Agent，保留远端页面。
+// 首次环境需用户先点“连接浏览器”。场景结束时显式停止操作，保留远端页面。
 // prettier-ignore
 async (page) => {
   const check = (value, message) => { if (!value) throw new Error(message) }
@@ -40,8 +40,8 @@ async (page) => {
     }
     await panel.getByText('仅观看', { exact: true }).waitFor()
     await panel.locator('canvas').waitFor({ state: 'visible' })
-    await panel.getByRole('button', { name: '启用键鼠' }).click()
-    await panel.getByText('键鼠已启用', { exact: true }).waitFor({ timeout: 60000 })
+    await panel.getByRole('button', { name: '操作浏览器' }).click()
+    await panel.getByText('正在操作浏览器', { exact: true }).waitFor({ timeout: 60000 })
     await page.screenshot({ path: '/tmp/yuxi-browser-human.png', animations: 'disabled' })
     const releases = actions.filter(action => action === 'release').length
     await page.getByRole('button', { name: '隐藏侧边栏', exact: true }).click()
@@ -49,9 +49,9 @@ async (page) => {
     await panel.getByRole('button', { name: '重新连接', exact: true }).click()
     await panel.getByText('仅观看', { exact: true }).waitFor()
     check(actions.filter(action => action === 'release').length === releases, '隐藏或重连偷偷交还控制权')
-    await panel.getByRole('button', { name: '启用键鼠', exact: true }).click()
-    await panel.getByText('键鼠已启用', { exact: true }).waitFor({ timeout: 60000 })
-    await panel.getByRole('button', { name: '停用键鼠', exact: true }).click()
+    await panel.getByRole('button', { name: '操作浏览器', exact: true }).click()
+    await panel.getByText('正在操作浏览器', { exact: true }).waitFor({ timeout: 60000 })
+    await panel.getByRole('button', { name: '停止操作', exact: true }).click()
     await panel.getByText('仅观看', { exact: true }).waitFor()
     check(await panel.locator('canvas').isVisible(), '交还后远端画面消失')
     check(connections.length >= 1 && connections.every(connection => connection.authenticated && connection.binary), '观看未完成认证和二进制画面交付')

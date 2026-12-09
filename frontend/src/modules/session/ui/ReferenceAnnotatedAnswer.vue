@@ -1,5 +1,5 @@
 <template>
-  <div class="answer-content" :class="{ 'is-formatting': awaitingFormat }">
+  <div class="answer-content" :class="{ 'is-formatting': awaitingFormat }" @click="openBrowserWindow">
     <div v-if="awaitingFormat" class="answer-text-fallback">{{ content }}</div>
     <MarkdownPreview
       :content="content"
@@ -36,6 +36,7 @@ import { computed, defineAsyncComponent, h, ref } from 'vue'
 import { threadApi } from '@/apis/agent_api'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import { useTurnReferencesStore } from '@/modules/session/model/turnReferences'
+import { browserWindowUrl } from '../model/sessionLinks'
 
 defineOptions({
   components: {
@@ -77,6 +78,16 @@ const citations = computed(() => {
     return resolved ? [{ ...citation, source: resolved }] : []
   })
 })
+
+function openBrowserWindow(event) {
+  const anchor = event.target.closest?.('a[href]')
+  if (!anchor) return
+  const url = browserWindowUrl(anchor.href, window.location.origin)
+  if (!url) return
+  anchor.href = url
+  anchor.target = '_blank'
+  anchor.rel = 'noopener noreferrer'
+}
 
 function openReference(citation) {
   fileOpen.value = false

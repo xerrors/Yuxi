@@ -1,15 +1,16 @@
-"""为 APP 托管浏览器建立需要人工接管的等待点。"""
+"""提供浏览器人工接管入口。"""
 
 from langchain.tools import tool
 from langchain_core.tools import ToolException
 from langgraph.prebuilt.tool_node import ToolRuntime
-from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
-from yuxi.modules.agents.services.sandbox_browser import require_named_app_actor, require_started_browser
-from yuxi.modules.extensions.plugins.abridge.takeover import describe_browser
+from yuxi.modules.agents.repositories.runs import AgentRunRepository
+from yuxi.modules.agents.services.browser_takeover import describe_browser, publish_takeover
+from yuxi.modules.agents.services.sandbox_browser import require_started_browser
+from yuxi.modules.identity.services.public_auth import require_live_takeover_actor
 from yuxi.shared.errors import DomainError
 
 
@@ -24,23 +25,36 @@ class TakeoverInput(BaseModel):
 @tool(
     args_schema=TakeoverInput,
     description=(
-        "当 APP 的托管浏览器需要用户登录、填写敏感资料或手动操作时调用。"
-        "工具会发布五分钟有效的浏览器接管链接并暂停任务，用户交还后自动恢复。"
-        "此调用单独执行，不可与其他工具并行。恢复后先观察当前标签。"
+        "当当前用户的 Cube 浏览器需要用户登录、填写敏感资料或手动操作时调用。"
+        "调用返回一次性接管链接，把链接原样发给用户并停止操作浏览器；"
+        "用户完成操作并交还后，等用户回复再继续。"
+        "此调用单独执行，不可与其他工具并行。"
     ),
 )
 async def request_browser_takeover(reason: str, runtime: ToolRuntime) -> dict:
-    """固定当前 APP 的绑定，在用户明确交还前等待。"""
+    """入口身份由运行上下文固定，接管链接只交给发起任务的身份。"""
     scope = runtime.context.actor_scope
-    if scope is None or scope.app_id is None or scope.api_key_id is None:
-        raise ToolException("浏览器接管链接需要 APP 托管浏览器")
+    if scope is None:
+        raise ToolException("浏览器接管需要已认证的用户")
+    if scope.app_id is not None and scope.api_key_id is None:
+        raise ToolException("浏览器接管需要有效的 APP 身份")
     try:
         get_public_url()
-        async with pg_manager.get_async_session_context() as db:
-            await require_named_app_actor(db, scope)
-        identity = await require_started_browser(scope.uid)
     except ValueError as exc:
         raise ToolException("浏览器接管需要配置 YUXI_PUBLIC_URL") from exc
+    try:
+        async with pg_manager.get_async_session_context() as db:
+            await require_live_takeover_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
+        identity = await require_started_browser(scope.uid)
+        run_id = runtime.context.run_id
+        if not run_id:
+            raise ToolException("浏览器接管需要持久执行身份")
+        async with pg_manager.get_async_session_context() as db:
+            run = await AgentRunRepository(db).get_run(run_id)
+        if run is None:
+            raise ToolException("浏览器接管需要当前执行")
+        return await publish_takeover(
+            scope, runtime.context.thread_id, run.turn_id, run_id, reason, describe_browser(identity, scope.api_key_id)
+        )
     except DomainError as exc:
         raise ToolException(exc.message) from exc
-    return interrupt({"kind": "browser_takeover", "reason": reason, "browser": describe_browser(identity, scope.api_key_id)})

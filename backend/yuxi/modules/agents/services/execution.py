@@ -166,7 +166,7 @@ def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
 def _waitpoint_from_interrupt(interrupt: dict[str, Any], run_id: str, *, turn_id: str | None = None) -> dict:
     """为具体 interrupted Run 固定等待点和审批调用身份。"""
     if interrupt.get("status") == "browser_takeover_required":
-        from yuxi.modules.extensions.plugins.abridge.takeover import takeover_waitpoint
+        from yuxi.modules.agents.services.browser_takeover import takeover_waitpoint
 
         return takeover_waitpoint(interrupt, run_id, turn_id)
     if interrupt.get("status") == "cooperation_waiting":

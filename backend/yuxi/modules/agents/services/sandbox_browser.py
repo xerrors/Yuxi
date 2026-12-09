@@ -23,6 +23,10 @@ MAX_FRAME_BYTES = 1024 * 1024
 # guest 心跳、状态查询与端点读取的单次窗口。
 REVALIDATE_SECONDS = 5
 GUEST_TIMEOUT_SECONDS = 4
+# 握手要串行执行授权、运行时状态与连接三次调用，慢环境不能因此拒绝观看。
+HANDSHAKE_SECONDS = 20
+# 单次续租失败先重试；guest 的十五秒租约仍在每次输入前裁决。
+RENEWAL_RETRIES = 2
 GUEST_ACCOUNT = "managed-browser"
 GUEST_PYTHON = "/usr/local/bin/python3"
 RUNTIME_PROGRAM = "/opt/yuxi-browser/browser_runtime.py"
@@ -33,7 +37,7 @@ _WIRE_LOGGER.disabled = True
 
 
 class BrowserViewState(BaseModel):
-    """浏览器只能取得 guest 连接身份与当前控制模式。"""
+    """guest 输入租约；mode 是线协议，human 只启用人工输入，不暂停自动化。"""
 
     model_config = ConfigDict(strict=True)
 
@@ -127,13 +131,13 @@ async def stream_browser_view(
     """建立私有连接，限量转发二进制，并在授权窗口内续租或断流。"""
     provider = get_sandbox_provider()
     authorize = authorize or read_browser_identity
-    async with asyncio.timeout(REVALIDATE_SECONDS):
+    async with asyncio.timeout(HANDSHAKE_SECONDS):
         identity = await authorize(uid)
         if (await _runtime(provider, identity, "status")).status != "ready":
             raise StateConflictError("请先启动 Cube 浏览器", code="browser_view_not_ready")
         state = await _guest(provider, identity, "connect")
     try:
-        async with asyncio.timeout(REVALIDATE_SECONDS):
+        async with asyncio.timeout(HANDSHAKE_SECONDS):
             endpoint = await asyncio.to_thread(provider.browser_view_endpoint, uid, expected=identity.sandbox)
         endpoint["additional_headers"] = {**endpoint["additional_headers"], "Authorization": "Bearer " + state.token}
         async with connect(
@@ -148,7 +152,7 @@ async def stream_browser_view(
             logger=_WIRE_LOGGER,
         ) as upstream:
             # 握手可能耗时，向浏览器宣告 ready 前重新核对完整授权和 guest 实例。
-            async with asyncio.timeout(REVALIDATE_SECONDS):
+            async with asyncio.timeout(HANDSHAKE_SECONDS):
                 current = await _renew(provider, identity, state, reauthenticate)
             await ready(current.model_dump())
 
@@ -168,11 +172,18 @@ async def stream_browser_view(
                     await send(data)
 
             async def renew_lease():
-                """在每次续租前重查身份和实例，失效即断流。"""
+                """在每次续租前重查身份和实例；身份或状态变化立即断流。"""
+                failures = 0
                 while True:
-                    async with asyncio.timeout(REVALIDATE_SECONDS):
-                        await asyncio.sleep(REVALIDATE_SECONDS / 2)
-                        await _renew(provider, identity, state, reauthenticate)
+                    await asyncio.sleep(REVALIDATE_SECONDS / 2)
+                    try:
+                        async with asyncio.timeout(REVALIDATE_SECONDS):
+                            await _renew(provider, identity, state, reauthenticate)
+                        failures = 0
+                    except (TimeoutError, UpstreamError):
+                        failures += 1
+                        if failures > RENEWAL_RETRIES:
+                            raise
 
             tasks = [asyncio.create_task(job()) for job in (client_to_guest, guest_to_client, renew_lease)]
             try:
@@ -205,7 +216,7 @@ async def control_browser_view(
     """控制请求只能操作 guest 已有的连接，不能创建会话或指定目标 VM。"""
     expected = BrowserViewState(instance_id=instance_id, connection_id=connection_id, mode="agent")
     try:
-        async with asyncio.timeout(REVALIDATE_SECONDS):
+        async with asyncio.timeout(HANDSHAKE_SECONDS):
             identity = await (authorize or read_browser_identity)(uid)
             return await _guest(get_sandbox_provider(), identity, action, expected)
     except TimeoutError:
@@ -228,7 +239,7 @@ async def _runtime(provider, identity: BrowserViewIdentity, action: Literal["sta
         )
     else:
         code, output = await asyncio.to_thread(
-            provider.run_browser_view_program,
+            provider.run_on_running_instance,
             identity.uid,
             identity.sandbox,
             timeout=GUEST_TIMEOUT_SECONDS,
@@ -252,7 +263,7 @@ async def _guest(provider, identity: BrowserViewIdentity, action: str, expected:
     if expected is not None:
         request.update(instance_id=expected.instance_id, connection_id=expected.connection_id)
     code, output = await asyncio.to_thread(
-        provider.run_browser_view_program,
+        provider.run_on_running_instance,
         identity.uid,
         identity.sandbox,
         user=GUEST_ACCOUNT,
@@ -274,6 +285,7 @@ async def _guest(provider, identity: BrowserViewIdentity, action: str, expected:
                 raise StateConflictError("浏览器查看连接已失效", code="browser_view_changed")
             return response
         error = payload.get("error")
+        # 旧部署 guest 使用 string error；仅在此解码边界兼容，不扩散到应用协议。
         error_code = error.get("code") if isinstance(error, dict) else error
         if error_code in {"stale_instance", "stale_connection", "connection_not_found"}:
             raise StateConflictError("浏览器查看连接已失效，请重新打开", code="browser_view_changed")

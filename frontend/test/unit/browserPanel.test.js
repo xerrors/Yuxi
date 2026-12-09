@@ -8,10 +8,10 @@ import { createRenderer, h, nextTick, reactive } from 'vue'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 /** 运行完整 SFC 和真实 API，只替换浏览器连接、RFB 及 HTTP 服务端。 */
-async function mountBrowser(t, { mode = 'agent', active = true, websocket = true, needsConnection = false } = {}) {
+async function mountBrowser(t, { mode = 'agent', context = 'personal', customApi = false, withViewerApi = true, active = true, websocket = true, needsConnection = false } = {}) {
   const sockets = [], viewers = [], requests = []
   const user = reactive({ token: 'fixture-token', userId: 'user-a' })
-  const props = reactive({ active, threadId: 'thread-a' })
+  const props = reactive({ active, context, contextKey: 'thread-a' })
   class Socket extends EventTarget {
     constructor(url) { super(); this.url = url; this.readyState = 0; this.sent = []; sockets.push(this) }
     send(data) { this.sent.push(data) }
@@ -87,7 +87,12 @@ async function mountBrowser(t, { mode = 'agent', active = true, websocket = true
   })
   const { configureApiAuth } = await server.ssrLoadModule('/src/apis/auth_context.js')
   configureApiAuth({ getToken: () => user.token })
-  const { devicesApi } = await server.ssrLoadModule('/src/apis/devices_api.js')
+  const { personalBrowserApi, createBrowserTakeoverApi } = await server.ssrLoadModule('/src/apis/devices_api.js')
+  if (context === 'takeover' && withViewerApi) {
+    props.viewerApi = createBrowserTakeoverApi('turn-a', 'wait-a', () => 'a'.repeat(64))
+  } else if (customApi) {
+    props.viewerApi = { ...personalBrowserApi }
+  }
   const { default: Panel } = await server.ssrLoadModule('virtual:browser-panel')
   const node = type => ({ type, children: [], props: {}, parent: null })
   const renderer = createRenderer({
@@ -140,7 +145,7 @@ async function mountBrowser(t, { mode = 'agent', active = true, websocket = true
     await failHandshake({ code: 'browser_view_not_ready', message: '请先连接本人的沙盒浏览器' })
   }
   return {
-    devicesApi, user, props, sockets, viewers, requests, ready, failHandshake, settle, click, button,
+    personalBrowserApi, user, props, sockets, viewers, requests, ready, failHandshake, settle, click, button,
     text: () => text(host),
     setReply: fn => { reply = fn },
     setBrowserReply: fn => { browserReply = fn },
@@ -149,16 +154,16 @@ async function mountBrowser(t, { mode = 'agent', active = true, websocket = true
   }
 }
 
-test('只读时等待 Cube 允许键鼠，停用键鼠时立即只读', async t => {
+test('只读时等待 Cube 允许键鼠，停止操作时立即只读', async t => {
   const view = await mountBrowser(t)
   assert.equal(view.requests.length, 0, '打开面板不自动创建浏览器')
   assert.equal(view.viewers.length, 0, 'ready 前不创建 RFB')
   assert.match(view.text(), /正在连接观看画面/)
-  assert.equal(view.button('启用键鼠').props.disabled, true)
+  assert.equal(view.button('操作浏览器').props.disabled, true)
   const rfb = view.ready()
   await view.settle()
   assert.doesNotMatch(view.text(), /正在连接观看画面/)
-  assert.equal(view.button('启用键鼠').props.disabled, false)
+  assert.equal(view.button('操作浏览器').props.disabled, false)
   assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/devices/cube-browser/view')
   assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'fixture-token' }])
   assert.equal(rfb.viewOnly, true)
@@ -173,7 +178,7 @@ test('只读时等待 Cube 允许键鼠，停用键鼠时立即只读', async t 
 
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.focusCount, 0)
   await view.tick()
@@ -183,12 +188,12 @@ test('只读时等待 Cube 允许键鼠，停用键鼠时立即只读', async t 
   view.setReply(payload => ({ ...payload, mode: 'human' }))
   assert.equal(rfb.viewOnly, false)
   assert.equal(rfb.focusCount, 1)
-  assert.match(view.text(), /键鼠已启用/)
+  assert.match(view.text(), /正在操作浏览器/)
   await view.tick(5000)
   assert.equal(rfb.focusCount, 1, '普通轮询不抢焦点')
   const release = Promise.withResolvers()
   view.setReply(() => release.promise)
-  await view.click('停用键鼠')
+  await view.click('停止操作')
   assert.equal(rfb.viewOnly, true, 'release 发送前关闭输入')
   release.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
   await view.settle()
@@ -207,14 +212,14 @@ test('接管失败与状态查询失败都撤销本地输入，迟到 human 不�
   const rfb = view.ready()
   await view.settle()
   view.setReply(() => { throw new Error('控制请求失败') })
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /控制请求失败/)
   view.setReply(payload => ({ ...payload, mode: 'human' }))
   await view.tick(5000)
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.focusCount, 0)
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, false)
   view.setReply(() => { throw new Error('状态失联') })
   await view.tick(5000)
@@ -232,9 +237,9 @@ test('重连默认只读，隐藏面板关闭当前连接', async t => {
   assert.equal(rfb.viewOnly, true)
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
-  assert.match(view.text(), /正在启用键鼠/)
+  assert.equal(view.button('操作浏览器').props.disabled, true)
   pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'human' })
   await view.settle()
   assert.equal(rfb.viewOnly, false)
@@ -265,8 +270,8 @@ test('切换 Thread、账号与卸载撤销连接，旧响应和旧 RFB 回调�
   await view.settle()
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
-  await view.click('启用键鼠')
-  view.props.threadId = 'thread-b'
+  await view.click('操作浏览器')
+  view.props.contextKey = 'thread-b'
   await view.settle()
   assert.equal(rfb.disconnected, true)
   assert.equal(view.requests[0].options.signal.aborted, true)
@@ -342,17 +347,17 @@ test('普通 status 与用户控制串行，错租约或未知控制模式不能
   const pending = Promise.withResolvers()
   view.setReply(() => pending.promise)
   await view.tick(5000)
-  assert.equal(view.button('启用键鼠').props.disabled, true)
+  assert.equal(view.button('操作浏览器').props.disabled, true)
   await view.tick(5000)
   assert.equal(view.requests.length, 1)
   pending.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
   await view.settle()
   view.setReply(() => ({ instance_id: 'instance-a', connection_id: 'wrong', mode: 'human' }))
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /观看连接已失效/)
   view.setReply(payload => ({ ...payload, mode: 'unexpected' }))
-  await view.click('启用键鼠')
+  await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
   assert.match(view.text(), /状态响应无效/)
 })
@@ -415,6 +420,61 @@ for (const [error, expected] of [
     assert.ok(view.text().includes(expected), '握手期限不能覆盖已报告的业务错误')
   })
 }
+
+test('显式 personal 即使注入 viewer 接口也允许启动并监听身份', async t => {
+  const view = await mountBrowser(t, { customApi: true, needsConnection: true })
+  await view.click('连接浏览器')
+  assert.equal(view.requests[0].url, '/api/devices/cube-browser')
+  const rfb = view.ready()
+  await view.settle()
+  view.user.token = 'new-personal-token'
+  assert.equal(rfb.disconnected, true)
+})
+
+test('显式 takeover 不受个人身份影响且未就绪时不允许创建环境', async t => {
+  const view = await mountBrowser(t, { context: 'takeover' })
+  view.user.token = null
+  const rfb = view.ready()
+  await view.settle()
+  assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'a'.repeat(64) }])
+  view.user.userId = 'another-user'
+  assert.equal(rfb.disconnected, false)
+  view.setReply(payload => ({ ...payload, mode: 'human' }))
+  await view.click('操作浏览器')
+  assert.equal(rfb.viewOnly, false)
+  assert.equal(view.requests[0].options.headers.Authorization, `Bearer ${'a'.repeat(64)}`)
+  await view.click('断开观看')
+  await view.click('重新连接')
+  await view.failHandshake({ code: 'browser_view_not_ready', message: '尚未就绪' })
+  assert.equal(view.button('连接浏览器'), undefined)
+  await view.click('重新连接')
+  assert.equal(view.requests.some(request => request.url.endsWith('/cube-browser')), false)
+})
+
+test('takeover 未提供观看接口时不会回退到个人浏览器', async t => {
+  const view = await mountBrowser(t, { context: 'takeover', withViewerApi: false })
+  await view.settle()
+  assert.equal(view.sockets.length, 0)
+  assert.equal(view.button('连接浏览器'), undefined)
+  await view.click('重新连接')
+  assert.equal(view.sockets.length, 0)
+  assert.equal(view.requests.length, 0)
+})
+
+test('交还请求在面板卸载后继续，旧响应不会恢复输入', async t => {
+  const view = await mountBrowser(t, { context: 'takeover', mode: 'human' })
+  const rfb = view.ready()
+  await view.settle()
+  const response = Promise.withResolvers()
+  view.setReply(() => response.promise)
+  await view.click('交还给智能体')
+  view.unmount()
+  assert.equal(view.requests[0].options.signal, undefined)
+  response.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
+  await view.settle()
+  assert.equal(rfb.viewOnly, true)
+  assert.equal(rfb.disconnected, true)
+})
 
 test('不支持 WebSocket 时提供明确不可用提示且不发送请求', async t => {
   const view = await mountBrowser(t, { websocket: false })

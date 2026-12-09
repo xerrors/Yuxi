@@ -45,6 +45,12 @@ const router = createRouter({
       ]
     },
     {
+      path: '/browser',
+      name: 'BrowserWindow',
+      component: () => import('../../pages/BrowserWindowView.vue'),
+      ...requireAuth()
+    },
+    {
       path: '/browser-takeover/:turnId/:waitpointId',
       name: 'BrowserTakeover',
       component: () => import('../../pages/BrowserTakeoverView.vue'),
@@ -205,6 +211,7 @@ function redirectGuest(to) {
 // 按标签迁移已发布的管理链接，并保留标签之外的定位信息。
 router.beforeEach((to) => {
   if (to.name !== 'login') demoLogin = null
+  if (to.name === 'AgentCompWithThreadId' && to.query.panel === 'browser') return { name: 'BrowserWindow' }
   if (to.name !== 'AgentManageComp') return
   const { tab, agent } = to.query
   if (tab === 'providers' || tab === 'integration') {

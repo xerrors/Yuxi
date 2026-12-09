@@ -9,9 +9,9 @@ from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_p
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import PublicError
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.services.browser_takeover import TakeoverTarget, authorize_takeover
 from yuxi.modules.agents.services.sandbox_browser import CubeBrowserStatus, require_named_app_actor, start_browser
 from yuxi.modules.extensions.plugins.abridge.managed_browser import ManagedBrowserStatus, provision_managed_browser
-from yuxi.modules.extensions.plugins.abridge.takeover import TakeoverTarget, authorize_takeover
 
 router = APIRouter(responses=PUBLIC_ERRORS)
 
@@ -37,10 +37,10 @@ async def authorize_managed_browser_takeover(
     turn_id: str,
     body: BrowserTakeoverAuthorization,
     response: Response,
-    end_user_id: Annotated[str, Header(alias="X-End-User-Id", min_length=1)],
+    end_user_id: Annotated[str | None, Header(alias="X-End-User-Id", min_length=1)] = None,
     context: PublicAgentContext = Depends(require_public_context),
 ) -> BrowserTakeoverLink:
-    """验证 APP 和当前终端身份后签发剩余时间内可兑换一次的链接。"""
+    """验证原 Key 与个人或具名 APP 终端身份后签发单次链接。"""
     response.headers["Cache-Control"] = "no-store"
     result = await authorize_takeover(context.scope, thread_id, TakeoverTarget(turn_id, body.waitpoint_id))
     return BrowserTakeoverLink(**result)

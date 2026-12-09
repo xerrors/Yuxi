@@ -8,11 +8,11 @@ function browserLease(data) {
     typeof data?.connection_id !== 'string' || !data.connection_id ||
     !['agent', 'human'].includes(data.mode)
   ) throw new Error('浏览器状态响应无效，请重新连接')
-  return { instance_id: data.instance_id, connection_id: data.connection_id, mode: data.mode }
+  return { instance_id: data.instance_id, connection_id: data.connection_id, inputEnabled: data.mode === 'human' }
 }
 
 /** 首帧认证完成后同步交接已打开的连接，后续二进制帧只交给 noVNC。 */
-function openSandboxBrowserViewer(
+function openViewer(
   { onReady, onError, onClose },
   path = '/api/devices/cube-browser/view',
   getToken = getApiToken
@@ -98,35 +98,31 @@ async function controlViewer(path, { instance_id, connection_id, action }, optio
 
 export const devicesApi = {
   list: (options) => apiGet('/api/devices', options),
-  getSandboxBrowser: (options) => apiGet('/api/devices/sandbox-browser', options),
-  connectSandboxBrowser: (options) => apiPost('/api/devices/sandbox-browser', {}, options),
-  startCubeBrowser: (options) => apiPost('/api/devices/cube-browser', {}, options),
-  openSandboxBrowserViewer,
-  controlSandboxBrowser: (body, options) => controlViewer('/api/devices/cube-browser/control', body, options)
+  getBrowserEnrollment: (options) => apiGet('/api/devices/sandbox-browser', options),
+  enrollBrowser: (options) => apiPost('/api/devices/sandbox-browser', {}, options)
 }
 
-/** 只在外部接管页使用兑换后的观看凭据。 */
-export function createBrowserTakeoverApi(turnId, waitpointId, getToken, { onReturning, onReturned, isReturning }) {
+/** @typedef {{ instance_id: string, connection_id: string, inputEnabled: boolean }} BrowserLease */
+/** @typedef {{ onReady: (socket: WebSocket, lease: BrowserLease) => void, onError: (error: Error) => void, onClose: () => void }} ViewerHandlers */
+/** @typedef {{ instance_id: string, connection_id: string, action: 'status' | 'takeover' | 'release' }} ViewerControl */
+/** @typedef {{ openViewer: (handlers: ViewerHandlers) => { disconnect: () => void }, controlViewer: (body: ViewerControl, options?: object) => Promise<BrowserLease> }} BrowserViewerApi */
+/** @type {BrowserViewerApi & { startCubeBrowser: (options?: object) => Promise<object> }} */
+export const personalBrowserApi = {
+  startCubeBrowser: (options) => apiPost('/api/devices/cube-browser', {}, options),
+  openViewer,
+  controlViewer: (body, options) => controlViewer('/api/devices/cube-browser/control', body, options)
+}
+
+/** 仅传输接管凭据，不访问产品 JWT，也不拥有交还或恢复状态。 */
+export function createBrowserTakeoverApi(turnId, waitpointId, getToken) {
   const path = `/api/devices/browser-takeover/${encodeURIComponent(turnId)}/${encodeURIComponent(waitpointId)}`
   const credentials = () => ({ Authorization: `Bearer ${getToken()}` })
-  const complete = async () => {
-    await apiPost(`${path}/complete`, {}, { headers: credentials() }, false)
-    onReturned()
-  }
   return {
-    complete,
+    complete: (options) => apiPost(`${path}/complete`, {}, { ...options, headers: credentials() }, false),
     redeem: (ticket, options) => apiPost(`${path}/redeem`, { ticket, viewer_token: getToken() }, options, false),
-    openSandboxBrowserViewer: (handlers) => openSandboxBrowserViewer(handlers, `${path}/view`, getToken),
-    async controlSandboxBrowser(body, options) {
-      if (body.action === 'release') onReturning()
-      const lease = await controlViewer(`${path}/control`, body, {
-        ...options,
-        ...(body.action === 'release' ? { signal: undefined } : {}),
-        headers: credentials()
-      }, false)
-      if (body.action === 'release' && lease.mode === 'agent') onReturned()
-      if (body.action === 'status' && lease.mode === 'agent' && isReturning()) await complete()
-      return lease
-    }
+    openViewer: (handlers) => openViewer(handlers, `${path}/view`, getToken),
+    controlViewer: (body, options) => controlViewer(`${path}/control`, body, {
+      ...options, headers: credentials()
+    }, false)
   }
 }
