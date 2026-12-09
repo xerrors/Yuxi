@@ -204,7 +204,7 @@ curl --fail http://localhost:5050/api/system/ready
 
 ::: details 手动配置或无人值守初始化
 
-可以复制 `.env.template` 为 `.env`，填写模型 Key、两个独立安全密钥、`YUXI_INSTANCE_ID` 和所选沙盒配置，跳过初始化脚本。Container 还需要独立随机 `SANDBOX_RUNNER_TOKEN`，建议至少 32 个字符。
+可以复制 `.env.template` 为 `.env`，填写模型 Key、两个独立安全密钥、`YUXI_INSTANCE_ID` 和所选沙盒配置，跳过初始化脚本。队列签名和沙盒数据库凭据见[对话命令部署配置](../advanced/deployment.md#对话命令迁移)。Container 还需要独立随机 `SANDBOX_RUNNER_TOKEN`，建议至少 32 个字符。
 
 Linux/macOS 初始化脚本接受环境变量覆盖 `.env` 中的同名配置。无人值守时先提供 `SILICONFLOW_API_KEY` 和所选沙盒配置，再设置 `YUXI_INIT_NON_INTERACTIVE=1`；仅生成配置而暂不准备镜像时可设置 `YUXI_INIT_SKIP_IMAGES=1`。已有安全密钥应保留，不要用临时环境变量覆盖。PowerShell 脚本不提供这些开关，也不会把进程环境中的 `CUBE_*` 写入 `.env`。
 
@@ -220,7 +220,7 @@ docker compose logs --tail=100 app-init api worker
 
 `storage-init` 和 `app-init` 是一次性初始化服务，成功退出属于正常状态。API 和 worker 等待初始化完成后启动。
 
-日志出现 `sandbox_provider` 时，按所选后端检查：
+如果 `/api/system/ready` 显示沙盒降级，按所选后端检查：
 
 - **Container**：确认 `.env` 中选择了 `container`、runner token 已配置，并使用 `--profile container` 启动。执行 `docker compose --profile container logs --tail=100 sandbox-image sandbox-runner` 查看镜像和 runner 错误，详细诊断见[Container 沙盒](../advanced/container-sandbox.md)。
 - **Cube**：检查控制面、认证、模板和代理端口，以及节点的共享目录。执行 `curl --fail http://<node-private-ip>:3000/health` 验证原生节点控制面可达；嵌套节点使用实际配置的地址和端口。

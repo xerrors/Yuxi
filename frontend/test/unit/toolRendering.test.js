@@ -15,6 +15,7 @@ let ReasoningBlock
 let ToolCallsGroup
 let parseToolCallResult
 let ReadFileTool
+let ExecuteTool
 let ImageTool
 let QueryKbTool
 let useAgentStore
@@ -37,6 +38,9 @@ before(async () => {
   ))
   ;({ default: ReadFileTool } = await server.ssrLoadModule(
     '/src/modules/session/ui/tools/renderers/ReadFileTool.vue'
+  ))
+  ;({ default: ExecuteTool } = await server.ssrLoadModule(
+    '/src/modules/session/ui/tools/renderers/ExecuteTool.vue'
   ))
   ;({ default: ImageTool } = await server.ssrLoadModule(
     '/src/modules/session/ui/tools/renderers/ImageTool.vue'
@@ -116,6 +120,46 @@ test('折叠的文件与命令工具在自定义标题中明确显示失败', as
     })
     assert.doesNotMatch(completed, /执行失败/)
   }
+})
+
+test('命令卡片展示实际输出与停止状态，常规回执省去内部编号和等待参数', async () => {
+  const commandId = 'a'.repeat(32)
+  const running = { command_id: commandId, status: 'running', cancel_requested: true, exit_code: null }
+  const stopped = await render(ExecuteTool, {
+    toolCall: { name: 'stop_command', args: { command_id: commandId }, result: JSON.stringify(running) },
+    defaultExpanded: true
+  })
+  assert.match(stopped, /lucide-square/)
+  assert.match(stopped, /停止/)
+  assert.doesNotMatch(stopped, new RegExp(commandId))
+
+  const waited = await render(ExecuteTool, {
+    toolCall: {
+      name: 'wait_command',
+      args: { command_id: commandId, wait_seconds: 600 },
+      result: JSON.stringify({ ...running, status: 'exited', exit_code: 0, output: 'command output', next_cursor: 14 })
+    },
+    defaultExpanded: true
+  })
+  assert.match(waited, /command output/)
+  assert.doesNotMatch(waited, new RegExp(`${commandId}|wait_seconds|600|退出码`))
+})
+
+test('已退出命令分别展示前缀截断与末尾输出缺失提示', async () => {
+  const commandId = 'b'.repeat(32)
+  const receipt = { command_id: commandId, status: 'exited', exit_code: 0, output: 'saved stdout' }
+  const incomplete = await render(ToolCallRenderer, {
+    toolCall: { name: 'wait_command', args: { command_id: commandId }, result: { ...receipt, output_incomplete: true } },
+    defaultExpanded: true
+  })
+  assert.match(incomplete, /role="note"/)
+  assert.match(incomplete, /saved stdout/)
+
+  const truncated = await render(ToolCallRenderer, {
+    toolCall: { name: 'wait_command', args: { command_id: commandId }, result: { ...receipt, truncated: true } },
+    defaultExpanded: true
+  })
+  assert.doesNotMatch(truncated, /role="note"/)
 })
 
 test('加载插件 header 使用目录名称和共享图标，参数与结果保持基础渲染', async () => {

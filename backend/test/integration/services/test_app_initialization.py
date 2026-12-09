@@ -96,7 +96,7 @@ async def test_fresh_app_and_rerun_preserve_admin_values_and_shared_files(isolat
     """完整初始化可重复执行，代码拥有的文件收敛且管理员字段保留。"""
     manager, engine, root = isolated_app
     await app_init.main()
-    assert await get_schema_versions(manager) == {"business": 9, "knowledge": 2}
+    assert await get_schema_versions(manager) == {"business": 12, "knowledge": 2}
     before = await persisted_facts(engine, root)
     async with engine.begin() as conn:
         await conn.execute(text("UPDATE config_options SET value='{\"admin\":\"preserve-this-value\"}', updated_by='admin-sentinel'"))
@@ -139,7 +139,7 @@ async def test_failed_shared_stage_preserves_schema_and_retry_finishes(isolated_
     monkeypatch.setattr(app_init, "init_builtin_skills", AsyncMock(side_effect=OSError("fixture storage unavailable")))
     with pytest.raises(OSError, match="fixture storage unavailable"):
         await app_init.main()
-    assert await get_schema_versions(manager) == {"business": 9, "knowledge": 2}
+    assert await get_schema_versions(manager) == {"business": 12, "knowledge": 2}
     async with engine.begin() as conn:
         assert await conn.scalar(text("SELECT count(*) FROM agents")) > 0
         await conn.execute(text("INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES ('retained','Retained','milvus')"))
@@ -151,16 +151,27 @@ async def test_failed_shared_stage_preserves_schema_and_retry_finishes(isolated_
 
 
 async def test_existing_schema_initializes_in_a_cold_process(isolated_app):
-    """独立进程不能依赖 pytest 预先注册的 ORM；移除装配后应复现缺陷。"""
+    """独立进程重跑时，按已建 Schema 核对完整 ORM 注册。"""
     manager, engine, root = isolated_app
     await app_init.main()
     async with engine.connect() as connection:
         schema = await connection.scalar(text("SELECT current_schema()"))
+        # 版本与 LangGraph checkpoint 表由各自的初始化器管理。
+        model_tables = await connection.scalars(
+            text("""
+                SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT IN (
+                    'yuxi_schema_migrations', 'checkpoints', 'checkpoint_blobs', 'checkpoint_writes', 'checkpoint_migrations'
+                )
+            """)
+        )
+        expected_tables = ",".join(sorted(model_tables.all()))
     script = textwrap.dedent("""
         import asyncio
         import os
         from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.orm import configure_mappers
         from yuxi.bootstrap import app as initializer
+        from yuxi.infrastructure.postgres.base import BusinessBase, KnowledgeBase
         from yuxi.infrastructure.postgres.manager import pg_manager
 
         async def run():
@@ -173,7 +184,16 @@ async def test_existing_schema_initializes_in_a_cold_process(isolated_app):
             pg_manager.AsyncSession = async_sessionmaker(pg_manager.async_engine, expire_on_commit=False)
             if os.environ["APP_INIT_OMIT_MODELS"] == "1":
                 initializer.load_models = lambda: None
-            await initializer.main()
+            try:
+                await initializer.main()
+            finally:
+                # 缺失的关系模型可能在首次 ORM 查询时就报错，始终核对实际注册的表。
+                expected = set(os.environ["APP_INIT_MODEL_TABLES"].split(","))
+                registered = set(BusinessBase.metadata.tables) | set(KnowledgeBase.metadata.tables)
+                missing = sorted(expected - registered)
+                extra = sorted(registered - expected)
+                assert registered == expected, f"ORM registration mismatch: missing={missing}, extra={extra}"
+            configure_mappers()
 
         asyncio.run(run())
     """)
@@ -181,17 +201,22 @@ async def test_existing_schema_initializes_in_a_cold_process(isolated_app):
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, "-c", script],
-            env={**os.environ, "APP_INIT_TEST_SCHEMA": schema, "APP_INIT_OMIT_MODELS": omit_models},
+            env={
+                **os.environ,
+                "APP_INIT_TEST_SCHEMA": schema,
+                "APP_INIT_MODEL_TABLES": expected_tables,
+                "APP_INIT_OMIT_MODELS": omit_models,
+            },
             capture_output=True,
             text=True,
             timeout=30,
         )
         if omit_models == "1":
             assert result.returncode != 0
-            assert "InvalidRequestError" in result.stderr and "Project" in result.stderr
+            assert "ORM registration mismatch: missing=['" in result.stderr, result.stderr
         else:
             assert result.returncode == 0, result.stderr
-    assert await get_schema_versions(manager) == {"business": 9, "knowledge": 2}
+    assert await get_schema_versions(manager) == {"business": 12, "knowledge": 2}
     await persisted_facts(engine, root)
 
 

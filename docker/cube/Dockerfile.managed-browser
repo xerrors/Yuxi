@@ -15,3 +15,7 @@ RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
     && ln -s /opt/yuxi-managed-browser/chromium /home/user/.cache/ms-playwright \
     && chown -R root:root /opt/yuxi-managed-browser \
     && chmod -R a+rX,go-w /opt/yuxi-managed-browser
+
+RUN status="$(runuser -u managed-browser -- /usr/local/bin/python3 -I /opt/yuxi-managed-browser/abridge-client-browser status)" \
+    && printf '%s\n' "$status" | /usr/local/bin/python3 -Ic 'import json, sys; status = json.load(sys.stdin); sys.exit(0 if isinstance(status, dict) and type(status.get("active")) is bool else "Browser client must report boolean active")' \
+    && ln -s abridge-client-browser /opt/yuxi-managed-browser/vm-service-status

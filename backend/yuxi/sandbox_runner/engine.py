@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import httpx
@@ -144,6 +144,7 @@ class DockerEngine:
         read_timeout: float,
         output_budget: int,
         deadline: float | None = None,
+        observe: Callable[[bytes], None] | None = None,
     ) -> tuple[bytes, bool]:
         """读取 stdout/stderr 合并流；超预算继续排空，超过墙钟期限显式失败。"""
         output = bytearray()
@@ -163,6 +164,8 @@ class DockerEngine:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise ExecDeadlineExceeded(bytes(output), truncated)
                 for payload in decoder.feed(chunk):
+                    if observe is not None:
+                        observe(payload)
                     remaining = max(0, output_budget - len(output))
                     if remaining:
                         output.extend(payload[:remaining])
@@ -171,16 +174,21 @@ class DockerEngine:
         decoder.finish()
         return bytes(output), truncated
 
+    def exec_status(self, exec_id: str) -> dict:
+        """读取 Docker 保存的 exec 身份、运行状态与退出码。"""
+        with self._client(read_timeout=5) as client:
+            response = client.get(f"/exec/{quote(exec_id, safe='')}/json")
+            self._check(response)
+            payload = response.json()
+        if not isinstance(payload, dict) or type(payload.get("Running")) is not bool:
+            raise EngineError("exec 检查返回无效结果")
+        return payload
+
     def inspect_exec(self, exec_id: str, *, timeout: float = 10) -> int:
         """轮询读取退出码，未取得终态则显式失败。"""
         deadline = time.monotonic() + timeout
         while True:
-            with self._client(read_timeout=10) as client:
-                response = client.get(f"/exec/{quote(exec_id, safe='')}/json")
-                self._check(response)
-                payload = response.json()
-            if not isinstance(payload, dict):
-                raise EngineError("exec 检查返回无效结果")
+            payload = self.exec_status(exec_id)
             exit_code = payload.get("ExitCode")
             if payload.get("Running") is False and isinstance(exit_code, int):
                 return exit_code

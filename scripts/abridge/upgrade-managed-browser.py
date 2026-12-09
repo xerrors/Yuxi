@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import hashlib
 import importlib.metadata
+import json
 import os
 import pwd
 import shutil
@@ -46,8 +47,13 @@ def install(archive: Path, checksum: str, origin: str) -> None:
     _check_trusted_installation()
     origin_dir = _origin_key(origin)
     marker = INSTALLATION / "service-v2"
+    status_entry = INSTALLATION / "vm-service-status"
     installed = f"{checksum} {origin_dir}"
-    if marker.is_file() and marker.read_text().strip() == installed:
+    if (
+        status_entry.is_symlink()
+        and marker.is_file()
+        and marker.read_text().strip() == installed
+    ):
         return
     if prior.exists():
         raise ValueError("已有升级备份，请先核对当前安装")
@@ -66,6 +72,13 @@ def install(archive: Path, checksum: str, origin: str) -> None:
         bundle = Path(temp) / "abridge-client-browser"
         _prepare_dependencies(bundle)
         _prepare_account()
+        (bundle / "service-v2").write_text(installed + "\n")
+        subprocess.run(["chmod", "-R", "a+rX,go-w", str(bundle)], check=True)
+        # 专用账号只能穿过临时目录执行已校验的 launcher。
+        staged_archive.unlink()
+        Path(temp).chmod(0o711)
+        _require_service_status(bundle)
+        (bundle / status_entry.name).symlink_to("abridge-client-browser")
         subprocess.run(
             [
                 "runuser",
@@ -80,8 +93,6 @@ def install(archive: Path, checksum: str, origin: str) -> None:
             ],
             check=True,
         )
-        (bundle / "service-v2").write_text(installed + "\n")
-        subprocess.run(["chmod", "-R", "a+rX,go-w", str(bundle)], check=True)
         if INSTALLATION.exists():
             INSTALLATION.rename(prior)
         try:
@@ -90,6 +101,31 @@ def install(archive: Path, checksum: str, origin: str) -> None:
             if prior.exists():
                 prior.rename(INSTALLATION)
             raise
+
+
+def _require_service_status(bundle: Path) -> None:
+    """在替换安装前验证客户端支持 VM 内服务占用。"""
+    result = subprocess.run(
+        [
+            "runuser",
+            "-u",
+            ACCOUNT,
+            "--",
+            sys.executable,
+            "-I",
+            str(bundle / "abridge-client-browser"),
+            "status",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=5,
+    )
+    try:
+        status = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("浏览器客户端状态无效") from None
+    if not isinstance(status, dict) or type(status.get("active")) is not bool:
+        raise ValueError("浏览器客户端 status 必须返回布尔字段 active")
 
 
 def _origin_key(origin: str) -> str:

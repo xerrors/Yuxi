@@ -16,7 +16,7 @@ Owner：backend/yuxi/modules/extensions/skills/remote.py
 
 扩展模块保留白名单、操作者身份和请求独占临时目录。Cube 继续在操作者 VM 获取；Container 通过认证 runner 的专用协议运行镜像内固定版本的 Skills CLI。runner 的 wire 边界只允许发现、搜索及下载指定 Skill；参数直接作为 argv，不接收 shell 文本或用户环境变量。
 
-`sandbox_runner/manager.py` 拥有获取容器。每次请求只挂载自己的临时目录，使用 bridge 下载来源，不挂载应用、其他工作区、共享 Skills 或 Docker socket，不注入凭据。CLI 可能解引用来源包中的符号链接，隔离必须在 CLI 读取来源之前成立，不能只检查生成的目录。容器沿用普通用户、只读根和资源限制。同步请求的 finally 删除容器后才返回结果；调用方取消时等待当前 HTTP 调用结束。CLI 执行限时 300 秒，传输失败或 runner 崩溃时由独立六分钟期限回收遗留容器。worker 识别请求期限，不把它当成缺失 Run 的孤儿。Agent 的 Run、lease 和 Workdir 校验保持原有语义。
+`sandbox_runner/manager.py` 拥有获取容器。每次请求只挂载自己的临时目录，使用 bridge 下载来源，不挂载应用、其他工作区、共享 Skills 或 Docker socket，不注入凭据。CLI 可能解引用来源包中的符号链接，隔离必须在 CLI 读取来源之前成立，不能只检查生成的目录。容器沿用普通用户、只读根和资源限制。同步请求的 finally 删除容器后才返回结果；调用方取消时等待当前 HTTP 调用结束。CLI 执行限时 300 秒。传输失败或 Runner 崩溃后，Runner 的容器清扫按独立的六分钟期限回收遗留容器。Agent 的 Run、lease 和 Workdir 校验保持原有语义。
 
 ## 替代方案
 

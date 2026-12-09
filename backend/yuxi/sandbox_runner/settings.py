@@ -22,7 +22,7 @@ class RunnerSettings:
     tmp_bytes: int
     max_containers: int
     max_execs: int
-    max_lifetime_seconds: int
+    idle_seconds: int
     host_data_dir: str | None
     host_skill_dir: str | None
     data_mount: str
@@ -73,7 +73,7 @@ class RunnerSettings:
             tmp_bytes=_env_int("SANDBOX_CONTAINER_TMP_BYTES", 256 * 1024 * 1024),
             max_containers=_env_int("SANDBOX_CONTAINER_MAX_CONTAINERS", 32),
             max_execs=_env_int("SANDBOX_CONTAINER_MAX_EXECS", 8),
-            max_lifetime_seconds=_env_int("SANDBOX_CONTAINER_MAX_LIFETIME_SECONDS", 7200),
+            idle_seconds=_env_int("SANDBOX_IDLE_SECONDS", 300),
             host_data_dir=host_data_dir,
             host_skill_dir=host_skill_dir,
             data_mount=data_mount,

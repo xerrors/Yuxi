@@ -39,7 +39,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 @pytest_asyncio.fixture()
 async def tree(monkeypatch, tmp_path):
-    """每个用例建立独立用户和树，沙盒清理为替身，输出与范围从数据库回读。"""
+    """每个用例建立独立用户和树，从数据库回读输出与范围。"""
     monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     load_models()
     engine = create_async_engine(os.environ["POSTGRES_URL"])
@@ -52,11 +52,6 @@ async def tree(monkeypatch, tmp_path):
                 yield db
 
     monkeypatch.setattr(pg_manager, "get_async_session_context", transaction)
-    monkeypatch.setattr(
-        "yuxi.modules.agents.services.run_lifecycle.get_sandbox_provider",
-        lambda: SimpleNamespace(cleanup_run=lambda *_: None),
-    )
-
     monkeypatch.setattr(
         "yuxi.modules.agents.services.input_config.model_cache.get_model_info",
         lambda spec: SimpleNamespace(model_type="chat"),
@@ -170,14 +165,13 @@ async def test_creation_rejects_paths_without_persisting_children(tree, name):
         assert await db.scalar(select(func.count()).select_from(AgentInput).where(AgentInput.thread_id == root_id)) == before_inputs
 
 
-async def test_lost_worker_publishes_failure_to_waiting_member(tree, monkeypatch):
+async def test_lost_worker_publishes_failure_to_waiting_member(tree):
     """失联子 Run 的终态必须进入持久 mailbox，使协作等待可恢复。"""
 
     from yuxi.modules.agents.services.leases import reconcile_expired_run_leases
 
     factory, run_id, root_id, uid = tree
     member = await child(tree)
-    monkeypatch.setattr("yuxi.modules.agents.services.leases.reconcile_pending_runtime_cleanups", AsyncMock())
     async with factory() as db:
         _, acquired = await AgentRunRepository(db).mark_running(member["run_id"], worker_id="lost-worker", lease_seconds=120)
         assert acquired
@@ -398,7 +392,7 @@ async def _retry_root_with_new_owner(tree):
     factory, run_id, _, _ = tree
     async with factory() as db:
         run = await db.get(AgentRun, run_id)
-        assert await AgentRunRepository(db).release_lease_for_retry(run_id, worker_id="root-worker")
+        assert await AgentRunRepository(db).release_lease_for_retry(run_id, worker_id="root-worker") == "released"
         await db.commit()
         await complete_run_runtime_cleanup(run)
     async with factory() as db:

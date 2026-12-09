@@ -25,12 +25,13 @@ def test_default_mode_auto_approves_writes_inside_current_project():
     assert all(config["allowed_decisions"] == ["approve", "reject"] for config in middleware.interrupt_on.values())
 
 
-def test_default_mode_keeps_project_external_writes_and_execute_behind_approval():
+def test_default_mode_keeps_project_external_writes_and_command_changes_behind_approval():
     middleware = create_tool_approval_middleware("default", current_project_path=PROJECT_ROOT)
 
     assert _requires_approval(middleware, "write_file", "/home/user/workspace/projects/other/report.md") is True
     assert _requires_approval(middleware, "edit_file", f"{PROJECT_ROOT}-other/report.md") is True
     assert _requires_approval(middleware, "execute") is True
+    assert _requires_approval(middleware, "stop_command") is True
 
 
 @pytest.mark.parametrize(
@@ -72,16 +73,21 @@ async def test_chatbot_graph_assembles_approval_with_current_project(monkeypatch
     context = SimpleNamespace(
         model="test-provider:test-model",
         tool_approval_mode="default",
+        run_id="run-1",
         workdir_relative_path="projects/11111111-1111-4111-8111-111111111111",
     )
 
     middlewares = await chatbot_graph._build_middlewares(context, object())
-    assert "execute" in context.middleware_tool_names
+    assert {"execute", "wait_command", "stop_command"} <= context.middleware_tool_names
+
     approval = next(middleware for middleware in middlewares if hasattr(middleware, "interrupt_on"))
 
     assert _requires_approval(approval, "write_file", f"{PROJECT_ROOT}/report.md") is False
     assert _requires_approval(approval, "write_file", "/home/user/workspace/projects/other/report.md") is True
     assert _requires_approval(approval, "execute") is True
+
+    await chatbot_graph._build_middlewares(context, None, cleanup_model=object())
+    assert not {"execute", "wait_command", "stop_command"} & context.middleware_tool_names
 
 
 def test_always_trust_mode_does_not_build_approval_middleware():

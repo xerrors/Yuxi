@@ -241,6 +241,18 @@ if ([string]::IsNullOrWhiteSpace($sandboxBackend)) {
 if ($sandboxBackend -notin @("container", "cube")) {
     throw "SANDBOX_BACKEND must be cube or container."
 }
+if (-not (Test-EnvValue "YUXI_ENCRYPTION_KEY")) {
+    $key = [byte[]]::new(32)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($key) } finally { $rng.Dispose() }
+    Set-EnvValue "YUXI_ENCRYPTION_KEY" ([Convert]::ToBase64String($key).Replace('+', '-').Replace('/', '_'))
+}
+if (-not (Test-EnvValue "SANDBOX_QUEUE_SIGNING_KEY")) {
+    Set-EnvValue "SANDBOX_QUEUE_SIGNING_KEY" (New-RandomHex 32)
+}
+if (-not (Test-EnvValue "SANDBOX_POSTGRES_URL") -and -not (Test-EnvValue "SANDBOX_POSTGRES_PASSWORD")) {
+    Set-EnvValue "SANDBOX_POSTGRES_PASSWORD" (New-RandomHex 32)
+}
 if ($sandboxBackend -eq "container") {
     $runnerToken = Get-EnvValue "SANDBOX_RUNNER_TOKEN"
     if ([string]::IsNullOrEmpty($runnerToken)) {
@@ -307,6 +319,6 @@ Write-Host "==========================" -ForegroundColor Green
 if ($sandboxBackend -eq "container") {
     Write-Host "You can now run: docker compose --profile container up -d --build" -ForegroundColor Cyan
 } else {
-    Write-Host "You can now run: docker compose up -d --build" -ForegroundColor Cyan
+    Write-Host "You can now run: docker compose --profile cube up -d --build" -ForegroundColor Cyan
 }
 Write-Host "Backend code changes require an explicit service restart; frontend hot-reload remains enabled." -ForegroundColor Cyan

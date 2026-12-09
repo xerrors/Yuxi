@@ -542,7 +542,7 @@ async def test_attempt_owner_blocks_duplicate_until_retry_release(session):
 
     assert first_acquired is True
     assert duplicate_acquired is False
-    assert released is True
+    assert released == "released"
     assert blocked_before_cleanup is False
     assert retry_acquired is True
     assert run.status == "running"
@@ -583,7 +583,7 @@ async def test_expired_owner_cannot_finish_or_release_before_reconciliation(sess
     reconciled = await repo.reconcile_expired_lease(run.id, now=now + timedelta(seconds=11))
 
     assert acquired is True
-    assert released is False
+    assert released == "not_owned"
     assert completed is False
     assert reconciled is run
     assert run.status == "failed"
@@ -786,7 +786,7 @@ async def test_retry_release_then_reclaim_uses_new_attempt_no_and_keeps_old_fact
     await repository.mark_running(run.id, worker_id="worker-b:token-2", lease_seconds=60, now=now + timedelta(seconds=3))
     attempts = await _read_attempts(session, run.id)
 
-    assert released is True
+    assert released == "released"
     assert blocked_before_cleanup is False
     assert [attempt.attempt_no for attempt in attempts] == [1, 2]
     assert attempts[0].outcome == "retry_released"

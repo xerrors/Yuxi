@@ -27,8 +27,8 @@ from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.input_messages import restore_chat_input_message
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.services.checkpoint_state import get_agent_state_view
 from yuxi.modules.agents.services.event_writer import (
@@ -80,6 +80,7 @@ RUN_DURABLE_CANCEL_POLL_SECONDS = 1.0
 
 
 RUN_HEARTBEAT_SECONDS = 30
+_CLAIMED_COMMAND_FAILURE = "本轮已领取沙盒命令，可能已执行。运行失败，未自动重试，可在本对话中查询命令结果。"
 
 
 SUPPORTED_RUN_TYPES = {"chat", "resume"}
@@ -154,7 +155,6 @@ class TerminalTransition:
 class RunContext:
     run_id: str
     worker_id: str
-    uid: str | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     _watch_task: asyncio.Task | None = None
     _durable_cancel_task: asyncio.Task | None = None
@@ -191,7 +191,6 @@ class RunContext:
             poll_interval_seconds=RUN_CANCEL_POLL_SECONDS,
         )
         self.cancel_event.set()
-        await self._cancel_sandbox_commands()
 
     async def _watch_durable_cancel(self) -> None:
         """低频轮询 PostgreSQL，确保 Redis 丢信号时取消仍然 fail-closed。"""
@@ -206,7 +205,6 @@ class RunContext:
             else:
                 if cancelled:
                     self.cancel_event.set()
-                    await self._cancel_sandbox_commands()
                     return
             try:
                 await asyncio.wait_for(
@@ -231,24 +229,11 @@ class RunContext:
             if not renewed:
                 self.lease_lost = True
                 self.cancel_event.set()
-                await self._cancel_sandbox_commands()
                 return
-
-    async def _cancel_sandbox_commands(self) -> None:
-        """远端终止独立于 LangGraph 流关闭，避免工具收尾相互等待。"""
-        if self.uid is None:
-            return
-        from yuxi.infrastructure.filesystem import await_io
-        from yuxi.modules.agents.runtime.sandbox import get_sandbox_provider
-
-        try:
-            await await_io(asyncio.to_thread(get_sandbox_provider().cleanup_run, self.uid, self.run_id, self.worker_id))
-        except Exception:
-            logger.exception("Run 外部命令尚未确认停止，保留持久清理责任: run={}", self.run_id)
 
 
 async def _require_runtime_cleanup(run: AgentRun, message: str) -> None:
-    """把外部命令/并发清理失败统一转成 ARQ 可重试的 durable cleanup。"""
+    """命令停止尚未确认时保留 ARQ 重试。"""
     try:
         cleaned = await complete_run_runtime_cleanup(run)
     except Exception as exc:
@@ -409,7 +394,7 @@ def _run_owner_token(ctx) -> str:
 async def _publish_committed_terminal(
     run: AgentRun | None, *, run_id: str, status: str, thread_id: str | None, publish_end: bool = True
 ) -> None:
-    """已提交的状态释放运行资源后才发布；状态核对由执行结果边界负责。"""
+    """确认必要的命令停止后发布已提交的终态。"""
     if run is not None:
         await _require_runtime_cleanup(run, f"Run {run.id} 尚未完成命令清理")
     if publish_end:
@@ -523,7 +508,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         return
 
     if run.status in TERMINAL_RUN_STATUSES:
-        cleanup_was_pending = bool(getattr(run, "runtime_cleanup_pending", False))
+        cleanup_was_pending = run.runtime_cleanup_pending
         if cleanup_was_pending:
             await _require_runtime_cleanup(run, f"Run {run_id} 尚未完成 runtime cleanup")
             await publish_run_settlement(run_id, run.status, thread_id=run.thread_id)
@@ -534,7 +519,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         logger.info(f"Run already terminal, skip: {run_id}, status={run.status}")
         return
 
-    if bool(getattr(run, "runtime_cleanup_pending", False)):
+    if run.runtime_cleanup_pending:
         await _require_runtime_cleanup(run, f"Run {run_id} 尚未完成 retry runtime cleanup")
         run = await _get_run(run_id)
         if run is None:
@@ -551,12 +536,8 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
     turn_id = run.turn_id
     thread_id = run.thread_id
     user = None
-    from yuxi.modules.agents.runtime.sandbox import sandbox_run_env, sandbox_run_owner
-
-    sandbox_owner_token = sandbox_run_owner.set((run_id, worker_id))
-    sandbox_env_token = sandbox_run_env.set(None)
     adapter = OpenAIEventAdapter(run_id=run_id, turn_id=turn_id, thread_id=thread_id, worker_id=worker_id)
-    run_ctx = RunContext(run_id=run_id, worker_id=worker_id, uid=uid)
+    run_ctx = RunContext(run_id=run_id, worker_id=worker_id)
     writer = PublicEventWriter(
         run_id=run_id,
         interval_ms=LOADING_FLUSH_INTERVAL_MS,
@@ -567,6 +548,13 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         if await _is_cancel_requested(run_id):
             run_ctx.cancel_event.set()
             raise asyncio.CancelledError(f"run {run_id} cancelled before execution")
+
+        # 上一版已经交回队列的 Run 仍可能带有已领取命令。
+        if run.started_at is not None:
+            async with pg_manager.get_async_session_context() as db:
+                command_claimed = await SessionCommandRepository(db).run_has_claimed_commands(run_id)
+            if command_claimed:
+                raise NonRetryableRunError(_CLAIMED_COMMAND_FAILURE)
 
         # 准入拒绝共用出口；结算自身失败仍交给外层的取消与重试策略。
         try:
@@ -680,9 +668,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         terminal_set = False
         first_output_observed = bool(getattr(run, "first_output_at", None))
         async with pg_manager.get_async_session_context() as db:
-            # 密钥只留在本次执行上下文；并发命令复用，重试 attempt 重新取快照。
-            saved_env = await AgentEnvRepository(db).get_by_uid(uid)
-            sandbox_run_env.set(dict(saved_env.env or {}) if saved_env else {})
             stream = stream_agent_execution(
                 thread_id=thread_id,
                 meta=meta,
@@ -773,11 +758,20 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             return
 
         try:
-            released = await release_run_lease_for_retry(run_id, worker_id)
+            retry = await release_run_lease_for_retry(run_id, worker_id)
         except Exception:
             logger.opt(exception=True).error(f"Infrastructure cancellation could not release AgentRun lease: run={run_id}")
             raise cancellation
-        if not released and await _confirmed_user_cancel(run_id):
+        if retry == "command_claimed":
+            await _settle_uncommitted_run(
+                adapter,
+                "failed",
+                current_user=user,
+                error_type="worker_error",
+                error_message=_CLAIMED_COMMAND_FAILURE,
+            )
+            return
+        if retry == "not_owned" and await _confirmed_user_cancel(run_id):
             transition = await _settle_uncommitted_run(
                 status="cancelled",
                 adapter=adapter,
@@ -786,7 +780,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             )
             logger.info(f"Run concurrent user cancellation settled: run={run_id}, changed={transition.changed}")
             return
-        if not released:
+        if retry == "not_owned":
             logger.warning(f"Infrastructure cancellation could not release AgentRun lease: run={run_id}")
         raise
     except RuntimeCleanupPendingError:
@@ -801,32 +795,34 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                 writer=writer,
             )
             return
+        error_message = str(exc)
         if _is_retryable_exception(exc) and not _is_last_try(ctx):
-            if not await release_run_lease_for_retry(run_id, worker_id):
+            retry = await release_run_lease_for_retry(run_id, worker_id)
+            if retry == "not_owned":
                 return
-            retry_run = await _get_run(run_id)
-            await _require_runtime_cleanup(retry_run, f"Run {run_id} 尚未完成 retry runtime cleanup")
-            await append_run_event_best_effort(
-                run_id,
-                adapter.extension(
-                    "run.retrying",
-                    f"retry:{_job_try(ctx)}",
-                    job_try=_job_try(ctx),
-                    message=str(exc),
-                ),
-            )
-            raise RetryableRunError(str(exc)) from exc
+            if retry == "released":
+                retry_run = await _get_run(run_id)
+                await _require_runtime_cleanup(retry_run, f"Run {run_id} 尚未完成 retry runtime cleanup")
+                await append_run_event_best_effort(
+                    run_id,
+                    adapter.extension(
+                        "run.retrying",
+                        f"retry:{_job_try(ctx)}",
+                        job_try=_job_try(ctx),
+                        message=error_message,
+                    ),
+                )
+                raise RetryableRunError(error_message) from exc
+            error_message = _CLAIMED_COMMAND_FAILURE
         logger.error("Run failed {}: {}", run_id, exc)
         await _settle_uncommitted_run(
             adapter,
             "failed",
             error_type="worker_error",
-            error_message=str(exc),
+            error_message=error_message,
             current_user=user,
         )
     finally:
-        sandbox_run_env.reset(sandbox_env_token)
-        sandbox_run_owner.reset(sandbox_owner_token)
         await run_ctx.close()
         try:
             final_run = await _get_run(run_id)

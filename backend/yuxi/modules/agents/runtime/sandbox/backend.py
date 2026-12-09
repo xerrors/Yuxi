@@ -1,4 +1,4 @@
-"""在用户的沙盒中执行命令。"""
+"""受信服务的 Cube 同步执行。"""
 
 import asyncio
 import os
@@ -6,12 +6,13 @@ import threading
 from dataclasses import dataclass
 
 from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
-from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, runtime_workdir_path
+from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
+from yuxi.shared.errors import InvalidOperationError
 
 
 @dataclass(frozen=True)
 class CommandResult:
-    """沙盒返回的命令输出、退出码和截断标记。"""
+    """内部命令的输出、退出码和截断标记。"""
 
     output: str
     exit_code: int
@@ -19,20 +20,21 @@ class CommandResult:
 
 
 class UserSandboxBackend:
-    """按当前用户和 Project Workdir 执行命令。"""
+    """在当前用户的 Cube VM 执行内部命令。"""
 
-    def __init__(self, *, uid: str, workdir_path: str | None = None):
-        """用户拥有环境，Project Workdir 决定命令的工作目录。"""
+    def __init__(self, *, uid: str):
+        """独立请求从用户 Workspace 启动。"""
         if not str(uid).strip():
             raise ValueError("uid is required")
         self._uid = str(uid)
-        self._workdir_path = workdir_path
         self._provider = get_sandbox_provider()
+        if self._provider.backend != "cube":
+            raise InvalidOperationError("内部同步命令仅支持 Cube 沙盒")
         self._command_timeout_seconds = int(os.environ.get("SANDBOX_EXEC_TIMEOUT_SECONDS", "180"))
 
     def execute(self, command: str, *, timeout: int | None = None) -> CommandResult:
-        """执行命令并等待结果。"""
-        return self._execute(command, timeout, threading.Event())
+        """在用户沙盒中执行命令并等待结果。"""
+        return self._execute(command, timeout)
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> CommandResult:
         """协程取消通知远端命令，并等待线程完成清理。"""
@@ -51,22 +53,20 @@ class UserSandboxBackend:
                 task.exception()
             raise
 
-    def _execute(self, command: str, timeout: int | None, cancelled: threading.Event) -> CommandResult:
-        """在指定工作目录执行命令，将执行异常转成失败结果。"""
+    def _execute(self, command: str, timeout: int | None, cancelled: threading.Event | None = None) -> CommandResult:
+        """在指定工作目录执行命令，把执行异常转换为失败结果。"""
         try:
             if not isinstance(command, str):
                 raise ValueError("command must be text")
             seconds = timeout if timeout is not None else self._command_timeout_seconds
             if seconds <= 0:
                 raise ValueError("timeout must be positive")
-            cwd = runtime_workdir_path(self._workdir_path) if self._workdir_path else WORKSPACE_PATH
             output, exit_code, truncated = self._provider.execute(
                 self._uid,
                 command,
-                cwd,
+                WORKSPACE_PATH,
                 seconds,
                 cancelled,
-                workdir=self._workdir_path,
             )
             return CommandResult(output=output, exit_code=exit_code, truncated=truncated)
         except Exception as exc:

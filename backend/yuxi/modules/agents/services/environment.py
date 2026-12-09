@@ -47,6 +47,9 @@ async def verify_agent_env(db, *, uid: str) -> dict:
     saved = await read_agent_env(db, uid=uid)
     matches = {}
     if saved.env:
+        provider = get_sandbox_provider()
+        if provider.backend != "cube":
+            raise InvalidOperationError("环境变量验证仅支持 Cube 沙盒")
         expected = json.dumps(saved.env, ensure_ascii=False).encode()
         # 密钥通过 stdin 传入，避免进入命令参数和错误输出。
         code = f"""import json
@@ -60,7 +63,7 @@ print(json.dumps(matches))
         try:
             output, exit_code, truncated = await await_io(
                 asyncio.to_thread(
-                    get_sandbox_provider().execute,
+                    provider.execute,
                     uid,
                     "/usr/bin/python3 -I -c " + shlex.quote(code),
                     WORKSPACE_PATH,

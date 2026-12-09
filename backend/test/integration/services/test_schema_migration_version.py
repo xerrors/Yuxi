@@ -34,6 +34,7 @@ from yuxi.migrations.schema import (
     create_schema_version_table,
     record_schema_version,
 )
+from yuxi.migrations.session_commands import upgrade_session_commands
 from yuxi.modules.agents.models.sandbox import UserSandbox
 from yuxi.modules.knowledge.models import KnowledgeBase
 
@@ -147,6 +148,8 @@ async def test_schema_version_is_persisted_and_runtime_validation_fails_closed()
         await record_schema_version(manager, "business", incompatible_version)
         with pytest.raises(RuntimeError, match=f"business={incompatible_version}"):
             await require_current_schema(manager)
+        with pytest.raises(RuntimeError, match="迁移需要 business"):
+            await upgrade_session_commands(manager)
         assert (await get_schema_versions(manager))["business"] == incompatible_version
 
         await record_schema_version(manager, "business", BUSINESS_SCHEMA_VERSION)
@@ -161,6 +164,26 @@ async def test_schema_version_is_persisted_and_runtime_validation_fails_closed()
         }
     finally:
         await _drop_isolated_schema(schema, admin_engine, scoped_engine)
+
+
+async def test_session_command_upgrade_from_business_nine() -> None:
+    """business 9 直接进入当前基线，不创建仅用于回滚的旧列。"""
+    schema, admin, engine, manager = await _create_isolated_manager("pytest_commands_nine")
+    try:
+        await create_business_tables(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE session_commands"))
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 9)
+        await record_schema_version(manager, "knowledge", KNOWLEDGE_SCHEMA_VERSION)
+        await upgrade_session_commands(manager)
+        await require_current_schema(manager)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT count(*) FROM session_commands")) == 0
+            columns = (await conn.execute(text("SELECT * FROM session_commands LIMIT 0"))).keys()
+            assert {"read_position", "last_receipt", "detached"}.isdisjoint(columns)
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_changing_data(monkeypatch):

@@ -34,7 +34,7 @@ from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
-async def _build_middlewares(context, backend, *, cleanup_model=None):
+async def _build_middlewares(context, file_backend, *, cleanup_model=None):
     """构建中间件列表"""
     middlewares = [
         # 最外层隔离普通工具异常，保留取消与 interrupt 的传播。
@@ -47,8 +47,8 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
     middlewares.append(SteerMiddleware())
 
     token_limit = getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024
-    middlewares.append(create_agent_filesystem_middleware(token_limit, backend=backend))
-    if cleanup_model is None:
+    middlewares.append(create_agent_filesystem_middleware(token_limit, backend=file_backend))
+    if cleanup_model is None and context.run_id:
         middlewares.append(CommandMiddleware())
 
     middlewares.extend([SkillsMiddleware(), PluginLoaderMiddleware()])
@@ -63,9 +63,7 @@ async def _build_middlewares(context, backend, *, cleanup_model=None):
         middlewares.append(cooperation_middleware)
     middlewares.extend(
         [
-            create_summary_middleware_from_context(context, backend=backend, model=cleanup_model)
-            if cleanup_model
-            else create_summary_middleware_from_context(context, backend=backend),
+            create_summary_middleware_from_context(context, backend=file_backend, model=cleanup_model or None),
             PatchToolCallsMiddleware(),
             # 网络类错误(断网/连接抖动)按预算(默认600s)持续重试，非网络错误按 max_retries
             # 次数重试——两者合并进 NetworkRetryMiddleware，避免拆成两个中间件后因装配顺序
@@ -104,7 +102,7 @@ class ChatbotAgent(BaseAgent):
     description = "基础的对话机器人，可以回答问题，可在配置中启用需要的工具。"
     context_schema = ChatBotContext
 
-    async def get_graph(self, *, context, checkpoint_only: bool = False, **kwargs):
+    async def get_graph(self, *, context, checkpoint_only: bool = False):
         """构建执行图；checkpoint_only 仅供归属已验证的取消服务使用状态 API。"""
         if checkpoint_only:
             model = CheckpointCleanupModel()
@@ -115,7 +113,7 @@ class ChatbotAgent(BaseAgent):
             if not getattr(context, "_runtime_prepared", False):
                 raise ValueError("构图需要已准备的 Context")
             await sync_agent_context_skills(context)
-            backend = create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path)
+            file_backend = create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path)
             model = load_chat_model(
                 fully_specified_name=resolve_chat_model_spec(context.model),
                 session_id=context.thread_id,
@@ -123,7 +121,7 @@ class ChatbotAgent(BaseAgent):
                 max_retries=0,
                 metadata={"yuxi_session_model": True},
             )
-            middlewares = await _build_middlewares(context, backend)
+            middlewares = await _build_middlewares(context, file_backend)
             tools = await resolve_configured_runtime_tools(context)
             prompt = build_prompt_with_context(context)
             for tool in tools:

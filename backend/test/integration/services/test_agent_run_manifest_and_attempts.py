@@ -114,7 +114,7 @@ async def test_attempt_history_survives_retry_takeover_and_reconciliation(fact_d
             repository = AgentRunRepository(db)
             released = await repository.release_lease_for_retry(run_id, worker_id=owner_a, now=now + timedelta(seconds=11))
             await db.commit()
-        assert released is True
+        assert released == "released"
 
         async with session_factory() as db:
             run = await db.get(AgentRun, run_id)

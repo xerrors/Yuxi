@@ -1,15 +1,13 @@
 """用户环境查询与跨进程生命周期锁。"""
 
-import os
 from contextlib import contextmanager
 from typing import NamedTuple
 
-import psycopg
-from psycopg.rows import dict_row
 from sqlalchemy import select
 
-from yuxi.infrastructure.postgres.connection import postgres_conninfo
+from yuxi.infrastructure.postgres.connection import connect_postgres
 from yuxi.modules.agents.models.sandbox import UserSandbox
+from yuxi.modules.agents.repositories.session_commands import COMMAND_OBLIGATION
 from yuxi.modules.agents.runtime_locks import user_environment_lock_key
 from yuxi.shared.errors import StateConflictError
 
@@ -37,12 +35,7 @@ async def registered_sandbox(db, uid: str) -> RegisteredSandbox | None:
 class SandboxRepository:
     """同步 executor 使用真实 PostgreSQL，不保存进程内业务状态。"""
 
-    def connect(self):
-        """取得独立短连接，凭据不进入日志。"""
-        url = postgres_conninfo(os.environ.get("POSTGRES_URL", ""))
-        if not url:
-            raise RuntimeError("POSTGRES_URL is required for user environments")
-        return psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=5)
+    connect = staticmethod(connect_postgres)
 
     @contextmanager
     def user_lock(self, uid: str, *, wait: bool = True):
@@ -72,16 +65,8 @@ class SandboxRepository:
             )
             return {row["uid"] for row in rows}
 
-    def run_owner(self, run_id: str):
-        """只读 Run 的执行归属与清理责任，不取得生命周期行锁。"""
-        with self.connect() as connection:
-            return connection.execute(
-                "SELECT uid,status,worker_id,lease_expires_at,runtime_cleanup_pending FROM agent_runs WHERE id=%s",
-                (run_id,),
-            ).fetchone()
-
     def save_environment(self, connection, row: dict) -> None:
-        """按固定列写入环境引用，不允许调用方拼接列名。"""
+        """保存环境状态，同一代次保留 Runner 已提交的较新活动时间。"""
         connection.execute(
             "INSERT INTO user_sandboxes (uid,generation,sandbox_id,traffic_token,envd_token,state,operation_id,"
             "last_active_at,paused_at,error) "
@@ -89,41 +74,48 @@ class SandboxRepository:
             "%(state)s,%(operation_id)s,%(last_active_at)s,%(paused_at)s,%(error)s) "
             "ON CONFLICT (uid) DO UPDATE SET generation=EXCLUDED.generation,sandbox_id=EXCLUDED.sandbox_id,"
             "traffic_token=EXCLUDED.traffic_token,envd_token=EXCLUDED.envd_token,state=EXCLUDED.state,"
-            "operation_id=EXCLUDED.operation_id,last_active_at=EXCLUDED.last_active_at,paused_at=EXCLUDED.paused_at,error=EXCLUDED.error",
+            "operation_id=EXCLUDED.operation_id,paused_at=EXCLUDED.paused_at,error=EXCLUDED.error,"
+            "last_active_at=CASE WHEN user_sandboxes.generation=EXCLUDED.generation "
+            "THEN greatest(user_sandboxes.last_active_at,EXCLUDED.last_active_at) ELSE EXCLUDED.last_active_at END",
             row,
         )
 
     def active_runs(self, connection, uid: str) -> list[dict]:
-        """取消收尾和 runtime cleanup 同样占用环境。"""
+        """供设备状态页面展示仍在执行或收尾的 Run。"""
         return connection.execute(
-            "SELECT id,thread_id,turn_id,status,worker_id,lease_expires_at FROM agent_runs "
+            "SELECT id,thread_id,turn_id,status FROM agent_runs "
             "WHERE uid=%s AND (status IN ('running','cancel_requested') OR runtime_cleanup_pending) ORDER BY created_at",
             (uid,),
         ).fetchall()
 
-    def commands(self, connection, uid: str, *, run_id: str | None = None) -> list[dict]:
+    def commands(self, connection, uid: str) -> list[dict]:
         """查询尚未确认停止的命令。"""
-        if run_id is not None:
-            return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s AND run_id=%s", (uid, run_id)).fetchall()
         return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
 
+    def active_operation_count(self, connection, uid: str) -> int:
+        """统计占用用户 VM 的同步操作、模型命令和待清理资源。"""
+        return connection.execute(
+            "SELECT (SELECT count(*) FROM sandbox_commands WHERE uid=%s) + "
+            f"(SELECT count(*) FROM session_commands WHERE uid=%s AND {COMMAND_OBLIGATION}) AS total",
+            (uid, uid),
+        ).fetchone()["total"]
+
     def add_command(self, connection, row: dict) -> None:
-        """外部启动前先保存 owner 与代次。"""
-        if row["run_id"]:
-            self.require_run_owner(connection, row["uid"], row["run_id"], row["owner"])
+        """在独立操作启动前登记 VM 代次与清理期限。"""
         connection.execute(
-            "INSERT INTO sandbox_commands(id,uid,generation,run_id,owner,kind,phase,deadline) "
-            "VALUES (%(id)s,%(uid)s,%(generation)s,%(run_id)s,%(owner)s,%(kind)s,'starting',%(deadline)s)",
+            "INSERT INTO sandbox_commands(id,uid,generation,kind,phase,deadline) "
+            "VALUES (%(id)s,%(uid)s,%(generation)s,%(kind)s,'starting',%(deadline)s)",
             row,
         )
 
     def require_run_owner(self, connection, uid: str, run_id: str, worker_id: str) -> None:
         """在有副作用的来宾操作前校验当前 Run、执行者和租约。"""
         run = connection.execute(
-            "SELECT uid,status,worker_id,lease_expires_at > now() AS lease_valid FROM agent_runs WHERE id=%s",
+            "SELECT uid,status,worker_id,runtime_cleanup_pending,"
+            "lease_expires_at > clock_timestamp() AS lease_valid FROM agent_runs WHERE id=%s",
             (run_id,),
         ).fetchone()
-        if not run or run["uid"] != uid or run["status"] != "running" or run["worker_id"] != worker_id:
+        if not run or run["uid"] != uid or run["status"] != "running" or run["worker_id"] != worker_id or run["runtime_cleanup_pending"]:
             raise StateConflictError("Run 已取消或执行 owner 已改变", code="lease_lost")
         if not run["lease_valid"]:
             raise StateConflictError("Run 执行租约已过期", code="lease_lost")
@@ -146,16 +138,13 @@ class SandboxRepository:
     def remove_command(self, connection, uid: str, command_id: str) -> None:
         """在现有用户锁内完成句柄清理和活动时间更新。"""
         connection.execute("DELETE FROM sandbox_commands WHERE uid=%s AND id=%s", (uid, command_id))
-        connection.execute("UPDATE user_sandboxes SET last_active_at=now() WHERE uid=%s", (uid,))
+        connection.execute("UPDATE user_sandboxes SET last_active_at=greatest(last_active_at,now()) WHERE uid=%s", (uid,))
 
     def stale_commands(self) -> list[dict]:
-        """查找超时、失去 Run owner 或已结束执行的残留命令。"""
+        """查找超时或执行者未确认清理的独立操作。"""
         with self.connect() as connection:
             return connection.execute(
-                "SELECT c.* FROM sandbox_commands c LEFT JOIN agent_runs r ON r.id=c.run_id "
-                "WHERE c.phase='cleanup' OR c.deadline<=now() OR (c.run_id IS NOT NULL AND "
-                "(r.id IS NULL OR r.worker_id IS DISTINCT FROM c.owner OR r.status NOT IN ('running','cancel_requested') "
-                "OR r.lease_expires_at IS NULL OR r.lease_expires_at<=now()))",
+                "SELECT * FROM sandbox_commands WHERE phase='cleanup' OR deadline<=now()",
             ).fetchall()
 
     def environments(self) -> list[dict]:

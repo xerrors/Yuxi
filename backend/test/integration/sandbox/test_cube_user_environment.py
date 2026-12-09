@@ -16,7 +16,7 @@ from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH
-from yuxi.shared.errors import StateConflictError
+from yuxi.shared.errors import StateConflictError, UpstreamError
 
 pytestmark = [pytest.mark.integration, pytest.mark.self_managed_resources]
 
@@ -147,6 +147,120 @@ def test_concurrent_cancel_and_idle_rebuild_guards(resources, monkeypatch):
     time.sleep(1.1)
     provider.maintain()
     assert provider.status(uid)["state"] == "paused"
+
+
+def test_vm_service_occupancy_keeps_original_vm_running_until_released(resources, monkeypatch):
+    """通过真实 envd 以专用账号读取 VM 内服务占用，并保持原空闲时钟。"""
+    uid, _, provider, _ = resources
+    reference = provider.get(uid)
+    installation = "/opt/yuxi-managed-browser"
+    status_path = f"{installation}/vm-service-status"
+    program = f"{installation}/test-vm-service-status"
+    code, output = provider.adapter.run_guest_program(
+        reference,
+        user="root",
+        command="/bin/sh",
+        arguments=[
+            "-ec",
+            f"""
+id -u managed-browser >/dev/null 2>&1 || useradd --system --create-home managed-browser
+mkdir -p {installation}
+ln -sfT {program} {status_path}
+""",
+        ],
+        timeout=5,
+    )
+    assert code == 0, output
+
+    def write_status(result: str) -> None:
+        """发布可切换状态、只接受专用账号调用的测试入口。"""
+        script = f"""
+import os, pwd
+assert pwd.getpwuid(os.getuid()).pw_name == 'managed-browser'
+print({result!r})
+"""
+        code, output = provider.adapter.run_guest_program(
+            reference,
+            user="root",
+            command="/bin/sh",
+            arguments=["-ec", f"printf '%s' {shlex.quote(script)} > {program}; chmod 644 {program}"],
+            timeout=5,
+        )
+        assert code == 0, output
+
+    write_status('{"active":true}')
+    with provider.repository.connect() as conn:
+        conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
+        candidate = provider.repository.environment(conn, uid)
+    monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
+    monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
+    monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
+
+    code, _ = provider.adapter.run_guest_program(
+        reference, user="user", command="/bin/sh", arguments=["-c", f"echo bad > {status_path}"], timeout=5
+    )
+    assert code != 0
+    provider.maintain()
+    assert provider.adapter.state(reference).lower() == "running"
+    with provider.repository.connect() as conn:
+        observed = provider.repository.environment(conn, uid)
+    assert observed["last_active_at"] == candidate["last_active_at"]
+    assert observed["sandbox_id"] == reference.sandbox_id
+
+    write_status('{"active":"unknown"}')
+    with pytest.raises(UpstreamError, match="环境维护未完成"):
+        provider.maintain()
+    assert provider.adapter.state(reference).lower() == "running"
+
+    write_status('{"active":false}')
+    provider.maintain()
+    assert provider.adapter.state(reference).lower() == "paused"
+
+
+def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, monkeypatch):
+    """有租约的聊天 Run 仍在运行时，空闲 VM 可以休眠。"""
+    uid, _, provider, _ = resources
+    reference = provider.get(uid)
+    thread_id, turn_id, run_id, project_id = (uuid.uuid4().hex for _ in range(4))
+    with provider.repository.connect() as conn, conn.transaction():
+        conn.execute(
+            "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) VALUES (%s,%s,'implicit','chat','managed')",
+            (project_id, uid),
+        )
+        session_id = conn.execute(
+            "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) "
+            "VALUES (%s,%s,%s,'chat',%s,'active',false) RETURNING id",
+            (thread_id, thread_id, uid, project_id),
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO agent_turns (id,thread_id,uid,status,created_at) VALUES (%s,%s,%s,'running',now())",
+            (turn_id, thread_id, uid),
+        )
+        conn.execute(
+            "INSERT INTO agent_runs (id,thread_id,runtime_scope_id,agent_slug,uid,status,turn_id,source,channel,"
+            "session_record_id,run_type,origin_metadata,input_payload,token_usage,worker_id,lease_expires_at) "
+            "VALUES (%s,%s,%s,'chat',%s,'running',%s,'chat','web',%s,'chat','{}','{}','{}','cube-test',now()+interval '5 minutes')",
+            (run_id, thread_id, thread_id, uid, turn_id, session_id),
+        )
+        conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
+        candidate = provider.repository.environment(conn, uid)
+    monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
+    monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
+    monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
+    try:
+        initial = provider.status(uid)
+        assert [run["id"] for run in initial["active_runs"]] == [run_id]
+        assert not initial["busy"]
+        provider.maintain()
+        assert provider.adapter.state(reference).lower() == "paused"
+        with provider.repository.connect() as conn:
+            assert conn.execute("SELECT status FROM agent_runs WHERE id=%s", (run_id,)).fetchone()["status"] == "running"
+    finally:
+        with provider.repository.connect() as conn, conn.transaction():
+            conn.execute("DELETE FROM agent_runs WHERE id=%s", (run_id,))
+            conn.execute("DELETE FROM agent_turns WHERE id=%s", (turn_id,))
+            conn.execute("DELETE FROM sessions WHERE id=%s", (session_id,))
+            conn.execute("DELETE FROM projects WHERE id=%s", (project_id,))
 
 
 def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resources):
@@ -334,37 +448,6 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
         run(backend, ": > ~/.bash_profile")
         assert client.put(path, headers=headers, json={"env": {}}).status_code == 200
         assert run(backend, 'test -z "${LAB_ENV+x}"') == ""
-        assert not provider.status(uid)["active_operations"]
-
-
-def test_run_snapshot_keeps_values_across_commands_while_verification_reads_latest(resources):
-    """真实 VM 输出固定快照，HTTP 验证读取新值，退出上下文后读取新配置。"""
-    from yuxi.modules.agents.repositories.environment import AgentEnvRepository
-    from yuxi.modules.agents.runtime.sandbox import sandbox_run_env
-
-    uid, password, provider, backend = resources
-    base = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:5050")
-    with httpx.Client(base_url=base, timeout=120, trust_env=False) as client:
-        login = client.post("/api/auth/token", data={"username": uid, "password": password})
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        path = "/api/user/agent-env"
-        assert client.put(path, headers=headers, json={"env": {"LAB_ENV": "before"}}).status_code == 200
-        token = sandbox_run_env.set(AgentEnvRepository.load_for_sync_runtime(uid))
-        try:
-            assert run(backend, 'printf %s "$LAB_ENV"') == "before"
-            assert client.put(path, headers=headers, json={"env": {"LAB_ENV": "after"}}).status_code == 200
-            # 真实 HTTP 请求由独立 API 上下文处理，必须验证最新已保存值。
-            verified = client.post(path + "/verify", headers=headers)
-            assert verified.status_code == 200, verified.text
-            assert verified.json()["variables"] == [{"key": "LAB_ENV", "matches": True}]
-            assert run(backend, 'printf %s "$LAB_ENV"') == "before"
-            reference = provider.get(uid)
-            provider.adapter.pause(reference)
-            assert run(backend, 'printf %s "$LAB_ENV"') == "before"
-            assert provider.get(uid).sandbox_id == reference.sandbox_id
-        finally:
-            sandbox_run_env.reset(token)
-        assert run(backend, 'printf %s "$LAB_ENV"') == "after"
         assert not provider.status(uid)["active_operations"]
 
 

@@ -18,6 +18,8 @@ export const TOOL_NAME_MAP = {
   bash: '执行命令',
   cmd: '执行命令',
   execute: '执行命令',
+  wait_command: '查询命令',
+  stop_command: '停止命令',
   run_shell_command: '执行命令',
   ls: '列出目录',
   list_directory: '列出目录',
@@ -176,7 +178,47 @@ export const getToolCallStatus = (toolCall) => {
   return 'running'
 }
 
-export const getToolCallDisplayStatus = (toolCall) => getToolCallStatus(toolCall)
+const COMMAND_STATES = {
+  starting: '等待启动',
+  running: '运行中',
+  timed_out: '已超时',
+  cancelled: '已取消',
+  not_started: '未启动',
+  unknown: '结果未知'
+}
+
+export function commandStatus({ status, exit_code: code, cancel_requested: cancelRequested }) {
+  if (status === 'running' && cancelRequested) return '已请求停止'
+  if (status === 'exited') {
+    if (code == null) return '已退出'
+    return code === 0 ? '已完成' : `执行失败 · 退出码 ${code}`
+  }
+  return COMMAND_STATES[status] || '结果未知'
+}
+
+/** 旧版 Shell 文本和工具错误沿用基础卡片，前台退出允许没有编号。 */
+export function getCommandResult(toolCall) {
+  const name = getToolCallId(toolCall)
+  if (name !== 'execute' && name !== 'wait_command' && name !== 'stop_command') return null
+  const value = unwrapToolResultContent(getToolCallResultContent(toolCall))
+  if (name === 'wait_command' && Array.isArray(value)) return value.every(isCommandReceipt) ? value : null
+  if (name === 'execute' && value?.command_id === null && value.status === 'exited') return value
+  return isCommandReceipt(value) ? value : null
+}
+
+function isCommandReceipt(value) {
+  return typeof value?.command_id === 'string' && (value.status === 'exited' || Object.hasOwn(COMMAND_STATES, value.status))
+}
+
+export function getToolCallDisplayStatus(toolCall) {
+  const status = getToolCallStatus(toolCall)
+  if (status !== 'completed') return status
+  const result = getCommandResult(toolCall)
+  if (result?.status === 'timed_out' || result?.status === 'not_started' ||
+    (result?.status === 'exited' && typeof result.exit_code === 'number' && result.exit_code !== 0)) return 'error'
+  if (result?.status === 'unknown' || result?.status === 'cancelled') return 'incomplete'
+  return status
+}
 
 export const normalizeToolCalls = (toolCalls, { includeHidden = false, mapToolCall } = {}) => {
   if (!Array.isArray(toolCalls)) return []

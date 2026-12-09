@@ -145,7 +145,8 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
             assert turn["status"] == "completed", turn
             assert "P2_CONSISTENCY_OK" in output_text(turn["yuxi"]["output"])
             assert set(observed) == {f"call-p2-{index}" for index in range(6)}
-            assert "Command succeeded with exit code 0" in observed["call-p2-0"]
+            setup = json.loads(observed["call-p2-0"])
+            assert setup["status"] == "exited" and setup["exit_code"] == 0, setup
             for index, count, truncated in [(1, 2, False), (2, 1, True)]:
                 text = str(observed[f"call-p2-{index}"])
                 assert f"{workdir}/matches.txt" in text, text

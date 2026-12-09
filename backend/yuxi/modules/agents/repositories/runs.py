@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Literal
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.modules.agents.models.messages import AUDIT_MESSAGE_TYPES, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun, AgentRunAttempt
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.shared.datetime import utc_now
 
 TERMINAL_RUN_STATUSES = set(AGENT_RUN_TERMINAL_STATUSES)
@@ -44,17 +46,20 @@ class AgentRunRepository:
         truncated = len(runs) > limit
         return list(reversed(runs[:limit])), truncated
 
-    async def get_for_scope(self, *, run_id: str, thread_id: str, turn_id: str, uid: str, app_id: str | None) -> AgentRun | None:
-        """按完整执行绑定读取 Run，不从相邻执行推断。"""
-        return await self.db.scalar(
-            select(AgentRun).where(
-                AgentRun.id == run_id,
-                AgentRun.thread_id == thread_id,
-                AgentRun.turn_id == turn_id,
-                AgentRun.uid == uid,
-                AgentRun.app_id == app_id,
-            )
+    async def get_for_scope(
+        self, *, run_id: str, thread_id: str, turn_id: str, uid: str, app_id: str | None, for_update: bool = False
+    ) -> AgentRun | None:
+        """按完整执行绑定读取或锁定 Run，不从相邻执行推断。"""
+        query = select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.thread_id == thread_id,
+            AgentRun.turn_id == turn_id,
+            AgentRun.uid == uid,
+            AgentRun.app_id == app_id,
         )
+        if for_update:
+            query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
+        return await self.db.scalar(query)
 
     async def get_run_for_user(self, run_id: str, uid: str) -> AgentRun | None:
         result = await self.db.execute(select(AgentRun).where(and_(AgentRun.id == run_id, AgentRun.uid == str(uid))))
@@ -407,7 +412,7 @@ class AgentRunRepository:
             return run, False
 
         if initial_claim:
-            # Steer 接续可被提前补投；旧 Run 的环境必须先确认清理。
+            # Steer 接续可被提前补投；领取前要结清旧 Run 的命令门禁。
             if await self.has_thread_cleanup(run.thread_id):
                 return run, False
             from yuxi.modules.agents.repositories.cooperation import CooperationRepository
@@ -494,8 +499,8 @@ class AgentRunRepository:
         *,
         worker_id: str,
         now: datetime | None = None,
-    ) -> bool:
-        """仅由 lease 尚有效的当前 attempt 释放 retry ownership。"""
+    ) -> Literal["released", "not_owned", "command_claimed"]:
+        """当前 owner 仅在没有命令被领取过时交还 Run 重试。"""
         run = await self._lock_run(run_id)
         current_time = now or utc_now()
         if (
@@ -505,8 +510,13 @@ class AgentRunRepository:
             or run.lease_expires_at is None
             or run.lease_expires_at <= current_time
         ):
-            return False
+            return "not_owned"
 
+        # 领取命令也先锁 Run，检查与撤销许可之间无法插入新的领取。
+        commands = SessionCommandRepository(self.db)
+        if await commands.run_has_claimed_commands(run.id):
+            return "command_claimed"
+        await commands.request_run_stop(run.id, owner=worker_id)
         run.status = "pending"
         run.worker_id = None
         run.heartbeat_at = None
@@ -520,7 +530,7 @@ class AgentRunRepository:
             now=current_time,
         )
         await self.db.flush()
-        return True
+        return "released"
 
     async def list_expired_lease_candidates(self, *, now: datetime | None = None) -> list[tuple[str, str, str, str | None]]:
         """只读失联候选，供 worker 按 Thread→Turn→Run 锁顺序处理。"""
@@ -549,6 +559,7 @@ class AgentRunRepository:
         if run is None:
             return None
 
+        await SessionCommandRepository(self.db).request_run_stop(run.id)
         run.status = "failed"
         run.error_type = "worker_lease_expired"
         run.error_message = "执行 worker 的 lease 已过期；本次运行结果未知，需按 at-least-once 语义检查副作用。"
@@ -578,11 +589,23 @@ class AgentRunRepository:
         await self._request_cancel_locked(run)
         return run, [run.id]
 
+    async def request_waiting_run_stop(self, *, run_id: str, uid: str) -> AgentRun:
+        """等待审批或回答的 Turn 取消时，停止该已暂停 Run 保留的命令。"""
+        run = await self.lock_run_for_user(run_id, uid)
+        if run is None or run.status != "interrupted":
+            raise ValueError("不存在处于等待中的原 Run")
+        commands = SessionCommandRepository(self.db)
+        await commands.request_run_stop(run.id)
+        if await commands.run_has_unsettled_commands(run.id):
+            run.runtime_cleanup_pending = True
+        return run
+
     async def _request_cancel_locked(self, run: AgentRun) -> None:
         """转换一条已由当前事务锁定的 Run。"""
         if run.status in TERMINAL_RUN_STATUSES:
             return
         current_time = utc_now()
+        await SessionCommandRepository(self.db).request_run_stop(run.id)
         if run.status == "pending" and run.worker_id is None:
             run.status = "cancelled"
             run.error_type = "cancelled"
@@ -641,6 +664,12 @@ class AgentRunRepository:
                 run.output_message_id,
             ):
                 raise ValueError("AgentRun 完成前必须绑定同一 Run 的有效 assistant 输出消息")
+
+        commands = SessionCommandRepository(self.db)
+        if status in {"failed", "cancelled"}:
+            await commands.request_run_stop(run.id)
+        else:
+            await commands.close_unclaimed_commands(run.id)
 
         run.status = status
         run.error_type = error_type
@@ -853,17 +882,6 @@ class AgentRunRepository:
         run.updated_at = lease_check_time
         await self.db.flush()
         return run, True
-
-    async def get_latest_attempt_identity(self, run_id: str) -> tuple[int, str] | None:
-        """读取最近一次领取的执行序号和沙盒 owner，包含已释放租约的 Attempt。"""
-        result = await self.db.execute(
-            select(AgentRunAttempt.attempt_no, AgentRunAttempt.worker_id)
-            .where(AgentRunAttempt.run_id == run_id)
-            .order_by(AgentRunAttempt.attempt_no.desc())
-            .limit(1)
-        )
-        row = result.one_or_none()
-        return (row.attempt_no, row.worker_id) if row is not None else None
 
     async def list_run_attempts(self, run_id: str) -> list[AgentRunAttempt]:
         """按执行序号读取一个 Run 的完整 attempt 历史。"""

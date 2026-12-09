@@ -410,6 +410,9 @@ class RuntimeTopologyTests(unittest.TestCase):
         services = config["services"]
         runner = services["sandbox-runner"]
         token = runner["environment"]["SANDBOX_RUNNER_TOKEN"]
+        signing_key = runner["environment"]["SANDBOX_QUEUE_SIGNING_KEY"]
+        self.assertEqual(len(bytes.fromhex(signing_key)), 32)
+        self.assertNotIn("YUXI_ENCRYPTION_KEY", runner["environment"])
         self.assertGreaterEqual(len(token), 16)
         self.assertEqual(runner["environment"]["SANDBOX_CONTAINER_IMAGE"], services["sandbox-image"]["image"])
         for name in ("api", "worker"):
@@ -417,6 +420,8 @@ class RuntimeTopologyTests(unittest.TestCase):
             self.assertEqual(service["environment"]["SANDBOX_BACKEND"], "container")
             self.assertEqual(service["environment"]["SANDBOX_RUNNER_URL"], "http://sandbox-runner:8090")
             self.assertEqual(service["environment"]["SANDBOX_RUNNER_TOKEN"], token)
+            self.assertEqual(service["environment"]["SANDBOX_QUEUE_SIGNING_KEY"], signing_key)
+            self.assertNotEqual(service["environment"]["YUXI_ENCRYPTION_KEY"], signing_key)
             self.assertEqual(service["environment"]["CUBE_API_URL"], "")
             for target, runner_target in (("/app/user-data", "/sandbox-data"), ("/app/skill-projections", "/sandbox-skill-projections")):
                 mount = next(m for m in service["volumes"] if m["target"] == target)

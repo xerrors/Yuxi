@@ -5,11 +5,15 @@ import socket
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
-from cubesandbox import Config
+import httpx
 import pytest
+from cubesandbox import Config
 
 from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter
+from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
+from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution, CommandIdentity
 
 
 @contextmanager
@@ -77,3 +81,26 @@ def test_readiness_rejects_proxy_empty_disconnect_even_with_healthy_api(tmp_path
     with http_server(CONTROL_ROUTES) as api_port, http_server({"/": None}) as proxy_port:
         with pytest.raises(RuntimeError, match="CubeProxy"):
             adapter(api_port, proxy_port).health()
+
+
+def test_cube_command_isolation_requires_control_plane_confirmation_of_deletion():
+    """原 VM 接口断连要保留清理，明确 404 才证明原 VM 已隔离。"""
+    row = {"generation": 1, "sandbox_id": "original", "traffic_token": "", "envd_token": "t"}
+
+    @contextmanager
+    def connect():
+        """保留原 VM 的数据库引用以触发实际控制面查询。"""
+        yield None
+
+    instance = "/sandboxes/original"
+    routes = {instance: None}
+    repository = SimpleNamespace(connect=connect, environment=lambda *_: row)
+    identity = CommandIdentity("a" * 32, "one", "thread")
+    resource = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": "b" * 32, "pgid": 4242}
+
+    with http_server(routes) as port:
+        provider = CubeSandboxProvider(adapter=adapter(port, port), repository=repository)
+        with pytest.raises(httpx.TransportError):
+            provider.isolate_managed(identity, resource)
+        routes[instance] = (404, {"message": "sandbox not found"})
+        assert provider.isolate_managed(identity, resource) == CommandExecution("unknown")

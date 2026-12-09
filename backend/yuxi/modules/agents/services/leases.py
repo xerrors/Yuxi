@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -25,9 +26,11 @@ RUN_LEASE_SECONDS = 120
 WORKER_ID = f"worker-{uuid.uuid4().hex}"
 
 
-async def maintain_user_sandboxes() -> None:
-    """由所选后端对账执行资源，并维护自身的空闲或孤儿环境。"""
-    await asyncio.to_thread(get_sandbox_provider().maintain)
+async def maintain_cube_sandboxes() -> None:
+    """对账个人 VM 的同步操作与空闲状态。"""
+    provider = get_sandbox_provider()
+    if provider.backend == "cube":
+        await asyncio.to_thread(provider.maintain)
 
 
 async def mark_run_running(run_id: str, worker_id: str) -> bool:
@@ -70,12 +73,10 @@ async def run_attempt_finished(run_id: str, worker_id: str) -> bool:
         )
 
 
-async def release_run_lease_for_retry(run_id: str, worker_id: str) -> bool:
-    """释放当前 attempt 的 lease，允许下一次 ARQ attempt 使用新 token。"""
+async def release_run_lease_for_retry(run_id: str, worker_id: str) -> Literal["released", "not_owned", "command_claimed"]:
+    """符合重试条件时提交 lease 释放和命令许可撤销。"""
     async with pg_manager.get_async_session_context() as db:
-        repo = AgentRunRepository(db)
-        released = await repo.release_lease_for_retry(run_id, worker_id=worker_id)
-    return released
+        return await AgentRunRepository(db).release_lease_for_retry(run_id, worker_id=worker_id)
 
 
 async def reconcile_expired_run_leases(*, now: datetime | None = None) -> list[str]:
@@ -91,6 +92,7 @@ async def reconcile_expired_run_leases(*, now: datetime | None = None) -> list[s
                 run = await reconcile_expired_run(db, run_id=run_id, now=now)
                 if run is None:
                     continue
+                await db.commit()
                 terminal_turn_ids.append(run.turn_id)
                 reconciled.append(run.id)
         except Exception:
@@ -98,7 +100,6 @@ async def reconcile_expired_run_leases(*, now: datetime | None = None) -> list[s
             logger.exception("Expired lease recovery failed: run_id={}", run_id)
     for turn_id in terminal_turn_ids:
         await finish_turn_observation_if_terminal(turn_id)
-    await reconcile_pending_runtime_cleanups()
     if failures:
         raise RuntimeError(f"失联执行恢复失败：{failures} 条")
     return reconciled

@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
 import shlex
 import subprocess
-import threading
 import time
 import uuid
-from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
+from yuxi.modules.agents.runtime.sandbox.command_result import CommandOutput
 from yuxi.modules.agents.runtime.sandbox.container import ContainerSandboxProvider
-from yuxi.sandbox_runner import engine as engine_module
+from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution, CommandIdentity, CommandRequest
 from yuxi.sandbox_runner.engine import EngineError
-from yuxi.sandbox_runner.manager import ContainerManager, SandboxConflictError, SandboxError
+from yuxi.sandbox_runner.manager import ContainerManager
 from yuxi.sandbox_runner.settings import RunnerSettings
 from yuxi.shared.datetime import utc_now
 
@@ -36,17 +36,16 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def run_owner(monkeypatch):
-    """Docker 专项固定业务准入；真实 PostgreSQL 接线由完整 E2E 验证。"""
-    row = {
-        "uid": "one",
-        "status": "running",
-        "worker_id": "integration-owner",
-        "lease_expires_at": utc_now() + timedelta(hours=1),
-        "runtime_cleanup_pending": False,
-    }
-    monkeypatch.setattr(SandboxRepository, "run_owner", lambda _self, _run_id: dict(row))
-    return row
+def activity(monkeypatch):
+    """Docker 专项固定持久活动，真实 PostgreSQL 接线另行验证。"""
+    states = {}
+    monkeypatch.setattr(RunnerCommandRepository, "health", lambda _self: None)
+    monkeypatch.setattr(
+        RunnerCommandRepository,
+        "container_activity",
+        lambda _self, container_id, *, thread_id=None: states.get(container_id, states.get(thread_id, (False, None))),
+    )
+    return states
 
 
 @pytest.fixture(scope="module")
@@ -82,7 +81,7 @@ def manager(tmp_path_factory):
             tmp_bytes=16 * 1024 * 1024,
             max_containers=8,
             max_execs=4,
-            max_lifetime_seconds=600,
+            idle_seconds=300,
             host_data_dir=str(root),
             host_skill_dir=str(root / "skills"),
             data_mount=str(root),
@@ -96,34 +95,77 @@ def manager(tmp_path_factory):
     finally:
         for container in value.list_containers()["containers"]:
             try:
-                value.remove_container(container["id"])
+                value.engine.remove_container(container["id"])
             except Exception:
                 pass
 
 
-def run(manager, run_id, command, *, timeout=30, budget=65536, stdin=None, workdir="projects/demo", python=False):
-    """执行一条测试命令并返回结构化结果。"""
-    return manager.execute(
-        uid="one",
-        run_id=run_id,
-        owner="integration-owner",
-        command_id=uuid.uuid4().hex,
-        command=command,
-        cwd=f"/home/user/workspace/{workdir}" if workdir else "/home/user",
-        workdir=workdir,
-        timeout_seconds=timeout,
-        output_budget=budget,
-        stdin_b64=base64.b64encode(stdin).decode() if stdin is not None else None,
-        python=python,
-        envs={"TEST_ENV": "value"},
-    )
+def run(manager, run_id, command, *, timeout=30, budget=65536, workdir="projects/demo"):
+    """经过 managed 入口执行真实命令并核对退出证据。"""
+    request, resource, output = managed(manager, run_id, command, timeout=timeout, budget=budget, workdir=workdir)
+    manager.execute_managed(request, resource, output.append, lambda: True)
+    output.append(b"", final=True)
+    result = manager.probe_managed(request.identity, resource, "inspect")
+    return {"output": output.snapshot.tail, "exit_code": result.exit_code, "truncated": output.snapshot.truncated}
+
+
+def managed(manager, run_id, command, *, timeout=30, budget=65536, workdir="projects/demo"):
+    """准备真实 Docker exec，使用 Runner 约定的输出与资源句柄。"""
+    identity = CommandIdentity(uuid.uuid4().hex, "one", run_id)
+    request = CommandRequest(identity, workdir, timeout, command, {"TEST_ENV": "value"})
+    resource = manager.prepare_managed(request, uuid.uuid4().hex)
+    return request, resource, CommandOutput(budget)
+
+
+def remove_environment(manager, environment_key):
+    """拆除测试拥有的容器，生产由空闲巡检负责。"""
+    for info in manager.engine.list_containers(scope=manager.scope):
+        if info["Labels"].get("yuxi.environment_key") == environment_key:
+            manager.engine.remove_container(info["Id"])
+
+
+def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch):
+    """Docker 返回 EOF 后一次退出码读取失败，另一个真实进程仍能写完文件。"""
+    value, _, directory = manager
+    run_id = uuid.uuid4().hex
+    started = directory / f"{run_id}-started"
+    done = directory / f"{run_id}-finished"
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            sibling = pool.submit(
+                run, value, run_id, f"touch {started.name}; while [ ! -f {run_id}-release ]; do sleep .1; done; printf done > {done.name}"
+            )
+            deadline = time.monotonic() + 15
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert started.exists()
+
+            def unavailable(*_args, **_kwargs):
+                """整个 Docker inspect 通道故障，控制进程也无法通过它确认退出码。"""
+                raise EngineError("injected exit-code read failure")
+
+            request, resource, output = managed(value, run_id, "printf ended")
+            value.execute_managed(request, resource, output.append, lambda: True)
+            assert output.snapshot.tail == "ended" and output.snapshot.position == 5
+            with monkeypatch.context() as patcher:
+                patcher.setattr(value.engine, "exec_status", unavailable)
+                with pytest.raises(EngineError, match="injected exit-code read failure"):
+                    value.probe_managed(request.identity, resource, "inspect")
+                assert not sibling.done()
+            try:
+                assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("exited", 0)
+            finally:
+                (directory / f"{run_id}-release").touch()
+            assert sibling.result()["exit_code"] == 0
+            assert done.read_text() == "done"
+    finally:
+        remove_environment(value, run_id)
 
 
 def test_workspace_roundtrip_isolation_and_fail_closed_canaries(manager):
     """双向字节一致，工作区外与其他用户、socket、元数据均不可达。"""
     value, _, workdir = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
 
     command = r"""
 set +e
@@ -156,11 +198,11 @@ ps -eo pid,user,args
 
     skills = run(value, run_id, "cat /home/user/skills/demo/SKILL.md")
     assert skills["output"] == "shared-skill\n"
-    value.remove_run(uid="one", run_id=run_id)
+    remove_environment(value, run_id)
 
 
 def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkeypatch):
-    """容器启动单独登记其 UID，真实 Docker 状态区分运行和退出。"""
+    """保温容器仍持有工作区挂载，删除容器后再确认用量标记。"""
     from types import SimpleNamespace
 
     from yuxi.modules.workspace.usage_changes import acknowledge_workspace_change, pending_workspace_changes
@@ -174,25 +216,26 @@ def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkey
     provider = ContainerSandboxProvider(client=SimpleNamespace(list=lambda: value.list_containers()["containers"]))
     run_id = str(uuid.uuid4())
     try:
-        container = value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
+        container = managed(value, run_id, "true")[1]
         (change,) = pending_workspace_changes()
         assert change.uid == "one" and change.generation
         assert provider.active_workspace_uids(["one", "two"]) == {"one"}
         assert run(value, run_id, "printf sandbox > usage-proof.txt")["exit_code"] == 0
         assert (workdir / "usage-proof.txt").read_bytes() == b"sandbox"
         docker = ["docker", "--host", f"unix://{value.settings.socket_path}"]
-        subprocess.run([*docker, "stop", "--time", "1", container["id"]], check=True, capture_output=True, timeout=10)
+        subprocess.run([*docker, "stop", "--time", "1", container["container_id"]], check=True, capture_output=True, timeout=10)
         # 旧版 Docker 的 stop 可能先于列表状态更新返回。
-        subprocess.run([*docker, "wait", container["id"]], check=True, capture_output=True, timeout=10)
+        subprocess.run([*docker, "wait", container["container_id"]], check=True, capture_output=True, timeout=10)
         states = {item["id"]: item["state"] for item in value.list_containers()["containers"]}
-        assert states[container["id"]] == "exited"
+        assert states[container["container_id"]] == "exited"
         assert provider.active_workspace_uids(["one", "two"]) == {"one"}
     finally:
-        value.remove_run(uid="one", run_id=run_id)
+        remove_environment(value, run_id)
 
     assert provider.active_workspace_uids(["one", "two"]) == set()
-    assert pending_workspace_changes() == [change]
-    acknowledge_workspace_change(change)
+    (latest,) = pending_workspace_changes()
+    assert latest.uid == "one" and latest.generation != change.generation
+    acknowledge_workspace_change(latest)
     assert pending_workspace_changes() == []
 
 
@@ -200,8 +243,8 @@ def test_inspect_proves_user_network_caps_and_resource_limits(manager):
     """Docker inspect 与容器内 cgroup 共同证明隔离配置。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    created = value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    inspected = json.loads(subprocess.check_output(["docker", "inspect", created["id"]], text=True))[0]
+    created = managed(value, run_id, "true")[1]
+    inspected = json.loads(subprocess.check_output(["docker", "inspect", created["container_id"]], text=True))[0]
     host = inspected["HostConfig"]
     assert inspected["Config"]["User"] == f"{value.settings.run_uid}:{value.settings.run_gid}"
     assert host["ReadonlyRootfs"] is True
@@ -231,124 +274,178 @@ def test_inspect_proves_user_network_caps_and_resource_limits(manager):
     assert "64" in result["output"]
     assert "50000 100000" in result["output"]
     assert "Read-only file system" in result["output"]
-    value.remove_run(uid="one", run_id=run_id)
+    remove_environment(value, run_id)
 
 
-def test_timeout_cancel_output_budget_and_cleanup(manager):
-    """超时与取消杀掉命令组，输出截断显式可见，删除后无容器残留。"""
+def test_timeout_output_budget_and_cleanup(manager):
+    """超时杀掉命令组，输出截断显式可见，删除后无容器残留。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    timeout = run(value, run_id, "sleep 30; echo late", timeout=2)
-    assert timeout["exit_code"] == 124
-    assert "late" not in timeout["output"]
+    natural, resource, output = managed(value, run_id, "printf prefix-middle-tail; exit 124", budget=6)
+    value.execute_managed(natural, resource, output.append, lambda: True)
+    assert value.probe_managed(natural.identity, resource, "inspect") == CommandExecution("exited", 124)
+    assert output.snapshot.tail == "e-tail"
+    assert output.snapshot.position == len("prefix-middle-tail")
+    assert output.snapshot.truncated
+
+    timed, resource, output = managed(value, run_id, "printf ready; sleep 30", timeout=1)
+    value.execute_managed(timed, resource, output.append, lambda: True)
+    assert value.probe_managed(timed.identity, resource, "inspect") == CommandExecution("timed_out")
+    assert output.snapshot.tail == "ready"
+
+    # 来宾写出超时回执后，Docker 报告主管进程被杀，两份证据冲突。
+    original = value.engine.exec_status(resource["exec_id"])
+    with patch.object(value.engine, "exec_status", return_value={**original, "ExitCode": 137}):
+        assert value.probe_managed(timed.identity, resource, "inspect") == CommandExecution("unknown")
+
     assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
-
-    truncated = run(value, run_id, "printf 'x%.0s' {1..5000}", budget=100)
-    assert truncated["truncated"] is True
-    assert len(truncated["output"]) == 100
-    assert truncated["exit_code"] == 0
-
-    command_id = uuid.uuid4().hex
-    result = {}
-    context = copy_context()
-
-    def long_running():
-        result["value"] = value.execute(
-            uid="one",
-            run_id=run_id,
-            owner="integration-owner",
-            command_id=command_id,
-            command="sleep 30; echo late",
-            cwd="/home/user",
-            workdir="projects/demo",
-            timeout_seconds=60,
-            output_budget=1024,
-            stdin_b64=None,
-            python=False,
-            envs={},
-        )
-
-    thread = threading.Thread(target=lambda: context.run(long_running))
-    thread.start()
-    time.sleep(1)
-    assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is True
-    thread.join(10)
-    assert thread.is_alive() is False
-    assert result["value"]["exit_code"] in {137, 143}
-    assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
-    assert value.remove_run(uid="one", run_id=run_id) == {"deleted": True}
-    assert value.remove_run(uid="one", run_id=run_id) == {"deleted": False, "reason": "not_found"}
+    value.release_managed(timed.identity, resource)
+    assert value.engine.inspect_container(resource["container_id"]) is not None
+    with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+        assert value.sweep_containers() == 1
+    assert value.engine.inspect_container(resource["container_id"]) is None
 
 
-def test_cancel_during_container_exec_creation_has_no_side_effect(manager):
-    """cancel 在 exec 尚未启动时不能被误认为成功，命令不能产生副作用。"""
+@pytest.mark.parametrize("grant_permit", [False, True], ids=["revoked", "cancelled_during_launch"])
+def test_stop_before_container_exec_launch_has_no_side_effect(manager, grant_permit):
+    """撤销许可和进程启动竞态都禁止真实文件副作用。"""
     value, _, workdir = manager
-    run_id = str(uuid.uuid4())
-    command_id = uuid.uuid4().hex
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    original = value.engine.create_exec
-    started = threading.Event()
+    run_id = uuid.uuid4().hex
+    target = workdir / f"should-not-exist-{run_id}"
+    request, resource, output = managed(value, run_id, f"echo side-effect > {target.name}")
 
-    def delayed(*args, **kwargs):
-        started.set()
-        time.sleep(1.5)
-        return original(*args, **kwargs)
+    def before_start():
+        """模拟 Runner 在 Docker exec 发送前收到已提交的停止。"""
+        if grant_permit:
+            assert value.probe_managed(request.identity, resource, "cancelled") == CommandExecution("cancelled")
+        return grant_permit
 
-    value.engine.create_exec = delayed
-    result = {}
+    try:
+        value.execute_managed(request, resource, output.append, before_start)
+        if grant_permit:
+            assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("cancelled")
+        assert not target.exists()
+    finally:
+        remove_environment(value, run_id)
+        target.unlink(missing_ok=True)
 
-    def execute():
-        result["value"] = value.execute(
-            uid="one",
-            run_id=run_id,
-            owner="integration-owner",
-            command_id=command_id,
-            command="echo side-effect > should-not-exist.txt; sleep 5",
-            cwd="/home/user/workspace/projects/demo",
-            workdir="projects/demo",
-            timeout_seconds=30,
-            output_budget=1024,
-            stdin_b64=None,
-            python=False,
-            envs={},
-        )
 
-    thread = threading.Thread(target=execute)
-    thread.start()
-    assert started.wait(5)
-    assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is False
-    thread.join(10)
-    assert thread.is_alive() is False
-    assert result["value"]["exit_code"] == 143
-    assert not (workdir / "should-not-exist.txt").exists()
-    value.remove_run(uid="one", run_id=run_id)
+def test_managed_stop_keeps_parallel_command_and_protects_container(manager, activity):
+    """停止只影响指定命令组，同一环境继续为兄弟进程保留。"""
+    value, _, directory = manager
+    run_id = uuid.uuid4().hex
+    stopped_ready = directory / f"{run_id}-stopped-ready"
+    sibling_ready = directory / f"{run_id}-sibling-ready"
+    release = directory / f"{run_id}-release"
+    result = directory / f"{run_id}-result"
+    unwanted = directory / f"{run_id}-unwanted"
+    script = f"trap '' TERM; touch {stopped_ready.name}; sleep 30; printf stray > {unwanted.name}"
+    target, resource, target_output = managed(value, run_id, "exec env -i /bin/sh -c " + shlex.quote(script))
+    sibling, other_resource, sibling_output = managed(
+        value,
+        run_id,
+        f"touch {sibling_ready.name}; while [ ! -f {release.name} ]; do sleep .05; done; printf survived > {result.name}",
+    )
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(value.execute_managed, target, resource, target_output.append, lambda: True)
+            second = pool.submit(value.execute_managed, sibling, other_resource, sibling_output.append, lambda: True)
+            deadline = time.monotonic() + 10
+            while not (stopped_ready.exists() and sibling_ready.exists()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert stopped_ready.exists() and sibling_ready.exists()
+            value.probe_managed(target.identity, resource, "cancelled")
+            first.result(timeout=10)
+            assert value.probe_managed(target.identity, resource, "inspect") == CommandExecution("cancelled")
+            assert not second.done() and not unwanted.exists()
+            activity[resource["container_id"]] = (True, utc_now())
+            with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+                assert value.sweep_containers() == 0
+            assert value.engine.inspect_container(resource["container_id"])["State"]["Running"]
+            release.touch()
+            second.result(timeout=10)
+            assert result.read_text() == "survived"
+            activity[resource["container_id"]] = (False, utc_now())
+            value.release_managed(sibling.identity, other_resource)
+            assert value.engine.inspect_container(other_resource["container_id"]) is not None
+    finally:
+        release.touch()
+        activity.pop(resource["container_id"], None)
+        remove_environment(value, run_id)
+        for path in (stopped_ready, sibling_ready, release, result, unwanted):
+            path.unlink(missing_ok=True)
+
+
+def test_managed_isolation_stops_frozen_supervisor_and_keeps_parallel_command(manager):
+    """常规停止卡住时，强制收尾只清理原进程组。"""
+    value, _, directory = manager
+    run_id = uuid.uuid4().hex
+    release = directory / f"{run_id}-release"
+    target, resource, target_output = managed(value, run_id, 'kill -STOP "$PPID" && printf "%s\\n" "$PPID"; exec sleep 30')
+    sibling, sibling_resource, sibling_output = managed(
+        value, run_id, f"echo ready; while [ ! -f {release.name} ]; do sleep .05; done; echo survived"
+    )
+    assert resource["container_id"] == sibling_resource["container_id"]
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(value.execute_managed, target, resource, target_output.append, lambda: True)
+        second = pool.submit(value.execute_managed, sibling, sibling_resource, sibling_output.append, lambda: True)
+        try:
+            deadline = time.monotonic() + 10
+            while not (target_output.snapshot.tail.endswith("\n") and sibling_output.snapshot.tail == "ready\n"):
+                assert time.monotonic() < deadline, "两个 Docker exec 未就绪"
+                time.sleep(0.05)
+            group = int(target_output.snapshot.tail)
+            assert run(value, run_id, f"ps -o stat= -p {group}")["output"].startswith("T")
+            # 软停止请求在送达来宾前超时，强制收尾仍须只停止原组。
+            assert value.isolate_managed(target.identity, resource) == CommandExecution("unknown")
+            info = value.engine.inspect_container(resource["container_id"])
+            assert info is not None and info["State"]["Running"], "隔离终止了同 Run 的容器"
+            first.result(timeout=10)
+            assert run(value, run_id, f"ps -eo pgid=,stat= | awk '$1 == {group} && $2 !~ /^[ZX]/'")["output"] == ""
+            release.touch()
+            second.result(timeout=10)
+            assert value.probe_managed(sibling.identity, sibling_resource, "inspect") == CommandExecution("exited", 0)
+            assert sibling_output.snapshot.tail == "ready\nsurvived\n"
+        finally:
+            remove_environment(value, run_id)
+            release.unlink(missing_ok=True)
 
 
 def test_timeout_stops_continuous_output(manager):
-    """持续输出不会无限延长执行；超时返回 124 并保留已截断输出。"""
+    """持续输出不会无限延长执行，超时保留已截断输出。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     started = time.monotonic()
-    result = run(value, run_id, "while true; do echo flood; done", timeout=2, budget=1024)
+    request, resource, output = managed(value, run_id, "while true; do echo flood; done", timeout=2, budget=1024)
+    value.execute_managed(request, resource, output.append, lambda: True)
     assert time.monotonic() - started < 15
-    assert result["exit_code"] == 124
-    assert result["truncated"] is True
-    value.remove_run(uid="one", run_id=run_id)
+    assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("timed_out")
+    assert output.snapshot.truncated
+    remove_environment(value, run_id)
 
 
-def test_idempotent_create_and_stdin_roundtrip(manager):
-    """重复 create 复用同一容器，stdin 在 Workdir 落盘后被消费删除。"""
+def test_environment_reuse_and_expiry_preserve_only_workspace(manager, activity):
+    """同会话共享临时空间，另一个会话只共享 Workdir，过期重建也保留 Workdir。"""
     value, _, workdir = manager
-    run_id = str(uuid.uuid4())
-    first = value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    second = value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    assert first["id"] == second["id"]
-    result = run(value, run_id, 'python3 -c "import sys; print(sys.stdin.buffer.read().decode())"', stdin=b"stdin-payload")
-    assert result["output"] == "stdin-payload\n"
-    assert not list(workdir.glob(".yuxi-stdin-*"))
-    value.remove_run(uid="one", run_id=run_id)
+    first, second = uuid.uuid4().hex, uuid.uuid4().hex
+    try:
+        assert run(value, first, "printf tmp > /tmp/session-proof; printf durable > workspace-proof")["exit_code"] == 0
+        original = managed(value, first, "true")[1]
+        other = managed(value, second, "true")[1]
+        assert original["container_id"] != other["container_id"]
+        assert run(value, first, "cat /tmp/session-proof")["output"] == "tmp"
+        assert run(value, second, "test ! -e /tmp/session-proof && cat workspace-proof")["output"] == "durable"
+
+        activity[original["container_id"]] = (False, utc_now())
+        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+            assert value.sweep_containers() == 2
+        replacement = managed(value, first, "true")[1]
+        assert replacement["container_id"] != original["container_id"]
+        assert run(value, first, "test ! -e /tmp/session-proof && cat workspace-proof")["output"] == "durable"
+    finally:
+        (workdir / "workspace-proof").unlink(missing_ok=True)
+        remove_environment(value, first)
+        remove_environment(value, second)
 
 
 def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
@@ -368,28 +465,28 @@ def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
     )
     run_id = str(uuid.uuid4())
     try:
-        first = value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-        second = other.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-        assert first["id"] != second["id"]
-        assert {item["id"] for item in other.list_containers()["containers"]} == {second["id"]}
-        assert first["id"] in {item["id"] for item in value.list_containers()["containers"]}
-        assert second["id"] not in {item["id"] for item in value.list_containers()["containers"]}
-        with pytest.raises(SandboxConflictError, match="部署"):
-            other.remove_container(first["id"])
-        assert other.remove_all() == 1
-        assert value.engine.inspect_container(first["id"])["State"]["Running"] is True
+        first = managed(value, run_id, "true")[1]
+        second = managed(other, run_id, "true")[1]
+        assert first["container_id"] != second["container_id"]
+        assert {item["id"] for item in other.list_containers()["containers"]} == {second["container_id"]}
+        assert first["container_id"] in {item["id"] for item in value.list_containers()["containers"]}
+        assert second["container_id"] not in {item["id"] for item in value.list_containers()["containers"]}
+        # 让两个容器都到期，验证批量回收仍只触达自己的部署范围。
+        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + other.settings.idle_seconds + 1):
+            assert other.sweep_containers() == 1
+        assert other.engine.inspect_container(second["container_id"]) is None
+        assert value.engine.inspect_container(first["container_id"])["State"]["Running"] is True
         # 同一宿主数据根的 runner 重启继续识别自己的容器。
         restarted = ContainerManager(value.settings)
-        assert restarted.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")["id"] == first["id"]
+        assert managed(restarted, run_id, "true")[1]["container_id"] == first["container_id"]
     finally:
-        value.remove_run(uid="one", run_id=run_id)
-        other.remove_run(uid="one", run_id=run_id)
+        remove_environment(value, run_id)
+        remove_environment(other, run_id)
 
 
 @pytest.mark.parametrize("ignore_term", [False, True])
-@pytest.mark.parametrize("mode", ["completed", "timeout_without_control", "disconnected"])
-def test_completed_command_stops_background_group_without_touching_parallel_command(manager, monkeypatch, ignore_term, mode):
-    """正常结束或控制请求故障下超时都停止命令组，不影响同 Run 并发命令。"""
+def test_completed_command_stops_background_group_without_touching_parallel_command(manager, ignore_term):
+    """正常结束停止清空环境的后台命令组，同 Run 并发命令可以继续。"""
     from concurrent.futures import ThreadPoolExecutor
 
     value, _, workdir = manager
@@ -408,29 +505,6 @@ def test_completed_command_stops_background_group_without_touching_parallel_comm
         "env -i /bin/sh -c " + shlex.quote(script) + " >/dev/null 2>&1 </dev/null & "
         f"while [ ! -f {ready.name} ]; do sleep .02; done; printf done; exit 7"
     )
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
-    remove = value.engine.remove_container
-    if mode == "timeout_without_control":
-        command = "exec env -i /bin/sh -c " + shlex.quote(script)
-
-        def unavailable(*_args, **_kwargs):
-            """只切断控制请求，命令流和 Workdir 仍使用真实 Docker。"""
-            raise EngineError("control request unavailable")
-
-        monkeypatch.setattr(value.engine, "run_probe", unavailable)
-        monkeypatch.setattr(value.engine, "remove_container", unavailable)
-    elif mode == "disconnected":
-        command = f"echo {prefix}; exec env -i /bin/sh -c " + shlex.quote(script)
-        feed = engine_module._FrameDecoder.feed
-
-        def disconnected(decoder, chunk):
-            """首帧真实输出后断流，保留容器内仍在运行的命令。"""
-            for payload in feed(decoder, chunk):
-                if prefix.encode() in payload:
-                    raise EngineError("stream disconnected")
-                yield payload
-
-        monkeypatch.setattr(engine_module._FrameDecoder, "feed", disconnected)
     with ThreadPoolExecutor(max_workers=1) as executor:
         parallel = executor.submit(
             run,
@@ -444,17 +518,7 @@ def test_completed_command_stops_background_group_without_touching_parallel_comm
             while not parallel_ready.exists() and not parallel.done() and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert parallel_ready.exists()
-            if mode == "disconnected":
-                with pytest.raises(SandboxError):
-                    run(value, run_id, command)
-            else:
-                result = run(value, run_id, command, timeout=1 if mode == "timeout_without_control" else 30)
-                expected = (
-                    {"output": "", "exit_code": 124, "truncated": False}
-                    if mode == "timeout_without_control"
-                    else {"output": "done", "exit_code": 7, "truncated": False}
-                )
-                assert result == expected
+            assert run(value, run_id, command) == {"output": "done", "exit_code": 7, "truncated": False}
             assert not parallel.done(), "本次命令的清理不能终止同 Run 的另一命令"
             # 返回后才允许副作用，区分取消处理期间的写入与虚假收尾。
             trigger.touch()
@@ -465,116 +529,43 @@ def test_completed_command_stops_background_group_without_touching_parallel_comm
             assert parallel_result.read_text() == "survivor"
         finally:
             release.touch()
-            monkeypatch.setattr(value.engine, "remove_container", remove)
-            value.remove_run(uid="one", run_id=run_id)
+            remove_environment(value, run_id)
             for path in (ready, late, trigger, parallel_ready, release, parallel_result):
                 path.unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize("mode", ["timeout", "cancel"])
-@pytest.mark.parametrize("ignore_term", [False, True])
-def test_cleared_environment_cannot_outlive_timeout_or_cancel(manager, mode, ignore_term):
-    """exec env -i 清除身份后仍能取消，忽略 TERM 的子进程也不能延迟写入。"""
-    value, _, workdir = manager
-    run_id = str(uuid.uuid4())
-    command_id = uuid.uuid4().hex
-    ready = workdir / f"ready-{command_id}"
-    late = workdir / f"late-{command_id}"
-    script = ("trap '' TERM; " if ignore_term else "") + f"touch {ready.name}; sleep 6; printf late > {late.name}"
-    result = {}
-    errors = []
-
-    def execute():
-        """在独立线程等待真实 exec 结果，主线程从文件确认命令已经启动。"""
-        try:
-            result.update(
-                value.execute(
-                    uid="one",
-                    run_id=run_id,
-                    owner="integration-owner",
-                    command_id=command_id,
-                    command="exec env -i /bin/sh -c " + shlex.quote(script),
-                    cwd="/home/user/workspace/projects/demo",
-                    workdir="projects/demo",
-                    timeout_seconds=2 if mode == "timeout" else 20,
-                    output_budget=1024,
-                    stdin_b64=None,
-                    python=False,
-                    envs={},
-                )
-            )
-        except Exception as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=execute)
-    started = time.monotonic()
-    thread.start()
-    try:
-        deadline = time.monotonic() + 5
-        while not ready.exists() and thread.is_alive() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert ready.exists(), errors
-        if mode == "cancel":
-            assert value.cancel_exec(uid="one", run_id=run_id, owner="integration-owner", command_id=command_id) is True
-        thread.join(8)
-        assert not thread.is_alive()
-        assert not errors
-        assert result["exit_code"] in ({124} if mode == "timeout" else {137, 143})
-        # 覆盖原命令的延迟写入窗口，回读文件而非相信取消响应。
-        time.sleep(max(0, started + 6.5 - time.monotonic()))
-        assert not late.exists()
-        assert command_id not in run(value, run_id, "ps -eo args")["output"]
-        assert run(value, run_id, "echo usable")["output"] == "usable\n"
-    finally:
-        value.remove_run(uid="one", run_id=run_id)
-        thread.join(10)
-        ready.unlink(missing_ok=True)
-        late.unlink(missing_ok=True)
-
-
-def test_reconciliation_snapshot_cannot_remove_new_attempt_container(manager, run_owner):
-    """真实旧容器快照被替换后，对账不能删除新 attempt 的容器。"""
+def test_reconciliation_snapshot_cannot_remove_replacement_container(manager, monkeypatch):
+    """真实旧容器快照被替换后，回收和迟到的控制请求都只能作用于原 ID。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
     replacement = {}
+    list_containers = value.engine.list_containers
 
-    class ReplacingClient:
-        """在枚举与清理之间模拟旧 attempt 收尾和新 attempt 创建。"""
-
-        def list(self):
-            snapshot = [item for item in value.list_containers()["containers"] if item["labels"]["yuxi.run_id"] == run_id]
-            value.remove_run(uid="one", run_id=run_id)
-            run_owner["worker_id"] = "new-owner"
-            replacement.update(value.create(uid="one", run_id=run_id, owner="new-owner", workdir="projects/demo"))
-            return snapshot
-
-        def remove_run(self, **kwargs):
-            return value.remove_run(**kwargs)
-
-        def remove_container(self, container_id):
-            return value.remove_container(container_id)
-
-    class Repository:
-        """Run 已有新 owner，旧快照因此成为清理候选。"""
-
-        def run_owner(self, _run_id):
-            return {"uid": "one", "status": "running", "worker_id": "new-owner"}
+    def replace_after_listing(*, scope):
+        """枚举后删除旧容器并用同名容器替换。"""
+        snapshot = list_containers(scope=scope)
+        monkeypatch.setattr(value.engine, "list_containers", list_containers)
+        remove_environment(value, run_id)
+        replacement.update(managed(value, run_id, "true")[1])
+        return snapshot
 
     try:
-        run_owner["worker_id"] = "old-owner"
-        old = value.create(uid="one", run_id=run_id, owner="old-owner", workdir="projects/demo")
-        ContainerSandboxProvider(client=ReplacingClient(), repository=Repository()).maintain()
-        assert replacement["id"] != old["id"]
-        assert value.engine.inspect_container(replacement["id"])["State"]["Running"] is True
+        old_request, old, output = managed(value, run_id, "printf stale")
+        monkeypatch.setattr(value.engine, "list_containers", replace_after_listing)
+        assert value.sweep_containers() == 0
+        assert replacement["container_id"] != old["container_id"]
+        assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
+        value.execute_managed(old_request, old, output.append, lambda: pytest.fail("原 Docker ID 已移除，不得领取"))
+        assert value.isolate_managed(old_request.identity, old) == CommandExecution("unknown")
+        assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
     finally:
-        value.remove_run(uid="one", run_id=run_id)
+        remove_environment(value, run_id)
 
 
 def test_pids_limit_is_enforced(manager):
     """fork 数量受到 cgroup pids 限制。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     fork_script = """import os,time
 n=0
 for _ in range(200):
@@ -591,23 +582,21 @@ print('children='+str(n))
     fork = run(value, run_id, "python3 -c " + shlex.quote(fork_script), timeout=20)
     assert "children=" in fork["output"]
     assert int(fork["output"].split("children=")[1].split()[0]) < 200
-    value.remove_run(uid="one", run_id=run_id)
+    remove_environment(value, run_id)
 
 
 def test_memory_limit_is_enforced(manager):
     """超过容器内存上限的进程被 OOM 杀死，下一次执行仍可用。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     oom = run(value, run_id, "python3 -c 'bytearray(2*1024**3)'", timeout=20)
     assert oom["exit_code"] == 137
     assert run(value, run_id, "echo recovered")["output"] == "recovered\n"
-    value.remove_run(uid="one", run_id=run_id)
+    remove_environment(value, run_id)
 
 
-def test_runner_http_contract_auth_lazy_exec_and_remove(tmp_path, monkeypatch, run_owner):
-    """真实 runner HTTP 入口要求认证，并按契约创建、执行和删除。"""
-    run_owner["worker_id"] = "http-owner"
+def test_runner_http_auth_and_retired_run_mutations(tmp_path, monkeypatch):
+    """旧的 Run 写入路径返回 404，受管容器仍可经认证查询。"""
     from fastapi.testclient import TestClient
 
     from yuxi.sandbox_runner import main as runner_main
@@ -628,71 +617,53 @@ def test_runner_http_contract_auth_lazy_exec_and_remove(tmp_path, monkeypatch, r
             os.chown(path, run_uid, run_gid)
     monkeypatch.setenv("SANDBOX_CONTAINER_UID", str(run_uid))
     monkeypatch.setenv("SANDBOX_CONTAINER_GID", str(run_gid))
-    runner_main._settings = None
-    runner_main.app.state.manager = None
+
+    @asynccontextmanager
+    async def http_only_consumer(*args):
+        """HTTP 专项隔离 ARQ，消费者由正式 Compose 用例验证。"""
+        yield
+
+    async def ready():
+        """此用例只验证内部 HTTP 的认证与命令协议。"""
+        return None
+
+    monkeypatch.setattr(runner_main, "sandbox_consumer", http_only_consumer)
+    monkeypatch.setattr(runner_main, "require_sandbox_consumer", ready)
+    monkeypatch.setenv("SANDBOX_QUEUE_SIGNING_KEY", "test-queue-signing-key-at-least-32-bytes")
+    monkeypatch.setenv("SANDBOX_BACKEND", "container")
     run_id = str(uuid.uuid4())
-    try:
-        with TestClient(runner_main.app) as client:
-            assert client.get("/v1/stats").status_code == 401
-            assert client.get("/v1/health").status_code == 401
-            headers = {"Authorization": "Bearer integration-token-1234567890"}
-            assert client.get("/v1/health", headers=headers).status_code == 200
-            created = client.post(
-                f"/v1/runs/{run_id}/container",
-                headers=headers,
-                json={"uid": "one", "owner": "http-owner", "workdir": "projects/demo"},
-            )
-            assert created.status_code == 404, "显式创建不属于 runner 对外协议"
-            executed = client.post(
-                f"/v1/runs/{run_id}/exec",
-                headers=headers,
-                json={
-                    "uid": "one",
-                    "owner": "http-owner",
-                    "command_id": uuid.uuid4().hex,
-                    "command": "printf 'http-ok\\n'",
-                    "cwd": "/home/user/workspace/projects/demo",
-                    "workdir": "projects/demo",
-                    "timeout_seconds": 10,
-                    "output_budget": 1024,
-                    "python": False,
-                    "envs": {},
-                },
-            )
-            assert executed.status_code == 200, executed.text
-            assert executed.json()["output"] == "http-ok\n"
-            piped = client.post(
-                f"/v1/runs/{run_id}/exec",
-                headers=headers,
-                json={
-                    "uid": "one",
-                    "owner": "http-owner",
-                    "command_id": uuid.uuid4().hex,
-                    "command": "import os,sys; print(os.environ['HTTP_TEST']); print(sys.stdin.read()); sys.exit(7)",
-                    "cwd": "/home/user/workspace/projects/demo",
-                    "workdir": "projects/demo",
-                    "timeout_seconds": 10,
-                    "output_budget": 1024,
-                    "stdin_b64": base64.b64encode(b"wire-input").decode(),
-                    "python": True,
-                    "envs": {"HTTP_TEST": "env-ok"},
-                },
-            )
-            assert piped.status_code == 200, piped.text
-            assert piped.json() == {"output": "env-ok\nwire-input\n", "exit_code": 7, "truncated": False}
-            removed = client.delete(f"/v1/runs/{run_id}", headers=headers, params={"uid": "one"})
-            assert removed.status_code == 200, removed.text
-            assert removed.json()["deleted"] is True
-    finally:
-        runner_main._settings = None
-        runner_main.app.state.manager = None
+    with TestClient(runner_main.app) as client:
+        assert client.get("/v1/stats").status_code == 401
+        assert client.get("/v1/health").status_code == 401
+        headers = {"Authorization": "Bearer integration-token-1234567890"}
+        assert client.get("/v1/health", headers=headers).status_code == 200
+        created = client.post(
+            f"/v1/runs/{run_id}/container",
+            headers=headers,
+            json={"uid": "one", "owner": "http-owner", "workdir": "projects/demo"},
+        )
+        assert created.status_code == 404, "显式创建不属于 runner 对外协议"
+        for path in (f"/v1/runs/{run_id}/exec", f"/v1/runs/{run_id}/exec/{uuid.uuid4().hex}/cancel"):
+            assert client.post(path, headers=headers, json={"uid": "one", "owner": "http-owner"}).status_code == 404
+        runner = runner_main.app.state.provider
+        assert runner.list_containers()["containers"] == []
+        identity = CommandIdentity(uuid.uuid4().hex, "one", run_id)
+        request = CommandRequest(identity, "projects/demo", 10, "true", {})
+        resource = runner.prepare_managed(request, uuid.uuid4().hex)
+        assert runner.engine.inspect_container(resource["container_id"]) is not None
+        removed = client.delete(f"/v1/runs/{run_id}", headers=headers, params={"uid": "one"})
+        assert removed.status_code == 404
+        listing = client.get("/v1/containers", headers=headers)
+        assert listing.status_code == 200, listing.text
+        (container,) = listing.json()["containers"]
+        assert container["id"] == resource["container_id"] and container["active"] is False
+        remove_environment(runner, run_id)
 
 
 def test_matches_plain_docker_exit_code_and_output(manager):
     """同一镜像与命令的 stdout/stderr 合并结果和退出码一致。"""
     value, _, _ = manager
     run_id = str(uuid.uuid4())
-    value.create(uid="one", run_id=run_id, owner="integration-owner", workdir="projects/demo")
     command = "printf 'out\\n'; printf 'err\\n' >&2; exit 7"
     result = run(value, run_id, command)
     plain = subprocess.run(
@@ -715,51 +686,26 @@ def test_matches_plain_docker_exit_code_and_output(manager):
     assert result["exit_code"] == plain.returncode == 7
     # 合并流保留两路内容；stdout/stderr 在 Docker 多路复用帧中的到达顺序不承诺一致。
     assert sorted(result["output"].splitlines()) == sorted(plain.stdout.splitlines())
-    value.remove_run(uid="one", run_id=run_id)
+    remove_environment(value, run_id)
 
 
-@pytest.mark.parametrize("state", ["yielded", "pending", "cancel_requested", "new_owner"])
-def test_late_exec_cannot_recreate_cleaned_run(manager, run_owner, monkeypatch, state):
-    """创建前排队的请求在清理后恢复，不能复活旧 owner 或写 Workdir。"""
-    from concurrent.futures import ThreadPoolExecutor
-
-    value, _, workdir = manager
-    run_id = str(uuid.uuid4())
-    marker = workdir / ("late-" + run_id)
-    queued = threading.Event()
-    resume = threading.Event()
-    create = value.create
-
-    def delayed_create(**kwargs):
-        """让旧请求停在实际取得 Run 锁前，模拟 executor 排队。"""
-        queued.set()
-        assert resume.wait(10)
-        return create(**kwargs)
-
-    monkeypatch.setattr(value, "create", delayed_create)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(run, value, run_id, f"printf stale > {shlex.quote(marker.name)}")
-        try:
-            assert queued.wait(10)
-            if state == "new_owner":
-                run_owner["worker_id"] = "next-owner"
-            else:
-                run_owner["status"] = state
-            run_owner["runtime_cleanup_pending"] = True
-            assert value.remove_run(uid="one", run_id=run_id)["reason"] == "not_found"
-            run_owner["runtime_cleanup_pending"] = False
-            resume.set()
-            with pytest.raises(SandboxConflictError):
-                future.result(timeout=20)
-            assert not marker.exists()
-            assert all(item["labels"]["yuxi.run_id"] != run_id for item in value.list_containers()["containers"])
-        finally:
-            resume.set()
-            value.remove_run(uid="one", run_id=run_id)
-            marker.unlink(missing_ok=True)
+def test_sweep_protects_environment_between_prepare_and_claim(manager, activity):
+    """准备好的 Docker exec 在领取前受待启动命令保护。"""
+    value, _, _ = manager
+    key = uuid.uuid4().hex
+    request, resource, output = managed(value, key, "printf claimed")
+    activity[key] = (True, None)
+    try:
+        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+            assert value.sweep_containers() == 0
+        value.execute_managed(request, resource, output.append, lambda: True)
+        assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("exited", 0)
+        assert output.snapshot.tail == "claimed"
+    finally:
+        remove_environment(value, key)
 
 
-@pytest.mark.parametrize("workdir", [None, "projects/demo", "agents/skills"])
+@pytest.mark.parametrize("workdir", ["projects/demo", "agents/skills"])
 def test_global_skill_directory_persists_between_run_containers(manager, workdir):
     """标准入口写入宿主个人目录，重建 Run 后保留，其他用户不可见。"""
     value, root, _ = manager
@@ -774,15 +720,15 @@ def test_global_skill_directory_persists_between_run_containers(manager, workdir
         )
         assert written["exit_code"] == 0, written
         assert skill.read_text() == "persistent-skill"
-        value.remove_run(uid="one", run_id=first)
+        remove_environment(value, first)
         reread = run(value, second, "cat ~/.agents/skills/directory-probe/SKILL.md", workdir=workdir)
         assert reread["exit_code"] == 0, reread
         assert reread["output"].strip() == "persistent-skill"
         assert not (root / "shared/two/workspace/agents/skills/directory-probe").exists()
         assert (root / "shared/two/workspace/secret.txt").read_text() == "other-user-secret\n"
     finally:
-        value.remove_run(uid="one", run_id=first)
-        value.remove_run(uid="one", run_id=second)
+        remove_environment(value, first)
+        remove_environment(value, second)
 
 
 def test_skills_cli_global_install_writes_real_personal_files(manager):
@@ -804,4 +750,4 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         assert removed["exit_code"] == 0, removed
         assert not directory.exists()
     finally:
-        cli.remove_run(uid="one", run_id=run_id)
+        remove_environment(cli, run_id)

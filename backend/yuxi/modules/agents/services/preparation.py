@@ -217,6 +217,7 @@ async def prepare_run_execution(
             "uid": str(user.uid),
             "actor_scope": ActorScope(uid=run.uid, app_id=run.app_id, api_key_id=run.api_key_id),
             "run_id": run.id,
+            "turn_id": run.turn_id,
             "worker_id": worker_id,
             "runtime_scope_id": run.runtime_scope_id or run.thread_id,
             "workdir_relative_path": workdir_binding.workdir_path,

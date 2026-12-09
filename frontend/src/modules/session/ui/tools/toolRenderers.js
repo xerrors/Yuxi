@@ -58,6 +58,8 @@ export const TOOL_RENDERERS = {
   cmd: ExecuteTool,
   edit_file: EditFileTool,
   execute: ExecuteTool,
+  wait_command: ExecuteTool,
+  stop_command: ExecuteTool,
   find_kb_document: FindKbDocumentTool,
   glob: GlobTool,
   grep: GrepTool,

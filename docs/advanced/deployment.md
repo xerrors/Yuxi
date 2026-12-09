@@ -39,7 +39,7 @@ YUXI_INIT_NON_INTERACTIVE=1 ./scripts/init.sh
 
 初始化脚本当前无条件要求 `SILICONFLOW_API_KEY`；即使生产使用其他供应商，也需提供该变量完成初始化，其他供应商在启动后于「系统管理 → 模型供应商」接入。
 
-Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，并配置 `CUBE_*` 连接与路径；Cube 启动命令去掉 `--profile container`。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
+Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，并配置 `CUBE_*` 连接与路径；Cube 启动命令将 `--profile container` 换为 `--profile cube`。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
 
 脚本接受环境变量覆盖，并生成缺失的 PostgreSQL、Neo4j、MinIO 凭据、两个独立应用安全密钥及 runner 认证密钥；已有非空安全密钥无效时明确失败，不自动轮换。重建时保留配置文件及原有密钥，避免用临时环境变量覆盖已有生产凭据。开关、优先级和模型 Key 输入见[常见配置](../intro/quick-start.md#常见配置)。
 
@@ -61,6 +61,9 @@ JWT_SECRET_KEY=<random-value-at-least-32-characters>
 API_KEY_DERIVATION_SECRET=<another-random-value-at-least-32-characters>
 SANDBOX_BACKEND=container
 SANDBOX_RUNNER_TOKEN=<another-random-value-at-least-32-characters>
+YUXI_ENCRYPTION_KEY=<fernet-key>
+SANDBOX_QUEUE_SIGNING_KEY=<independent-random-signing-key>
+SANDBOX_POSTGRES_PASSWORD=<independent-hex-password>
 SANDBOX_CONTAINER_IMAGE=<prebuilt-sandbox-image>
 SANDBOX_CONTAINER_IMAGE_DIGEST=sha256:<image-id>
 YUXI_INSTANCE_ID=<stable-instance-name>
@@ -117,7 +120,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 9 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 12 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -232,6 +235,25 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 ```
 
 回读版本应为 business 9 / knowledge 2。已有周期任务继续每次新建会话，保留启停状态、下一次时间和运行历史。迁移按原接收回执修正已提交但仍在派发或被标记为取消、失败的记录，并清除未提交记录的占位 Input ID。已有触发的未知派发失败次数从零开始。
+
+继续执行[对话命令迁移](#对话命令迁移)。
+
+### 对话命令迁移
+
+两种后端都需要独立的命令消费者。重新运行初始化脚本可补齐缺失的 `SANDBOX_QUEUE_SIGNING_KEY` 和 `SANDBOX_POSTGRES_PASSWORD`。Worker 和 Runner 使用同一个队列签名密钥，手动配置时使用独立的随机值，例如 `openssl rand -hex 32`。保留原 `YUXI_ENCRYPTION_KEY` 供 API 与 Worker 读取已有 OAuth 凭据。切换队列签名密钥前先排空待接手命令，再重新创建 Worker 和 Runner。
+
+内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。升级时同步调整权限，允许读取会话和项目的目录绑定以及 `agent_envs` 的 `uid` 和 `env` 列，撤销旧的 `agent_run_attempts` 读取授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。命令队列使用签名 JSON，仅携带编号。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
+
+升级前停止接收新请求，排空旧命令，核对容器和 VM 中的进程。从提供 Container 同步 Exec 的版本升级时，还需确认旧 Run 容器已回收。随后停掉 API、worker 与 Runner 并备份。以下离线迁移将 business 9、10 或 11 / knowledge 2 直接升级到 12。试用过 10 的库会保留原有回执和游标。旧任务不会重新执行，历史输出只能读取实际保留的部分。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.session_commands
+```
+
+迁移会补齐输出完整性字段，移除旧启动标记和执行批次快照列。回读版本应为 business 12 / knowledge 2。重新执行 `app-init`，再启动所选 profile，核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。Cube 部署使用 `--profile cube`。
+
+回滚到 business 10 前，排空命令并停止全部消费者，确认 `sandbox` 队列无待执行任务、原环境无遗留进程、命令表无活动记录和待清理责任。备份后为上述迁移命令追加 `--downgrade`，核对版本后切回 [business 10 最后一版](https://github.com/xerrors/Yuxi/commit/359cde9f2db749191671090efbdba691e80dc8cd) 对应的镜像。迁移会补齐旧版回执字段，保留新版退出记录和输出缺失标记。部分早期试用镜像依赖已废弃的启动和停止字段，不支持直接回滚到这些镜像。
 
 回读目标版本后，让现有 Cube VM 休眠或结束旧版本容器。重建或拉取新版 `storage-init` 镜像并重新执行服务，再部署新版 API、worker 和 runner。
 

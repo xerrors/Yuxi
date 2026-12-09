@@ -7,26 +7,38 @@ import re
 import signal
 import subprocess
 import sys
-from pathlib import Path
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpx
 import pytest
+
+from test.e2e.e2e_helpers import wait_for_consumed_input, wait_model_provider_cache
+from yuxi.infrastructure.worker_health import RUN_RECONCILIATION_SECONDS
 from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.workspace.paths import user_workspace_dir
-from test.e2e.e2e_helpers import wait_for_consumed_input, wait_model_provider_cache
 
-pytestmark = [pytest.mark.self_managed_resources, pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.timeout(240)]
+pytestmark = [pytest.mark.self_managed_resources, pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.timeout(420)]
 
 COMMANDS = {
     "CUBE_CANCEL_A": "(while :; do printf a >> cancelled.txt; sleep .1; done) & wait",
     "CUBE_SURVIVE_B": "for i in $(seq 1 40); do printf b >> survivor.txt; sleep .15; done; printf B_DONE",
-    "CUBE_CRASH_A": "(while :; do printf c >> crashed-run.txt; sleep .1; done) & wait",
+    "CUBE_CRASH_A": "(while :; do printf c >> crashed-run.txt; printf progress; sleep .1; done) & wait",
     "CUBE_THIRD": "printf third > third.txt; printf THIRD_DONE",
 }
+
+
+def active_commands(conn, uid, run_id=None):
+    """从命令业务记录核对 Runner 领取和 Cube 实际进程组，不依赖内部同步操作表。"""
+    return conn.execute(
+        "SELECT run_id,owner,output_position,process_ref->>'pgid' AS pgid,process_ref->>'generation' AS generation "
+        "FROM session_commands WHERE uid=%s AND (status='running' OR cleanup_pending) "
+        "AND (%s::text IS NULL OR run_id=%s)",
+        (uid, run_id, run_id),
+    ).fetchall()
 
 
 class CubeReplayHandler(BaseHTTPRequestHandler):
@@ -68,7 +80,7 @@ class CubeReplayHandler(BaseHTTPRequestHandler):
                         "index": 0,
                         "id": "call-cube-" + marker,
                         "type": "function",
-                        "function": {"name": "execute", "arguments": json.dumps({"command": COMMANDS[marker]})},
+                        "function": {"name": "execute", "arguments": json.dumps({"command": COMMANDS[marker], "wait_seconds": 30})},
                     }
                 ],
             }
@@ -218,7 +230,7 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                     async with asyncio.timeout(60):
                         while True:
                             with repo.connect() as conn:
-                                commands = repo.commands(conn, uid)
+                                commands = active_commands(conn, uid)
                             if commands and commands[0]["pgid"]:
                                 break
                             await asyncio.sleep(0.1)
@@ -241,7 +253,7 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
             async with asyncio.timeout(60):
                 while True:
                     with repo.connect() as conn:
-                        commands = repo.commands(conn, uid)
+                        commands = active_commands(conn, uid)
                     if len(commands) == 2 and all(command["pgid"] for command in commands):
                         break
                     await asyncio.sleep(0.1)
@@ -267,7 +279,7 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                     "SELECT s.thread_id,p.workdir_path FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.uid=%s", (uid,)
                 ).fetchall()
                 states = conn.execute("SELECT id,status,runtime_cleanup_pending FROM agent_runs WHERE uid=%s", (uid,)).fetchall()
-                assert not repo.commands(conn, uid)
+                assert not active_commands(conn, uid)
             paths = {item["thread_id"]: user_workspace_dir(uid) / item["workdir_path"] for item in project_paths}
             before = (paths[a[0]] / "cancelled.txt").read_bytes()
             await asyncio.sleep(0.3)
@@ -317,7 +329,7 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                 async with asyncio.timeout(60):
                     while True:
                         with repo.connect() as conn:
-                            commands = repo.commands(conn, uid, run_id=crashed[1]["run_id"])
+                            commands = active_commands(conn, uid, run_id=crashed[1]["run_id"])
                         if commands and commands[0]["pgid"]:
                             break
                         await asyncio.sleep(0.1)
@@ -325,6 +337,14 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                 dying = next(process for process, path in workers if owner.split(":", 1)[0] == path.read_text())
                 os.kill(dying.pid, signal.SIGKILL)
                 assert dying.wait(timeout=5) == -signal.SIGKILL
+                # 尚未裁决 Run 失败时，已接手命令继续产生并提交新输出。
+                async with asyncio.timeout(12):
+                    while True:
+                        with repo.connect() as conn:
+                            live = active_commands(conn, uid, crashed[1]["run_id"])
+                        if live and live[0]["output_position"] > commands[0]["output_position"]:
+                            break
+                        await asyncio.sleep(0.2)
                 survivor = await submit("CUBE_SURVIVE_B")
                 with repo.connect() as conn:
                     # 进程已真实死亡；加速它所属租约的过期，交给活着的 worker 正常维护。
@@ -335,13 +355,14 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                 failed = await terminal(client, headers, crashed[0], crashed[1]["turn_id"])
                 assert failed["status"] == "failed", failed
                 assert (await terminal(client, headers, survivor[0], survivor[1]["turn_id"]))["status"] == "completed"
-                async with asyncio.timeout(30):
+                # Runner 确认停止后，Worker 可能要到下一轮巡检才能清除 Run 的清理标记。
+                async with asyncio.timeout(RUN_RECONCILIATION_SECONDS + 5):
                     while True:
                         with repo.connect() as conn:
                             run = conn.execute(
                                 "SELECT runtime_cleanup_pending,error_type FROM agent_runs WHERE id=%s", (crashed[1]["run_id"],)
                             ).fetchone()
-                            remaining = repo.commands(conn, uid)
+                            remaining = active_commands(conn, uid)
                         if not run["runtime_cleanup_pending"] and not remaining:
                             break
                         await asyncio.sleep(0.1)

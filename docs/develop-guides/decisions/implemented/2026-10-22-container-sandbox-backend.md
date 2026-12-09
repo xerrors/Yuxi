@@ -4,6 +4,8 @@
 类型：feature
 Owner：backend/yuxi/modules/agents/runtime/sandbox/provider.py
 
+通用同步 Exec 和对应取消接口已由[对话命令执行决定](2026-12-07-sandbox-command-execution-phase-one.md)退役。以下保留原方案的决策背景。
+
 ## 问题
 
 现有 Agent 执行环境只有每用户持久的 Cube VM。没有 KVM 节点时，工作区文件工具仍可用，但 `execute`、依赖 shell 的 Skill 和用户环境验证全部不可用。需要一种轻量部署：不改变现有 Agent 工具面，用独立 runner 为每个 Run 提供用完即弃的容器执行环境；同时保留 Cube 作为默认强隔离后端。

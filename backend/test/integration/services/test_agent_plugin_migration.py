@@ -38,6 +38,7 @@ async def create_legacy_schema(manager):
         await conn.execute(text("DROP INDEX ix_scheduled_agent_runs_job_thread"))
         await conn.execute(text("ALTER TABLE scheduled_agent_runs ADD CONSTRAINT uq_scheduled_agent_runs_thread UNIQUE(thread_id)"))
         await conn.execute(text("ALTER TABLE scheduled_agent_runs ALTER COLUMN input_id SET NOT NULL"))
+        await conn.execute(text("DROP TABLE session_commands"))
         await conn.execute(text("DROP TABLE workspace_usage"))
         await conn.execute(text("DROP TABLE workspace_recent_files"))
         await conn.execute(text("ALTER TABLE sessions DROP COLUMN agent_state_view"))
@@ -229,6 +230,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             ("workspace_recent_files", 7),
             ("workspace_usage", 8),
             ("scheduled_task_targets", 9),
+            ("session_commands", 12),
         ):
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -243,6 +245,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
         await require_current_schema(manager)
         async with engine.connect() as conn:
             assert await conn.scalar(projection_type) == "jsonb"
+            assert await conn.scalar(text("SELECT count(*) FROM session_commands")) == 0
     finally:
         await drop_isolated_schema(schema, admin, engine)
 

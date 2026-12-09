@@ -20,7 +20,9 @@ def capacity_calls(messages, results):
                 f"import pathlib,time; p=pathlib.Path({target_gate!r}); "
                 "[time.sleep(0.1) for _ in range(900) if not p.exists()]; assert p.exists(); print('released')"
             )
-            return [("capacity-delay", "execute", {"command": command})]
+            return [("capacity-delay", "execute", {"command": command, "wait_seconds": 2})]
+        if calls := _wait_for_gate_command(results, "capacity-delay", wait_seconds=105, output="released"):
+            return calls
         if "COOP_CAPACITY_CHILD:0" in users and "capacity-mail" not in results:
             if "capacity-list" not in results:
                 return [("capacity-list", "list_sessions", {})]
@@ -73,7 +75,8 @@ def user_scope_calls(messages, results):
                     "user-write",
                     "execute",
                     {
-                        "command": "python3 -c \"from pathlib import Path; Path('cooperation-target-only.txt').write_text('TARGET_PROJECT_VERIFIED'); print(Path.cwd())\""
+                        "command": "python3 -c \"from pathlib import Path; Path('cooperation-target-only.txt')"
+                        ".write_text('TARGET_PROJECT_VERIFIED'); print(Path.cwd())\""
                     },
                 )
             ]
@@ -138,9 +141,8 @@ def parallel_wait_completion(messages, results):
                 "while not gate.exists() and time.monotonic() < deadline:\n    time.sleep(0.05)\n"
                 f"assert gate.exists(), 'parallel wait gate was not released'\nprint({output!r})"
             )
-            return [("parallel-delay", "execute", {"command": command})], output
-        assert output in str(results["parallel-delay"]), "子任务没有通过自己的阻塞点"
-        return [], output
+            return [("parallel-delay", "execute", {"command": command, "wait_seconds": 2})], output
+        return _wait_for_gate_command(results, "parallel-delay", wait_seconds=135, output=output), output
     if "parallel-create-0" not in results:
         return [
             (
@@ -164,6 +166,22 @@ def parallel_wait_completion(messages, results):
         assert result["input_id"] == created[index]["input_id"] and result["terminal"], "等待结果不属于指定 Input"
         assert result["output"] == f"PARALLEL_CHILD_RESULT_{index}", "等待结果被另一个并行中断覆盖"
     return [], OUTPUT
+
+
+def _wait_for_gate_command(results, call_id, *, wait_seconds, output):
+    """按启动回执续等同一条命令，只有成功通过阻塞点才继续。"""
+    started = json.loads(results[call_id])
+    if started["status"] == "running":
+        wait_id = f"{call_id}-wait"
+        if wait_id not in results:
+            return [(wait_id, "wait_command", {"command_id": started["command_id"], "wait_seconds": wait_seconds, "cursor": 0})]
+        finished = json.loads(results[wait_id])
+        assert finished["command_id"] == started["command_id"], finished
+    else:
+        finished = started
+    assert finished["status"] == "exited" and finished["exit_code"] == 0, finished
+    assert finished["output"].strip() == output, finished
+    return []
 
 
 class CooperationReplayHandler(BaseHTTPRequestHandler):

@@ -18,7 +18,7 @@ async def test_runner_health_failure_keeps_internal_diagnostics_in_logs(monkeypa
         """注入健康检查的底层失败，不访问实际 Docker。"""
         raise RuntimeError(private_detail)
 
-    monkeypatch.setattr(runner, "get_manager", lambda: SimpleNamespace(health=failing_health))
+    monkeypatch.setattr(runner.app.state, "provider", SimpleNamespace(health=failing_health), raising=False)
     async with serve_http(runner.app) as client:
         response = await client.get("/healthz")
     assert response.status_code == 503
@@ -30,7 +30,7 @@ async def test_runner_health_failure_keeps_internal_diagnostics_in_logs(monkeypa
 async def test_runner_health_success_preserves_readiness_payload(monkeypatch):
     """健康状态仍来自真正的 manager 结果，不能把不可用伪装成功。"""
     payload = {"ok": True, "backend": "container"}
-    monkeypatch.setattr(runner, "get_manager", lambda: SimpleNamespace(health=lambda: payload))
+    monkeypatch.setattr(runner.app.state, "provider", SimpleNamespace(health=lambda: payload), raising=False)
     async with serve_http(runner.app) as client:
         response = await client.get("/healthz")
     assert response.status_code == 200

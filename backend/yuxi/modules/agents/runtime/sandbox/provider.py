@@ -1,8 +1,7 @@
-"""沙盒后端选择、进程装配与就绪检查。"""
+"""沙盒后端选择与部署配置。"""
 
 from __future__ import annotations
 
-import asyncio
 import os
 from typing import TYPE_CHECKING
 
@@ -29,11 +28,6 @@ def get_sandbox_provider() -> SandboxProvider:
 
             _sandbox_provider = ContainerSandboxProvider()
     return _sandbox_provider
-
-
-async def check_sandbox_provider() -> None:
-    """核对所选执行节点真实就绪；镜像和资源限制由节点自身校验。"""
-    await asyncio.to_thread(get_sandbox_provider().health)
 
 
 def validate_sandbox_configuration() -> str:

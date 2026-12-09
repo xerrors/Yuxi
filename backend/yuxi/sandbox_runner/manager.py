@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import errno
 import hashlib
 import os
@@ -12,44 +10,48 @@ import socket
 import stat
 import threading
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
 from yuxi.infrastructure.filesystem import open_directory_fd
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
+from yuxi.modules.agents.runtime.sandbox.managed_process import (
+    GUEST_ENV_PREFIX,
+    CommandExecution,
+    CommandIdentity,
+    CommandRequest,
+    confirm_command_exit,
+    guest_probe_command,
+    guest_run_command,
+    parse_command_probe,
+)
 from yuxi.modules.workspace.paths import normalize_workdir_path, workspace_uid_dirname
-from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, normalize_runtime_path
-from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mutation
-from yuxi.sandbox_runner.engine import DockerEngine, EngineError, ExecDeadlineExceeded
+from yuxi.modules.workspace.runtime_paths import PERSONAL_SKILLS_PATH, normalize_runtime_path, runtime_workdir_path
+from yuxi.modules.workspace.usage_changes import workspace_mutation
+from yuxi.sandbox_runner.engine import DockerEngine, EngineError
 from yuxi.sandbox_runner.settings import RunnerSettings
-from yuxi.shared.datetime import utc_now
+from yuxi.shared.datetime import format_utc_datetime
 
-RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ENVIRONMENT_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 MAX_COMMAND_BYTES = 4 * 1024 * 1024
-MAX_STDIN_BYTES = 100 * 1024 * 1024
-MAX_OUTPUT_BUDGET = 160 * 1024 * 1024
 MAX_ENV_BYTES = 1024 * 1024
 MAX_TIMEOUT_SECONDS = 3600
 RESERVED_ENV_KEYS = frozenset({"YUXI_EXECUTION_ID", "YUXI_RUN_ID", "YUXI_UID"})
 CONTAINER_NAME_PREFIX = "yuxi-sandbox-"
+_INIT_PERSONAL_SKILLS = f"mkdir -p /home/user/.agents && ln -sT {PERSONAL_SKILLS_PATH} /home/user/.agents/skills"
 
-_EXEC_WRAPPER = """import os,signal,subprocess,sys,time
+_SKILL_EXEC_WRAPPER = """import os,signal,subprocess,sys,time
 from pathlib import Path
 if os.getpgrp()!=os.getpid():
     os.setpgid(0,0)
-path=sys.argv[1]
-if path:
-    fd=os.open(path,os.O_RDONLY)
-    os.dup2(fd,0)
-    os.close(fd)
-    os.unlink(path)
-# 父进程保留可信身份，子命令 exec/env -i 不会移除可定位的进程组 leader。
-process=subprocess.Popen(sys.argv[3:])
+process=subprocess.Popen(sys.argv[2:])
 try:
-    code=process.wait(timeout=int(sys.argv[2]))
+    code=process.wait(timeout=int(sys.argv[1]))
 except subprocess.TimeoutExpired:
     code=124
 def followers():
@@ -73,65 +75,6 @@ if followers(): raise RuntimeError('ordinary child processes remain')
 sys.exit(code if code>=0 else 128-code)
 """
 
-_KILL_SCRIPT = """import os,signal,sys,time
-marker=("YUXI_EXECUTION_ID="+sys.argv[1]).encode()
-def groups():
-    found=set()
-    for name in os.listdir('/proc'):
-        if not name.isdigit():
-            continue
-        pid=int(name)
-        if pid==os.getpid():
-            continue
-        try:
-            env=open('/proc/%d/environ'%pid,'rb').read().split(b'\\0')
-        except OSError:
-            continue
-        if marker not in env:
-            continue
-        try:
-            found.add(os.getpgid(pid))
-        except OSError:
-            pass
-    return found
-targets=groups()
-def live_groups():
-    found=set()
-    for name in os.listdir('/proc'):
-        if not name.isdigit():
-            continue
-        try:
-            data=open('/proc/'+name+'/stat').read()
-            fields=data[data.rfind(')')+2:].split()
-            group=int(fields[2])
-        except (OSError,ValueError,IndexError):
-            continue
-        if fields[0] not in ('Z','X') and group in targets:
-            found.add(group)
-    return found
-def signal_all(sig):
-    failed=False
-    for group in live_groups():
-        try:
-            os.killpg(group,sig)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            failed=True
-    return failed
-if not targets:
-    sys.exit(3)
-signal_all(signal.SIGTERM)
-for _ in range(10):
-    if not live_groups():
-        sys.exit(0)
-    time.sleep(0.1)
-if signal_all(signal.SIGKILL):
-    sys.exit(1)
-time.sleep(0.2)
-sys.exit(1 if live_groups() else 0)
-"""
-
 
 class SandboxError(RuntimeError):
     """runner 对调用方暴露的受控错误。"""
@@ -146,7 +89,7 @@ class SandboxValidationError(SandboxError):
 
 
 class SandboxConflictError(SandboxError):
-    """Run、owner、标签或容器状态冲突。"""
+    """环境归属、挂载或容器状态冲突。"""
 
     status_code = 409
 
@@ -163,13 +106,13 @@ class ContainerManager:
     def __init__(self, settings: RunnerSettings, engine: DockerEngine | None = None):
         """校验镜像与挂载根，缓存不可变的镜像 ID。"""
         self.settings = settings
-        self.repository = SandboxRepository()
+        self.repository = RunnerCommandRepository()
         self.engine = engine or DockerEngine(settings.socket_path)
         self._exec_lock = threading.Lock()
         self._lock_guard = threading.Lock()
-        self._run_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._environment_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._capacity_lock = threading.Lock()
-        self._execs: dict[tuple[str, str], dict] = {}
+        self._active_execs: set[tuple[str, str]] = set()
         self.local_data_root = self._local_root(settings.data_mount)
         self.local_skill_root = self._local_skill_root(settings.skill_mount)
         self.host_data_root = self._host_root(settings.data_mount, settings.host_data_dir)
@@ -187,8 +130,7 @@ class ContainerManager:
     def health(self) -> dict:
         """确认 daemon 与启动时固定的镜像仍然可用。"""
         self.engine.ping()
-        # run_owner("") 不取行锁，用一次真实查询证明 repository 与 PostgreSQL 连通。
-        self.repository.run_owner("")
+        self.repository.health()
         identity = self.engine.image_identity(self.image_id)
         if identity["id"] != self.image_id:
             raise SandboxError("sandbox 镜像 ID 已改变")
@@ -202,48 +144,6 @@ class ContainerManager:
             "max_containers": self.settings.max_containers,
         }
 
-    def create(self, *, uid: str, run_id: str, owner: str, workdir: str | None) -> dict:
-        """幂等确保 Run 容器运行，返回容器标识与标签。"""
-        normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
-        with self._run_lock(run_id):
-            self._validate_run_owner(uid, run_id, owner)
-            existing = self._inspect_existing(run_id)
-            if existing is not None:
-                self._assert_labels(existing, uid=uid, run_id=run_id, owner=owner, workdir=normalized)
-                if self._container_running(existing):
-                    return self._summary(existing)
-                self.engine.remove_container(existing["Id"])
-            with self._capacity_lock:
-                if self._running_count() >= self.settings.max_containers:
-                    raise SandboxCapacityError("容器并发已达到部署上限")
-                with workspace_mutation(uid, data_root=self.local_data_root):
-                    config = self._container_config(uid=uid, run_id=run_id, owner=owner, workdir=normalized)
-                    created = self.engine.create_container(name=self._container_name(run_id), config=config)
-                    container_id = created["Id"]
-                    try:
-                        self.engine.start_container(container_id)
-                        # HOME 为 tmpfs；必须在挂载完成后、接受用户命令前建立 CLI 入口。
-                        exit_code, _ = self.engine.run_probe(
-                            container_id,
-                            cmd=[
-                                "/bin/sh",
-                                "-ec",
-                                f"mkdir -p /home/user/.agents && ln -s {PERSONAL_SKILLS_PATH} /home/user/.agents/skills",
-                            ],
-                            env=[],
-                            workdir="/home/user",
-                            user=config["User"],
-                        )
-                        if exit_code != 0:
-                            raise SandboxError("个人 Skill 目录映射失败")
-                    except Exception:
-                        self.engine.remove_container(container_id)
-                        raise
-            info = self.engine.inspect_container(container_id)
-            if info is None or not self._container_running(info):
-                raise SandboxError("容器启动后未运行")
-            return self._summary(info)
-
     def fetch_skills(self, *, uid: str, request_id: str, args: list[str]) -> dict:
         """只运行固定获取 CLI，独占请求挂载，结束和异常均销毁容器。"""
         self._validate_uid(uid)
@@ -251,7 +151,7 @@ class ContainerManager:
             raise SandboxValidationError("Skill 获取请求标识非法")
         self._validate_skill_cli_args(args)
         workdir = f".remote-skills/{request_id}"
-        local, host = self._validated_workdir(workspace_uid_dirname(uid), workdir)
+        local, host, _ = self._validated_workdir(workspace_uid_dirname(uid), workdir)
         directory_fd = open_directory_fd(local, ("workspace",))
         os.close(directory_fd)
 
@@ -282,7 +182,7 @@ class ContainerManager:
         try:
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=["python3", "-c", _EXEC_WRAPPER, "", "300", "/usr/local/bin/skills", *args[3:]],
+                cmd=["python3", "-c", _SKILL_EXEC_WRAPPER, "300", "/usr/local/bin/skills", *args[3:]],
                 env=[
                     f"HOME={home}",
                     "CI=1",
@@ -306,252 +206,298 @@ class ContainerManager:
         finally:
             self.engine.remove_container(container_id)
 
-    def execute(
-        self,
-        *,
-        uid: str,
-        run_id: str,
-        owner: str,
-        command_id: str,
-        command: str,
-        cwd: str,
-        workdir: str | None,
-        timeout_seconds: int,
-        output_budget: int,
-        stdin_b64: str | None,
-        python: bool,
-        envs: dict[str, str],
-    ) -> dict:
-        """确保容器后执行命令，返回合并输出、退出码与截断。"""
-        normalized = self._validate_request(uid=uid, run_id=run_id, owner=owner, workdir=workdir)
-        self._validate_command(command_id, command, timeout_seconds, output_budget)
-        normalized_cwd = self._container_cwd(cwd)
-        stdin_data = self._decode_stdin(stdin_b64)
-        if stdin_data is not None and normalized is None:
-            raise SandboxValidationError("stdin 需要已绑定的 Workdir 挂载")
-        trusted_env = self._trusted_env(envs, command_id=command_id, run_id=run_id, uid=uid)
-        container = self.create(uid=uid, run_id=run_id, owner=owner, workdir=normalized)
-        container_id = container["id"]
-        safe_uid = workspace_uid_dirname(uid)
-        local_workdir = None
-        if normalized:
-            local_workdir, _ = self._validated_workdir(safe_uid, normalized)
-        stdin_local = None
-        stdin_path = ""
-        if stdin_data is not None and local_workdir is not None:
-            filename = f".yuxi-stdin-{run_id}-{command_id}"
-            stdin_local = local_workdir / filename
-            stdin_path = f"/home/user/workspace/{normalized}/{filename}"
-        key = (run_id, command_id)
-        with self._exec_lock:
-            if sum(1 for item in self._execs.values() if item["run_id"] == run_id) >= self.settings.max_execs:
-                raise SandboxCapacityError("同一 Run 的并发命令已达到上限")
-            if key in self._execs:
-                raise SandboxConflictError("command_id 已存在")
-            self._execs[key] = {
-                "run_id": run_id,
-                "container_id": container_id,
-                "uid": uid,
-                "owner": owner,
-                "cancel": threading.Event(),
-                "timed_out": False,
-                "exec_id": None,
-                "started": False,
-            }
-        timer = None
+    def prepare_managed(self, request: CommandRequest, ref: str) -> dict:
+        """在环境锁内确认挂载并分配 exec 句柄，不启动来宾进程。"""
+        identity = request.identity
+        self._validate_uid(identity.uid)
+        name = self._environment_name(identity.uid, identity.environment_key)
+        self._validate_command(identity.command_id, request.command, request.timeout)
         try:
-            if stdin_local is not None and stdin_data is not None:
-                with workspace_mutation(uid, data_root=self.local_data_root):
-                    self._write_stdin(stdin_local, stdin_data)
-            executable = "/usr/bin/python3" if python else "/bin/bash"
-            args = ["-c", command] if python else ["-lc", command]
-            cmd = ["/usr/bin/python3", "-I", "-c", _EXEC_WRAPPER, stdin_path, str(timeout_seconds), executable, *args]
+            workdir = normalize_workdir_path(request.workdir)
+        except ValueError as exc:
+            raise SandboxValidationError("workdir 非法") from exc
+        cwd = self._container_cwd(runtime_workdir_path(workdir))
+        env = self._trusted_env(request.envs, command_id=identity.command_id, uid=identity.uid)
+        with self._environment_lock(name), workspace_mutation(identity.uid, data_root=self.local_data_root):
+            container_id = self._ensure_environment(identity.uid, identity.environment_key, workdir, name)
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=cmd,
-                env=trusted_env,
-                workdir=normalized_cwd,
+                cmd=guest_run_command(request, ref),
+                env=[f"{GUEST_ENV_PREFIX}{entry}" for entry in env],
+                workdir=cwd,
                 user=f"{self.settings.run_uid}:{self.settings.run_gid}",
             )
-            with self._exec_lock:
-                entry = self._execs.get(key)
-                if entry is not None:
-                    entry["exec_id"] = exec_id
-                    cancel_before_start = entry["cancel"].is_set()
-                else:
-                    cancel_before_start = True
-            if cancel_before_start:
-                return {"output": "", "exit_code": 143, "truncated": False}
-            with self._exec_lock:
-                entry = self._execs.get(key)
-                if entry is not None:
-                    entry["started"] = True
-            timer = threading.Timer(timeout_seconds, self._timeout, args=(run_id, command_id))
-            timer.daemon = True
-            timer.start()
-            try:
-                # 读取窗口与截止时间都比命令超时多留余量，给容器内收尾和取消确认留出时间。
-                output, truncated = self.engine.start_exec(
-                    exec_id,
-                    read_timeout=timeout_seconds + 30,
-                    output_budget=output_budget,
-                    deadline=time.monotonic() + timeout_seconds + 5,
-                )
-                exit_code = self.engine.inspect_exec(exec_id)
-            except ExecDeadlineExceeded as exc:
-                if not self._cancel_until_ack(run_id, command_id):
-                    self.engine.remove_container(container_id)
-                    raise SandboxError("命令停止未确认，已销毁本 Run 容器；同 Run 的其他命令也会失败") from exc
-                with self._exec_lock:
-                    entry = self._execs.get(key)
-                    if entry is not None:
-                        entry["timed_out"] = True
-                return {"output": exc.output.decode("utf-8", errors="replace"), "exit_code": 124, "truncated": exc.truncated}
-            except Exception as exc:
-                with self._exec_lock:
-                    entry = self._execs.get(key) or {}
-                    timed_out = bool(entry.get("timed_out"))
-                    cancelled = bool(entry.get("cancel") and entry["cancel"].is_set())
-                if not self._cancel_until_ack(run_id, command_id):
-                    self.engine.remove_container(container_id)
-                    raise SandboxError("命令停止未确认，已销毁本 Run 容器；同 Run 的其他命令也会失败") from exc
-                if timed_out or cancelled:
-                    return {"output": "", "exit_code": 124 if timed_out else 137, "truncated": False}
-                raise self._translate_error(exc) from exc
-            with self._exec_lock:
-                timed_out = bool((self._execs.get(key) or {}).get("timed_out"))
-            return {
-                "output": output.decode("utf-8", errors="replace"),
-                "exit_code": 124 if timed_out else exit_code,
-                "truncated": truncated,
-            }
-        finally:
-            if timer is not None:
-                timer.cancel()
-            with self._exec_lock:
-                self._execs.pop(key, None)
-            if stdin_local is not None:
-                with workspace_cleanup(uid, data_root=self.local_data_root):
-                    self._delete_stdin_file(stdin_local)
+        return {"backend": "container", "container_id": container_id, "exec_id": exec_id, "ref": ref}
 
-    def cancel_exec(self, *, uid: str, run_id: str, owner: str, command_id: str, raise_on_failure: bool = True) -> bool:
-        """只杀掉带本次执行标识的容器内进程组。"""
+    def execute_managed(
+        self,
+        request: CommandRequest,
+        resource: dict,
+        observe: Callable[[bytes], None],
+        before_start: Callable[[], bool],
+        process_started: Callable[[int], None] | None = None,
+    ) -> None:
+        """执行已领取的 Docker exec，退出码由 probe_managed 独立核验。"""
+        identity = request.identity
+        container_id = resource["container_id"]
+        key = (container_id, identity.command_id)
         with self._exec_lock:
-            entry = self._execs.get((run_id, command_id))
-            if entry is None:
-                return False
-            if entry["uid"] != uid or entry["owner"] != owner:
-                raise SandboxConflictError("命令不属于当前 Run attempt")
-            entry["cancel"].set()
-            container_id = entry["container_id"]
-            exec_id = entry["exec_id"]
-            started = entry["started"]
-        if exec_id is None or not started:
-            return False
+            if key in self._active_execs or sum(current == container_id for current, _ in self._active_execs) >= self.settings.max_execs:
+                raise SandboxCapacityError("同一环境的并发命令已达到上限")
+            self._active_execs.add(key)
         try:
-            exit_code, output = self.engine.run_probe(
-                container_id,
-                cmd=["/usr/bin/python3", "-I", "-c", _KILL_SCRIPT, command_id],
-                env=[],
-                workdir="/tmp",
-                user=f"{self.settings.run_uid}:{self.settings.run_gid}",
-                timeout=15,
-            )
+            with workspace_mutation(identity.uid, data_root=self.local_data_root):
+                name = self._environment_name(identity.uid, identity.environment_key)
+                with self._environment_lock(name):
+                    if self._managed_container(identity, resource) is None or not before_start():
+                        return
+                self.engine.start_exec(
+                    resource["exec_id"],
+                    read_timeout=request.timeout + 10,
+                    output_budget=0,
+                    deadline=time.monotonic() + request.timeout + 10,
+                    observe=observe,
+                )
+        finally:
+            with self._exec_lock:
+                self._active_execs.remove(key)
+
+    def probe_managed(self, identity: CommandIdentity, resource: dict, mode: str) -> CommandExecution:
+        """仅探测原容器的独立命令组；容器消失意味着资源已隔离。"""
+        info = self._managed_container(identity, resource)
+        if info is None or not self._container_running(info):
+            return CommandExecution("unknown")
+        exec_id = self.engine.create_exec(
+            resource["container_id"],
+            cmd=guest_probe_command(resource["ref"], mode),
+            env=[],
+            workdir="/tmp",
+            user=f"{self.settings.run_uid}:{self.settings.run_gid}",
+        )
+        # 仅控制探针输出协议回执，原 exec 的 inspect 断开时仍能核实进程组。
+        output, truncated = self.engine.start_exec(exec_id, read_timeout=5, output_budget=128, deadline=time.monotonic() + 5)
+        if truncated:
+            raise SandboxError("容器内命令状态超出探针限制")
+        result = parse_command_probe(output)
+        if mode == "purge" or result.status == "running":
+            return result
+        try:
+            original = self.engine.exec_status(resource["exec_id"])
         except EngineError as exc:
-            if raise_on_failure:
-                raise SandboxError("容器内命令取消失败") from exc
-            return False
-        if exit_code == 3:
-            # 进程尚未出现或已经结束；调用方需要继续重试或读取真实终态。
-            return False
-        if exit_code != 0 and raise_on_failure:
-            raise SandboxError(f"容器内命令组未终止：{output.strip()[:200]}")
-        return exit_code == 0
+            if exc.status_code != 404:
+                raise
+            return result
+        if original.get("ContainerID") != resource["container_id"]:
+            raise SandboxConflictError("原 Docker exec 所属容器未确认")
+        if original["Running"]:
+            return CommandExecution("running")
+        return confirm_command_exit(result, original.get("ExitCode"))
 
-    def remove_run(self, *, uid: str, run_id: str, owner: str | None = None) -> dict:
-        """幂等删除 Run 容器；owner 存在时只删除同 attempt 的容器。"""
-        self._validate_identifier(run_id, "run_id")
-        safe_uid = workspace_uid_dirname(self._validate_uid(uid))
-        with self._run_lock(run_id):
-            info = self._inspect_existing(run_id)
-            if info is None:
-                return {"deleted": False, "reason": "not_found"}
-            labels = self._labels(info)
-            if labels.get("yuxi.scope") != self.scope:
-                raise SandboxConflictError("拒绝删除其他部署或未标注部署的容器")
-            if labels.get("yuxi.uid") != safe_uid or labels.get("yuxi.managed") != "true":
-                raise SandboxConflictError("容器标签与请求用户不匹配")
-            if owner and labels.get("yuxi.owner") != owner:
-                return {"deleted": False, "reason": "owner_mismatch"}
-            self._cleanup_stdin_dir(labels, run_id)
-            self.engine.remove_container(info["Id"])
-            return {"deleted": True}
+    def isolate_managed(self, identity: CommandIdentity, resource: dict) -> CommandExecution:
+        """优先强制停止原进程组，清理无法确认时按原容器 ID 隔离。"""
+        try:
+            result = self.probe_managed(identity, resource, "force")
+            # guest 发出 SIGKILL 后，Docker 仍可能短暂报告原 exec 正在运行。
+            deadline = time.monotonic() + 0.5
+            while result.status == "running" and time.monotonic() < deadline:
+                time.sleep(0.05)
+                result = self.probe_managed(identity, resource, "inspect")
+            if result.status != "running":
+                return result
+        except SandboxConflictError:
+            raise
+        except Exception:
+            # 探针不可用时，仍可在复核标签后隔离原容器。
+            pass
 
-    def remove_container(self, container_id: str) -> dict:
-        """按容器 ID 删除受管容器，用于 label 异常兜底。"""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", container_id):
-            raise SandboxValidationError("container_id 格式非法")
-        info = self.engine.inspect_container(container_id)
+        name = self._environment_name(identity.uid, identity.environment_key)
+        with self._environment_lock(name):
+            if self._managed_container(identity, resource) is not None:
+                self.engine.remove_container(resource["container_id"])
+        return CommandExecution("unknown")
+
+    def release_managed(self, identity: CommandIdentity, resource: dict | None) -> None:
+        """终态提交后释放原容器的来宾回执，容器由空闲巡检回收。"""
+        if resource is not None:
+            self.probe_managed(identity, resource, "purge")
+
+    def _managed_container(self, identity: CommandIdentity, resource: dict) -> dict | None:
+        """只接受同一环境的原 Docker 容器，兼顾升级前已持久化的命令。"""
+        if resource.get("backend") != "container" or not re.fullmatch(r"[0-9a-f]{32}", resource["ref"]):
+            raise SandboxConflictError("原命令容器引用无效")
+        info = self.engine.inspect_container(resource["container_id"])
         if info is None:
-            return {"deleted": False, "reason": "not_found"}
+            return None
         labels = self._labels(info)
-        if labels.get("yuxi.managed") != "true" or labels.get("yuxi.scope") != self.scope:
-            raise SandboxConflictError("拒绝删除非本部署管理的容器")
-        self._cleanup_stdin_dir(labels, str(labels.get("yuxi.run_id") or ""))
-        self.engine.remove_container(container_id)
-        return {"deleted": True}
+        if (
+            info.get("Id") != resource["container_id"]
+            or labels.get("yuxi.managed") != "true"
+            or labels.get("yuxi.scope") != self.scope
+            or labels.get("yuxi.uid") != workspace_uid_dirname(identity.uid)
+        ):
+            raise SandboxConflictError("原命令容器归属无法确认")
+        purpose = labels.get("yuxi.purpose")
+        if (
+            purpose == "session"
+            and labels.get("yuxi.environment_key") == identity.environment_key
+            and labels.get("yuxi.environment_name") == self._environment_name(identity.uid, identity.environment_key)
+        ):
+            return info
+        if purpose is None and labels.get("yuxi.run_id") and labels.get("yuxi.owner"):
+            return info
+        raise SandboxConflictError("原命令容器归属无法确认")
 
     def list_containers(self) -> dict:
-        """返回受管容器、状态和完整 label。"""
-        result = []
-        for info in self.engine.list_containers(scope=self.scope):
-            result.append(
-                {
-                    "id": info.get("Id", ""),
-                    "state": str(info.get("State", "unknown")).lower(),
-                    "labels": info.get("Labels") or {},
-                }
-            )
-        return {"containers": result}
-
-    def remove_all(self) -> int:
-        """关闭 runner 时移除全部受管容器，避免长命令阻塞进程退出。"""
-        removed = 0
+        """读取受管容器的物理状态和实际命令或清理占用。"""
+        containers = []
         for info in self.engine.list_containers(scope=self.scope):
             labels = info.get("Labels") or {}
-            self._cleanup_stdin_dir(labels, str(labels.get("yuxi.run_id") or ""))
-            self.engine.remove_container(info["Id"])
-            removed += 1
-        return removed
+            state = str(info.get("State", "unknown")).lower()
+            container_id = info["Id"]
+            last_active = None
+            idle_deadline = None
+            if labels.get("yuxi.purpose") == "skill-fetch":
+                active = state == "running"
+            else:
+                active, last_active = self._container_activity(container_id, labels)
+                if last_active is not None and not active:
+                    idle_deadline = last_active + timedelta(seconds=self.settings.idle_seconds)
+            containers.append(
+                {
+                    "id": container_id,
+                    "state": state,
+                    "labels": labels,
+                    "active": active,
+                    "last_active_at": format_utc_datetime(last_active),
+                    "idle_deadline_at": format_utc_datetime(idle_deadline),
+                }
+            )
+        return {"containers": containers}
 
     def stats(self) -> dict[str, int]:
-        """运行中与全部受管容器数量。"""
+        """统计当前部署运行中的容器和全部受管容器。"""
         containers = self.engine.list_containers(scope=self.scope)
         running = sum(str(item.get("State", "")).lower() == "running" for item in containers)
         return {"active_containers": running, "total_containers": len(containers)}
 
-    def remove_expired(self) -> int:
-        """删除超过最大存活时间的受管容器，兜底 worker 长时间失联。"""
+    def sweep_containers(self) -> int:
+        """逐个复核原 Docker ID，回收空闲环境和已排空的旧 Run 容器。"""
         removed = 0
-        now = time.time()
-        for info in self.engine.list_containers(scope=self.scope):
-            labels = info.get("Labels") or {}
+        failures = []
+        for snapshot in self.engine.list_containers(scope=self.scope):
             try:
-                created_at = float(labels.get("yuxi.created_at") or 0)
-            except ValueError:
-                created_at = 0
-            expired = created_at > 0 and now - created_at > self.settings.max_lifetime_seconds
-            if labels.get("yuxi.purpose") == "skill-fetch":
-                try:
-                    expired = float(labels.get("yuxi.expires_at") or 0) <= now
-                except ValueError:
-                    expired = True
-            if not expired:
-                continue
-            self._cleanup_stdin_dir(labels, str(labels.get("yuxi.run_id") or ""))
-            self.engine.remove_container(info["Id"])
-            removed += 1
+                container_id = snapshot["Id"]
+                labels = snapshot.get("Labels") or {}
+                name = container_id
+                if labels.get("yuxi.purpose") == "session":
+                    name = labels["yuxi.environment_name"]
+                with self._environment_lock(name):
+                    removed += self._sweep_container(container_id, name)
+            except Exception as exc:
+                failures.append(exc)
+        if failures:
+            raise ExceptionGroup("容器沙盒清扫未完成", failures)
         return removed
+
+    def _ensure_environment(self, uid: str, environment_key: str, workdir: str, name: str) -> str:
+        """在环境锁内按当前挂载配置复用或创建容器，返回物理 Docker ID。"""
+        config = self._container_config(uid=uid, environment_key=environment_key, workdir=workdir, name=name)
+        existing = self.engine.inspect_container(name)
+        if existing is not None:
+            labels = self._labels(existing)
+            expected = config["Labels"]
+            for key in (
+                "yuxi.managed",
+                "yuxi.scope",
+                "yuxi.uid",
+                "yuxi.purpose",
+                "yuxi.environment_key",
+                "yuxi.environment_name",
+                "yuxi.workdir",
+            ):
+                if labels.get(key) != expected[key]:
+                    raise SandboxConflictError(f"同名容器标签冲突：{key}")
+            if self._container_running(existing):
+                if labels.get("yuxi.mounts") == expected["yuxi.mounts"]:
+                    return existing["Id"]
+                active, _ = self.repository.container_activity(existing["Id"])
+                if active:
+                    raise SandboxConflictError("容器挂载已变化且仍有待结清的命令")
+            self.engine.remove_container(existing["Id"])
+
+        with self._capacity_lock:
+            if self._running_count() >= self.settings.max_containers:
+                raise SandboxCapacityError("容器并发已达到部署上限")
+            container_id = self.engine.create_container(name=name, config=config)["Id"]
+            try:
+                self.engine.start_container(container_id)
+                exit_code, _ = self.engine.run_probe(
+                    container_id,
+                    cmd=["/bin/sh", "-ec", _INIT_PERSONAL_SKILLS],
+                    env=[],
+                    workdir="/home/user",
+                    user=config["User"],
+                )
+                if exit_code != 0:
+                    raise SandboxError("个人 Skill 目录映射失败")
+                info = self.engine.inspect_container(container_id)
+                if info is None or info["Id"] != container_id or not self._container_running(info):
+                    raise SandboxError("容器启动后未运行")
+            except Exception:
+                self.engine.remove_container(container_id)
+                raise
+        return container_id
+
+    def _sweep_container(self, container_id: str, name: str) -> bool:
+        """在环境锁内复核最新标签和持久命令状态，拒绝删除占用中的容器。"""
+        info = self.engine.inspect_container(container_id)
+        if info is None or info["Id"] != container_id:
+            return False
+        labels = self._labels(info)
+        if labels.get("yuxi.managed") != "true" or labels.get("yuxi.scope") != self.scope:
+            return False
+
+        now = time.time()
+        purpose = labels.get("yuxi.purpose")
+        if purpose == "skill-fetch":
+            if self._label_timestamp(labels, "yuxi.expires_at") > now:
+                return False
+        elif purpose == "session":
+            if labels.get("yuxi.environment_name") != name:
+                return False
+            active, last_active = self._container_activity(container_id, labels)
+            if active:
+                return False
+            if self._container_running(info) and last_active is not None and now < last_active.timestamp() + self.settings.idle_seconds:
+                return False
+        else:
+            # 升级前的 Run 容器不再复用，等待原命令与清理责任排空。
+            if purpose is not None or not (labels.get("yuxi.run_id") and labels.get("yuxi.owner")):
+                return False
+            active, _ = self.repository.container_activity(container_id)
+            if active:
+                return False
+        self.engine.remove_container(container_id)
+        return True
+
+    def _container_activity(self, container_id: str, labels: dict) -> tuple[bool, datetime | None]:
+        """持久命令终态提供空闲起点，未领取的容器从创建时间算起。"""
+        thread_id = None
+        if labels.get("yuxi.purpose") == "session":
+            thread_id = labels.get("yuxi.environment_key") or None
+        active, observed = self.repository.container_activity(container_id, thread_id=thread_id)
+        if observed is not None:
+            return active, observed
+        created = self._label_timestamp(labels, "yuxi.created_at")
+        return active, datetime.fromtimestamp(created, tz=UTC) if created > 0 else None
+
+    @staticmethod
+    def _label_timestamp(labels: dict, key: str) -> float:
+        """解析清扫时间标签，无效值按缺省时间处理。"""
+        try:
+            return float(labels.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
 
     @staticmethod
     def _validate_skill_cli_args(args: list[str]) -> None:
@@ -577,9 +523,10 @@ class ContainerManager:
             if selections[index] != "--skill" or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", selections[index + 1]) is None:
                 raise SandboxValidationError("Skills CLI 技能选择非法")
 
-    def _container_config(self, *, uid: str, run_id: str, owner: str, workdir: str | None) -> dict:
+    def _container_config(self, *, uid: str, environment_key: str, workdir: str, name: str) -> dict:
         """装配固定镜像、固定用户、资源限制和最小挂载。"""
         mounts = []
+        source_identity = []
         safe_uid = workspace_uid_dirname(uid)
         personal_parts = ("shared", safe_uid, "workspace", "agents", "skills")
         try:
@@ -588,6 +535,8 @@ class ContainerManager:
                 # runner 可用 root 建目录，但个人文件必须由沙盒普通账号写入。
                 if os.geteuid() == 0:
                     os.fchown(personal_fd, self.settings.run_uid, self.settings.run_gid)
+                personal_info = os.fstat(personal_fd)
+                source_identity.append((personal_info.st_dev, personal_info.st_ino))
             finally:
                 os.close(personal_fd)
         except OSError as exc:
@@ -601,7 +550,8 @@ class ContainerManager:
             }
         )
         if workdir and f"/home/user/workspace/{workdir}" != PERSONAL_SKILLS_PATH:
-            _, host_workdir = self._validated_workdir(safe_uid, workdir)
+            _, host_workdir, workdir_identity = self._validated_workdir(safe_uid, workdir)
+            source_identity.append(workdir_identity)
             mounts.append(
                 {
                     "Type": "bind",
@@ -610,17 +560,21 @@ class ContainerManager:
                     "ReadOnly": False,
                 }
             )
-        host_skills = self._host_skills_for(safe_uid)
-        if host_skills is not None:
+        skill_mount = self._host_skills_for(safe_uid)
+        if skill_mount is not None:
+            host_skills, skill_identity = skill_mount
+            source_identity.append(skill_identity)
             mounts.append({"Type": "bind", "Source": str(host_skills), "Target": "/home/user/skills", "ReadOnly": True})
         labels = {
             "yuxi.managed": "true",
             "yuxi.scope": self.scope,
             "yuxi.uid": safe_uid,
-            "yuxi.run_id": run_id,
-            "yuxi.owner": owner,
-            "yuxi.workdir": workdir or "",
-            "yuxi.created_at": str(int(time.time())),
+            "yuxi.purpose": "session",
+            "yuxi.environment_key": environment_key,
+            "yuxi.environment_name": name,
+            "yuxi.workdir": workdir,
+            "yuxi.mounts": hashlib.sha256(repr((mounts, source_identity)).encode()).hexdigest(),
+            "yuxi.created_at": str(time.time()),
         }
         config = self._runtime_config(mounts, network=self.settings.network)
         config["Labels"] = labels
@@ -656,33 +610,9 @@ class ContainerManager:
             },
         }
 
-    def _validate_run_owner(self, uid: str, run_id: str, owner: str) -> None:
-        """在创建锁内核对持久归属，拒绝清理后才到达的旧执行请求。"""
-        # 清理已提交 Run 状态后才取同一创建锁；这里不能再取 PG 行锁，否则与清理互等。
-        row = self.repository.run_owner(run_id)
-        if row is None or str(row["uid"]) != uid:
-            raise SandboxConflictError("Run 与用户环境不匹配")
-        if row["status"] != "running" or row["worker_id"] != owner or row["runtime_cleanup_pending"]:
-            raise SandboxConflictError("Run 已停止、待清理或执行 owner 已改变")
-        if row["lease_expires_at"] is None or row["lease_expires_at"] <= utc_now():
-            raise SandboxConflictError("Run 执行租约已过期")
-
-    def _validate_request(self, *, uid: str, run_id: str, owner: str, workdir: str | None) -> str | None:
-        """校验 uid、Run、owner 与 Workdir 标识，返回规范化 Workdir。"""
-        self._validate_uid(uid)
-        self._validate_identifier(run_id, "run_id")
-        if not owner or len(owner) > 256 or "\0" in owner:
-            raise SandboxValidationError("owner 非法")
-        if not workdir:
-            return None
-        try:
-            return normalize_workdir_path(workdir)
-        except ValueError as exc:
-            raise SandboxValidationError("workdir 非法") from exc
-
     @staticmethod
-    def _validate_command(command_id: str, command: str, timeout_seconds: int, output_budget: int) -> None:
-        """校验命令执行参数的标识格式、命令体与超时、输出预算上限。"""
+    def _validate_command(command_id: str, command: str, timeout_seconds: int) -> None:
+        """校验命令标识、命令体和执行时限。"""
         if not COMMAND_ID_PATTERN.fullmatch(command_id):
             raise SandboxValidationError("command_id 格式非法")
         if not isinstance(command, str) or not command:
@@ -693,14 +623,6 @@ class ContainerManager:
             raise SandboxValidationError("command 超过长度限制")
         if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
             raise SandboxValidationError(f"timeout_seconds 必须在 1 到 {MAX_TIMEOUT_SECONDS} 之间")
-        if not 1 <= output_budget <= MAX_OUTPUT_BUDGET:
-            raise SandboxValidationError("output_budget 超出允许范围")
-
-    @staticmethod
-    def _validate_identifier(value: str, name: str) -> None:
-        """只接受可安全用于容器名与 label 的 Run ID。"""
-        if not isinstance(value, str) or not RUN_ID_PATTERN.fullmatch(value):
-            raise SandboxValidationError(f"{name} 格式非法")
 
     @staticmethod
     def _validate_uid(uid: str) -> str:
@@ -719,7 +641,7 @@ class ContainerManager:
             pass
         raise SandboxValidationError("cwd 非法")
 
-    def _validated_workdir(self, safe_uid: str, workdir: str) -> tuple[Path, Path]:
+    def _validated_workdir(self, safe_uid: str, workdir: str) -> tuple[Path, Path, tuple[int, int]]:
         """逐段 no-follow 打开 Workdir，返回 runner 本地路径与 Docker 宿主路径。"""
         # 清理读到的标签必须已是创建时的目录名，不能把斜杠或 .. 再解释成路径。
         try:
@@ -734,7 +656,10 @@ class ContainerManager:
             raise SandboxValidationError("workdir 非法")
         try:
             fd = open_directory_fd(self.local_data_root, ("shared", safe_uid, "workspace", *relative.parts))
-            os.close(fd)
+            try:
+                info = os.fstat(fd)
+            finally:
+                os.close(fd)
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 raise SandboxConflictError("已绑定的 Workdir 不存在") from exc
@@ -743,9 +668,9 @@ class ContainerManager:
             raise
         local = self.local_data_root / "shared" / safe_uid / "workspace" / workdir
         host = self.host_data_root / "shared" / safe_uid / "workspace" / workdir
-        return local, host
+        return local, host, (info.st_dev, info.st_ino)
 
-    def _host_skills_for(self, safe_uid: str) -> Path | None:
+    def _host_skills_for(self, safe_uid: str) -> tuple[Path, tuple[int, int]] | None:
         """只有已存在的授权投影才挂载，避免 Docker 创建空宿主目录。"""
         if self.host_skill_root is None or self.local_skill_root is None:
             return None
@@ -756,30 +681,18 @@ class ContainerManager:
             return None
         if not stat.S_ISDIR(info.st_mode):
             return None
-        return self.host_skill_root / safe_uid
+        return self.host_skill_root / safe_uid, (info.st_dev, info.st_ino)
 
-    def _assert_labels(self, info: dict, *, uid: str, run_id: str, owner: str, workdir: str | None) -> None:
-        """同名容器必须属于同一 uid、Run、attempt 和挂载配置。"""
-        labels = self._labels(info)
-        expected = {
-            "yuxi.managed": "true",
-            "yuxi.scope": self.scope,
-            "yuxi.uid": workspace_uid_dirname(uid),
-            "yuxi.run_id": run_id,
-            "yuxi.owner": owner,
-            "yuxi.workdir": workdir or "",
-        }
-        for key, value in expected.items():
-            if labels.get(key) != value:
-                raise SandboxConflictError(f"同名容器标签冲突：{key}")
+    def _environment_name(self, uid: str, environment_key: str) -> str:
+        """确定性名称隔离不同部署、UID 和会话，标签在复用时再次核对。"""
+        if not ENVIRONMENT_KEY_PATTERN.fullmatch(environment_key):
+            raise SandboxValidationError("环境复用键非法")
+        uid_key = hashlib.sha256(f"{uid}\0{environment_key}".encode()).hexdigest()
+        return self._container_name(f"session-{uid_key}")
 
-    def _inspect_existing(self, run_id: str) -> dict | None:
-        """按确定性名称读取本 Run 容器。"""
-        return self.engine.inspect_container(self._container_name(run_id))
-
-    def _container_name(self, run_id: str) -> str:
-        """容器名绑定部署与 Run，同 daemon 上的独立槽位互不冲突。"""
-        return f"{CONTAINER_NAME_PREFIX}{self.scope}-{run_id}"
+    def _container_name(self, key: str) -> str:
+        """为同一 daemon 的独立部署保留不同命名空间。"""
+        return f"{CONTAINER_NAME_PREFIX}{self.scope}-{key}"
 
     @staticmethod
     def _labels(info: dict) -> dict:
@@ -797,71 +710,16 @@ class ContainerManager:
         """统计受管运行中容器，作为全局并发上限。"""
         return sum(str(item.get("State", "")).lower() == "running" for item in self.engine.list_containers(scope=self.scope))
 
-    def _summary(self, info: dict) -> dict:
-        """返回调用方需要的容器身份，不暴露宿主路径。"""
-        return {
-            "id": info["Id"],
-            "name": self._container_name(self._labels(info).get("yuxi.run_id", "")),
-            "state": "running" if self._container_running(info) else "stopped",
-            "labels": self._labels(info),
-            "image": self.image_id,
-        }
-
-    def _run_lock(self, run_id: str) -> threading.Lock:
-        """同一 Run 的创建/复用串行，Run 不再被引用后锁自动回收。"""
+    def _environment_lock(self, name: str) -> threading.Lock:
+        """同一环境的创建与回收串行，空闲锁由弱引用自动释放。"""
         with self._lock_guard:
-            lock = self._run_locks.get(run_id)
+            lock = self._environment_locks.get(name)
             if lock is None:
                 lock = threading.Lock()
-                self._run_locks[run_id] = lock
+                self._environment_locks[name] = lock
             return lock
 
-    def _timeout(self, run_id: str, command_id: str) -> None:
-        """timer 线程标记超时并尽力取消，主执行流负责返回 124。"""
-        with self._exec_lock:
-            entry = self._execs.get((run_id, command_id))
-            if entry is None:
-                return
-            entry["timed_out"] = True
-        self._cancel_until_ack(run_id, command_id)
-
-    def _cancel_until_ack(self, run_id: str, command_id: str) -> bool:
-        """重试到 runner 确认杀死了进程组或执行流已经结束。"""
-        for _ in range(50):
-            with self._exec_lock:
-                entry = self._execs.get((run_id, command_id))
-                if entry is None:
-                    return True
-                uid = entry["uid"]
-                owner = entry["owner"]
-            try:
-                if self.cancel_exec(uid=uid, run_id=run_id, owner=owner, command_id=command_id, raise_on_failure=False):
-                    return True
-            except Exception:
-                pass
-            with self._exec_lock:
-                if (run_id, command_id) not in self._execs:
-                    return True
-            time.sleep(0.1)
-        return False
-
-    def _decode_stdin(self, value: str | None) -> bytes | None:
-        """解码有界 stdin；非法 base64 直接拒绝。"""
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise SandboxValidationError("stdin_b64 必须是字符串")
-        if len(value) > (MAX_STDIN_BYTES + 2) // 3 * 4 + 4:
-            raise SandboxValidationError("stdin 超过大小限制")
-        try:
-            data = base64.b64decode(value, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise SandboxValidationError("stdin_b64 不是合法 base64") from exc
-        if len(data) > MAX_STDIN_BYTES:
-            raise SandboxValidationError("stdin 超过大小限制")
-        return data
-
-    def _trusted_env(self, envs: dict[str, str], *, command_id: str, run_id: str, uid: str) -> list[str]:
+    def _trusted_env(self, envs: dict[str, str], *, command_id: str, uid: str) -> list[str]:
         """校验用户环境，并让 runner 标识覆盖同名用户键。"""
         if not isinstance(envs, dict):
             raise SandboxValidationError("envs 必须是对象")
@@ -882,75 +740,13 @@ class ContainerManager:
         result.extend(
             [
                 f"YUXI_EXECUTION_ID={command_id}",
-                f"YUXI_RUN_ID={run_id}",
                 f"YUXI_UID={uid}",
             ]
         )
         return result
 
-    def _write_stdin(self, path: Path, data: bytes) -> None:
-        """把命令输入写入 Workdir 的隐藏临时文件，容器用户可读后立即删除。"""
-        try:
-            path.unlink(missing_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        except OSError as exc:
-            raise SandboxConflictError("无法创建命令输入临时文件") from exc
-        try:
-            os.fchown(fd, self.settings.run_uid, self.settings.run_gid)
-        except OSError as exc:
-            os.close(fd)
-            path.unlink(missing_ok=True)
-            raise SandboxConflictError("runner 无法设置命令输入文件身份，请以可 chown 的身份运行 runner") from exc
-        try:
-            offset = 0
-            while offset < len(data):
-                offset += os.write(fd, data[offset:])
-        finally:
-            os.close(fd)
-
-    @staticmethod
-    def _delete_stdin_file(path: Path) -> None:
-        """删除已消费或未启动的 stdin 临时文件。"""
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    def _cleanup_stdin_dir(self, labels: dict, run_id: str) -> None:
-        """容器清理时只移除本 Run 遗留的 stdin 文件，不影响共享 Workdir 的其他 Run。"""
-        workdir = str(labels.get("yuxi.workdir") or "")
-        safe_uid = str(labels.get("yuxi.uid") or "")
-        if not workdir or not safe_uid:
-            return
-        try:
-            directory, _ = self._validated_workdir(safe_uid, workdir)
-        except SandboxError:
-            return
-        try:
-            entries = list(directory.iterdir())
-        except OSError:
-            return
-        prefix = f".yuxi-stdin-{run_id}-"
-        for entry in entries:
-            if not entry.name.startswith(prefix):
-                continue
-            try:
-                info = entry.lstat()
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                self._delete_stdin_file(entry)
-
-    def _translate_error(self, exc: Exception) -> SandboxError:
-        """把 Docker 的容器消失/状态错误转换成 runner 契约。"""
-        if isinstance(exc, SandboxError):
-            return exc
-        if isinstance(exc, EngineError) and exc.status_code == 404:
-            return SandboxConflictError("Run 容器已被删除，请重试任务")
-        return SandboxError("容器执行失败")
-
     def _local_root(self, mount: str) -> Path:
-        """读取 runner 内可见的数据根，用于本地 stdin 与 no-follow 校验。"""
+        """读取 runner 内可见的数据根，用于 no-follow 挂载路径校验。"""
         root = Path(mount)
         if not root.is_dir():
             raise SandboxError(f"数据挂载根不存在：{root}")

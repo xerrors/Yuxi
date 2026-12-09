@@ -1,7 +1,6 @@
 """停止完成、空队列与用户优先恢复的 PostgreSQL 回归。"""
 
 import asyncio
-import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -40,10 +39,9 @@ async def test_cancel_pending_with_empty_queue_does_not_pause_future_work(sessio
         assert not (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused
 
 
-async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(sessions, monkeypatch):
+async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(sessions):
     """真实清理入口应直接收敛 Turn，不调用周期恢复。"""
     run = await start_input_run(sessions)
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
     async with sessions() as db:
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="stop-running")
     async with sessions() as db:
@@ -58,45 +56,6 @@ async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(ses
     async with sessions() as db:
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
         assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
-
-
-async def test_cancel_during_retry_cleanup_finishes_turn_after_one_release(sessions, monkeypatch, tmp_path):
-    """重试清理期间取消同一 Attempt，第一次成功销毁就应结束 Turn。"""
-    run = await start_input_run(sessions)
-    async with sessions() as db:
-        assert await AgentRunRepository(db).release_lease_for_retry(run.id, worker_id="owner")
-        await db.commit()
-
-    command = tmp_path / "owner-command"
-    command.touch()
-    started, proceed = threading.Event(), threading.Event()
-
-    def cleanup_run(uid, run_id, owner):
-        """阻塞该 Attempt 的销毁，并以命令文件验证只释放一次。"""
-        assert (uid, run_id, owner) == (SCOPE.uid, run.id, "owner")
-        started.set()
-        assert proceed.wait(10)
-        command.unlink()
-
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=cleanup_run))
-    cleanup = asyncio.create_task(lifecycle.complete_run_runtime_cleanup(run))
-    try:
-        assert await asyncio.to_thread(started.wait, 5)
-        async with sessions() as db:
-            await turns.cancel_turn(db=db, scope=SCOPE, thread_id=run.thread_id, turn_id=run.turn_id, idempotency_key="cancel-retry")
-        async with sessions() as db:
-            assert (await db.get(AgentRun, run.id)).runtime_cleanup_pending
-            assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
-    finally:
-        proceed.set()
-        released = await cleanup
-
-    assert not command.exists()
-    assert released
-    async with sessions() as db:
-        current = await db.get(AgentRun, run.id)
-        assert current.status == "cancelled" and not current.runtime_cleanup_pending
-        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
 
 
 async def test_user_message_resumes_paused_queue_before_old_steer(sessions):
@@ -174,23 +133,25 @@ async def test_waiting_cancel_with_empty_queue_finishes_without_pause(sessions, 
         await db.commit()
 
     async def clear_checkpoint(current):
-        """独立回读外部清理事实，取消不能仅靠 checkpoint 更新完成。"""
+        """取消状态和 Run 门禁的变化要等同一事务提交后一起可见。"""
+        assert not current.runtime_cleanup_pending
         async with sessions() as db:
-            assert not (await db.get(AgentRun, current.id)).runtime_cleanup_pending
+            assert (await db.get(AgentRun, current.id)).runtime_cleanup_pending is pending_cleanup
+            assert (await db.get(AgentTurn, current.turn_id)).status == "cancelling"
 
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
     monkeypatch.setattr(lifecycle, "_clear_waitpoint_checkpoint", clear_checkpoint)
     async with sessions() as db:
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="stop-wait")
     async with sessions() as db:
         turn = await db.get(AgentTurn, run.turn_id)
         assert turn.status == "cancelled" and turn.waitpoint is None
+        assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
         assert not (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused
 
 
 @pytest.mark.parametrize("invalid_scope", ["deleted_thread", "foreign_run"])
-async def test_waiting_cancel_checks_scope_before_destroying_resources(sessions, monkeypatch, tmp_path, invalid_scope):
-    """Thread 或 Run 作用域失效时，取消收尾不能销毁已有命令。"""
+async def test_waiting_cancel_checks_scope_before_checkpoint_cleanup(sessions, monkeypatch, tmp_path, invalid_scope):
+    """Thread 或 Run 作用域失效时，取消收尾不能清理等待 checkpoint。"""
     run = await start_input_run(sessions)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
@@ -217,10 +178,14 @@ async def test_waiting_cancel_checks_scope_before_destroying_resources(sessions,
             (await db.get(AgentRun, run.id)).uid = "foreign-owner"
         await db.commit()
 
-    command = tmp_path / "command"
-    command.touch()
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=lambda *_: command.unlink()))
-    monkeypatch.setattr(lifecycle, "_clear_waitpoint_checkpoint", AsyncMock())
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.touch()
+
+    async def clear_checkpoint(_):
+        """以文件变化观察破坏性的 checkpoint 收尾。"""
+        checkpoint.unlink()
+
+    monkeypatch.setattr(lifecycle, "_clear_waitpoint_checkpoint", clear_checkpoint)
 
     arguments = {"thread_id": run.thread_id, "turn_id": run.turn_id, "uid": SCOPE.uid, "app_id": SCOPE.app_id}
     if invalid_scope == "deleted_thread":
@@ -228,7 +193,7 @@ async def test_waiting_cancel_checks_scope_before_destroying_resources(sessions,
             await lifecycle.settle_waiting_cancel(**arguments)
     else:
         await lifecycle.settle_waiting_cancel(**arguments)
-    assert command.exists()
+    assert checkpoint.exists()
     async with sessions() as db:
         assert (await db.get(AgentRun, run.id)).runtime_cleanup_pending
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
@@ -371,14 +336,13 @@ async def test_failure_cleanup_blocks_next_turn_even_when_queue_is_resumed(sessi
         assert (await db.get(AgentInput, accepted["input_id"])).status == "pending"
 
 
-async def test_failure_before_model_preparation_finishes_cleanup_without_scan(sessions, monkeypatch):
+async def test_failure_before_model_preparation_finishes_cleanup_without_scan(sessions):
     """执行准备前明确失败也由本次 worker 释放清理责任。"""
     run = await start_input_run(sessions, running=False)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
         current.input_payload = {"runtime": "invalid"}
         await db.commit()
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
     await runner.process_agent_run({"job_try": 1}, run.id)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
@@ -405,7 +369,6 @@ async def test_cancel_between_failure_check_and_terminal_commit_is_settled_by_ow
     assert not await runner._confirmed_user_cancel(run.id)
     async with sessions() as db:
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="late-cancel")
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
     # 普通写入已被取消拒绝，终态事务仍要保存之前发出的正文。
     with pytest.raises(ValueError, match="只有当前有效 AgentRun lease owner"):
         await adapter.persist_incomplete()
@@ -535,7 +498,6 @@ async def test_arq_execution_timeout_persists_failed_turn_and_releases_cleanup(s
     monkeypatch.setattr(runner, "stream_agent_execution", blocked_stream)
     monkeypatch.setattr(runner, "start_session_title", lambda **_: None)
     monkeypatch.setattr(runner, "get_agent_state_view", AsyncMock(return_value={"agent_state": None}))
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: type("Provider", (), {"cleanup_run": staticmethod(lambda *_: None)})())
     redis, namespace, queue_name, workers = isolated_queue
     worker = YuxiWorker(
         functions=[func(runner.process_agent_run, timeout=5)],

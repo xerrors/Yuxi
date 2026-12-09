@@ -3,6 +3,7 @@ x-api-worker-env: &api-worker-env
   YUXI_KNOWLEDGE_ENABLED: ${YUXI_KNOWLEDGE_ENABLED:-true}
   RUNNING_IN_DOCKER: "true"
   YUXI_ENV: development
+  YUXI_ENCRYPTION_KEY: ${YUXI_ENCRYPTION_KEY:-}
   JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env, or rerun `bash scripts/init.sh`.}
   YUXI_INSTANCE_ID: ${YUXI_INSTANCE_ID:?Set YUXI_INSTANCE_ID in .env, or rerun `bash scripts/init.sh`.}
   API_KEY_DERIVATION_SECRET: ${API_KEY_DERIVATION_SECRET:?Set API_KEY_DERIVATION_SECRET in .env [v0.7.2+], or rerun `bash scripts/init.sh`.}
@@ -23,6 +24,7 @@ x-api-worker-env: &api-worker-env
   MINERU_API_URI: ${MINERU_API_URI:-http://mineru-api:30001}
   # 沙盒后端：cube 使用执行节点 VM，container 使用独立 runner 的临时容器
   SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
+  SANDBOX_QUEUE_SIGNING_KEY: ${SANDBOX_QUEUE_SIGNING_KEY:-}
   SANDBOX_RUNNER_URL: ${SANDBOX_RUNNER_URL:-http://sandbox-runner:8090}
   SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
   # 固定用户 Cube 环境，文件与 Skills 共享节点本地目录
@@ -82,6 +84,7 @@ services:
       - "${YUXI_API_PORT:-5050}:5050"
     networks:
       - app-network
+      - queue-network
     extra_hosts:
       - "host.docker.internal:host-gateway"
     env_file:
@@ -141,6 +144,7 @@ services:
       - ./backend/uv.lock:/app/uv.lock
     networks:
       - app-network
+      - queue-network
     extra_hosts:
       - "host.docker.internal:host-gateway"
     env_file:
@@ -187,10 +191,13 @@ services:
       - ./backend/yuxi:/app/yuxi:ro
     networks:
       - app-network
+      - queue-network
     env_file:
       - ${YUXI_ENV_FILE:-.env}
     environment:
       <<: *api-worker-env
+      SANDBOX_POSTGRES_PASSWORD: ${SANDBOX_POSTGRES_PASSWORD:-}
+      SANDBOX_POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-}
     command: uv run --no-sync --no-dev python -m yuxi.bootstrap.app
     restart: "no"
     depends_on:
@@ -200,13 +207,13 @@ services:
         condition: service_healthy
 
 
-  # Container 沙盒后端：预构建/预拉取镜像后由 runner 按 Run 创建临时容器。
+  # Container 沙盒后端：预构建/预拉取镜像后由 runner 按会话复用临时容器。
   # 只在 SANDBOX_BACKEND=container 时启用：docker compose --profile container up -d
   sandbox-image:
     build:
       context: .
       dockerfile: docker/sandbox.Dockerfile
-    image: ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.8.1.beta2}}
+    image: &sandbox-image ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.8.1.beta2}}
     command: ["true"]
     network_mode: none
     profiles:
@@ -219,11 +226,11 @@ services:
       dockerfile: docker/api.Dockerfile
     image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.8.1.beta2}
     working_dir: /app
-    # Docker socket 等价于宿主 root；只允许这个专用进程持有。
-    user: "0:0"
+    extends:
+      file: ./docker/sandbox-runner.yml
+      service: ${SANDBOX_BACKEND:-container}
     volumes:
       - ./backend/yuxi:/app/yuxi
-      - /var/run/docker.sock:/var/run/docker.sock
       - type: bind
         source: ${YUXI_STATE_DIR:-./docker/volumes}/yuxi/threads
         target: /sandbox-data
@@ -233,30 +240,20 @@ services:
         read_only: true
     networks:
       - app-network
+      - queue-network
     environment:
-      POSTGRES_URL: ${POSTGRES_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-yuxi}}
+      POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-postgresql://yuxi_sandbox:${SANDBOX_POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-yuxi}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SANDBOX_QUEUE_SIGNING_KEY: ${SANDBOX_QUEUE_SIGNING_KEY:-}
+      SANDBOX_CONTAINER_IMAGE: *sandbox-image
+      SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
+      SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
+      SANDBOX_COMMAND_MAX_JOBS: ${SANDBOX_COMMAND_MAX_JOBS:-16}
       YUXI_ENV: ${YUXI_ENV:-development}
-      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
-      SANDBOX_CONTAINER_SOCKET: /var/run/docker.sock
-      SANDBOX_CONTAINER_IMAGE: ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.8.1.beta2}}
-      SANDBOX_CONTAINER_IMAGE_DIGEST: ${SANDBOX_CONTAINER_IMAGE_DIGEST:-}
-      SANDBOX_CONTAINER_NETWORK: ${SANDBOX_CONTAINER_NETWORK:-none}
-      SANDBOX_CONTAINER_MEMORY_BYTES: ${SANDBOX_CONTAINER_MEMORY_BYTES:-1073741824}
-      SANDBOX_CONTAINER_CPUS: ${SANDBOX_CONTAINER_CPUS:-1}
-      SANDBOX_CONTAINER_PIDS_LIMIT: ${SANDBOX_CONTAINER_PIDS_LIMIT:-256}
-      SANDBOX_CONTAINER_HOME_BYTES: ${SANDBOX_CONTAINER_HOME_BYTES:-268435456}
-      SANDBOX_CONTAINER_TMP_BYTES: ${SANDBOX_CONTAINER_TMP_BYTES:-268435456}
-      SANDBOX_CONTAINER_MAX_CONTAINERS: ${SANDBOX_CONTAINER_MAX_CONTAINERS:-32}
-      SANDBOX_CONTAINER_MAX_EXECS: ${SANDBOX_CONTAINER_MAX_EXECS:-8}
-      SANDBOX_CONTAINER_MAX_LIFETIME_SECONDS: ${SANDBOX_CONTAINER_MAX_LIFETIME_SECONDS:-7200}
-      SANDBOX_CONTAINER_UID: ${SANDBOX_CONTAINER_UID:-1000}
-      SANDBOX_CONTAINER_GID: ${SANDBOX_CONTAINER_GID:-1000}
-      NO_PROXY: localhost,127.0.0.1
-      no_proxy: localhost,127.0.0.1
     command: uv run --no-sync --no-dev uvicorn yuxi.sandbox_runner.main:app --host 0.0.0.0 --port 8090 --no-access-log
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8090/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8090/ready || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -264,10 +261,12 @@ services:
     depends_on:
       storage-init:
         condition: service_completed_successfully
-      sandbox-image:
+      app-init:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     profiles:
-      - container
+      - ${SANDBOX_BACKEND:-container}
 
   frontend:
     build:
@@ -477,7 +476,7 @@ services:
         source: ${YUXI_STATE_DIR:-./docker/volumes}/redis
         target: /data
     networks:
-      - app-network
+      - queue-network
     restart: unless-stopped
 
   mineru-api:
@@ -521,5 +520,8 @@ services:
     restart: unless-stopped
 
 networks:
+  # 只有可信应用进程连接内置 Redis，沙盒命令另验签。
+  queue-network:
+    driver: bridge
   app-network:
     driver: bridge

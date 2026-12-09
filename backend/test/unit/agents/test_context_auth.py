@@ -182,7 +182,9 @@ async def test_resolve_agent_resource_options_empty_fields_loads_nothing(monkeyp
     monkeypatch.setitem(
         sys.modules,
         "yuxi.modules.knowledge.mcp.client",
-        types.SimpleNamespace(knowledge_resource_options=fail_if_loaded, KnowledgeMCPError=RuntimeError, KnowledgeMCPUnavailable=RuntimeError),
+        types.SimpleNamespace(
+            knowledge_resource_options=fail_if_loaded, KnowledgeMCPError=RuntimeError, KnowledgeMCPUnavailable=RuntimeError
+        ),
     )
 
     assert await context_module.resolve_agent_resource_options(set(), db=object(), user=object()) == {}
@@ -533,12 +535,22 @@ def test_persistent_config_cannot_replace_runtime_identity():
     """接入与执行共用的配置装载只接受可配置字段。"""
     from yuxi.modules.agents.runtime.context import BaseContext
 
-    context = BaseContext(uid="owner", worker_id="worker")
-    context.update_config({"uid": "forged", "worker_id": "forged", "model": "chosen:model", "update": None})
+    context = BaseContext(uid="owner", worker_id="worker", turn_id="turn")
+    context.update_config({"uid": "forged", "worker_id": "forged", "turn_id": "forged", "model": "chosen:model", "update": None})
     assert context.uid == "owner"
     assert context.worker_id == "worker"
+    assert context.turn_id == "turn"
     assert context.model == "chosen:model"
     assert callable(context.update)
+
+
+def test_commands_require_worker_execution_scope():
+    """只有运行 ID 的上下文无法取得可查询或启动命令的范围。"""
+    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
+
+    context = BaseContext(run_id="run", worker_id="worker", turn_id="turn")
+    with pytest.raises(ValueError, match="缺少可信执行身份"):
+        RunCommands(context)
 
 
 @pytest.mark.asyncio
@@ -717,6 +729,8 @@ async def test_workspace_prompt_appends_only_available_agent_context(monkeypatch
     await context_module._append_workspace_agent_prompt(context)
     assert context.system_prompt == "快照中的系统提示词" + (f"\n\n{workspace_text}" if workspace_text else "")
     assert context.thread_id == "thread-1" and context.uid == "user-1"
+
+
 @pytest.mark.asyncio
 async def test_refresh_does_not_pair_replaced_bound_skill_with_old_body(monkeypatch):
     """专属 Skill 同名替换后，新身份必须对应新正文。"""

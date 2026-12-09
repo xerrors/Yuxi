@@ -38,11 +38,17 @@ from test.e2e.e2e_helpers import (
     wait_for_terminal_turn as _turn,
 )
 from test.live_api_cleanup import make_test_session_title
+from test.support.openai_replay_server import (
+    LARGE_TOOL_CALL_ID,
+    LARGE_TOOL_OUTPUT,
+    LARGE_TOOL_RESULT_MARKER,
+    validate_large_tool_receipt,
+)
 from test.support.public_events import read_events
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.agents.services.tracing import get_langfuse_client
 from yuxi.modules.agents.services.transport import get_redis_client
-from yuxi.modules.workspace.paths import user_workspace_dir
+from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(240)]
 
@@ -501,6 +507,20 @@ async def test_first_input_and_follow_up_fifo_cross_worker(e2e_client, e2e_heade
         assert deleted.status_code in {200, 404}, deleted.text
 
 
+async def _read_large_tool_receipt(client, headers, thread_id, workdir_path, turn):
+    """从模型收到并返回的引用读取真实 Workdir 文件。"""
+    runtime_path = output_text(turn["yuxi"]["output"]).splitlines()[-1]
+    root = runtime_workdir_path(workdir_path)
+    assert runtime_path.startswith(f"{root}/outputs/large_tool_results/"), runtime_path
+    response = await client.get(
+        "/api/viewer/filesystem/file", headers=headers, params={"thread_id": thread_id, "path": runtime_path.removeprefix(root)}
+    )
+    assert response.status_code == 200, response.text
+    receipt = json.loads(response.json()["content"])
+    assert validate_large_tool_receipt(receipt) is None
+    return receipt
+
+
 async def test_tool_cycle_without_steer_stays_in_one_run(e2e_client, e2e_headers):
     """工具执行后的第二次模型调用仍属于首段 Run，Turn 用量逐次汇总。"""
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
@@ -510,7 +530,7 @@ async def test_tool_cycle_without_steer_stays_in_one_run(e2e_client, e2e_headers
         e2e_client,
         e2e_headers,
         str(me.json()["uid"]),
-        system_prompt_suffix="DETERMINISTIC_LARGE_TOOL_RESULT",
+        system_prompt_suffix=LARGE_TOOL_RESULT_MARKER,
     )
     try:
         created = await e2e_client.post(
@@ -540,12 +560,17 @@ async def test_tool_cycle_without_steer_stays_in_one_run(e2e_client, e2e_headers
             )
             output_message_id = await conn.fetchval("SELECT output_message_id FROM agent_runs WHERE id = $1", accepted["run_id"])
             tool_audit = await conn.fetchrow(
-                "SELECT execution_status, turn_id FROM messages WHERE run_id = $1 AND message_type = "
-                "'tool_audit' AND operation_id = 'call-large-tool-result'",
+                "SELECT execution_status, turn_id FROM messages WHERE run_id = $1 AND message_type = 'tool_audit' AND operation_id = $2",
                 accepted["run_id"],
+                LARGE_TOOL_CALL_ID,
+            )
+            workdir_path = await conn.fetchval(
+                "SELECT p.workdir_path FROM sessions s JOIN projects p ON p.id=s.project_id AND p.uid=s.uid WHERE s.thread_id=$1",
+                accepted["session_id"],
             )
         finally:
             await conn.close()
+        await _read_large_tool_receipt(e2e_client, e2e_headers, accepted["session_id"], workdir_path, completed)
         assert runs == 1
         assert len(model_facts) == 2 and all(row["execution_status"] == "completed" for row in model_facts)
         assert [row["message_type"] for row in model_facts] == ["model_audit", "text"]
@@ -1394,12 +1419,12 @@ async def test_model_rate_limit_failure_preserves_error_and_queue_can_continue(e
 
 
 async def test_large_tool_approval_resume_keeps_original_audit(e2e_client, e2e_headers):
-    """审批恢复后的大工具结果只由恢复段 Tool 审计写一次，文件仍可读取。"""
+    """审批恢复保留原模型声明，只审计一次命令并持久保存完整回执。"""
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
     assert me.status_code == 200, me.text
     uid = str(me.json()["uid"])
     await _provider(e2e_client, e2e_headers)
-    slug = await _agent(e2e_client, e2e_headers, uid, system_prompt_suffix="DETERMINISTIC_LARGE_TOOL_RESULT")
+    slug = await _agent(e2e_client, e2e_headers, uid, system_prompt_suffix=LARGE_TOOL_RESULT_MARKER)
     thread_id = turn_id = workdir_path = None
     try:
         created = await e2e_client.post(
@@ -1477,25 +1502,44 @@ async def test_large_tool_approval_resume_keeps_original_audit(e2e_client, e2e_h
                 "SELECT id, input_payload, resume_from_run_id FROM agent_runs WHERE turn_id = $1 ORDER BY execution_seq",
                 turn_id,
             )
-            audit = await conn.fetchrow(
-                "SELECT turn_id, run_id, execution_status, content, extra_metadata "
-                "FROM messages WHERE run_id = $1 AND message_type = 'tool_audit' "
-                "AND operation_id = 'call-large-tool-result'",
-                resume_run_id,
+            audits = await conn.fetch(
+                """
+                SELECT audit.turn_id, audit.run_id, audit.execution_status, audit.content, audit.extra_metadata,
+                       source.run_id AS source_run_id
+                FROM messages AS audit
+                LEFT JOIN messages AS source ON source.id = (audit.extra_metadata->>'source_model_message_id')::int
+                WHERE audit.turn_id = $1 AND audit.message_type = 'tool_audit' AND audit.operation_id = $2
+                """,
+                turn_id,
+                LARGE_TOOL_CALL_ID,
+            )
+            commands = await conn.fetch(
+                "SELECT id, run_id, status, output, output_position, exit_code, truncated FROM session_commands WHERE thread_id = $1",
+                thread_id,
             )
         finally:
             await conn.close()
         assert [row["id"] for row in runs] == [first_run_id, resume_run_id]
         assert runs[1]["resume_from_run_id"] == first_run_id
         assert runs[1]["input_payload"] == runs[0]["input_payload"]
-        assert audit and audit["turn_id"] == turn_id and audit["run_id"] == resume_run_id
+        assert len(audits) == 1
+        audit = audits[0]
+        assert audit["turn_id"] == turn_id and audit["run_id"] == resume_run_id and audit["source_run_id"] == first_run_id
         assert audit["execution_status"] == "completed" and audit["content"] == ""
-        metadata = json.loads(audit["extra_metadata"]) if isinstance(audit["extra_metadata"], str) else audit["extra_metadata"]
+        metadata = json.loads(audit["extra_metadata"])
         assert metadata["tool_name"] == "execute"
-        assert len(metadata["output"]["content"]) > 12_000
-        offloaded = user_workspace_dir(uid) / workdir_path / "outputs/large_tool_results/call-large-tool-result"
-        assert offloaded.is_file()
-        assert metadata["output"]["content"] == offloaded.read_text()
+        receipt = json.loads(metadata["output"]["content"])
+        assert len(commands) == 1
+        command = commands[0]
+        assert command["run_id"] == resume_run_id and command["id"] == receipt["command_id"]
+        assert command["status"] == receipt["status"] == "exited"
+        assert command["exit_code"] == receipt["exit_code"] == 0
+        assert command["output"] == receipt["output"] == LARGE_TOOL_OUTPUT
+        assert command["output_position"] == receipt["next_cursor"] == len(LARGE_TOOL_OUTPUT)
+        assert command["truncated"] is receipt["truncated"] is False
+        assert receipt["output_incomplete"] is False
+        offloaded = await _read_large_tool_receipt(e2e_client, e2e_headers, thread_id, workdir_path, completed)
+        assert offloaded == receipt
     finally:
         if thread_id and turn_id:
             current = await e2e_client.get(f"/api/v1/agents/sessions/{thread_id}/turns/{turn_id}", headers=e2e_headers)

@@ -12,7 +12,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.sessions import SessionRepository
-from yuxi.modules.agents.services import preparation, run_lifecycle, runner
+from yuxi.modules.agents.services import preparation, runner
 from yuxi.modules.identity.models import User
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -36,8 +36,6 @@ async def test_admission_rejection_persists_original_reason_and_finishes_cleanup
 ):
     """非法持久输入由唯一准入出口结算，保留原始错误且图执行始终未开始。"""
     run = await start_input_run(sessions, running=False)
-    command = tmp_path / "run-command"
-    command.write_text("running")
     graph_started = tmp_path / "graph-started"
 
     async with sessions() as db:
@@ -58,16 +56,11 @@ async def test_admission_rejection_persists_original_reason_and_finishes_cleanup
             original_message.extra_metadata = {"raw_message": {"type": "human", "content": {"invalid": True}}}
         await db.commit()
 
-    def cancel_command(*_args):
-        """以真实文件变化证明持久清理边界已执行。"""
-        command.unlink(missing_ok=True)
-
     def enter_graph(**_kwargs):
         """留下独立可回读标记，任何准入拒绝都不得触达执行流。"""
         graph_started.write_text("unexpected execution")
         raise AssertionError("准入拒绝后不得执行")
 
-    monkeypatch.setattr(run_lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=cancel_command))
     monkeypatch.setattr(runner, "stream_agent_execution", enter_graph)
     monkeypatch.setattr(runner, "start_session_title", lambda **_kwargs: None)
     if fault in {"raw", "manifest"}:
@@ -92,7 +85,7 @@ async def test_admission_rejection_persists_original_reason_and_finishes_cleanup
         assert attempt.finished_at == persisted.finished_at
         assert turn.current_run_id == persisted.id and turn.result_run_id is None
         assert not (await SessionRepository(observer).get_session_by_thread_id("input-thread")).queue_paused
-    assert not command.exists() and not graph_started.exists()
+    assert not graph_started.exists()
 
 
 async def test_preparation_commits_manifest_once_before_returning(sessions, monkeypatch):

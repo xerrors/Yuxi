@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import yuxi.api.routers.system as system_router
 from yuxi.api.dependencies.auth import get_db, get_superadmin_user
 from yuxi.api.routers.system import system
+from yuxi.modules.system import readiness
 
 pytestmark = pytest.mark.unit
 
@@ -58,6 +59,31 @@ def test_readiness_endpoint_returns_structured_503(monkeypatch):
     assert response.status_code == 503
     assert response.json()["status"] == "not_ready"
     assert response.json()["version"] == "0.7.2.dev0"
+
+
+def test_readiness_reports_sandbox_failure_without_blocking_api(monkeypatch):
+    """独立 Runner 不在线时，HTTP 就绪仍反映核心服务可用。"""
+
+    async def ready():
+        return None
+
+    async def sandbox_offline():
+        raise RuntimeError("sandbox offline")
+
+    monkeypatch.setattr(readiness, "_probe_postgres", ready)
+    monkeypatch.setattr(readiness, "_probe_redis", ready)
+    monkeypatch.setattr(readiness, "_probe_worker", ready)
+    monkeypatch.setattr(readiness, "require_sandbox_consumer", sandbox_offline)
+    app = FastAPI()
+    app.state.startup_complete = True
+    app.include_router(system, prefix="/api")
+
+    response = TestClient(app).get("/api/system/ready")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+    assert response.json()["degraded"] is True
+    assert response.json()["components"]["sandbox"] == {"status": "error", "code": "RuntimeError", "required": False}
 
 
 def test_serialize_system_config_includes_field_metadata():

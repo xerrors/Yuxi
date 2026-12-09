@@ -8,8 +8,9 @@ import pytest_asyncio
 from arq import create_pool
 from arq.constants import in_progress_key_prefix
 from arq.worker import Retry, Worker
-from yuxi.workers.arq import YuxiWorker
+
 from yuxi.infrastructure.redis import get_arq_redis_settings
+from yuxi.workers.arq import YuxiWorker
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -152,3 +153,127 @@ async def test_finished_task_can_be_retried_before_poll_cleanup(isolated_queue, 
     await asyncio.wait_for(worker.start_jobs([job_id.encode()]), timeout=3)
     assert await job.result(timeout=3, poll_delay=0.01) == 2
     assert await redis.lrange(worker.ctx["results_key"], 0, -1) == [b"attempt-1", b"attempt-2"]
+
+
+async def test_sandbox_queue_only_accepts_signed_command_ids(isolated_queue, monkeypatch):
+    """真实队列只收签名编号，重复投递去重，先于等待提交的通知能立即读取。"""
+    from cryptography.fernet import Fernet
+
+    from yuxi.modules.agents.services import transport
+
+    redis, _, queue_name, _ = isolated_queue
+    command_id = uuid.uuid4().hex
+    credential_key = Fernet.generate_key().decode()
+    monkeypatch.setenv("YUXI_ENCRYPTION_KEY", credential_key)
+    monkeypatch.setenv("SANDBOX_QUEUE_SIGNING_KEY", "test-queue-signing-key-at-least-32-bytes")
+    monkeypatch.setattr(transport, "SANDBOX_QUEUE", queue_name)
+
+    async def pool():
+        """复用隔离测试的 Redis 连接。"""
+        return redis
+
+    monkeypatch.setattr(transport, "get_arq_pool", pool)
+    monkeypatch.setattr(transport, "get_redis_client", pool)
+    job_id = f"sandbox:{command_id}"
+    key = f"arq:job:{job_id}"
+    try:
+        await transport.enqueue_sandbox_command(command_id)
+        await transport.enqueue_sandbox_command(command_id)
+        assert await redis.zrange(queue_name, 0, -1) == [job_id.encode()]
+        raw = await redis.get(key)
+        assert transport.deserialize_sandbox_job(raw)["a"] == [command_id]
+        with monkeypatch.context() as runner_env:
+            runner_env.setenv("SANDBOX_QUEUE_SIGNING_KEY", credential_key)
+            with pytest.raises(ValueError, match="沙盒任务签名无效"):
+                transport.deserialize_sandbox_job(raw)
+            runner_env.delenv("SANDBOX_QUEUE_SIGNING_KEY")
+            with pytest.raises(ValueError, match="SANDBOX_QUEUE_SIGNING_KEY"):
+                transport.deserialize_sandbox_job(raw)
+        with pytest.raises(ValueError, match="签名"):
+            transport.deserialize_sandbox_job(raw.replace(command_id.encode(), uuid.uuid4().hex.encode()))
+        await transport.publish_sandbox_event(command_id)
+        cursor = await transport.wait_sandbox_event(command_id, "0-0", 1)
+        assert cursor != "0-0"
+        await transport.publish_sandbox_event(command_id)
+        assert await transport.wait_sandbox_event(command_id, cursor, 1) != cursor
+    finally:
+        await redis.delete(key, f"sandbox:events:{command_id}")
+
+
+async def test_sandbox_readiness_requires_control_and_arq(isolated_queue, monkeypatch):
+    """Redis 轮询仍在运行时，失去数据库控制能力也不能续健康。"""
+    import time
+    from types import SimpleNamespace
+
+    from yuxi.infrastructure import worker_health
+    from yuxi.sandbox_runner.consumer import SandboxWorker
+
+    redis, _, _, _ = isolated_queue
+    worker = make_worker(isolated_queue, SandboxWorker)
+    worker.health_check_interval = worker_health.SANDBOX_HEALTH_INTERVAL_SECONDS
+
+    async def client():
+        """使用本次测试的隔离 Redis 连接。"""
+        return redis
+
+    monkeypatch.setattr(worker_health, "SANDBOX_HEALTH_KEY", worker.health_check_key)
+    monkeypatch.setattr(worker_health, "get_async_redis_client", client)
+    worker.control_at = time.monotonic() - 30
+    await worker.record_health()
+    with pytest.raises(RuntimeError, match="未就绪"):
+        await worker_health.require_sandbox_consumer()
+
+    def unavailable():
+        """控制面失联时不能靠 Redis 可读继续接流量。"""
+        raise RuntimeError("backend unavailable")
+
+    worker.control_at = time.monotonic()
+    worker.ctx["runner"] = SimpleNamespace(backend=SimpleNamespace(health=unavailable))
+    with pytest.raises(RuntimeError, match="backend unavailable"):
+        await worker.record_health()
+    with pytest.raises(RuntimeError, match="未就绪"):
+        await worker_health.require_sandbox_consumer()
+    worker.ctx["runner"].backend.health = lambda: {"ok": True}
+    await worker.record_health()
+    await worker_health.require_sandbox_consumer()
+
+
+async def test_sandbox_redis_disconnect_during_reservation_releases_slot(isolated_queue, monkeypatch):
+    """仅有的执行槽在 WATCH 遇到断线后仍能实际执行原任务。"""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from yuxi.sandbox_runner.consumer import SandboxWorker
+
+    redis, _, queue_name, _ = isolated_queue
+    worker = make_worker(isolated_queue, SandboxWorker)
+    worker.max_jobs = 1
+    previous = "sandbox:" + uuid.uuid4().hex
+    old = await redis.enqueue_job("record_result", "old", _queue_name=queue_name, _job_id=previous, _expires=20)
+    await worker._poll_iteration()
+    assert await old.result(timeout=3, poll_delay=0.01) == "old"
+    assert worker.tasks[previous].done()
+    await redis.delete(f"arq:result:{previous}")
+    job_id = "sandbox:" + uuid.uuid4().hex
+    job = await redis.enqueue_job("record_result", "fast", _queue_name=queue_name, _job_id=job_id, _expires=20)
+    await redis.zadd(queue_name, {b"bad-utf8-\xff": 1})
+
+    async def disconnected(*args):
+        """在 ARQ 占用槽位之后、注册任务之前模拟断开。"""
+        raise RedisConnectionError("disconnected")
+
+    await redis.set(in_progress_key_prefix + job_id, b"1", ex=10)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(redis.pipeline()), "__aexit__", disconnected)
+        with pytest.raises(RedisConnectionError):
+            await worker.start_jobs([job_id.encode()])
+    assert worker.job_counter == 0
+    await redis.delete(in_progress_key_prefix + job_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(redis.pipeline()), "watch", disconnected)
+        with pytest.raises(RedisConnectionError):
+            await worker._poll_iteration()
+    await worker._poll_iteration()
+    assert await job.result(timeout=3, poll_delay=0.01) == "fast"
+    assert await redis.zcard(queue_name) == 0
+    await redis.delete(f"arq:result:{job_id}")
+    assert await redis.lrange(worker.ctx["results_key"], 0, -1) == [b"old", b"fast"]

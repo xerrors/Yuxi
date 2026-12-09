@@ -88,8 +88,12 @@ class Environment:
     envd_token: str = field(repr=False)
 
 
+class CubeInstanceNotFound(RuntimeError):
+    """控制面明确确认指定的 Cube 实例已经不存在。"""
+
+
 def connect_events(chunks: Iterator[bytes]) -> Iterator[dict]:
-    """解析有界 Connect JSON 帧，拒绝断流和协议错误。"""
+    """将有界 Connect JSON 帧转换为 PID、输出字节和退出码。"""
     buffer = bytearray()
     for chunk in chunks:
         buffer.extend(chunk)
@@ -107,11 +111,29 @@ def connect_events(chunks: Iterator[bytes]) -> Iterator[dict]:
             if flags & 2:
                 if payload.get("error"):
                     raise RuntimeError("远端执行流返回协议错误")
-            else:
-                event = payload.get("event", {})
-                if "end" in event and "exitCode" not in event["end"]:
-                    event["end"]["exitCode"] = _exit_code(event["end"])
-                yield event
+                continue
+
+            event = payload.get("event", {})
+            if "start" in event:
+                pid = event["start"].get("pid")
+                if type(pid) is not int or pid <= 1:
+                    raise RuntimeError("Cube 未返回有效的进程组标识")
+            data = event.get("data", {})
+            for channel in ("stdout", "stderr"):
+                if channel in data:
+                    try:
+                        data[channel] = base64.b64decode(data[channel], validate=True)
+                    except (ValueError, TypeError):
+                        raise RuntimeError("Cube 来宾程序输出编码无效") from None
+            if "end" in event:
+                end = event["end"]
+                code = end.get("exitCode", -1)
+                if type(code) is int and code == -1:
+                    code = _exit_code(end)
+                if type(code) is not int or not 0 <= code <= 255:
+                    raise RuntimeError("Cube 来宾程序退出码无效")
+                end["exitCode"] = code
+            yield event
     if buffer:
         raise RuntimeError("执行流包含不完整帧")
 
@@ -316,6 +338,29 @@ sys.exit(code if code>=0 else 128-code)
         with closing(self.connect(environment)) as sandbox:
             yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data)
 
+    def stream_guest_program(
+        self,
+        environment: Environment,
+        *,
+        user: str,
+        command: str,
+        arguments: list[str],
+        timeout: float,
+        cwd: str = "/",
+        envs: dict[str, str] | None = None,
+        stdin_data: bytes | None = None,
+        before_start: Callable[[], bool | None] | None = None,
+    ) -> Iterator[dict]:
+        """在已验证的原 VM 内执行平台指定程序，返回 envd 事件。"""
+        process = {"cmd": command, "args": arguments, "cwd": cwd}
+        if envs is not None:
+            process["envs"] = envs
+        payload = {"process": process, "stdin": stdin_data is not None}
+        with closing(self._running_sandbox(environment)) as sandbox:
+            yield from self._stream_process(
+                sandbox, environment, user, payload, timeout, stdin_data, hard_deadline=True, before_start=before_start
+            )
+
     def run_guest_program(
         self,
         environment: Environment,
@@ -325,33 +370,29 @@ sys.exit(code if code>=0 else 128-code)
         arguments: list[str],
         timeout: float,
         stdin_data: bytes | None = None,
-        before_start: Callable[[], None] | None = None,
+        before_start: Callable[[], bool | None] | None = None,
     ) -> tuple[int, bytes]:
         """通过 envd 执行平台指定的程序，私有输入发送完毕后关闭 stdin。"""
-        payload = {"process": {"cmd": command, "args": arguments, "cwd": "/"}, "stdin": stdin_data is not None}
         exit_code = None
         stdout = bytearray()
-        with (
-            closing(self._running_sandbox(environment)) as sandbox,
-            closing(
-                self._stream_process(
-                    sandbox, environment, user, payload, timeout, stdin_data, hard_deadline=True, before_start=before_start
-                )
-            ) as events,
-        ):
+        with closing(
+            self.stream_guest_program(
+                environment,
+                user=user,
+                command=command,
+                arguments=arguments,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                before_start=before_start,
+            )
+        ) as events:
             for event in events:
                 if (chunk := event.get("data", {}).get("stdout")) is not None:
-                    try:
-                        stdout.extend(base64.b64decode(chunk, validate=True))
-                    except (ValueError, TypeError):
-                        raise RuntimeError("Cube 来宾程序输出编码无效") from None
+                    stdout.extend(chunk)
                     if len(stdout) > 4096:
                         raise RuntimeError("Cube 来宾程序输出超出限制")
                 if "end" in event:
-                    code = event["end"]["exitCode"]
-                    if type(code) is not int or not 0 <= code <= 255:
-                        raise RuntimeError("Cube 来宾程序退出码无效")
-                    exit_code = code
+                    exit_code = event["end"]["exitCode"]
         if exit_code is None:
             raise RuntimeError("Cube 进程退出未确认")
         return exit_code, bytes(stdout)
@@ -389,7 +430,12 @@ sys.exit(code if code>=0 else 128-code)
 
     def _running_sandbox(self, environment: Environment) -> Sandbox:
         """从只读详情构造 envd 连接，避免隐式恢复 VM。"""
-        data = self._control("GET", f"/sandboxes/{environment.sandbox_id}", timeout=10)
+        try:
+            data = self._control("GET", f"/sandboxes/{environment.sandbox_id}", timeout=10)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise CubeInstanceNotFound("原 Cube 实例不存在") from exc
+            raise
         if not isinstance(data, dict) or data.get("sandboxID") != environment.sandbox_id:
             raise RuntimeError("Cube 实例身份未确认")
         if data.get("state") != "running":
@@ -408,7 +454,7 @@ sys.exit(code if code>=0 else 128-code)
         stdin_data: bytes | None,
         *,
         hard_deadline: bool = False,
-        before_start: Callable[[], None] | None = None,
+        before_start: Callable[[], bool | None] | None = None,
     ) -> Iterator[dict]:
         """使用固定的 envd 传输读取进程终态和发送限定的 stdin。"""
         body = json.dumps(payload).encode()
@@ -424,8 +470,8 @@ sys.exit(code if code>=0 else 128-code)
         address = f"http://{sandbox.get_host(49983)}/process.Process"
         with sandbox._build_data_client() as client:
             # 控制面查询与启动间可能已取消 Run，在发送进程请求前重验。
-            if before_start is not None:
-                before_start()
+            if before_start is not None and before_start() is False:
+                return
             with client.stream(
                 "POST",
                 f"{address}/Start",
@@ -439,7 +485,7 @@ sys.exit(code if code>=0 else 128-code)
                         ended = True
                     yield event
                     if "start" in event and stdin_data is not None:
-                        self._send_process_stdin(client, address, headers, int(event["start"]["pid"]), stdin_data)
+                        self._send_process_stdin(client, address, headers, event["start"]["pid"], stdin_data)
             if not ended:
                 raise RuntimeError("执行流中断，未取得终态")
 

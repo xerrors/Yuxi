@@ -1,0 +1,42 @@
+# Compose 在创建容器前根据 SANDBOX_BACKEND 选择一组权限和连接参数。
+services:
+  container:
+    # Docker socket 等价于宿主 root，只有 Container 后端可以持有。
+    user: "0:0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    environment:
+      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
+      SANDBOX_CONTAINER_SOCKET: /var/run/docker.sock
+      SANDBOX_CONTAINER_IMAGE_DIGEST: ${SANDBOX_CONTAINER_IMAGE_DIGEST:-}
+      SANDBOX_CONTAINER_NETWORK: ${SANDBOX_CONTAINER_NETWORK:-none}
+      SANDBOX_CONTAINER_MEMORY_BYTES: ${SANDBOX_CONTAINER_MEMORY_BYTES:-1073741824}
+      SANDBOX_CONTAINER_CPUS: ${SANDBOX_CONTAINER_CPUS:-1}
+      SANDBOX_CONTAINER_PIDS_LIMIT: ${SANDBOX_CONTAINER_PIDS_LIMIT:-256}
+      SANDBOX_CONTAINER_HOME_BYTES: ${SANDBOX_CONTAINER_HOME_BYTES:-268435456}
+      SANDBOX_CONTAINER_TMP_BYTES: ${SANDBOX_CONTAINER_TMP_BYTES:-268435456}
+      SANDBOX_CONTAINER_MAX_CONTAINERS: ${SANDBOX_CONTAINER_MAX_CONTAINERS:-32}
+      SANDBOX_CONTAINER_MAX_EXECS: ${SANDBOX_CONTAINER_MAX_EXECS:-8}
+      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
+      SANDBOX_CONTAINER_UID: ${SANDBOX_CONTAINER_UID:-1000}
+      SANDBOX_CONTAINER_GID: ${SANDBOX_CONTAINER_GID:-1000}
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+
+  cube:
+    user: "1000:1000"
+    environment:
+      YUXI_USER_DATA_DIR: /sandbox-data
+      YUXI_SKILL_PROJECTION_DIR: /sandbox-skill-projections
+      CUBE_API_URL: ${CUBE_API_URL:-}
+      CUBE_API_KEY: ${CUBE_API_KEY:-}
+      CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}
+      CUBE_PROXY_PORT_HTTP: ${CUBE_PROXY_PORT_HTTP:-80}
+      CUBE_TEMPLATE_ID: ${CUBE_TEMPLATE_ID:-yuxi-user}
+      CUBE_NODE_USER_DATA_DIR: ${CUBE_NODE_USER_DATA_DIR:-/data/shared/yuxi/threads}
+      CUBE_NODE_SKILL_PROJECTION_DIR: ${CUBE_NODE_SKILL_PROJECTION_DIR:-/data/shared/yuxi/skill-projections}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

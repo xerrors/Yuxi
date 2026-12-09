@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -44,6 +46,18 @@ async def test_agent_env_rejects_invalid_keys(test_client, standard_user):
         headers=standard_user["headers"],
     )
     assert response.status_code == 400
+
+
+@pytest.mark.self_managed_resources
+@pytest.mark.skipif(os.getenv("SANDBOX_BACKEND", "container").strip().lower() != "container", reason="requires Container backend")
+async def test_container_agent_env_verify_reports_unsupported(test_client, standard_user):
+    headers = standard_user["headers"]
+    response = await test_client.put(AGENT_ENV_PATH, json={"env": {"YUXI_TEST_VALUE": "value"}}, headers=headers)
+    assert response.status_code == 200, response.text
+
+    response = await test_client.post(f"{AGENT_ENV_PATH}/verify", headers=headers)
+    assert response.status_code == 400, response.text
+    assert "环境变量验证仅支持 Cube 沙盒" in response.text
 
 
 async def test_agent_env_rejects_duplicate_normalized_keys(test_client, standard_user):

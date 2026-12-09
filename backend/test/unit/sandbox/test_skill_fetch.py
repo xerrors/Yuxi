@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from test.unit.sandbox.test_sandbox_runner_manager import FakeEngine, settings
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
 from yuxi.modules.workspace.usage_changes import pending_workspace_changes
 from yuxi.sandbox_runner.manager import ContainerManager, SandboxValidationError
 
@@ -54,11 +54,11 @@ def fetch_manager(tmp_path, monkeypatch):
     engine = SkillEngine()
     manager = ContainerManager(settings(tmp_path), engine=engine)
 
-    def reject_run_lookup(*_args):
-        """获取流程不能伪造或查询聊天执行身份。"""
+    def reject_command_lookup(_repository, container_id, *, thread_id=None):
+        """获取流程不查询会话命令活动。"""
         pytest.fail("Skill 获取不属于 Agent Run")
 
-    monkeypatch.setattr(SandboxRepository, "run_owner", reject_run_lookup)
+    monkeypatch.setattr(RunnerCommandRepository, "container_activity", reject_command_lookup)
     return manager, engine, request
 
 
@@ -86,7 +86,7 @@ def test_fetch_uses_one_request_mount_and_fixed_cli_without_run(fetch_manager, a
     assert "yuxi.run_id" not in config["Labels"]
     assert config["Labels"]["yuxi.purpose"] == "skill-fetch"
     assert time.time() < float(config["Labels"]["yuxi.expires_at"]) <= time.time() + 360
-    assert engine.execution["cmd"][5:] == ["/usr/local/bin/skills", *arguments]
+    assert engine.execution["cmd"][3:] == ["300", "/usr/local/bin/skills", *arguments]
     assert not any(key.startswith(("POSTGRES_", "SANDBOX_RUNNER_TOKEN=", "OPENAI_")) for key in engine.execution["env"])
     assert not (request.parents[1] / "agents").exists()
     assert "TMPDIR=/tmp" in config["Env"]
@@ -135,9 +135,11 @@ def test_expired_fetch_is_removed_without_run_lookup(fetch_manager, expires_at):
     manager, engine, _ = fetch_manager
     engine.create_container(
         name="fetch-orphan",
-        config={"Labels": {"yuxi.scope": manager.scope, "yuxi.purpose": "skill-fetch", "yuxi.expires_at": expires_at}},
+        config={
+            "Labels": {"yuxi.managed": "true", "yuxi.scope": manager.scope, "yuxi.purpose": "skill-fetch", "yuxi.expires_at": expires_at}
+        },
     )
-    assert manager.remove_expired() == 1
+    assert manager.sweep_containers() == 1
     assert engine.container is None
 
 

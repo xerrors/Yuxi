@@ -291,7 +291,8 @@ import {
 const TOOL_DISPLAY_NAMES = {
   write_file: '写入文件',
   edit_file: '编辑文件',
-  execute: '执行命令'
+  execute: '执行命令',
+  stop_command: '停止命令'
 }
 
 const props = defineProps({
@@ -341,6 +342,7 @@ const descriptionIds = computed(() =>
 const activeToolIcon = computed(() => getToolIcon(activeToolRequest.value?.name) || Wrench)
 const toolApprovalQuestion = computed(() => {
   if (activeToolRequest.value?.name === 'execute') return '是否允许执行以下命令？'
+  if (activeToolRequest.value?.name === 'stop_command') return '是否允许停止此命令？'
   if (activeToolRequest.value?.name === 'write_file') return '是否允许写入此文件？'
   if (activeToolRequest.value?.name === 'edit_file') return '是否允许编辑此文件？'
   return '是否允许执行此工具操作？'

@@ -234,7 +234,8 @@ chmod 600 "$env_file"
 
 # 只接收初始化拥有的输入，不把宿主全部环境或开发配置复制进新部署。
 for name in SILICONFLOW_API_KEY WEB_SEARCH_PROVIDER DOUBAO_SEARCH_API_KEY TAVILY_API_KEY DEEPSEEK_API_KEY \
-    JWT_SECRET_KEY API_KEY_DERIVATION_SECRET YUXI_INSTANCE_ID YUXI_ENV \
+    JWT_SECRET_KEY API_KEY_DERIVATION_SECRET YUXI_INSTANCE_ID YUXI_ENV YUXI_ENCRYPTION_KEY \
+    SANDBOX_QUEUE_SIGNING_KEY SANDBOX_POSTGRES_PASSWORD SANDBOX_POSTGRES_URL \
     POSTGRES_PASSWORD NEO4J_PASSWORD MINIO_ACCESS_KEY MINIO_SECRET_KEY \
     CUBE_API_URL CUBE_API_KEY CUBE_PROXY_NODE_IP CUBE_PROXY_PORT_HTTP CUBE_TEMPLATE_ID \
     CUBE_NODE_USER_DATA_DIR CUBE_NODE_SKILL_PROJECTION_DIR \
@@ -283,6 +284,15 @@ case "$sandbox_backend" in
     *) fail "SANDBOX_BACKEND must be cube or container." ;;
 esac
 set_env_value SANDBOX_BACKEND "$sandbox_backend"
+if [ -z "$(get_env_value YUXI_ENCRYPTION_KEY)" ]; then
+    set_env_value YUXI_ENCRYPTION_KEY "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_')"
+fi
+if [ -z "$(get_env_value SANDBOX_QUEUE_SIGNING_KEY)" ]; then
+    set_env_value SANDBOX_QUEUE_SIGNING_KEY "$(generate_hex 32)"
+fi
+if [ -z "$(get_env_value SANDBOX_POSTGRES_URL)" ] && [ -z "$(get_env_value SANDBOX_POSTGRES_PASSWORD)" ]; then
+    set_env_value SANDBOX_POSTGRES_PASSWORD "$(generate_hex 32)"
+fi
 if [ "$sandbox_backend" = container ]; then
     runner_token=$(get_env_value SANDBOX_RUNNER_TOKEN)
     if [ -z "$runner_token" ]; then
@@ -316,6 +326,8 @@ fi
 echo "✅ Configuration saved to ${env_file}."
 if [ "$sandbox_backend" = container ]; then
     echo "🐳 Container sandbox selected: start services with docker compose --profile container up -d."
+else
+    echo "Cube sandbox selected: start services with docker compose --profile cube up -d."
 fi
 if [ "$skip_images" = 1 ]; then
     echo "Image preparation skipped (YUXI_INIT_SKIP_IMAGES=1)."

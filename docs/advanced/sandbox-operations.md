@@ -2,6 +2,10 @@
 
 本页供部署管理员准备和维护显式选择的 Cube 用户 VM（`SANDBOX_BACKEND=cube`）。默认部署使用 [Container 沙盒](container-sandbox.md)；它提供单租户轻量执行环境，不替代 Cube 的强隔离。Yuxi 固定使用 CubeSandbox v0.7.3，应用服务使用 Compose，执行节点需要专用 Linux/KVM。Yuxi 与 Cube 的 Workspace/Skills 挂载必须指向同一份文件。运行时只装配当前 `SANDBOX_BACKEND`，节点或实例故障会明确失败。
 
+将 `SANDBOX_BACKEND` 设为 `cube`，使用 `docker compose --profile cube up -d` 启动应用和 `sandbox-runner`。生产部署同样把 `--profile container` 换成 `--profile cube`。Runner 不挂载 Docker socket。它通过 Cube SDK 执行模型命令，按 VM 代次和命令句柄核对停止目标。文件工具、环境检查与 Skill 获取保留原入口。数据库与密钥准备见[对话命令迁移](deployment.md#对话命令迁移)。
+
+从使用独立服务名 `sandbox-runner-cube` 的版本升级时，先等活动命令结束，在旧版本目录执行 `docker compose --profile cube rm -sf sandbox-runner-cube`。再切换版本启动，避免两个 Runner 同时消费队列。
+
 ## 个人 Skill 标准目录
 
 模板提供 `~/.agents/skills → /home/user/workspace/agents/skills`，CLI 的全局安装直接进入持久 Workspace。安装命令与发现规则见[管理 Skills](../agents/skills-management.md#安装方式)。
@@ -65,7 +69,7 @@ docker compose --env-file .yuxi/cube-node/node.env -f docker/cube/compose.yml up
 
 ## 运维与验证
 
-在个人空间的「设备与运行环境」查看环境状态、占用 Run 和待清理操作。休眠时，状态下方显示已休眠时长，悬停状态可查看平台确认休眠的准确时间。旧记录或外部暂停缺少可确认的时间时，显示「时间未记录」。运行空闲时，系统按实际配置的空闲阈值显示预计休眠倒计时。有活动任务、操作或待清理命令时暂不休眠。倒计时到达后，实际休眠由维护循环确认。页面每 15 秒查询一次状态，每秒更新时长。状态查询不会唤醒环境。
+在个人空间的「设备与运行环境」查看环境状态、占用 Run 和待清理操作。休眠时，状态下方显示已休眠时长，悬停状态可查看平台确认休眠的准确时间。旧记录或外部暂停缺少可确认的时间时，显示「时间未记录」。运行空闲时，系统按实际配置的空闲阈值显示预计休眠倒计时。沙盒命令、独立 VM 内操作和待清理资源占用环境。倒计时到达后，维护循环会核对 VM 内服务占用，再决定是否休眠。详见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。页面每 15 秒查询一次状态，每秒更新时长。状态查询不会唤醒环境。
 
 在「磁盘」一行点击「查看磁盘用量」读取容量。环境休眠时，按钮显示「唤醒并查询磁盘用量」，查询会恢复环境并重新开始空闲计时。成功后显示上次查询的容量数字和用量条。状态自动刷新独立于磁盘查询。统计系统和主目录所在文件系统，不含共享工作区，也不表示宿主机镜像的物理分摊或独占配额。
 
@@ -89,7 +93,7 @@ fuzz 使用测试用户、固定 seed、1/2/4/8 并发、4 KiB 至 1 MiB 文件�
 
 VM 直接挂载 `/home/user/workspace` 和只读 `/home/user/skills`，模板在构建时创建这两个目录。API、worker、模板和测试使用同一组固定路径。宿主的 `/app/user-data` 与节点共享目录是存储位置，由 Workspace 管理，不能当成 VM 的路径传给模型。
 
-文件工具、HTTP 预览、下载和保存对同一持久路径读取同一用户挂载：Workspace 读取用户工作区，Skills 读取用户投影。HTTP 请求先校验当前 Thread、APP、用户和 Skill 授权；投影缺失返回不存在，不读取平台来源代替。持久文件预览不唤醒 VM；Home 或临时目录中的图片先保存到当前 Project 工作目录再展示。
+文件工具可读写当前用户的 Workspace，也可以只读访问已授权的 `/home/user/skills` 投影。HTTP 请求先校验当前 Thread、APP、用户和 Skill 授权；投影缺失返回不存在，不读取平台来源代替。持久文件预览不唤醒 VM；Home 或临时目录中的图片先保存到当前 Project 工作目录再展示。
 
 `grep` 在 Workspace 和只读的共享 Skill 投影中默认最多返回 1000 条匹配，显式 `max_count` 必须为正数。只有发现超出上限的额外匹配才标记截断；恰好达到上限的完整结果保持未截断。
 

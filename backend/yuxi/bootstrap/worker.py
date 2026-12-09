@@ -18,15 +18,17 @@ from yuxi.infrastructure.worker_health import (
     WORKER_RECONCILIATION_HEALTH_TTL_SECONDS,
     publish_worker_health,
 )
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.services.cooperation import reconcile_stopped_trees, recover_cooperation_waits
 from yuxi.modules.agents.services.leases import (
     WORKER_ID,
-    maintain_user_sandboxes,
+    maintain_cube_sandboxes,
     reconcile_expired_run_leases,
     reconcile_pending_runtime_cleanups,
 )
 from yuxi.modules.agents.services.scheduled_tasks import claim_and_dispatch_due_jobs, recover_scheduled_dispatches
 from yuxi.modules.agents.services.scheduler import recover_pending_dispatches
+from yuxi.modules.agents.services.transport import enqueue_sandbox_command
 from yuxi.modules.identity.provider import require_provider_config
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.knowledge.mcp.auth import require_knowledge_delegation_config
@@ -35,6 +37,7 @@ from yuxi.workers.background_jobs import reconcile_and_publish_jobs
 
 _RECONCILIATION_TASK_KEY = "agent_run_reconciliation_task"
 _JOB_RECONCILIATION_TASK_KEY = "background_job_reconciliation_task"
+_SANDBOX_DISPATCH_TASK_KEY = "sandbox_dispatch_task"
 _SANDBOX_CLEANUP_TASK_KEY = "sandbox_cleanup_task"
 _CHECKPOINT_SWEEP_TASK_KEY = "checkpoint_sweep_task"
 _WORKSPACE_USAGE_TASK_KEY = "workspace_usage_task"
@@ -56,9 +59,6 @@ async def startup(ctx: dict) -> None:
     AuthUtils.require_security_secrets()
     require_provider_config()
     get_workspace_quota_bytes()
-    from yuxi.modules.agents.runtime.sandbox import check_sandbox_provider
-
-    await check_sandbox_provider()
     pg_manager.initialize()
     await require_current_schema(pg_manager)
     from yuxi.modules.system.options import system_options
@@ -78,6 +78,7 @@ async def startup(ctx: dict) -> None:
     await _publish_job_reconciliation_health()
     ctx[_RECONCILIATION_TASK_KEY] = asyncio.create_task(_reconcile_agent_run_leases_forever())
     ctx[_JOB_RECONCILIATION_TASK_KEY] = asyncio.create_task(_reconcile_background_jobs_forever())
+    ctx[_SANDBOX_DISPATCH_TASK_KEY] = asyncio.create_task(_recover_sandbox_dispatches())
     ctx[_SANDBOX_CLEANUP_TASK_KEY] = asyncio.create_task(_reconcile_sandboxes_forever())
     ctx[_CHECKPOINT_SWEEP_TASK_KEY] = asyncio.create_task(_sweep_checkpoint_garbage_forever())
     ctx[_WORKSPACE_USAGE_TASK_KEY] = asyncio.create_task(_scan_workspace_usage_forever())
@@ -90,6 +91,7 @@ async def shutdown(ctx: dict) -> None:
         reconciliation_tasks = [
             ctx.pop(_RECONCILIATION_TASK_KEY, None),
             ctx.pop(_JOB_RECONCILIATION_TASK_KEY, None),
+            ctx.pop(_SANDBOX_DISPATCH_TASK_KEY, None),
             ctx.pop(_SANDBOX_CLEANUP_TASK_KEY, None),
             ctx.pop(_CHECKPOINT_SWEEP_TASK_KEY, None),
             ctx.pop(_WORKSPACE_USAGE_TASK_KEY, None),
@@ -139,8 +141,6 @@ async def _reconcile_agent_runs_once() -> None:
     healthy = True
     for phase, operation in (
         ("expired_leases", reconcile_expired_run_leases),
-        ("runtime_cleanup", reconcile_pending_runtime_cleanups),
-        ("stopped_trees", reconcile_stopped_trees),
         ("cooperation_waits", recover_cooperation_waits),
         ("pending_dispatches", recover_pending_dispatches),
         ("scheduled_dispatches", recover_scheduled_dispatches),
@@ -193,12 +193,13 @@ async def _publish_job_reconciliation_health() -> None:
 
 
 async def _reconcile_sandboxes_forever() -> None:
-    """外部沙盒回收独立运行，慢释放不占据调度恢复循环。"""
+    """独立确认外部资源回收，失败只保留相应 Run 的清理责任。"""
     while True:
-        try:
-            await maintain_user_sandboxes()
-        except Exception:
-            logger.exception("Sandbox cleanup reconciliation failed")
+        for operation in (reconcile_stopped_trees, reconcile_pending_runtime_cleanups, maintain_cube_sandboxes):
+            try:
+                await operation()
+            except Exception:
+                logger.exception("Sandbox reconciliation failed: operation={}", operation.__name__)
         await asyncio.sleep(RUN_RECONCILIATION_SECONDS)
 
 
@@ -229,3 +230,17 @@ async def _sweep_checkpoint_garbage_forever() -> None:
         except Exception:
             logger.exception("Checkpoint garbage sweep failed")
         await asyncio.sleep(CHECKPOINT_SWEEP_INTERVAL_SECONDS)
+
+
+async def _recover_sandbox_dispatches() -> None:
+    """独立于 30 秒的 Run 收敛周期，在接手许可失效前补发遗漏的编号。"""
+    while True:
+        try:
+            async with pg_manager.get_async_session_context() as db:
+                pending = await SessionCommandRepository(db).pending_dispatch_ids()
+            for command_id in pending:
+                if not await enqueue_sandbox_command(command_id):
+                    break
+        except Exception:
+            logger.exception("沙盒命令补发失败")
+        await asyncio.sleep(5)
