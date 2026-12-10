@@ -280,6 +280,7 @@
         v-show="activeSection?.type === 'browser'"
         :context-key="threadId"
         context="personal"
+        :viewer-api="personalBrowserApi"
         :active="visible && componentActive && activeSection?.type === 'browser'"
       />
       <div
@@ -384,6 +385,7 @@ import {
 import { normalizePreviewResponse } from '@/shared/lib/file_preview'
 import { parseDownloadFilename } from '@/shared/lib/file_utils'
 import { threadApi } from '@/apis/agent_api'
+import { personalBrowserApi } from '@/apis/devices_api'
 
 defineOptions({
   components: {

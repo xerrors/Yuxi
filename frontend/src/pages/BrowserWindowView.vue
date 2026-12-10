@@ -4,11 +4,17 @@
       <h1>浏览器</h1>
       <p>完成操作后返回原对话继续。</p>
     </header>
-    <BrowserPanel context="personal" context-key="personal-browser-window" active />
+    <BrowserPanel
+      context="personal"
+      context-key="personal-browser-window"
+      :viewer-api="personalBrowserApi"
+      active
+    />
   </main>
 </template>
 
 <script setup>
+import { personalBrowserApi } from '@/apis/devices_api'
 import BrowserPanel from '@/modules/session/ui/BrowserPanel.vue'
 </script>
 

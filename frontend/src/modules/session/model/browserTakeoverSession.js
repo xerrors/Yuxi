@@ -28,22 +28,24 @@ export function createBrowserTakeoverSession({ storage = sessionStorage } = {}) 
     state.error = ''
   }
 
-  /** 确认响应丢失的交还；尚未交还时恢复观看，保留 returning 意图。 */
+  /** 确认交还结果；观看失效后也用它收口，尚未交还时保留当前观看。 */
   async function recover() {
     const current = target
-    if (!current || state.phase !== 'returning' || state.busy) return
+    if (!current || state.busy) return false
     state.busy = true
     state.error = ''
     try {
       await current.api.complete()
       finish(current)
+      return true
     } catch (cause) {
-      if (target !== current) return
+      if (target !== current) return false
       if (cause.response?.data?.detail?.code === 'browser_takeover_not_returned') {
         state.viewer = current.viewer
       } else {
         state.error = cause.message
       }
+      return false
     } finally {
       if (target === current) state.busy = false
     }
@@ -53,6 +55,7 @@ export function createBrowserTakeoverSession({ storage = sessionStorage } = {}) 
   function createViewer(current) {
     return {
       openViewer: (handlers) => current.api.openViewer(handlers),
+      identityKey: () => current.api.identityKey(),
       async controlViewer(body, options) {
         if (target !== current) throw new Error('接管目标已变化，请重新连接')
         if (body.action === 'takeover' && state.phase === 'returning') {

@@ -167,6 +167,30 @@ test('complete 尚未交还时恢复只读观看，status 不能直接充当完�
   assert.equal(session.state.phase, 'finished')
 })
 
+test('观看失效后 recover 让服务端确认交还结果', async t => {
+  const fixture = await setup(t, [[keyA, `ready:${tokenA}`]])
+  const session = fixture.create()
+  session.select(targetA)
+  fixture.respond(() => new Response(null, { status: 204 }))
+  assert.equal(await session.recover(), true)
+  assert.equal(fixture.requests.at(-1).url, '/api/devices/browser-takeover/turn-a/wait-a/complete')
+  assert.equal(session.state.phase, 'finished')
+  assert.equal(session.state.viewer, null)
+  assert.equal(fixture.storage.getItem(keyA), null)
+})
+
+test('观看失效但尚未交还时 recover 保留当前观看', async t => {
+  const fixture = await setup(t, [[keyA, `ready:${tokenA}`]])
+  const session = fixture.create()
+  session.select(targetA)
+  const viewer = session.state.viewer
+  fixture.respond(() => Response.json({ detail: { code: 'browser_takeover_not_returned', message: '尚未交还' } }, { status: 409 }))
+  assert.equal(await session.recover(), false)
+  assert.equal(session.state.phase, 'ready')
+  assert.equal(session.state.viewer, viewer)
+  assert.equal(fixture.storage.getItem(keyA), `ready:${tokenA}`)
+})
+
 test('兑换响应丢失与页面重载后重试沿用同一个 viewer_token', async t => {
   const fixture = await setup(t)
   fixture.respond(() => { throw new TypeError('兑换响应丢失') })

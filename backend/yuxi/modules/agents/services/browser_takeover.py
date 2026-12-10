@@ -12,6 +12,7 @@ from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.sandbox_browser import (
+    BrowserViewGoneError,
     BrowserViewIdentity,
     BrowserViewState,
     control_browser_view,
@@ -157,10 +158,7 @@ async def redeem_takeover(target: TakeoverTarget, ticket: str, viewer_token: str
         if await repo.has_active_browser_takeover(scope.uid, target.turn_id, active_since=_now() - ACTIVITY_SECONDS):
             raise StateConflictError("该浏览器已有接管会话", code="browser_takeover_busy")
         # 在同一事务登记消费与会话，URL 票据以后不能创建第二个会话。
-        turn.waitpoint = {
-            **waitpoint,
-            "browser": {**browser, "phase": "viewing", "viewer_hash": digest, "seen_at": _now()},
-        }
+        _write_browser(turn, {**browser, "phase": "viewing", "viewer_hash": digest, "seen_at": _now()})
 
 
 async def get_takeover_viewer(target: TakeoverTarget, token: str, *, connection: BrowserViewState | None = None) -> TakeoverViewer:
@@ -172,8 +170,10 @@ async def get_takeover_viewer(target: TakeoverTarget, token: str, *, connection:
         if connection:
             _require_connection(viewer, connection.instance_id, connection.connection_id)
         await require_live_takeover_actor(db, uid=viewer.scope.uid, app_id=viewer.scope.app_id, api_key_id=viewer.scope.api_key_id)
+        if _is_inactive(viewer.browser):
+            return _mark_returned(turn, viewer)
         if _needs_activity_refresh(viewer.browser):
-            turn.waitpoint = {**turn.waitpoint, "browser": {**viewer.browser, "seen_at": _now()}}
+            _write_browser(turn, {**viewer.browser, "seen_at": _now()})
         return viewer
 
 
@@ -183,7 +183,7 @@ async def authorize_takeover_viewer(viewer: TakeoverViewer, uid: str) -> Browser
         raise PermissionDeniedError("浏览器接管身份已改变")
     identity = await read_browser_identity(uid)
     if list(identity.sandbox) != viewer.browser["binding"]["sandbox"]:
-        raise StateConflictError("托管浏览器所在的 Cube 已更换", code="browser_view_changed")
+        raise BrowserViewGoneError("托管浏览器所在的 Cube 已更换", code="browser_view_changed")
     return identity
 
 
@@ -201,7 +201,7 @@ async def bind_takeover_connection(viewer: TakeoverViewer, state: BrowserViewSta
         }
         if browser["phase"] == "returning" and state.mode == "agent":
             browser["phase"] = "returned"
-        turn.waitpoint = {**turn.waitpoint, "browser": browser}
+        _write_browser(turn, browser)
 
 
 async def control_takeover(
@@ -209,15 +209,16 @@ async def control_takeover(
 ) -> BrowserViewState:
     """交还得到来宾确认后，使用原身份恢复同一个 Turn。"""
     viewer = await get_takeover_viewer(target, token)
-    _require_connection(viewer, instance_id, connection_id)
     if action == "status":
+        _require_connection(viewer, instance_id, connection_id)
         return await _control(viewer, instance_id, connection_id, action)
 
     async with serialize_browser_takeover(viewer.scope.uid):
         viewer = await get_takeover_viewer(target, token)
-        _require_connection(viewer, instance_id, connection_id)
         if action == "release":
+            # 交还不要求连接仍然有效：失效连接由 _release_takeover 收口。
             return await _release_takeover(viewer, instance_id, connection_id)
+        _require_connection(viewer, instance_id, connection_id)
         if viewer.browser["phase"] != "viewing":
             raise StateConflictError("正在交还控制权")
         return await _control(viewer, instance_id, connection_id, action)
@@ -226,12 +227,14 @@ async def control_takeover(
 async def complete_takeover(target: TakeoverTarget, token: str) -> None:
     """确认浏览器已经交还；任务由用户在会话中继续。"""
     async with pg_manager.get_async_session_context() as db:
-        turn = await AgentTurnRepository(db).get(target.turn_id)
+        turn = await AgentTurnRepository(db).get(target.turn_id, for_update=True)
         if turn is None:
             raise ResourceNotFoundError("接管请求不存在")
         viewer = _viewer_from_turn(turn, target, token)
         if viewer.browser["phase"] != "returned":
-            raise StateConflictError("浏览器尚未交还", code="browser_takeover_not_returned")
+            if not _is_inactive(viewer.browser) and await _holds_human_input(viewer):
+                raise StateConflictError("浏览器尚未交还", code="browser_takeover_not_returned")
+            _mark_returned(turn, viewer)
         await require_live_takeover_actor(db, uid=viewer.scope.uid, app_id=viewer.scope.app_id, api_key_id=viewer.scope.api_key_id)
 
 
@@ -253,24 +256,61 @@ async def commit_takeover_phase(
         current = _viewer_from_turn(turn, viewer.target, viewer.token)
         _require_connection(current, instance_id, connection_id)
         if current.browser["phase"] != "returned":
-            turn.waitpoint = {**turn.waitpoint, "browser": {**current.browser, "phase": phase, "seen_at": _now()}}
+            _write_browser(turn, {**current.browser, "phase": phase, "seen_at": _now()})
 
 
 async def _release_takeover(viewer: TakeoverViewer, instance_id: str, connection_id: str) -> BrowserViewState:
     """先持久化交还意图，使来宾成功但响应中断时可以重试。"""
     if viewer.browser["phase"] != "returned":
-        state = await _control(viewer, instance_id, connection_id, "status")
-        if state.mode == "human":
-            await commit_takeover_phase(viewer, instance_id, connection_id, "returning")
-            state = await _control(viewer, instance_id, connection_id, "release")
-            if state.mode != "agent":
-                raise StateConflictError("浏览器尚未确认交还")
-        elif state.mode != "agent" or viewer.browser["phase"] != "returning":
-            raise StateConflictError("请先取得浏览器控制权")
-        await commit_takeover_phase(viewer, instance_id, connection_id, "returned")
+        try:
+            await _release_to_guest(viewer, instance_id, connection_id)
+        except BrowserViewGoneError:
+            await _settle_returned(viewer.target, viewer.token)
 
     await complete_takeover(viewer.target, viewer.token)
     return BrowserViewState(instance_id=instance_id, connection_id=connection_id, mode="agent")
+
+
+async def _release_to_guest(viewer: TakeoverViewer, instance_id: str, connection_id: str) -> None:
+    """按来宾确认推进交还阶段；阶段写入独立提交。"""
+    state = await _control(viewer, instance_id, connection_id, "status")
+    if state.mode == "human":
+        await commit_takeover_phase(viewer, instance_id, connection_id, "returning")
+        state = await _control(viewer, instance_id, connection_id, "release")
+        if state.mode != "agent":
+            raise StateConflictError("浏览器尚未确认交还")
+    elif state.mode != "agent" or viewer.browser["phase"] != "returning":
+        raise StateConflictError("请先取得浏览器控制权")
+    await commit_takeover_phase(viewer, instance_id, connection_id, "returned")
+
+
+async def _settle_returned(target: TakeoverTarget, token: str) -> None:
+    """来宾连接或实例已消失时租约自行失效，直接固定交还结果。"""
+    async with pg_manager.get_async_session_context() as db:
+        turn = await AgentTurnRepository(db).get(target.turn_id, for_update=True)
+        current = _viewer_from_turn(turn, target, token)
+        if current.browser["phase"] != "returned":
+            _mark_returned(turn, current)
+
+
+def _mark_returned(turn, viewer: TakeoverViewer) -> TakeoverViewer:
+    """没有人工输入可占用时固定交还结果，并返回更新后的会话。"""
+    _write_browser(turn, {**viewer.browser, "phase": "returned", "seen_at": _now()})
+    return _viewer_from_turn(turn, viewer.target, viewer.token)
+
+
+def _write_browser(turn, browser: BrowserTakeoverState) -> None:
+    """等待点内的私有浏览器状态只在这里写入。"""
+    turn.waitpoint = {**turn.waitpoint, "browser": browser}
+
+
+async def _holds_human_input(viewer: TakeoverViewer) -> bool:
+    """VM 仍在运行时人工输入可能仍被占用，不能仅凭失活收口。"""
+    try:
+        await read_browser_identity(viewer.scope.uid)
+    except BrowserViewGoneError:
+        return False
+    return True
 
 
 async def _control(viewer: TakeoverViewer, instance_id: str, connection_id: str, action) -> BrowserViewState:
@@ -288,6 +328,13 @@ def _needs_activity_refresh(browser: BrowserTakeoverState) -> bool:
     if browser["phase"] not in {"viewing", "returning"}:
         return False
     return browser.get("seen_at", 0) <= _now() - ACTIVITY_REFRESH_SECONDS
+
+
+def _is_inactive(browser: BrowserTakeoverState) -> bool:
+    """没有观看活动时不再占用人工输入门，等待点可以自动交还。"""
+    if browser["phase"] not in {"viewing", "returning"}:
+        return False
+    return browser.get("seen_at", 0) <= _now() - ACTIVITY_SECONDS
 
 
 def _viewer_from_turn(turn, target: TakeoverTarget, token: str) -> TakeoverViewer:

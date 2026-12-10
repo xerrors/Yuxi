@@ -3,12 +3,13 @@
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from langchain_core.tools import ToolException, tool
+from langchain_core.tools import tool
 from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
+from yuxi.modules.agents.tool_results import ControlledToolError
 from yuxi.shared.errors import DomainError
 
 
@@ -48,7 +49,7 @@ async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, 
         if job_id is not None:
             job = await repo.get_job(job_id, user.uid, agent_session=session)
             if job is None:
-                raise ToolException("当前项目和智能体下找不到该定时任务")
+                raise ControlledToolError("当前项目和智能体下找不到该定时任务")
             return {"tasks": [{**_task_summary(job.to_dict()), "prompt": job.prompt}], "next_offset": None}
         jobs = await repo.list_jobs(user.uid, agent_session=session, limit=limit + 1, offset=offset)
         return {
@@ -106,9 +107,9 @@ async def upsert_scheduled_task(
     async with _schedule_caller(runtime, write=True) as (db, user, session, turn_id):
         if job_id is None:
             if resume:
-                raise ToolException("恢复已有任务需要 job_id")
+                raise ControlledToolError("恢复已有任务需要 job_id")
             if not runtime.tool_call_id:
-                raise ToolException("创建定时任务缺少工具调用 ID")
+                raise ControlledToolError("创建定时任务缺少工具调用 ID")
             data.update(
                 request_id=build_stable_id("schedule-tool", f"{turn_id}:{runtime.tool_call_id}"),
                 project_id=session.project_id,
@@ -116,17 +117,17 @@ async def upsert_scheduled_task(
             )
             job = await create_scheduled_job(db=db, user=user, data=data, agent_session=session)
             if (job["project_id"], job["agent_slug"]) != (data["project_id"], data["agent_slug"]):
-                raise ToolException("这次调用创建的定时任务已移出当前项目或智能体")
+                raise ControlledToolError("这次调用创建的定时任务已移出当前项目或智能体")
             if job["deleted_at"] is not None:
-                raise ToolException("这次调用创建的定时任务已删除")
+                raise ControlledToolError("这次调用创建的定时任务已删除")
         else:
             if resume:
                 data["enabled"] = True
             if not data:
-                raise ToolException("请指定要更新的字段，或用 resume 恢复任务")
+                raise ControlledToolError("请指定要更新的字段，或用 resume 恢复任务")
             job = await update_scheduled_job(db=db, user=user, job_id=job_id, data=data, agent_session=session)
             if job is None:
-                raise ToolException("当前项目和智能体下找不到该定时任务")
+                raise ControlledToolError("当前项目和智能体下找不到该定时任务")
         return _task_summary(job)
 
 
@@ -138,7 +139,7 @@ async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         job = await update_scheduled_job(db=db, user=user, job_id=job_id, data={"enabled": False}, agent_session=session)
         if job is None:
-            raise ToolException("当前项目和智能体下找不到该定时任务")
+            raise ControlledToolError("当前项目和智能体下找不到该定时任务")
         return {"job_id": job["id"], "enabled": job["enabled"], "status": job["status"]}
 
 
@@ -149,7 +150,7 @@ async def delete_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
 
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         if not await delete_scheduled_job(db=db, user=user, job_id=job_id, agent_session=session):
-            raise ToolException("当前项目和智能体下找不到该定时任务")
+            raise ControlledToolError("当前项目和智能体下找不到该定时任务")
         return {"job_id": job_id, "deleted": True}
 
 
@@ -194,9 +195,9 @@ async def _schedule_caller(runtime: ToolRuntime, *, write: bool = False):
             repo = ScheduledAgentRepository(db)
             caller = await repo.get_tool_caller(**identity)
             if caller is None:
-                raise ToolException("定时任务管理需要个人账号的有效运行会话")
+                raise ControlledToolError("定时任务管理需要个人账号的有效运行会话")
             yield db, *caller
             if write and await repo.get_tool_caller(**identity, lock=True) is None:
-                raise ToolException("定时任务管理需要个人账号的有效运行会话")
+                raise ControlledToolError("定时任务管理需要个人账号的有效运行会话")
     except DomainError as exc:
-        raise ToolException(exc.message) from exc
+        raise ControlledToolError(exc.message) from exc

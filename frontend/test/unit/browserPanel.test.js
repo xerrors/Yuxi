@@ -88,10 +88,10 @@ async function mountBrowser(t, { mode = 'agent', context = 'personal', customApi
   const { configureApiAuth } = await server.ssrLoadModule('/src/apis/auth_context.js')
   configureApiAuth({ getToken: () => user.token })
   const { personalBrowserApi, createBrowserTakeoverApi } = await server.ssrLoadModule('/src/apis/devices_api.js')
-  if (context === 'takeover' && withViewerApi) {
-    props.viewerApi = createBrowserTakeoverApi('turn-a', 'wait-a', () => 'a'.repeat(64))
-  } else if (customApi) {
-    props.viewerApi = { ...personalBrowserApi }
+  if (context === 'takeover') {
+    if (withViewerApi) props.viewerApi = createBrowserTakeoverApi('turn-a', 'wait-a', () => 'a'.repeat(64))
+  } else {
+    props.viewerApi = customApi ? { ...personalBrowserApi } : personalBrowserApi
   }
   const { default: Panel } = await server.ssrLoadModule('virtual:browser-panel')
   const node = type => ({ type, children: [], props: {}, parent: null })
@@ -474,6 +474,34 @@ test('交还请求在面板卸载后继续，旧响应不会恢复输入', async
   await view.settle()
   assert.equal(rfb.viewOnly, true)
   assert.equal(rfb.disconnected, true)
+})
+
+test('长时间没有键鼠操作时自动交还输入门', async t => {
+  const view = await mountBrowser(t)
+  const rfb = view.ready()
+  await view.settle()
+  view.setReply(payload => ({ ...payload, mode: 'human' }))
+  await view.click('操作浏览器')
+  assert.equal(rfb.viewOnly, false)
+  await view.tick(80000)
+  assert.equal(view.requests.some(item => item.body.action === 'release'), false, '轮询不能重置空闲计时')
+  await view.tick(20000)
+  assert.equal(view.requests.at(-1).body.action, 'release')
+  assert.equal(rfb.viewOnly, true)
+})
+
+test('观看断开后仍可按最后租约交还', async t => {
+  const view = await mountBrowser(t, { context: 'takeover', mode: 'human' })
+  const rfb = view.ready()
+  await view.settle()
+  rfb.dispatchEvent(new Event('disconnect'))
+  await view.settle()
+  assert.ok(view.button('交还给智能体'), '断开后仍保留交还入口')
+  await view.click('交还给智能体')
+  assert.deepEqual(view.requests.at(-1).body, {
+    instance_id: 'instance-a', connection_id: 'connection-1', action: 'release'
+  })
+  assert.equal(view.button('交还给智能体'), undefined)
 })
 
 test('不支持 WebSocket 时提供明确不可用提示且不发送请求', async t => {
