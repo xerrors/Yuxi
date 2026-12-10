@@ -56,7 +56,9 @@ class SessionModelMetrics(ModelStreamObserver):
             sample["model_spec"] = entry.model_spec
         usage = response.generations[0][0].message.usage_metadata
         tokens = (usage or {}).get("output_tokens")
-        if entry.trusted and entry.timing.last > entry.timing.first and type(tokens) is int and tokens > 0:
+        # 窗口从调用起点到最后一帧生成。单帧的 generation_ns 为 0；其后的 usage 与结束帧不在窗口内。
+        window_ns = entry.timing.last - entry.timing.started_at
+        if entry.trusted and window_ns > 0 and type(tokens) is int and tokens > 0:
             sample.update(generation_ns=entry.timing.last - entry.timing.first, output_tokens=tokens)
         self.completed[str(run_id)] = sample
 
