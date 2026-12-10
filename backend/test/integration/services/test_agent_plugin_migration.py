@@ -230,7 +230,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             ("workspace_recent_files", 7),
             ("workspace_usage", 8),
             ("scheduled_task_targets", 9),
-            ("session_commands", 12),
+            ("session_commands", 10),
         ):
             result = await asyncio.to_thread(
                 subprocess.run,
