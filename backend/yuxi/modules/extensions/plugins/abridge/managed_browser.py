@@ -19,8 +19,8 @@ from yuxi.modules.extensions.plugins.abridge.browser_enrollment import (
 from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, require_browser_client, start_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.identity.models import User
-from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.modules.identity.services.public_auth import require_live_app_actor
 from yuxi.modules.sandbox.context import sandbox_run_owner
 from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox, registered_sandbox
@@ -220,18 +220,7 @@ async def _require_actor(db, scope: ActorScope) -> User:
         raise PermissionDeniedError("托管浏览器用户不可用")
     if actor.user_kind == "human" and scope.app_id is None and scope.api_key_id is None:
         return actor
-    if actor.user_kind != "end_user" or actor.app_id != scope.app_id:
-        raise PermissionDeniedError("托管浏览器用户不可用")
-    if not scope.app_id or not scope.api_key_id:
-        raise PermissionDeniedError("托管浏览器需要当前 APP 凭据")
-    owner = await users.get_by_id(actor.owner_user_id)
-    if owner is None or owner.user_kind != "human" or owner.is_deleted or owner.is_login_locked():
-        raise PermissionDeniedError("托管浏览器 APP 所有者不可用")
-    access = await APIKeyRepository(db).get_accessible(api_key_id=scope.api_key_id, requester_user_id=owner.id, is_superadmin=False)
-    key = access.api_key
-    if key is None or not key.is_valid() or key.app_id != scope.app_id or key.access_level not in {"agents", "full"}:
-        raise PermissionDeniedError("托管浏览器 APP Key 不可用")
-    return actor
+    return await require_live_app_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id)
 
 
 async def _installation_access(

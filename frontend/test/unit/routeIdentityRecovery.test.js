@@ -60,7 +60,18 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
   assert.equal(storage.has('user_token'), false)
   assert.equal(storage.get('redirect'), '/workspace')
 
+  const takeoverUrl = '/browser-takeover/turn-one/wait-one#ticket=fixture'
+  await router.push(takeoverUrl)
+  assert.equal(router.currentRoute.value.fullPath, takeoverUrl, '外部接管入口不要求产品登录')
+  assert.equal(router.currentRoute.value.matched.length, 1, '独立接管页不装配会话布局')
+  await router.push('/browser')
+  assert.equal(router.currentRoute.value.path, '/login', '普通个人窗口不能绕过本人授权')
+  assert.equal(storage.get('redirect'), '/browser')
+
   user.applySession({ access_token: 'fixture-user', user_id: 2, uid: 'ordinary', username: 'Fixture', role: 'user' })
+  await router.push('/agent/thread-one?panel=browser')
+  assert.equal(router.currentRoute.value.name, 'BrowserWindow')
+  assert.equal(router.currentRoute.value.matched.length, 1, '已发布的面板链接也进入独立窗口')
   await router.push('/dashboard')
   assert.equal(router.currentRoute.value.path, '/agent', '保留凭据不能绕过角色守卫')
 

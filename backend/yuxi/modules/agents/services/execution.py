@@ -39,6 +39,7 @@ from yuxi.modules.agents.services.tracing import (
     get_trace_info,
     start_turn_observation,
 )
+from yuxi.modules.agents.takeover_payloads import BrowserTakeoverInterrupt
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.services.bindings import resolve_session_workdir_path
 from yuxi.shared.hashing import hash_id
@@ -225,6 +226,16 @@ def build_pending_interrupt_payload(interrupts: list, thread_id: str) -> dict[st
         waits = [_cooperation_wait_entry(info, coerced) for info, coerced in zip(interrupts, coerced_items)]
         return {"status": "cooperation_waiting", "thread_id": thread_id, "waits": waits}
     coerced = coerced_items[0]
+    if coerced.get("kind") == "browser_takeover":
+        payload: BrowserTakeoverInterrupt = {
+            "kind": "browser_takeover",
+            "reason": coerced["reason"],
+            "browser": coerced["browser"],
+            "thread_id": thread_id,
+            "status": "browser_takeover_required",
+        }
+        return payload
+
     approval_payload = _build_tool_approval_payload(coerced, thread_id)
     if approval_payload:
         return {"status": "human_approval_required", **approval_payload}
@@ -253,6 +264,8 @@ def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
         return status, "需要用户审批工具操作"
     if status == "cooperation_waiting":
         return status, "等待其他 Session 更新"
+    if status == "browser_takeover_required":
+        return status, str(interrupt["reason"])
     questions = interrupt.get("questions")
     if isinstance(questions, list) and questions and isinstance(questions[0], dict):
         question = str(questions[0].get("question") or "").strip()
@@ -261,8 +274,12 @@ def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
     return status, str(interrupt.get("message") or "需要用户回答问题")
 
 
-def _waitpoint_from_interrupt(interrupt: dict[str, Any], run_id: str) -> dict:
+def _waitpoint_from_interrupt(interrupt: dict[str, Any], run_id: str, *, turn_id: str | None = None) -> dict:
     """为具体 interrupted Run 固定等待点和审批调用身份。"""
+    if interrupt.get("status") == "browser_takeover_required":
+        from yuxi.modules.agents.services.browser_takeover import takeover_waitpoint
+
+        return takeover_waitpoint(interrupt, run_id, turn_id)
     if interrupt.get("status") == "cooperation_waiting":
         return {
             "id": hash_id("wait_", run_id, length=64),
@@ -448,7 +465,7 @@ async def stream_agent_execution(
                 raise ValueError("Agent 执行流缺少最终 checkpoint")
             interrupts = _extract_interrupts(final_state)
             interrupt = build_pending_interrupt_payload(interrupts, thread_id) if interrupts else None
-            waitpoint = _waitpoint_from_interrupt(interrupt, meta["run_id"]) if interrupt else None
+            waitpoint = _waitpoint_from_interrupt(interrupt, meta["run_id"], turn_id=meta["turn_id"]) if interrupt else None
             error_type, error_message = _interrupt_terminal_details(interrupt) if interrupt else (None, None)
             state = extract_agent_state(final_state.values)
             await _persist_model_request_timing(model_request_recorder, meta)

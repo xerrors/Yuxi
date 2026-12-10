@@ -1,17 +1,14 @@
-# 可选模板。abridge-browser-client 是解包后的 aBridge 独立浏览器发行物。
+# 可选 aBridge 适配层。基础 Cube 模板已包含 Chromium 和观看服务。
 ARG CUBE_USER_IMAGE
 FROM ${CUBE_USER_IMAGE}
 
 COPY --from=abridge-browser-client / /opt/yuxi-managed-browser/
+COPY install_abridge_adapter.py /opt/yuxi-browser-build/
 
-RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
+RUN test -x /opt/yuxi-browser/browser_runtime.py \
     && test -f /opt/yuxi-managed-browser/extension/connection.html \
-    && test -x /opt/yuxi-managed-browser/abridge-client-browser \
     && test "$(python3 -c 'import importlib.metadata; print("playwright==" + importlib.metadata.version("playwright"))')" = "$(cat /opt/yuxi-managed-browser/requirements.txt)" \
-    && useradd --system --create-home --home-dir /var/lib/yuxi-managed-browser --shell /usr/sbin/nologin managed-browser \
-    && chmod 0700 /var/lib/yuxi-managed-browser \
-    && mv /home/user/.cache/ms-playwright /opt/yuxi-managed-browser/chromium \
-    && ln -s /opt/yuxi-managed-browser/chromium /home/user/.cache/ms-playwright \
+    && python3 -I /opt/yuxi-browser-build/install_abridge_adapter.py /opt/yuxi-managed-browser \
     && chown -R root:root /opt/yuxi-managed-browser \
     && chmod -R a+rX,go-w /opt/yuxi-managed-browser
 

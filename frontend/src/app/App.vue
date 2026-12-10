@@ -22,7 +22,7 @@ const removeBeforeEach = router.beforeEach((to) => {
 })
 const removeErrorHandler = router.onError((error, to) => {
   if (latestNavigation && latestNavigation !== to) return
-  console.error('页面路由加载失败:', to.fullPath, error)
+  console.error('页面路由加载失败:', to.path, error)
   failedRoute.value = router.resolve(to).href
   clearTimeout(loadingTimer)
 })

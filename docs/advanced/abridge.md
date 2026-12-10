@@ -51,12 +51,14 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
 如果你在 aBridge 只授权了指定设备，请在那里把新设备加入授权范围。撤销过平台授权的账号，需要在 aBridge 显式重新授权。
 
+用户可从会话侧栏直接打开 [Cube 浏览器窗口](sandbox-operations.md#cube-浏览器窗口)。安装 aBridge 适配层后，Agent 使用同一 Chromium。若用户先打开未绑定的窗口，首次登记 aBridge 时会用原 Profile 重启 Chromium 以加载扩展。
+
 如果创建环境失败，请管理员核对 Cube 节点空间和模板。故障排除后，在运行环境的“环境操作”菜单中选择“重建环境”，核对清除范围后确认。
 
 外部 APP 通过 [Agents Public API](agents-public-api.md#启动托管浏览器)启动所属终端用户的浏览器。部署需要以下条件。
 
 1. 用包含[浏览器控制会话占用提交](https://github.com/xerrors/aBridge/commit/8dcac0e5ed439cd9db139c0d6de0ad55b643b029)的同一份 aBridge 源码构建 Server 和来宾客户端。官方 0.5.5 适用于普通设备接入。托管浏览器部署将 `ABRIDGE_IMAGE` 指向自建 Server 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记。
-2. 获取同一构建的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。构建使用浏览器专用账号验证客户端的 `status` 返回布尔字段 `active`，再发布 VM 内服务占用入口。
+2. 获取同一构建的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。基础镜像使用新建的 Cube 原生浏览器模板，Playwright 与发行物版本需一致。构建使用浏览器专用账号验证客户端的 `status` 返回布尔字段 `active`，再发布 VM 内服务占用入口。
 
    ```bash
    docker build -f docker/cube/Dockerfile.managed-browser \
@@ -64,6 +66,8 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      --build-context abridge-browser-client=/path/to/abridge-client-browser \
      -t yuxi-user-managed-browser:local docker/cube
    ```
+
+   构建入口 `docker/cube/install_abridge_adapter.py` 只改造固定 0.5.5 发行物的 launcher/worker，生成供原生 runtime 使用的 `adapter.py`；写入前通过编译和 AST 形参检查核对运行接口，不执行第三方代码。浏览器查看服务由基础 Cube 模板提供。
 
    用 [Cube 节点](sandbox-operations.md#原生执行节点)的本地镜像仓库登记新版模板。
 
@@ -76,7 +80,7 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      --writable-layer-size 2G --expose-port 49983 --probe 49983 --probe-path /health
    ```
 
-   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。已有 VM 按下节安装同一构建的客户端。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
+   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。Yuxi 通过 `service-v3` 识别已安装的托管浏览器客户端。旧 VM 的原地客户端升级只覆盖 aBridge 登记，观看需要原生浏览器模板。浏览器 Profile 位于当前 VM 的专用账户中。
 3. 从 Cube 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。aBridge 客户端使用该地址兑换票据和建立浏览器连接。Cube 默认拒绝访问私网地址。API 和 Worker 从已配置的内部服务 URL 调用登记和 MCP。隔离测试环境如需使用 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
 4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后通过私有 stdin 将一次性票据交给来宾客户端。就绪要求扩展已经连通，且 aBridge 确认同一设备和登记版本在线。
 

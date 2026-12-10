@@ -14,6 +14,7 @@ class YuxiPlugin:
     entry_skill: str = ""
     skills: tuple[str, ...] = ()
     mcps: tuple[BuiltinMCP | str, ...] = ()
+    requires_all_mcps = True
     tools: tuple[BaseTool, ...] = ()
 
     @classmethod

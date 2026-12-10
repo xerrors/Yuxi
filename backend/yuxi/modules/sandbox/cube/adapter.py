@@ -131,6 +131,14 @@ class CubeAdapter:
         on_created: Callable[[Environment], None],
     ) -> Environment:
         """挂载独立 Workspace 并在任何用户代码运行前保护 envd。"""
+        network = {
+            "allowPublicTraffic": True,
+            "denyOut": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
+        }
+        # 托管浏览器等来宾程序需要回到部署内的 aBridge；allowOut 优先于 denyOut，只放行显式列出的地址。
+        allow_out = [item.strip() for item in os.getenv("CUBE_ALLOW_OUT", "").split(",") if item.strip()]
+        if allow_out:
+            network["allowOut"] = allow_out
         data = self._control(
             "POST",
             "/sandboxes",
@@ -139,10 +147,7 @@ class CubeAdapter:
                 "templateID": self.config.template_id,
                 "timeout": -1,
                 "lifecycle": {"onTimeout": "pause", "autoResume": False},
-                "network": {
-                    "allowPublicTraffic": True,
-                    "denyOut": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
-                },
+                "network": network,
                 "metadata": {
                     "yuxi-sandbox": "true",
                     **metadata,
@@ -292,6 +297,19 @@ class CubeAdapter:
             raise RuntimeError("Cube 进程退出未确认")
         return exit_code, bytes(stdout)
 
+    def browser_view_endpoint(self, environment: Environment) -> dict:
+        """固定查看端口和路径；虚拟 Host 与实际代理目的地址分别传给 WebSocket。"""
+        with closing(self._running_sandbox(environment)) as sandbox:
+            headers = self._api_headers()
+            if environment.traffic_token:
+                headers["e2b-traffic-access-token"] = environment.traffic_token
+            return {
+                "uri": f"ws://{sandbox.get_host(6081)}/view",
+                "host": self.config.proxy_node_ip,
+                "port": self.config.proxy_port,
+                "additional_headers": headers,
+            }
+
     def stream_internal_command(
         self,
         environment: Environment,
@@ -383,10 +401,14 @@ class CubeAdapter:
             "Authorization": "Basic " + base64.b64encode(f"{user}:".encode()).decode(),
             "X-Access-Token": environment.envd_token,
         }
+        host = sandbox.get_host(49983)
+        address = httpx.URL(f"http://{host}/process.Process")
+        if self.config.proxy_node_ip:
+            address = address.copy_with(host=self.config.proxy_node_ip, port=self.config.proxy_port)
+            headers["Host"] = host
         stream_headers = {**headers, "Connect-Timeout-Ms": str(int(timeout * 1000))} if hard_deadline else headers
         ended = False
-        address = f"http://{sandbox.get_host(49983)}/process.Process"
-        with sandbox._build_data_client() as client:
+        with self._process_client(environment) as client:
             # 控制面查询与启动间可能已取消 Run，在发送进程请求前重验。
             if before_start is not None and before_start() is False:
                 return
@@ -403,9 +425,16 @@ class CubeAdapter:
                         ended = True
                     yield event
                     if "start" in event and stdin_data is not None:
-                        self._send_process_stdin(client, address, headers, event["start"]["pid"], stdin_data)
+                        self._send_process_stdin(client, str(address), headers, event["start"]["pid"], stdin_data)
             if not ended:
                 raise RuntimeError("执行流中断，未取得终态")
+
+    def _process_client(self, environment: Environment) -> httpx.Client:
+        """显式路由进程请求，避免 Cube SDK 转发时丢失 HTTP 超时。"""
+        headers = self._api_headers()
+        if environment.traffic_token:
+            headers["e2b-traffic-access-token"] = environment.traffic_token
+        return httpx.Client(headers=headers, trust_env=False)
 
     def _send_process_stdin(self, client: httpx.Client, address: str, headers: dict[str, str], pid: int, stdin_data: bytes) -> None:
         """向同一 envd 进程按序发送全部字节及 EOF。"""

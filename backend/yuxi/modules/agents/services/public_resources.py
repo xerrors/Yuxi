@@ -3,6 +3,8 @@
 import re
 from datetime import datetime
 
+from yuxi.modules.agents.takeover_payloads import public_takeover_waitpoint
+
 _INTERPRETER_DUMP = re.compile(r"<(?:[A-Za-z_][\w.]*)(?: [^>\n]*)? at 0x[0-9a-fA-F]+>|Traceback \(most recent call last\)")
 PUBLIC_RUN_FAILURE = "执行未能完成，请稍后重试。"
 
@@ -12,6 +14,13 @@ def public_run_error_message(message: str | None) -> str | None:
     if not message or not _INTERPRETER_DUMP.search(message):
         return message
     return PUBLIC_RUN_FAILURE
+
+
+def public_waitpoint(waitpoint: dict | None) -> dict | None:
+    """浏览器接管只公开操作说明、入口路径和有效期。"""
+    if waitpoint and waitpoint.get("kind") == "browser_takeover":
+        return public_takeover_waitpoint(waitpoint)
+    return waitpoint
 
 
 def turn_core(turn, run, *, started_at: datetime | None, status: str | None = None) -> dict:
@@ -43,7 +52,7 @@ def session_resource(session, turn, run, queued_count, last_active_at, unread, *
             "status": turn_status(turn, run),
             "current_run_id": turn.current_run_id,
             "result_run_id": turn.result_run_id,
-            "waitpoint": turn.waitpoint,
+            "waitpoint": public_waitpoint(turn.waitpoint),
         }
     status = current["status"] if current else "idle"
     if status == "queued" or (queued_count and not session.queue_paused and status in {"idle", "completed", "failed", "cancelled"}):

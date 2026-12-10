@@ -4,7 +4,7 @@ FROM ghcr.io/tencentcloud/cubesandbox-base:2026.16
 ARG CUBE_UID=1000
 ARG CUBE_GID=1000
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 git ca-certificates procps curl wget jq ripgrep file zip unzip fonts-noto-cjk poppler-utils \
+    python3 git ca-certificates procps curl wget jq ripgrep file zip unzip fonts-noto-cjk poppler-utils xvfb x11vnc openbox \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -19,11 +19,19 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_BIN_DIR=/usr/local/bin \
     && ln -s "$sandbox_python_bin/pip3" /usr/local/bin/pip3 \
     && python --version && python3 --version && pip --version && uv --version && uvx --version
 RUN uv pip install --python /usr/local/bin/python3 --break-system-packages \
-        playwright==1.64.0 httpx==0.28.1 beautifulsoup4==4.15.0 Pillow==12.3.0 openpyxl==3.1.5 PyMySQL==1.2.3 \
+        playwright==1.64.0 websockets==15.0.1 httpx==0.28.1 beautifulsoup4==4.15.0 Pillow==12.3.0 openpyxl==3.1.5 PyMySQL==1.2.3 \
     && sandbox_python_bin="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" \
     && ln -s "$sandbox_python_bin/playwright" /usr/local/bin/playwright \
     && PLAYWRIGHT_BROWSERS_PATH=/home/user/.cache/ms-playwright python3 -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+COPY browser_runtime.py browser_view.py /opt/yuxi-browser/
+RUN useradd --system --create-home --home-dir /var/lib/yuxi-managed-browser --shell /usr/sbin/nologin managed-browser \
+    && chmod 0700 /var/lib/yuxi-managed-browser \
+    && mv /home/user/.cache/ms-playwright /opt/yuxi-browser/chromium \
+    && ln -s /opt/yuxi-browser/chromium /home/user/.cache/ms-playwright \
+    && chown -R root:root /opt/yuxi-browser \
+    && chmod -R a+rX,go-w /opt/yuxi-browser \
+    && chmod 0755 /opt/yuxi-browser/browser_runtime.py
 RUN rm -f /etc/sudoers.d/user \
     && (gpasswd -d user sudo 2>/dev/null || true) \
     && printf 'user ALL=(ALL:ALL) !ALL\n' > /etc/sudoers.d/99-yuxi-deny \

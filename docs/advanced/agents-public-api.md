@@ -53,6 +53,8 @@ Yuxi 要求创建与提交携带幂等键，每次仅接收一个事件，图片
 
 ## 启动托管浏览器
 
+外部应用用绑定 APP 的 Key 和显式 `X-End-User-Id` 调用 `POST /api/v1/agents/cube-browser` 启动当前终端用户的原生 Chromium。接口返回 `{"status":"ready"}`。此接口只需要支持原生浏览器的 Cube 模板。要让 Agent 使用 aBridge 浏览器工具，再按下文登记设备。
+
 部署启用 [aBridge Cube 托管浏览器](abridge.md#cube-托管浏览器)后，使用 APP Key 调用 `POST /api/v1/agents/managed-browser`。有指定终端身份时携带 `X-End-User-Id`，省略时使用该 APP 的默认身份。后续 Agent 调用使用同一 APP 和终端用户。排队或等待审批期间休眠时，Worker 可恢复当前 VM 的既有绑定。首次连接、VM 重建或绑定丢失后需要调用此接口。请求无需 body。
 
 `200` 返回 `{"device_id":"<设备 ID>","status":"ready"}`，表示 aBridge 报告浏览器在线可用，且当前 Cube 确认同一设备和绑定版本正在运行。两侧状态尚未收敛时返回 `202`，响应包含 `device_id` 和状态 `connecting`，可用同一请求重试。首次创建或恢复 Cube 的耗时另计。
@@ -64,6 +66,26 @@ Yuxi 要求创建与提交携带幂等键，每次仅接收一个事件，图片
 `sandbox_create_failed` 和 `sandbox_unavailable` 需要部署管理员处理当前终端环境。按[终端环境恢复步骤](abridge.md#恢复-app-终端运行环境)修复后，再用同一 APP Key 和终端标识连接。
 
 在目标 Agent 启用并加载 aBridge 插件，使用既有浏览器工具操作该身份获准访问的设备。
+
+## 请求终端用户接管托管浏览器
+
+使用支持原生浏览器的 Cube 模板。Agent 可通过已加载的 aBridge 插件调用接管工具。接管要求该身份的 Cube 浏览器已启动；浏览器未启动时工具直接失败，用户需先在会话的浏览器面板连接浏览器。个人 API Key 只访问本人浏览器，不传 `X-End-User-Id`；APP Key 必须由应用后端从已登录会话取得具名终端用户的 `X-End-User-Id`，默认终端身份不能接管。Agent 调用 `request_browser_takeover` 后工具立即返回接管链接，Turn 不进入等待，Agent 把链接原样发给用户并停止操作浏览器。
+
+链接形如 `https://yuxi.example.com/browser-takeover/<turn-id>/<waitpoint-id>#ticket=<ticket>`，从发布起五分钟内可兑换一次，打开时无需 Yuxi JWT。同一身份查询 `GET /sessions/{session_id}/turns/{turn_id}` 时，`yuxi.waitpoint` 提供 `kind=browser_takeover`、`id`、`reason`、Unix 秒 `expires_at` 和同一个带票据的 `url`。仅认证的 GET 响应交付票据，使用 `Cache-Control: no-store`；Session/列表等公开投影、持久等待点和 Redis 事件不保存票据。票据只交付给发起任务的身份，产品登录、个人 Key 和 APP Key 各自复核，其他身份查询不会得到票据。
+
+调用方把链接仅交付给对应用户，用 `target="_blank" rel="noopener noreferrer"` 打开独立标签页，保留完整 URL 片段。API Key 留在后端；链接本身是短期凭据，不记录日志、不共享或缓存。兼容已部署调用者的显式授权接口仍可使用相同身份和原等待点请求：
+
+```bash
+curl -X POST 'https://yuxi.example.com/api/v1/agents/sessions/<session-id>/turns/<turn-id>/browser-takeover/authorize' \
+  -H 'Authorization: Bearer <app-key>' \
+  -H 'X-End-User-Id: <authenticated-end-user-id>' \
+  -H 'Content-Type: application/json' \
+  -d '{"waitpoint_id":"<waitpoint-id>"}'
+```
+
+接口复核原 Key 和用户归属，返回相同的 `url` 和原 `expires_at`；个人 Key 调用时省略 `X-End-User-Id`。用户点击「操作浏览器」时兑换票据并打开画面，再点击画面下方的同名按钮开始操作。观看和键鼠走 Yuxi 与 Cube 的原生链路。同一浏览器同一时间只允许一个活动接管会话，仍在观看或控制的相邻会话会让新的兑换返回 `409 browser_takeover_busy`；旧会话超过九十秒没有观看或控制活动后不再阻塞新的兑换。原 Key 撤销、身份停用、该轮取消或等待点结束后都会关闭授权；同一浏览器标签刷新可重连。链接过期或已兑换时，普通 Turn 查询仍返回等待点，但不再附带票据；权限错误不会被隐藏。
+
+用户点击「交还给智能体」后，Yuxi 等待来宾确认已停用这个连接的键鼠，只释放浏览器控制权，不恢复原轮次。交还响应丢失时，页面自动确认结果；确认仍失败时可点击「重试交还」，刷新页面也会恢复原交还意图。用户回到会话回复一句后，任务在新的 Turn 中继续。链接过期或用户关闭页面时，等待点保留在原 Turn 上，放弃该操作可调用原 Turn 的取消事件。
 
 ## Session、Thread、Turn、Run 与 Input
 

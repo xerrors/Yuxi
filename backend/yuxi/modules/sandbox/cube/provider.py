@@ -198,22 +198,61 @@ class CubeSandboxProvider:
                 raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
             require_owner = partial(self._require_run_owner, connection, uid)
             require_owner()
-            try:
-                exit_code, output = self.adapter.run_guest_program(
-                    self._reference(row),
-                    user=user,
-                    command=command,
-                    arguments=arguments,
-                    timeout=timeout,
-                    stdin_data=stdin_data,
-                    before_start=require_owner,
-                )
-            except (OSError, RuntimeError, ValueError, httpx.HTTPError):
-                raise UpstreamError("Cube 来宾程序执行未确认", code="sandbox_service_unavailable") from None
+            exit_code, output = self._execute_guest_program(
+                self._reference(row),
+                user=user,
+                command=command,
+                arguments=arguments,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                before_start=require_owner,
+            )
             if touch_idle and exit_code == 0:
                 row["last_active_at"] = utc_now()
                 self.repository.save_environment(connection, row)
             return exit_code, output
+
+    def run_on_running_instance(
+        self,
+        uid: str,
+        expected: tuple[int, str],
+        *,
+        user: str,
+        command: str,
+        arguments: list[str],
+        timeout: float,
+        stdin_data: bytes,
+        touch_idle: bool,
+    ) -> tuple[int, bytes]:
+        """在固定代次/实例上执行有界内部命令；前后复核，不持生命周期锁、不创建或唤醒 VM。"""
+        with self.repository.connect() as connection:
+            check_instance = partial(self._browser_view_environment, connection, uid, expected)
+            result = self._execute_guest_program(
+                check_instance(),
+                user=user,
+                command=command,
+                arguments=arguments,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                before_start=check_instance,
+            )
+            if touch_idle and result[0] == 0:
+                if not self.repository.touch_running_environment(connection, uid, expected):
+                    raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
+            else:
+                check_instance()
+            return result
+
+    def browser_view_endpoint(self, uid: str, *, expected: tuple[int, str]) -> dict:
+        """仅向后端返回预期运行实例的私有查看端点，不创建或恢复环境。"""
+        with self.repository.connect() as connection:
+            environment = self._browser_view_environment(connection, uid, expected)
+            try:
+                endpoint = self.adapter.browser_view_endpoint(environment)
+            except (OSError, RuntimeError, ValueError, httpx.HTTPError):
+                raise UpstreamError("浏览器查看服务暂时不可用", code="browser_view_unavailable") from None
+            self._browser_view_environment(connection, uid, expected)
+            return endpoint
 
     def status(self, uid: str) -> dict:
         """查询状态不触碰 connect，因此不唤醒 VM。"""
@@ -312,6 +351,8 @@ class CubeSandboxProvider:
                     row["state"] = "resuming"
                     self.repository.save_environment(connection, row)
                     self.adapter.connect(environment).close()
+                    if self.adapter.state(environment).lower() != "running":
+                        raise RuntimeError("Cube 未确认原实例已恢复")
                 row.update(state="running", last_active_at=utc_now(), paused_at=None, error=None)
                 self.repository.save_environment(connection, row)
             return environment
@@ -319,7 +360,7 @@ class CubeSandboxProvider:
             raise
         except Exception as exc:
             self._failed(connection, row, exc)
-            raise UpstreamError("原用户环境无法恢复；不会自动创建空环境") from exc
+            raise UpstreamError("原运行环境暂时无法恢复，请稍后重试", code="sandbox_resume_unconfirmed") from exc
 
     def _create(self, connection, uid: str, *, generation: int) -> Environment:
         """先持久化操作身份，再创建并在初始化前保存实例引用。"""
@@ -372,6 +413,21 @@ class CubeSandboxProvider:
         """调用来自 Worker 时复核可信 Run 上下文，独立用户操作沿用其授权入口。"""
         if owner := sandbox_run_owner.get():
             self.repository.require_run_owner(connection, uid, *owner)
+
+    def _browser_view_environment(self, connection, uid: str, expected: tuple[int, str]) -> Environment:
+        """查看操作只能使用仍在运行的已授权实例。"""
+        row = self.repository.environment(connection, uid)
+        if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running":
+            raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
+        self._require_run_owner(connection, uid)
+        return self._reference(row)
+
+    def _execute_guest_program(self, environment: Environment, **options) -> tuple[int, bytes]:
+        """执行来宾命令并隐藏传输层的凭据与内部诊断。"""
+        try:
+            return self.adapter.run_guest_program(environment, **options)
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError):
+            raise UpstreamError("Cube 来宾程序执行未确认", code="sandbox_service_unavailable") from None
 
     def _failed(self, connection, row, exc) -> None:
         """仅保存脱敏诊断，不把 SDK 响应凭据写入业务错误。"""

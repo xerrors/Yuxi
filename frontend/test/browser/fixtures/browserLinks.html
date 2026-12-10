@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>独立浏览器链接验证</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { createApp, h } from 'vue'
+import { createPinia } from 'pinia'
+import Antd from 'ant-design-vue'
+import ReferenceAnnotatedAnswer from '../../../src/modules/session/ui/ReferenceAnnotatedAnswer.vue'
+import '../../../src/assets/css/main.css'
+const content = '[打开浏览器](/browser)\n\n[旧浏览器链接](/agent/link-fixture?panel=browser)\n\n[外部接管](/browser-takeover/turn-fixture/wait-fixture#ticket=' + 'a'.repeat(64) + ')'
+createApp({
+  render: () => h('main', { style: 'padding:32px' }, [
+    h('h1', '独立浏览器链接验证'),
+    h(ReferenceAnnotatedAnswer, { content, message: {} })
+  ])
+}).use(createPinia()).use(Antd).mount('#app')
+</script>
+</body>
+</html>

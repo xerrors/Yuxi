@@ -1,12 +1,12 @@
 """保存当前执行中值得复盘的经验候选。"""
 
-from langchain_core.tools import ToolException
 from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.services.feedback import mark_run_for_improvement
+from yuxi.modules.agents.tool_results import ControlledToolError
 from yuxi.modules.extensions.tools.registry import tool
 from yuxi.shared.errors import DomainError
 
@@ -40,7 +40,7 @@ async def mark_for_improvement(reason: str, runtime: ToolRuntime) -> dict:
     """从注入的运行上下文读取身份，提交后返回记录 ID。"""
     context = runtime.context
     if not context.run_id or not runtime.tool_call_id:
-        raise ToolException("未绑定真实 Run 或工具调用，无法保存改进线索。")
+        raise ControlledToolError("未绑定真实 Run 或工具调用，无法保存改进线索。")
     try:
         async with pg_manager.get_async_session_context() as db:
             record = await mark_run_for_improvement(
@@ -53,7 +53,7 @@ async def mark_for_improvement(reason: str, runtime: ToolRuntime) -> dict:
                 reason=reason,
             )
     except DomainError as exc:
-        raise ToolException(f"改进线索未保存：{exc.message}") from exc
+        raise ControlledToolError(f"改进线索未保存：{exc.message}") from exc
     except SQLAlchemyError as exc:
-        raise ToolException("数据库写入失败，改进线索未确认保存；可以使用相同调用重试。") from exc
+        raise ControlledToolError("数据库写入失败，改进线索未确认保存；可以使用相同调用重试。") from exc
     return {"id": record["id"], "run_id": record["run_id"], "saved": True}

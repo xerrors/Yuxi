@@ -55,6 +55,7 @@ uv run --locked --group test pytest \
     test/integration/api/test_viewer_filesystem_router.py::test_viewer_download_preserves_range_protocol_and_removes_prepared_file \
     test/integration/api/test_knowledge_url_import_options.py \
     test/integration/api/test_managed_abridge_browser.py \
+    test/integration/api/test_browser_view.py \
     test/integration/api/test_personal_abridge_browser.py \
     test/integration/api/test_dashboard_usage.py \
     test/integration/api/test_scheduled_agent_history.py \
