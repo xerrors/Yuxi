@@ -12,6 +12,7 @@
         :viewer-api="state.viewer"
         :returning="state.phase === 'returning'"
         :active="active"
+        @lost="session.recover"
       />
     </template>
     <div v-else class="takeover-card">

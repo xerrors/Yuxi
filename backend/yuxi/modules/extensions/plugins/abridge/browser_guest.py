@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from yuxi.modules.sandbox.cube.guest import GUEST_ACCOUNT, GUEST_PYTHON
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import BrowserBinding
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -75,8 +76,8 @@ async def _client(provider, uid: str, generation: int, action: Literal["start", 
         provider.run_guest_program,
         uid,
         generation,
-        user="managed-browser",
-        command="/usr/local/bin/python3",
+        user=GUEST_ACCOUNT,
+        command=GUEST_PYTHON,
         arguments=["-I", CLIENT, action],
         timeout=45 if action == "start" else 10,
         stdin_data=data,

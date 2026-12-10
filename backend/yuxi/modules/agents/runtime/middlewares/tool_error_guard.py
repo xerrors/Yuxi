@@ -14,7 +14,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
 
 from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
-from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, unwrap_tool_result
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, ControlledToolError, unwrap_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +102,12 @@ class ToolErrorGuardMiddleware(AgentMiddleware):
         tool_call = request.tool_call or {}
         name = str(tool_call.get("name") or "unknown")
         tool_call_id = str(tool_call.get("id") or "")
-        # 工具异常文本可能包含凭据或私有路径，不能进入模型上下文或日志。
         error_type = type(exc).__name__
-        logger.warning("[tool-error-guard] 工具 %s 执行异常：%s", name, error_type)
-        content = f"工具 {name} 执行失败：{error_type}\n{_ERROR_HINT}"
+        # 只有工具显式声明的受控文案可以交给模型判断；其余异常文本可能含凭据或私有路径，只留类型。
+        detail = str(exc).strip() if isinstance(exc, ControlledToolError) else ""
+        logger.warning("[tool-error-guard] 工具 %s 执行异常：%s %s", name, error_type, detail)
+        reason = f"{error_type}：{detail}" if detail else error_type
+        content = f"工具 {name} 执行失败：{reason}\n{_ERROR_HINT}"
         return ToolMessage(content=content, name=name, tool_call_id=tool_call_id, status="error")
 
 

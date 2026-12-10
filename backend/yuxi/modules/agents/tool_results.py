@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import ToolException
 from langgraph.types import Command
 
 TOOL_FAILURE_MESSAGE = "工具执行失败"
@@ -13,6 +14,13 @@ TOOL_FAILURE_MESSAGE = "工具执行失败"
 # 工具图片落盘的协议键与模型注记前缀由公开投影 Owner 统一持有，避免双定义漂移。
 SAVED_MEDIA_KEY = "yuxi_saved_media"
 MEDIA_NOTE_PREFIX = "[Tool result images saved to sandbox]"
+
+
+class ControlledToolError(ToolException):
+    """工具主动给模型的受控失败文案；只有它可以进入模型上下文和日志。
+
+    其余异常文本可能含凭据或私有路径，一律只留类型名。
+    """
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,7 +1,7 @@
 """稳定注册网页工具，供应商与凭据在执行时解析。"""
 
-from langchain_core.tools import ToolException
 
+from yuxi.modules.agents.tool_results import ControlledToolError
 from yuxi.modules.extensions.tools.registry import tool
 from yuxi.modules.extensions.web.schemas import FetchInput, SearchInput
 from yuxi.modules.extensions.web.services import fetch_web, search_web
@@ -39,7 +39,7 @@ async def web_search(
             )
         )
     except DomainError as exc:
-        raise ToolException(exc.message) from None
+        raise ControlledToolError(exc.message) from None
 
 
 @tool(
@@ -55,4 +55,4 @@ async def web_fetch(url: str) -> dict:
     try:
         return await fetch_web(FetchInput(url=url))
     except DomainError as exc:
-        raise ToolException(exc.message) from None
+        raise ControlledToolError(exc.message) from None

@@ -10,8 +10,9 @@ from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import PublicError
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.services.browser_takeover import TakeoverTarget, authorize_takeover
-from yuxi.modules.agents.services.sandbox_browser import CubeBrowserStatus, require_named_app_actor, start_browser
+from yuxi.modules.agents.services.sandbox_browser import CubeBrowserStatus, start_browser
 from yuxi.modules.extensions.plugins.abridge.managed_browser import ManagedBrowserStatus, provision_managed_browser
+from yuxi.modules.identity.services.public_auth import require_live_app_actor
 
 router = APIRouter(responses=PUBLIC_ERRORS)
 
@@ -53,7 +54,9 @@ async def start_app_cube_browser(
 ) -> CubeBrowserStatus:
     """显式启动具名终端用户的原生 Chromium。"""
     async with pg_manager.get_async_session_context() as db:
-        await require_named_app_actor(db, context.scope)
+        await require_live_app_actor(
+            db, uid=context.scope.uid, app_id=context.scope.app_id, api_key_id=context.scope.api_key_id, named=True
+        )
     return await start_browser(context.scope.uid)
 
 

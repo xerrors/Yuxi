@@ -13,10 +13,9 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.sandbox.cube.guest import GUEST_ACCOUNT, GUEST_PYTHON
 from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.sandbox.repositories.environments import registered_sandbox
-from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.identity.services.public_auth import require_live_app_actor
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError, UpstreamError
 
 MAX_FRAME_BYTES = 1024 * 1024
@@ -27,8 +26,9 @@ GUEST_TIMEOUT_SECONDS = 4
 HANDSHAKE_SECONDS = 20
 # 单次续租失败先重试；guest 的十五秒租约仍在每次输入前裁决。
 RENEWAL_RETRIES = 2
-GUEST_ACCOUNT = "managed-browser"
-GUEST_PYTHON = "/usr/local/bin/python3"
+# 接管入口的状态探测在 VM 繁忙时可能慢于心跳窗口，临时不可用先重试。
+PROBE_SECONDS = 10
+PROBE_RETRIES = 2
 RUNTIME_PROGRAM = "/opt/yuxi-browser/browser_runtime.py"
 VIEW_PROGRAM = "/opt/yuxi-browser/browser_view.py"
 # websockets 的 DEBUG 日志包含握手凭据和帧内容，此私有连接不能使用进程日志配置。
@@ -44,6 +44,10 @@ class BrowserViewState(BaseModel):
     instance_id: str = Field(min_length=1, max_length=160)
     connection_id: str = Field(min_length=1, max_length=160)
     mode: Literal["agent", "human"]
+
+
+class BrowserViewGoneError(StateConflictError):
+    """连接、实例或查看组件已消失，来宾租约不再可能持有输入。"""
 
 
 class _ConnectedView(BrowserViewState):
@@ -79,9 +83,7 @@ async def browser_status(uid: str) -> CubeBrowserStatus:
         return CubeBrowserStatus(status="offline")
     try:
         return await _runtime(provider, BrowserViewIdentity(uid, sandbox.identity), "status")
-    except StateConflictError as exc:
-        if exc.code != "browser_view_upgrade_required":
-            raise
+    except BrowserViewGoneError:
         return CubeBrowserStatus(status="unavailable")
 
 
@@ -94,11 +96,6 @@ async def start_browser(uid: str) -> CubeBrowserStatus:
     return await _runtime(provider, BrowserViewIdentity(uid, instance), "start")
 
 
-async def require_named_app_actor(db, scope: ActorScope) -> None:
-    """确认短链接仍属于有效的具名 APP 终端主体。"""
-    await require_live_app_actor(db, uid=scope.uid, app_id=scope.app_id, api_key_id=scope.api_key_id, named=True)
-
-
 async def read_browser_identity(uid: str) -> BrowserViewIdentity:
     """从 PostgreSQL 固定当前运行实例，人工通道不读取 aBridge 设备。"""
     if get_sandbox_provider().backend != "cube":
@@ -106,17 +103,29 @@ async def read_browser_identity(uid: str) -> BrowserViewIdentity:
     async with pg_manager.get_async_session_context() as db:
         sandbox = await registered_sandbox(db, uid)
     if sandbox is None or sandbox.state != "running":
-        raise StateConflictError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
+        raise BrowserViewGoneError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
     return BrowserViewIdentity(uid, sandbox.identity)
 
 
 async def require_started_browser(uid: str) -> BrowserViewIdentity:
     """仅向实际已启动的浏览器发布接管请求。"""
     identity = await read_browser_identity(uid)
-    state = await _runtime(get_sandbox_provider(), identity, "status")
+    state = await _probe(get_sandbox_provider(), identity)
     if state.status != "ready":
         raise StateConflictError("请先启动 Cube 浏览器", code="browser_view_not_ready")
     return identity
+
+
+async def _probe(provider, identity: BrowserViewIdentity) -> CubeBrowserStatus:
+    """接管入口的启动状态探测；临时不可用先重试，冲突与权限错误立即失败。"""
+    failures = 0
+    while True:
+        try:
+            return await _runtime(provider, identity, "status", timeout=PROBE_SECONDS)
+        except (TimeoutError, UpstreamError):
+            failures += 1
+            if failures > PROBE_RETRIES:
+                raise
 
 
 async def stream_browser_view(
@@ -230,7 +239,9 @@ async def _renew(provider, identity: BrowserViewIdentity, state: BrowserViewStat
     return await _guest(provider, identity, "heartbeat", state)
 
 
-async def _runtime(provider, identity: BrowserViewIdentity, action: Literal["start", "status"]) -> CubeBrowserStatus:
+async def _runtime(
+    provider, identity: BrowserViewIdentity, action: Literal["start", "status"], timeout: int = GUEST_TIMEOUT_SECONDS
+) -> CubeBrowserStatus:
     """对固定实例的专用账号执行已安装的生命周期入口。"""
     options = dict(user=GUEST_ACCOUNT, command=GUEST_PYTHON, arguments=["-I", RUNTIME_PROGRAM, action])
     if action == "start":
@@ -242,13 +253,13 @@ async def _runtime(provider, identity: BrowserViewIdentity, action: Literal["sta
             provider.run_on_running_instance,
             identity.uid,
             identity.sandbox,
-            timeout=GUEST_TIMEOUT_SECONDS,
+            timeout=timeout,
             stdin_data=b"",
             touch_idle=False,
             **options,
         )
     if code in {2, 127} and not output.strip():
-        raise StateConflictError("运行环境需要升级 Cube 浏览器组件", code="browser_view_upgrade_required")
+        raise BrowserViewGoneError("运行环境需要升级 Cube 浏览器组件", code="browser_view_upgrade_required")
     try:
         if code == 0:
             return CubeBrowserStatus.model_validate_json(output)
@@ -274,7 +285,7 @@ async def _guest(provider, identity: BrowserViewIdentity, action: str, expected:
         touch_idle=action in {"connect", "heartbeat"},
     )
     if code in {2, 127} and not output.strip():
-        raise StateConflictError("运行环境需要升级浏览器查看组件", code="browser_view_upgrade_required")
+        raise BrowserViewGoneError("运行环境需要升级浏览器查看组件", code="browser_view_upgrade_required")
     try:
         payload = json.loads(output)
         if not isinstance(payload, dict):
@@ -282,15 +293,15 @@ async def _guest(provider, identity: BrowserViewIdentity, action: str, expected:
         if code == 0:
             response = (_ConnectedView if action == "connect" else BrowserViewState).model_validate(payload)
             if expected is not None and (response.instance_id, response.connection_id) != (expected.instance_id, expected.connection_id):
-                raise StateConflictError("浏览器查看连接已失效", code="browser_view_changed")
+                raise BrowserViewGoneError("浏览器查看连接已失效", code="browser_view_changed")
             return response
         error = payload.get("error")
         # 旧部署 guest 使用 string error；仅在此解码边界兼容，不扩散到应用协议。
         error_code = error.get("code") if isinstance(error, dict) else error
         if error_code in {"stale_instance", "stale_connection", "connection_not_found"}:
-            raise StateConflictError("浏览器查看连接已失效，请重新打开", code="browser_view_changed")
+            raise BrowserViewGoneError("浏览器查看连接已失效，请重新打开", code="browser_view_changed")
         if error_code == "browser_not_started":
-            raise StateConflictError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
+            raise BrowserViewGoneError("请先连接本人的沙盒浏览器", code="browser_view_not_ready")
     except (ValueError, TypeError):
         pass
     raise UpstreamError("浏览器查看服务未确认操作结果", code="browser_view_unavailable")

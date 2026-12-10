@@ -105,12 +105,13 @@ export const devicesApi = {
 /** @typedef {{ instance_id: string, connection_id: string, inputEnabled: boolean }} BrowserLease */
 /** @typedef {{ onReady: (socket: WebSocket, lease: BrowserLease) => void, onError: (error: Error) => void, onClose: () => void }} ViewerHandlers */
 /** @typedef {{ instance_id: string, connection_id: string, action: 'status' | 'takeover' | 'release' }} ViewerControl */
-/** @typedef {{ openViewer: (handlers: ViewerHandlers) => { disconnect: () => void }, controlViewer: (body: ViewerControl, options?: object) => Promise<BrowserLease> }} BrowserViewerApi */
+/** @typedef {{ openViewer: (handlers: ViewerHandlers) => { disconnect: () => void }, controlViewer: (body: ViewerControl, options?: object) => Promise<BrowserLease>, identityKey: () => string }} BrowserViewerApi */
 /** @type {BrowserViewerApi & { startCubeBrowser: (options?: object) => Promise<object> }} */
 export const personalBrowserApi = {
   startCubeBrowser: (options) => apiPost('/api/devices/cube-browser', {}, options),
   openViewer,
-  controlViewer: (body, options) => controlViewer('/api/devices/cube-browser/control', body, options)
+  controlViewer: (body, options) => controlViewer('/api/devices/cube-browser/control', body, options),
+  identityKey: () => getApiToken()
 }
 
 /** 仅传输接管凭据，不访问产品 JWT，也不拥有交还或恢复状态。 */
@@ -123,6 +124,7 @@ export function createBrowserTakeoverApi(turnId, waitpointId, getToken) {
     openViewer: (handlers) => openViewer(handlers, `${path}/view`, getToken),
     controlViewer: (body, options) => controlViewer(`${path}/control`, body, {
       ...options, headers: credentials()
-    }, false)
+    }, false),
+    identityKey: () => getToken()
   }
 }
