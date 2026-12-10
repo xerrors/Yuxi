@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import json
 import threading
 from contextlib import suppress
 
@@ -44,8 +43,16 @@ async def read_check_script(uid: str, path: str) -> tuple[str, str]:
     return script, hashlib.sha256(source).hexdigest()
 
 
+def _checked_result(result: dict) -> tuple[str, int, bool]:
+    """只接受有界 stdout、整数退出码和截断标记。"""
+    output, exit_code, truncated = result.get("output"), result.get("exit_code"), result.get("truncated")
+    if not isinstance(output, str) or type(exit_code) is not int or type(truncated) is not bool:
+        raise UpstreamError("沙盒返回了无效检查结果")
+    return output, exit_code, truncated
+
+
 async def run_check_script(context, script: str) -> tuple[str, int, bool]:
-    """通过选定沙盒执行脚本，日志流不会混入命中结果。"""
+    """通过部署选定的沙盒执行脚本。日志流不会混入命中结果。"""
     provider = get_sandbox_provider()
     payload = {
         "script": script,
@@ -53,33 +60,29 @@ async def run_check_script(context, script: str) -> tuple[str, int, bool]:
         "scheduled_for": context.payload["scheduled_for"],
     }
     if provider.backend == "container":
+        # 业务进程没有 Docker socket。Runner 用同一来宾命令协议启动，并在启动前复核租约。
         result = await await_io(asyncio.to_thread(provider.client.check_schedule_script, context.job_id, context.worker_id, payload))
-        output, exit_code, truncated = result.get("output"), result.get("exit_code"), result.get("truncated")
-        if not isinstance(output, str) or type(exit_code) is not int or type(truncated) is not bool:
-            raise UpstreamError("沙盒返回了无效检查结果")
-        return output, exit_code, truncated
+        return _checked_result(result)
+
     uid = context.payload["uid"]
     digest = hashlib.sha256(script.encode()).hexdigest()
     cancelled = threading.Event()
 
     def require_check_owner() -> None:
-        """Cube 准备或连接后，在发送启动请求前重新确认计划检查权。"""
+        """Cube 准备完成后、来宾进程启动前，重新确认计划检查权。"""
         owner = scheduled_check_owner(provider.repository.connect, context.job_id, context.worker_id, digest)
         if cancelled.is_set() or owner != uid:
             raise StateConflictError("计划检查作业租约已失效")
 
     def execute() -> tuple[str, int, bool]:
-        """进入 Cube 准备前和来宾进程启动前使用同一持久边界。"""
+        """进入 VM 准备前和来宾进程启动前使用同一资格边界。"""
         require_check_owner()
-        return provider.execute(
+        return provider.run_schedule_check(
             uid,
-            SCRIPT_LAUNCHER,
-            "/tmp",
+            payload,
             SCRIPT_TIMEOUT_SECONDS,
             cancelled,
-            stdin_data=json.dumps(payload).encode(),
             output_budget=SCRIPT_OUTPUT_BYTES,
-            python=True,
             before_start=require_check_owner,
         )
 

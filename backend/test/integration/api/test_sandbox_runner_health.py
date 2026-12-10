@@ -60,3 +60,37 @@ async def test_environment_verification_hides_engine_error_details(monkeypatch, 
     assert result.status_code == 503
     assert result.json() == {"detail": "容器环境验证不可用"}
     assert private_detail not in caplog.text
+
+
+async def test_schedule_check_route_delegates_to_runner(monkeypatch):
+    """认证后的计划检查只把输入交给 runner，不在 API 进程启动容器。"""
+    seen = {}
+    manager = object.__new__(ContainerSandboxProvider)
+    manager.settings = SimpleNamespace(token="fixture-internal-token")
+
+    def check_schedule_script(*, job_id, owner, script, cursor, scheduled_for):
+        seen.update(job_id=job_id, owner=owner, script=script, cursor=cursor, scheduled_for=scheduled_for)
+        return {"output": "", "exit_code": 0, "truncated": False}
+
+    monkeypatch.setattr(manager, "check_schedule_script", check_schedule_script)
+    monkeypatch.setattr(runner.app.state, "provider", manager, raising=False)
+    monkeypatch.setattr(runner.app.state, "skill_executor", None, raising=False)
+    job_id = "ab" * 16
+    async with serve_http(runner.app) as client:
+        body = {"owner": "worker", "script": "true", "cursor": None, "scheduled_for": "2030-01-01T00:00:00Z"}
+        denied = await client.post(f"/v1/schedule-checks/{job_id}", json=body)
+        accepted = await client.post(
+            f"/v1/schedule-checks/{job_id}",
+            json=body,
+            headers={"Authorization": "Bearer fixture-internal-token"},
+        )
+    assert denied.status_code == 401
+    assert accepted.status_code == 200
+    assert accepted.json() == {"output": "", "exit_code": 0, "truncated": False}
+    assert seen == {
+        "job_id": job_id,
+        "owner": "worker",
+        "script": "true",
+        "cursor": None,
+        "scheduled_for": "2030-01-01T00:00:00Z",
+    }

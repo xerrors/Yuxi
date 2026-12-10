@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from dataclasses import replace
@@ -420,4 +421,117 @@ def test_skill_link_initialization_failure_removes_container(manager):
     with pytest.raises(SandboxError, match="个人 Skill"):
         prepare(value, uid="one", key="run-1", workdir="projects/demo")
     assert engine.container is None
+    assert engine.removed == ["cid1"]
+
+
+class _ScheduleEngine(FakeEngine):
+    """记录计划检查的 exec，并回放来宾探针。"""
+
+    def __init__(self, probe: tuple[bytes, int]):
+        super().__init__()
+        self.execs: list[dict] = []
+        self.starts: list[tuple[str, dict]] = []
+        self.probe = probe
+
+    def create_exec(self, container_id, **kwargs):
+        self.execs.append({"container_id": container_id, **kwargs})
+        return f"exec-{len(self.execs)}"
+
+    def start_exec(self, exec_id, **kwargs):
+        self.starts.append((exec_id, kwargs))
+        if exec_id == "exec-1":
+            return b'{"key": "baseline"}', False
+        return self.probe[0], False
+
+    def inspect_exec(self, exec_id, **kwargs):
+        return self.probe[1]
+
+
+def _schedule_fields(script: str = "printf ok") -> dict:
+    return {
+        "job_id": "ab" * 16,
+        "cursor": {"key": "baseline"},
+        "scheduled_for": "2030-06-01T00:01:00Z",
+        "script": script,
+    }
+
+
+def test_schedule_check_uses_guest_command_without_mounts(manager, monkeypatch):
+    """计划检查复用命令 supervisor，不挂载 Workspace，并在结束后回收容器。"""
+    import shlex
+
+    from yuxi.modules.schedules import repository as schedule_repository
+    from yuxi.modules.schedules.script_execution import SCRIPT_LAUNCHER, SCRIPT_OUTPUT_BYTES
+
+    value, _, _ = manager
+    engine = _ScheduleEngine((b'["exited", 0]', 0))
+    value.engine = engine
+    fields = _schedule_fields()
+    digest = hashlib.sha256(fields["script"].encode()).hexdigest()
+    monkeypatch.setattr(
+        schedule_repository,
+        "scheduled_check_owner",
+        lambda _connect, _job_id, owner, script_digest: "one" if owner == "live" and script_digest == digest else None,
+    )
+
+    with pytest.raises(SandboxConflictError, match="租约已失效"):
+        value.check_schedule_script(owner="stale", **fields)
+    with pytest.raises(SandboxConflictError, match="租约已失效"):
+        value.check_schedule_script(owner="live", **{**fields, "script": "printf other"})
+    assert engine.created == 0 and engine.execs == []
+
+    result = value.check_schedule_script(owner="live", **fields)
+
+    assert result == {"output": '{"key": "baseline"}', "exit_code": 0, "truncated": False}
+    config = engine.configs[0]
+    assert config["HostConfig"]["Mounts"] == []
+    assert config["HostConfig"]["NetworkMode"] == value.settings.network
+    assert config["Labels"]["yuxi.purpose"] == "scheduled-check"
+    run, probe = engine.execs
+    assert run["cmd"][:3] == ["/usr/bin/python3", "-I", "-c"]
+    assert run["cmd"][5:7] == ["run", "20"]
+    assert '"/bin/bash", "-lc"' in run["cmd"][3]
+    assert "sys.argv[3:]" not in run["cmd"][3]
+    assert shlex.split(run["cmd"][7])[:4] == ["/usr/bin/python3", "-I", "-c", SCRIPT_LAUNCHER]
+    assert run["workdir"] == "/home/user"
+    assert probe["cmd"][4:6] == [run["cmd"][4], "inspect"]
+    assert probe["workdir"] == "/tmp"
+    assert engine.starts[0][1]["output_budget"] == SCRIPT_OUTPUT_BYTES
+    assert engine.removed == ["cid1"]
+    assert engine.container is None
+
+
+def test_schedule_check_maps_timeout_and_rejects_a_mismatched_exit(manager, monkeypatch):
+    """超时保持失败退出码；supervisor 与探针不一致时不能当成命中。"""
+    from yuxi.modules.schedules import repository as schedule_repository
+
+    value, _, _ = manager
+    fields = _schedule_fields()
+    monkeypatch.setattr(schedule_repository, "scheduled_check_owner", lambda *_args: "one")
+    timed_out = _ScheduleEngine((b'["timed_out", null]', 0))
+    value.engine = timed_out
+    assert value.check_schedule_script(owner="live", **fields)["exit_code"] == 124
+    assert timed_out.removed == ["cid1"]
+
+    mismatched = _ScheduleEngine((b'["exited", 0]', 5))
+    value.engine = mismatched
+    with pytest.raises(SandboxError, match="可靠退出状态"):
+        value.check_schedule_script(owner="live", **fields)
+    assert mismatched.removed == ["cid1"]
+
+
+def test_schedule_check_stops_before_start_when_the_lease_disappears(manager, monkeypatch):
+    """容器准备之后、exec 启动之前撤销租约时，不发送启动请求。"""
+    from yuxi.modules.schedules import repository as schedule_repository
+
+    value, _, _ = manager
+    engine = _ScheduleEngine((b'["exited", 0]', 0))
+    value.engine = engine
+    answers = iter(("one", None))
+    monkeypatch.setattr(schedule_repository, "scheduled_check_owner", lambda *_args: next(answers))
+
+    with pytest.raises(SandboxConflictError, match="租约已失效"):
+        value.check_schedule_script(owner="live", **_schedule_fields())
+    assert engine.starts == []
+    assert len(engine.execs) == 1
     assert engine.removed == ["cid1"]

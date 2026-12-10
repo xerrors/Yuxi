@@ -13,7 +13,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.infrastructure.worker_health import require_sandbox_consumer
@@ -36,6 +36,16 @@ class SkillFetchRequest(BaseModel):
 
     uid: str
     args: list[str] = Field(..., min_length=5, max_length=205)
+
+
+class ScheduleCheckRequest(BaseModel):
+    """计划模块提交的检查输入。脚本文本只在 runner 内交给来宾 supervisor。"""
+
+    model_config = ConfigDict(extra="forbid")
+    owner: str = Field(min_length=1, max_length=256)
+    script: str
+    cursor: JsonValue
+    scheduled_for: str = Field(min_length=1, max_length=80)
 
 
 class EnvironmentVerificationRequest(BaseModel):
@@ -148,6 +158,20 @@ def authenticated_health(manager: Container) -> dict:
 async def fetch_skills(request_id: str, body: SkillFetchRequest, manager: Container) -> dict:
     """在独立一次性容器获取包，结束后确认容器清理再返回。"""
     operation = partial(manager.fetch_skills, uid=body.uid, request_id=request_id, args=body.args)
+    return await asyncio.get_running_loop().run_in_executor(app.state.skill_executor, operation)
+
+
+@app.post("/v1/schedule-checks/{job_id}")
+async def check_schedule_script(job_id: str, body: ScheduleCheckRequest, manager: Container) -> dict:
+    """在独立一次性容器执行计划检查，等待清理后再返回有界结果。"""
+    operation = partial(
+        manager.check_schedule_script,
+        job_id=job_id,
+        owner=body.owner,
+        script=body.script,
+        cursor=body.cursor,
+        scheduled_for=body.scheduled_for,
+    )
     return await asyncio.get_running_loop().run_in_executor(app.state.skill_executor, operation)
 
 

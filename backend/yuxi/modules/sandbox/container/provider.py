@@ -50,7 +50,9 @@ MAX_ENV_BYTES = 1024 * 1024
 MAX_TIMEOUT_SECONDS = 3600
 RESERVED_ENV_KEYS = frozenset({"YUXI_EXECUTION_ID", "YUXI_RUN_ID", "YUXI_UID"})
 CONTAINER_NAME_PREFIX = "yuxi-sandbox-"
+_ONE_SHOT_PURPOSES = frozenset({"skill-fetch", "env-verify", "scheduled-check"})
 _INIT_PERSONAL_SKILLS = f"mkdir -p /home/user/.agents && ln -sT {PERSONAL_SKILLS_PATH} /home/user/.agents/skills"
+_CHECK_EXEC_ENV = ["HOME=/home/user", "TMPDIR=/tmp", "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]
 
 _SKILL_EXEC_WRAPPER = """import os,signal,subprocess,sys,time
 from pathlib import Path
@@ -107,6 +109,15 @@ class SandboxCapacityError(SandboxError):
     status_code = 429
 
 
+def _schedule_check_exit(result: ProcessProbeResult) -> int:
+    """把来宾回执收成检查退出码。超时沿用 124，避免被当成命中。"""
+    if result.status == "exited" and type(result.exit_code) is int:
+        return result.exit_code
+    if result.status == "timed_out":
+        return 124
+    raise SandboxError("计划检查未取得可靠退出状态")
+
+
 class ContainerSandboxProvider:
     """只由 runner 进程装配，是容器生命周期的唯一 Owner。"""
 
@@ -123,6 +134,7 @@ class ContainerSandboxProvider:
         self._exec_lock = threading.Lock()
         self._lock_guard = threading.Lock()
         self._environment_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._check_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._capacity_lock = threading.Lock()
         self._active_execs: set[tuple[str, str]] = set()
         self.local_data_root = self._local_root(settings.data_mount)
@@ -275,6 +287,105 @@ print(json.dumps({
         finally:
             self.engine.remove_container(container_id)
 
+    def check_schedule_script(self, *, job_id: str, owner: str, script: str, cursor, scheduled_for: str) -> dict:
+        """用一次性容器和来宾命令协议执行计划检查，不挂载用户目录。"""
+        from yuxi.modules.schedules import repository as schedule_repository
+        from yuxi.modules.schedules.script_execution import (
+            SCRIPT_LAUNCHER,
+            SCRIPT_MAX_BYTES,
+            SCRIPT_OUTPUT_BYTES,
+            SCRIPT_TIMEOUT_SECONDS,
+        )
+
+        if not isinstance(job_id, str) or re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
+            raise SandboxValidationError("计划检查参数非法")
+        if not isinstance(owner, str) or not owner or "\0" in owner:
+            raise SandboxValidationError("计划检查参数非法")
+        if not isinstance(script, str) or "\0" in script or len(script.encode()) > SCRIPT_MAX_BYTES:
+            raise SandboxValidationError("计划检查参数非法")
+        if not isinstance(scheduled_for, str) or not scheduled_for or "\0" in scheduled_for:
+            raise SandboxValidationError("计划检查参数非法")
+        try:
+            payload = json.dumps(
+                {"script": script, "cursor": cursor, "scheduled_for": scheduled_for},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            raise SandboxValidationError("计划检查参数非法") from None
+        command = shlex.join(["/usr/bin/python3", "-I", "-c", SCRIPT_LAUNCHER, payload])
+        if len(payload.encode()) > 96 * 1024 or len(command.encode()) > 120_000:
+            raise SandboxValidationError("计划检查输入超出大小限制")
+
+        with self._check_lock(job_id):
+            digest = hashlib.sha256(script.encode()).hexdigest()
+            checked = schedule_repository.scheduled_check_owner(self.repository.connect, job_id, owner, digest)
+            if not isinstance(checked, str) or not checked.strip():
+                raise SandboxConflictError("计划检查作业租约已失效")
+            uid = self._validate_uid(checked)
+            ref = uuid.uuid4().hex
+            config = self._runtime_config([], network=self.settings.network)
+            config["Labels"] = {
+                "yuxi.managed": "true",
+                "yuxi.scope": self.scope,
+                "yuxi.uid": workspace_uid_dirname(uid),
+                "yuxi.purpose": "scheduled-check",
+                "yuxi.expires_at": str(time.time() + 120),
+            }
+            with self._capacity_lock:
+                if self._running_count() >= self.settings.max_containers:
+                    raise SandboxCapacityError("容器并发已达到部署上限")
+                container_id = self.engine.create_container(name=self._container_name(f"check-{ref}"), config=config)["Id"]
+                try:
+                    self.engine.start_container(container_id)
+                except Exception:
+                    self.engine.remove_container(container_id)
+                    raise
+
+            try:
+                exec_id = self.engine.create_exec(
+                    container_id,
+                    cmd=guest_run_command(ref, command=command, timeout=SCRIPT_TIMEOUT_SECONDS),
+                    env=_CHECK_EXEC_ENV,
+                    workdir="/home/user",
+                    user=config["User"],
+                )
+                if schedule_repository.scheduled_check_owner(self.repository.connect, job_id, owner, digest) != checked:
+                    raise SandboxConflictError("计划检查作业租约已失效")
+                output, truncated = self.engine.start_exec(
+                    exec_id,
+                    read_timeout=SCRIPT_TIMEOUT_SECONDS + 5,
+                    output_budget=SCRIPT_OUTPUT_BYTES,
+                    deadline=time.monotonic() + SCRIPT_TIMEOUT_SECONDS + 5,
+                )
+                supervisor_exit = self.engine.inspect_exec(exec_id)
+                probe_id = self.engine.create_exec(
+                    container_id,
+                    cmd=guest_probe_command(ref, "inspect"),
+                    env=[],
+                    workdir="/tmp",
+                    user=config["User"],
+                )
+                probe_output, probe_truncated = self.engine.start_exec(
+                    probe_id,
+                    read_timeout=5,
+                    output_budget=128,
+                    deadline=time.monotonic() + 5,
+                )
+                if probe_truncated:
+                    raise SandboxError("计划检查状态超出探针限制")
+                try:
+                    probed = confirm_command_exit(parse_command_probe(probe_output), supervisor_exit)
+                except RuntimeError as exc:
+                    raise SandboxError("计划检查未取得可靠退出状态") from exc
+                return {
+                    "output": output.decode("utf-8", errors="replace"),
+                    "exit_code": _schedule_check_exit(probed),
+                    "truncated": truncated,
+                }
+            finally:
+                self.engine.remove_container(container_id)
+
     def prepare_managed(self, request: CommandRequest, ref: str) -> dict:
         """在环境锁内确认挂载并分配 exec 句柄，不启动来宾进程。"""
         identity = request.identity
@@ -411,7 +522,7 @@ print(json.dumps({
             container_id = info["Id"]
             last_active = None
             idle_deadline = None
-            if labels.get("yuxi.purpose") in {"skill-fetch", "env-verify"}:
+            if labels.get("yuxi.purpose") in _ONE_SHOT_PURPOSES:
                 active = state == "running"
             else:
                 active, last_active = self._container_activity(container_id, labels)
@@ -543,7 +654,7 @@ print(json.dumps({
 
         now = time.time()
         purpose = labels.get("yuxi.purpose")
-        if purpose in {"skill-fetch", "env-verify"}:
+        if purpose in _ONE_SHOT_PURPOSES:
             if self._label_timestamp(labels, "yuxi.expires_at") > now:
                 return False
         elif purpose == "session":
@@ -796,11 +907,19 @@ print(json.dumps({
 
     def _environment_lock(self, name: str) -> threading.Lock:
         """同一环境的创建与回收串行，空闲锁由弱引用自动释放。"""
+        return self._named_lock(self._environment_locks, name)
+
+    def _check_lock(self, job_id: str) -> threading.Lock:
+        """同一计划检查不能并行启动两个一次性容器。"""
+        return self._named_lock(self._check_locks, job_id)
+
+    def _named_lock(self, locks: WeakValueDictionary[str, threading.Lock], name: str) -> threading.Lock:
+        """按名称复用互斥锁，不再引用时由弱引用释放。"""
         with self._lock_guard:
-            lock = self._environment_locks.get(name)
+            lock = locks.get(name)
             if lock is None:
                 lock = threading.Lock()
-                self._environment_locks[name] = lock
+                locks[name] = lock
             return lock
 
     def _trusted_env(self, envs: dict[str, str], *, command_id: str, uid: str) -> list[str]:

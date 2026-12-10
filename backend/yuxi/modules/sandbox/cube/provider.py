@@ -48,7 +48,7 @@ class CubeSandboxProvider:
     """PostgreSQL 拥有用户 VM，进程内只保留无状态客户端。
 
     模型命令走 prepare_managed 到 release_managed，登记在 session_commands。
-    磁盘、环境变量和 skills 走 _run_internal_operation，登记在 sandbox_commands。
+    磁盘、环境变量、skills 和计划检查走 _run_internal_operation，登记在 sandbox_commands。
     """
 
     backend = "cube"
@@ -471,6 +471,33 @@ print(json.dumps(matches))
             raise ValueError("skills CLI 执行失败，请检查来源或稍后重试")
         return output
 
+    def run_schedule_check(
+        self,
+        uid: str,
+        payload: dict,
+        timeout: int,
+        cancelled: threading.Event,
+        *,
+        output_budget: int,
+        before_start: Callable[[], None],
+    ) -> tuple[str, int, bool]:
+        """在用户 VM 执行计划检查启动器。调用方在来宾启动前复核租约。"""
+        from yuxi.modules.schedules.script_execution import SCRIPT_LAUNCHER
+
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        return self._run_internal_operation(
+            uid,
+            ["/usr/bin/python3", "-I", "-c", SCRIPT_LAUNCHER],
+            "/tmp",
+            timeout,
+            cancelled,
+            kind="process",
+            load_user_env=False,
+            stdin_data=encoded,
+            output_budget=output_budget,
+            before_start=before_start,
+        )
+
     def _run_internal_operation(
         self,
         uid: str,
@@ -483,8 +510,12 @@ print(json.dumps(matches))
         load_user_env: bool,
         stdin_data: bytes | None = None,
         output_budget: int | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> tuple[str, int, bool]:
-        """登记并执行平台指定的 argv，保留进程组以便取消和恢复。"""
+        """登记并执行平台指定的 argv，保留进程组以便取消和恢复。
+
+        before_start 在环境准备之后、来宾进程之前运行，默认不改变磁盘、环境和 skills。
+        """
         cancelled = cancelled or threading.Event()
         command_id = uuid.uuid4().hex
         with self.repository.user_lock(uid) as connection:
@@ -530,6 +561,8 @@ print(json.dumps(matches))
             envs = AgentEnvRepository.load_for_sync_runtime(uid) if load_user_env else {}
             if cancelled.is_set():
                 raise StateConflictError("命令在启动前已取消")
+            if before_start is not None:
+                before_start()
             for event in self.adapter.stream_internal_command(
                 environment, argv, cwd, command_id, envs, timeout=timeout, stdin_data=stdin_data
             ):

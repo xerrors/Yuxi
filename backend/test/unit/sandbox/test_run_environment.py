@@ -30,6 +30,7 @@ def provider(monkeypatch):
 
     repository = SimpleNamespace(
         user_lock=user_lock,
+        connect=lambda: None,
         environment=lambda *args: {"generation": 1},
         add_command=lambda *args: None,
         finish_command=lambda *args: None,

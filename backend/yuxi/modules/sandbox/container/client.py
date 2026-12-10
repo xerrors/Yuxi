@@ -35,6 +35,16 @@ class SandboxRunnerClient:
         digests = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in expected.items()}
         return self._json("POST", "/v1/environment-verifications", timeout=90, payload={"uid": uid, "digests": digests})
 
+    def check_schedule_script(self, job_id: str, owner: str, payload: dict) -> dict:
+        """把计划检查交给 runner 的一次性命令，不在业务进程启动容器。"""
+        body = {
+            "owner": owner,
+            "script": payload["script"],
+            "cursor": payload["cursor"],
+            "scheduled_for": payload["scheduled_for"],
+        }
+        return self._json("POST", f"/v1/schedule-checks/{job_id}", timeout=40, payload=body)
+
     def list(self) -> list[dict]:
         """列出 runner 标记为受管的全部容器。"""
         payload = self._json("GET", "/v1/containers", timeout=15)
@@ -163,7 +173,11 @@ class ContainerSandboxClient:
             safe_uid = workspace_uid_dirname(uid)
             for item in self.client.list():
                 labels = item.get("labels", {})
-                if labels.get("yuxi.uid") == safe_uid and labels.get("yuxi.purpose") not in {"skill-fetch", "env-verify"}:
+                if labels.get("yuxi.uid") == safe_uid and labels.get("yuxi.purpose") not in {
+                    "skill-fetch",
+                    "env-verify",
+                    "scheduled-check",
+                }:
                     containers.append(item)
             if any(item.get("state") != "running" for item in containers):
                 error = "存在已停止的容器，下一次执行会创建新的会话环境"
