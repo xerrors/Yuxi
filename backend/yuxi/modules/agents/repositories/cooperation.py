@@ -9,7 +9,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.runtime_locks import cooperation_lock_key, user_environment_lock_key
+from yuxi.modules.agents.runtime_locks import cooperation_lock_key
 from yuxi.modules.system.options import system_options
 
 
@@ -288,12 +288,6 @@ class CooperationRepository:
 
     async def claim_execution_slot(self, run: AgentRun) -> bool:
         """在树级锁内检查真实执行租约；取消收尾同样占容量。"""
-        # 回收仅持有专用生命周期锁；执行暂缓领取，不堵塞消息树锁。
-        if not await self.db.scalar(
-            text("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:key, 0))"),
-            {"key": user_environment_lock_key(run.uid)},
-        ):
-            return False
         await self.db.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": cooperation_lock_key(run.runtime_scope_id)},

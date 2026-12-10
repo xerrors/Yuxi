@@ -2,13 +2,13 @@
 
 from types import SimpleNamespace
 
-from cubesandbox import Config
 import httpx
 import pytest
+from cubesandbox import Config
 
 from test.unit.sandbox.test_cube_health import http_server
-from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter
-from yuxi.modules.agents.services import sandbox
+from yuxi.modules.sandbox.cube.adapter import CubeAdapter
+from yuxi.modules.sandbox.services import environment as sandbox
 from yuxi.shared.errors import UpstreamError
 
 

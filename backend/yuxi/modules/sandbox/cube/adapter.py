@@ -1,4 +1,4 @@
-"""Cube 生命周期、普通用户命令和受信来宾程序适配。"""
+"""Cube 控制面、envd 帧，以及把来宾程序送入 VM 的传输。"""
 
 import base64
 import json
@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from importlib.resources import files
 
 import httpx
 from cubesandbox import Config, Sandbox
@@ -19,64 +20,8 @@ from yuxi.shared.errors import StateConflictError
 
 USER = "user"
 MAX_FRAME_BYTES = 1024 * 1024
-
-# 仅终止带本次执行标识的命令组；由普通账号核对进程组和继承的执行标识，再发送信号。
-# PID 会复用，不能按 PID 直接终止。tombstone 拦截"取消先于启动"的竞态：pgid 来自
-# start 事件、扫描到带执行标识的进程或取得真实 end，都证明 wrapper 已启动，进程组
-# 确认终止后不存在更晚的启动可拦截，此时移除 tombstone；无法证明启动时保留。
-_CANCEL_SCRIPT = """import os,signal,time
-from pathlib import Path
-pgid = int(os.environ["YUXI_PGID"]) if os.environ["YUXI_PGID"] else None
-marker = ("YUXI_EXECUTION_ID=" + os.environ["YUXI_EXECUTION"]).encode()
-matched = False
-fd = os.open("/tmp/.yuxi-cancel-" + os.environ["YUXI_EXECUTION"], os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK, 0o600)
-os.close(fd)
-verified_groups=set()
-def members():
-    global matched
-    groups=verified_groups
-    pids=[]
-    for path in Path("/proc").iterdir():
-        if not path.name.isdigit(): continue
-        try:
-            pid=int(path.name)
-            group=os.getpgid(pid)
-            if pgid is not None and group!=pgid: continue
-            fields=(path/'stat').read_text().rsplit(')',1)[1].split()
-            if fields[0]=='Z': continue
-            pids.append((pid,group))
-            if marker in (path/'environ').read_bytes().split(b"\\0"):
-                matched = True
-                if group==pid or group==pgid: groups.add(group)
-                elif pgid is None: groups.add(pid)
-        except (OSError,ValueError): continue
-    found=[]
-    for pid,group in pids:
-        if group in groups: found.append((group,True))
-        elif pid in groups: found.append((pid,False))
-        elif pgid is not None and group==pgid:
-            # leader 标识已丢失但组仍有进程，不能把未知归属当成清理成功。
-            raise RuntimeError('process group owner cannot be confirmed')
-    return found
-for target, is_group in set(members()):
-    try:
-        (os.killpg if is_group else os.kill)(target, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-if members():
-    time.sleep(0.3)
-    if members():
-        for target, is_group in set(members()):
-            try:
-                (os.killpg if is_group else os.kill)(target, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.1)
-if members():
-    raise SystemExit("目标命令组未终止")
-if os.environ['YUXI_TERMINAL']=='1' or os.environ['YUXI_PGID'] or matched:
-    Path('/tmp/.yuxi-cancel-'+os.environ['YUXI_EXECUTION']).unlink(missing_ok=True)
-"""
+# 独立来宾操作的源码随调用送入 VM，不在宿主执行。模型命令使用 managed_process.GUEST_COMMAND。
+_INTERNAL_GUEST = files(__package__).joinpath("internal_guest.py").read_text(encoding="utf-8")
 
 
 @dataclass
@@ -161,13 +106,6 @@ class CubeAdapter:
             proxy_port=int(os.environ.get("CUBE_PROXY_PORT_HTTP", "18080")),
             template_id=os.environ.get("CUBE_TEMPLATE_ID", "yuxi-user"),
         )
-
-    def _control(self, method: str, path: str, *, timeout: float, payload: dict | None = None) -> dict:
-        """控制请求设置明确超时，不继承平台 HTTP 代理。"""
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            response = client.request(method, f"{self.config.api_url}{path}", headers=self._api_headers(), json=payload)
-            response.raise_for_status()
-            return response.json() if response.content else {}
 
     def health(self) -> dict:
         """确认控制面、模板与 HTTP 代理在线，不创建或唤醒沙盒。"""
@@ -288,55 +226,12 @@ class CubeAdapter:
         finally:
             sandbox.close()
 
-    def stream(
-        self,
-        environment: Environment,
-        command: str,
-        cwd: str,
-        execution_id: str,
-        envs: dict[str, str] | None = None,
-        timeout: float = 180,
-        stdin_data: bytes | None = None,
-        python: bool = False,
-    ) -> Iterator[dict]:
-        """直接读取 envd 流，为每条命令创建独立进程组。"""
-        wrapper = """import os,sys,subprocess,signal,time
-from pathlib import Path
-os.setsid()
-if Path('/tmp/.yuxi-cancel-'+os.environ['YUXI_EXECUTION_ID']).exists():
-    sys.exit(143)
-# leader 保留执行标识；子命令清空环境也不能脱离所属进程组。
-process=subprocess.Popen(sys.argv[1:])
-code=process.wait()
-def followers():
-    found=[]
-    for p in Path('/proc').iterdir():
-        if not p.name.isdigit() or int(p.name)==os.getpid(): continue
-        try:
-            if os.getpgid(int(p.name))==os.getpid():
-                stat=(p/'stat').read_text().rsplit(')',1)[1].split()
-                if stat[0]!='Z': found.append(int(p.name))
-        except (OSError,ValueError): pass
-    return found
-for sig in (signal.SIGTERM,signal.SIGKILL):
-    for pid in followers():
-        try: os.kill(pid,sig)
-        except ProcessLookupError: pass
-    time.sleep(.1)
-if followers(): raise RuntimeError('ordinary child processes remain')
-sys.exit(code if code>=0 else 128-code)
-"""
-        payload = {
-            "process": {
-                "cmd": "python3",
-                "args": ["-c", wrapper, "/usr/bin/python3" if python else "/bin/bash", "-c" if python else "-lc", command],
-                "cwd": cwd,
-                "envs": {**(envs or {}), "YUXI_EXECUTION_ID": execution_id},
-            },
-            "stdin": stdin_data is not None,
-        }
-        with closing(self.connect(environment)) as sandbox:
-            yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data)
+    def find_created(self, operation_id: str) -> list[dict]:
+        """核对控制调用断连后是否已经创建带本次操作标识的实例。"""
+        with httpx.Client(timeout=10, trust_env=False) as client:
+            response = client.get(f"{self.config.api_url}/v2/sandboxes", headers=self._api_headers())
+            response.raise_for_status()
+            return [row for row in response.json() if row.get("metadata", {}).get("yuxi-operation") == operation_id]
 
     def stream_guest_program(
         self,
@@ -397,13 +292,37 @@ sys.exit(code if code>=0 else 128-code)
             raise RuntimeError("Cube 进程退出未确认")
         return exit_code, bytes(stdout)
 
-    def cancel(self, environment: Environment, pgid: int | None, execution_id: str, *, terminal_confirmed: bool = False) -> None:
-        """仅终止带本次标识的命令组，保留同用户其他任务。"""
-        # 清理不能读取用户 shell 启动配置，否则阻塞的 profile 会阻断取消。
+    def stream_internal_command(
+        self,
+        environment: Environment,
+        child: list[str],
+        cwd: str,
+        execution_id: str,
+        envs: dict[str, str] | None = None,
+        timeout: float = 180,
+        stdin_data: bytes | None = None,
+    ) -> Iterator[dict]:
+        """为 sandbox_commands 创建独立进程组。child 原样交给来宾 wrap。"""
+        payload = {
+            "process": {
+                "cmd": "python3",
+                "args": ["-c", _INTERNAL_GUEST, "wrap", *child],
+                "cwd": cwd,
+                "envs": {**(envs or {}), "YUXI_EXECUTION_ID": execution_id},
+            },
+            "stdin": stdin_data is not None,
+        }
+        with closing(self.connect(environment)) as sandbox:
+            yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data)
+
+    def cancel_internal_command(
+        self, environment: Environment, pgid: int | None, execution_id: str, *, terminal_confirmed: bool = False
+    ) -> None:
+        """终止带本次标识的内部命令组。取消程序经 wrap 启动，因此不读取用户 shell 配置。"""
         ended = False
-        for event in self.stream(
+        for event in self.stream_internal_command(
             environment,
-            _CANCEL_SCRIPT,
+            ["/usr/bin/python3", "-c", _INTERNAL_GUEST, "cancel"],
             "/home/user",
             secrets.token_hex(16),
             {
@@ -412,7 +331,6 @@ sys.exit(code if code>=0 else 128-code)
                 "YUXI_TERMINAL": "1" if terminal_confirmed else "0",
             },
             timeout=10,
-            python=True,
         ):
             if "end" in event:
                 if event["end"]["exitCode"] != 0:
@@ -421,12 +339,12 @@ sys.exit(code if code>=0 else 128-code)
         if not ended:
             raise RuntimeError("目标命令组取消未确认")
 
-    def find_created(self, operation_id: str) -> list[dict]:
-        """核对控制调用断连后是否已经创建带本次操作标识的实例。"""
-        with httpx.Client(timeout=10, trust_env=False) as client:
-            response = client.get(f"{self.config.api_url}/v2/sandboxes", headers=self._api_headers())
+    def _control(self, method: str, path: str, *, timeout: float, payload: dict | None = None) -> dict:
+        """控制请求设置明确超时，不继承平台 HTTP 代理。"""
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            response = client.request(method, f"{self.config.api_url}{path}", headers=self._api_headers(), json=payload)
             response.raise_for_status()
-            return [row for row in response.json() if row.get("metadata", {}).get("yuxi-operation") == operation_id]
+            return response.json() if response.content else {}
 
     def _running_sandbox(self, environment: Environment) -> Sandbox:
         """从只读详情构造 envd 连接，避免隐式恢复 VM。"""

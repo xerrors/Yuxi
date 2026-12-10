@@ -8,21 +8,21 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
-from test.integration.services.agent_input_fixtures import SCOPE, queue_inputs, start_input_run
-from test.support.agent_stream_fixtures import native
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
-from yuxi.modules.agents.services.run_lifecycle import settle_run
+from test.integration.services.agent_input_fixtures import SCOPE, queue_inputs, start_input_run
 from test.integration.services.test_arq_worker_dispatch import isolated_queue as isolated_queue
+from test.support.agent_stream_fixtures import native
 from yuxi.modules.agents.input_messages import build_chat_input_message
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.messages import Message
-from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
-from yuxi.modules.agents.services import inputs, leases, runner, runs, scheduler, threads, turns
+from yuxi.modules.agents.services import inputs, runner, runs, scheduler, threads, turns
+from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.shared.errors import ResourceNotFoundError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -39,8 +39,8 @@ async def test_cancel_pending_with_empty_queue_does_not_pause_future_work(sessio
         assert not (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused
 
 
-async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(sessions):
-    """真实清理入口应直接收敛 Turn，不调用周期恢复。"""
+async def test_running_cancel_without_commands_finishes_in_one_transaction(sessions):
+    """没有待停止命令时，Run 和 Turn 在同一事务提交取消。"""
     run = await start_input_run(sessions)
     async with sessions() as db:
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="stop-running")
@@ -50,12 +50,8 @@ async def test_running_cancel_finishes_turn_after_cleanup_without_reconciler(ses
         await db.commit()
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
-        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
-        assert current.runtime_cleanup_pending
-    assert await leases.complete_run_runtime_cleanup(current)
-    async with sessions() as db:
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
-        assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+        assert (current.status, current.runtime_cleanup_pending) == ("cancelled", False)
 
 
 async def test_user_message_resumes_paused_queue_before_old_steer(sessions):
@@ -195,7 +191,7 @@ async def test_waiting_cancel_checks_scope_before_checkpoint_cleanup(sessions, m
         await lifecycle.settle_waiting_cancel(**arguments)
     assert checkpoint.exists()
     async with sessions() as db:
-        assert (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+        assert (await db.get(AgentRun, run.id)).status == "interrupted"
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelling"
 
 
@@ -312,12 +308,13 @@ async def test_waiting_checkpoint_cleanup_excludes_other_thread_writers(sessions
         assert (await db.get(AgentInput, accepted["input_id"])).turn_id != run.turn_id
 
 
-async def test_failure_cleanup_blocks_next_turn_even_when_queue_is_resumed(sessions):
-    """前轮失败但外部清理未完成时，继续队列不能启动新轮。"""
+async def test_legacy_run_cleanup_blocks_next_turn_even_when_queue_is_resumed(sessions):
+    """升级前遗留的 Run 清理标记仍由 Worker 收敛。"""
     run = await start_input_run(sessions)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
         await settle_run(db=db, run=current, worker_id="owner", status="failed", token_usage=None)
+        current.runtime_cleanup_pending = True
         await db.commit()
     async with sessions() as db:
         accepted = await inputs.accept_message(
@@ -463,8 +460,9 @@ async def test_resuming_input_waits_for_its_attachments_before_old_queue(session
         assert (await db.get(AgentInput, "input-0")).status == "pending"
 
 
-async def test_arq_execution_timeout_persists_failed_turn_and_releases_cleanup(sessions, isolated_queue, monkeypatch):
-    """真实 ARQ 与 PostgreSQL 证明超时不会留下 pending 或被再次领取。"""
+@pytest.mark.parametrize("error_type", ["execution_timeout", "worker_interrupted"])
+async def test_arq_interruption_persists_failed_turn(sessions, isolated_queue, monkeypatch, error_type):
+    """真实 ARQ 与 PostgreSQL 验证业务超时和 Worker 中断都结束原 Run。"""
     from arq.worker import func
 
     from yuxi.workers.arq import YuxiWorker
@@ -473,7 +471,7 @@ async def test_arq_execution_timeout_persists_failed_turn_and_releases_cleanup(s
     entered, closed = asyncio.Event(), asyncio.Event()
 
     async def blocked_stream(**_):
-        """用受控模型流测试业务时限，执行状态和清理由真实 Owner 维护。"""
+        """阻塞模型流，执行状态和清理由真实 Owner 维护。"""
         try:
             entered.set()
             await asyncio.Event().wait()
@@ -490,7 +488,7 @@ async def test_arq_execution_timeout_persists_failed_turn_and_releases_cleanup(s
             workdir_path="/home/user/workspace/projects/input-project",
         )
     )
-    monkeypatch.setattr(runner, "RUN_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(runner, "RUN_TIMEOUT_SECONDS", 1 if error_type == "execution_timeout" else 30)
     monkeypatch.setattr(
         runner, "_validate_run_workdir_binding", AsyncMock(return_value=SimpleNamespace(workdir_path="projects/input-project"))
     )
@@ -507,13 +505,18 @@ async def test_arq_execution_timeout_persists_failed_turn_and_releases_cleanup(s
         handle_signals=False,
     )
     workers.append(worker)
-    job = await redis.enqueue_job("process_agent_run", run.id, _queue_name=queue_name, _job_id=f"{namespace}-timeout")
+    job = await redis.enqueue_job("process_agent_run", run.id, _queue_name=queue_name, _job_id=f"{namespace}-{error_type}")
     await worker._poll_iteration()
+    if error_type == "worker_interrupted":
+        await asyncio.wait_for(entered.wait(), 5)
+        worker.job_tasks[job.job_id].cancel()
     await asyncio.wait_for(job.result(poll_delay=0.02, timeout=10), 11)
     async with sessions() as db:
         persisted = await db.get(AgentRun, run.id)
         assert entered.is_set() and closed.is_set(), (persisted.status, persisted.error_type, persisted.error_message)
-        assert (persisted.status, persisted.error_type) == ("failed", "execution_timeout")
+        assert (persisted.status, persisted.error_type) == ("failed", error_type)
+        (attempt,) = (await db.scalars(select(AgentRunAttempt).where(AgentRunAttempt.run_id == run.id))).all()
+        assert (attempt.outcome, attempt.error_type) == ("failed", error_type)
         assert persisted.worker_id is None and not persisted.runtime_cleanup_pending
         assert (await db.get(AgentTurn, run.turn_id)).status == "failed"
         assert not (await SessionRepository(db).get_session_by_thread_id("input-thread")).queue_paused

@@ -29,10 +29,6 @@
       <div v-if="receipt.truncated" class="command-hint">输出已截断，仅显示保留内容</div>
       <div v-if="receipt.output_incomplete === true" class="command-hint" role="note">末尾输出可能缺失</div>
       <pre v-if="receipt.output" class="command-output">{{ receipt.output }}</pre>
-      <template v-else-if="receipt.result_tail">
-        <div class="command-hint">没有新增输出，以下是已保存的输出末尾</div>
-        <pre class="command-output">{{ receipt.result_tail }}</pre>
-      </template>
       <div v-else class="command-hint">{{ isWait ? '没有新增输出' : '暂无输出' }}</div>
     </template>
   </BaseToolCall>

@@ -62,7 +62,6 @@ API_KEY_DERIVATION_SECRET=<another-random-value-at-least-32-characters>
 SANDBOX_BACKEND=container
 SANDBOX_RUNNER_TOKEN=<another-random-value-at-least-32-characters>
 YUXI_ENCRYPTION_KEY=<fernet-key>
-SANDBOX_QUEUE_SIGNING_KEY=<independent-random-signing-key>
 SANDBOX_POSTGRES_PASSWORD=<independent-hex-password>
 SANDBOX_CONTAINER_IMAGE=<prebuilt-sandbox-image>
 SANDBOX_CONTAINER_IMAGE_DIGEST=sha256:<image-id>
@@ -120,7 +119,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 12 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 10 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -240,22 +239,18 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 ### 对话命令迁移
 
-两种后端都需要独立的命令消费者。重新运行初始化脚本可补齐缺失的 `SANDBOX_QUEUE_SIGNING_KEY` 和 `SANDBOX_POSTGRES_PASSWORD`。Worker 和 Runner 使用同一个队列签名密钥，手动配置时使用独立的随机值，例如 `openssl rand -hex 32`。保留原 `YUXI_ENCRYPTION_KEY` 供 API 与 Worker 读取已有 OAuth 凭据。切换队列签名密钥前先排空待接手命令，再重新创建 Worker 和 Runner。
+两种后端都需要独立的 Runner 从 PostgreSQL 读取待接手命令。重新运行初始化脚本可补齐内置数据库的 `SANDBOX_POSTGRES_PASSWORD`。手动配置时可用 `openssl rand -hex 32` 生成密码。保留原 `YUXI_ENCRYPTION_KEY` 供 API 与 Worker 读取已有 OAuth 凭据。
 
-内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。升级时同步调整权限，允许读取会话和项目的目录绑定以及 `agent_envs` 的 `uid` 和 `env` 列，撤销旧的 `agent_run_attempts` 读取授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。命令队列使用签名 JSON，仅携带编号。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
+内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。Runner 从命令登记读取已授权的 Workdir，并查询 `agent_envs` 的 `uid` 和 `env` 列。Cube Runner 清理失联的来宾操作需要 `sandbox_commands` 的 `SELECT` 和 `DELETE` 权限。内置库在重新执行 `app-init` 时按所选后端更新权限，切换到 Container 时撤销 Cube 专用授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。Runner 使用 Redis 发布就绪心跳。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
 
-升级前停止接收新请求，排空旧命令，核对容器和 VM 中的进程。从提供 Container 同步 Exec 的版本升级时，还需确认旧 Run 容器已回收。随后停掉 API、worker 与 Runner 并备份。以下离线迁移将 business 9、10 或 11 / knowledge 2 直接升级到 12。试用过 10 的库会保留原有回执和游标。旧任务不会重新执行，历史输出只能读取实际保留的部分。
+升级前停止接收新请求，排空旧版沙盒命令。Cube 部署须确认旧进程已清理并让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。随后停止 API 和 worker 并备份。以下离线迁移将 business 9 / knowledge 2 升级到 business 10 / knowledge 2。已有会话继续保留原工具输出。
 
 ```bash
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
   api uv run --no-sync --no-dev python -m yuxi.migrations.session_commands
 ```
 
-迁移会补齐输出完整性字段，移除旧启动标记和执行批次快照列。回读版本应为 business 12 / knowledge 2。重新执行 `app-init`，再启动所选 profile，核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。Cube 部署使用 `--profile cube`。
-
-回滚到 business 10 前，排空命令并停止全部消费者，确认 `sandbox` 队列无待执行任务、原环境无遗留进程、命令表无活动记录和待清理责任。备份后为上述迁移命令追加 `--downgrade`，核对版本后切回 [business 10 最后一版](https://github.com/xerrors/Yuxi/commit/359cde9f2db749191671090efbdba691e80dc8cd) 对应的镜像。迁移会补齐旧版回执字段，保留新版退出记录和输出缺失标记。部分早期试用镜像依赖已废弃的启动和停止字段，不支持直接回滚到这些镜像。
-
-回读目标版本后，让现有 Cube VM 休眠或结束旧版本容器。重建或拉取新版 `storage-init` 镜像并重新执行服务，再部署新版 API、worker 和 runner。
+迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
 
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 

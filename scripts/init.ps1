@@ -247,9 +247,6 @@ if (-not (Test-EnvValue "YUXI_ENCRYPTION_KEY")) {
     try { $rng.GetBytes($key) } finally { $rng.Dispose() }
     Set-EnvValue "YUXI_ENCRYPTION_KEY" ([Convert]::ToBase64String($key).Replace('+', '-').Replace('/', '_'))
 }
-if (-not (Test-EnvValue "SANDBOX_QUEUE_SIGNING_KEY")) {
-    Set-EnvValue "SANDBOX_QUEUE_SIGNING_KEY" (New-RandomHex 32)
-}
 if (-not (Test-EnvValue "SANDBOX_POSTGRES_URL") -and -not (Test-EnvValue "SANDBOX_POSTGRES_PASSWORD")) {
     Set-EnvValue "SANDBOX_POSTGRES_PASSWORD" (New-RandomHex 32)
 }

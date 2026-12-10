@@ -13,33 +13,30 @@ import pytest
 from psycopg.rows import dict_row
 from sqlalchemy import select, text
 
+from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
 from test.integration.services.agent_input_fixtures import sessions as sessions
-from test.integration.services.agent_input_fixtures import SCOPE, send_input, start_input_run
-from test.integration.support.postgres_schema import scoped_manager
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
-from yuxi.infrastructure.postgres.schema import get_schema_versions, require_current_schema
-from yuxi.migrations.schema import create_schema_version_table, record_schema_version
-from yuxi.migrations.session_commands import downgrade_session_commands, upgrade_session_commands
 from yuxi.modules.agents.models.definitions import AgentEnv
-from yuxi.modules.agents.models.inputs import AgentInput
-from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
-from yuxi.modules.agents.models.sandbox import SessionCommand, UserSandbox
+from yuxi.modules.agents.models.session_commands import SessionCommand
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
 from yuxi.modules.agents.repositories.session_commands import (
     RunnerCommandRepository,
     SessionCommandRepository,
-    has_session_commands,
 )
-from yuxi.modules.agents.runtime.sandbox import run_commands
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandReceipt, OutputSnapshot
-from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
-from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution
+from yuxi.modules.agents.runtime import run_commands
 from yuxi.modules.agents.services import run_lifecycle, runner, turns
-from yuxi.modules.agents.services.transport import wait_sandbox_event
+from yuxi.modules.agents.services.cooperation import control_tree
+from yuxi.modules.sandbox.command_result import CommandReceipt, OutputSnapshot
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.managed_process import ProcessProbeResult
+from yuxi.modules.sandbox.models import UserSandbox
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.workspace.errors import ProjectHasPendingAgentWorkError
 from yuxi.modules.workspace.models import Project
+from yuxi.modules.workspace.repositories.projects import ProjectRepository
+from yuxi.sandbox_runner import commands as consumer
 from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError
@@ -79,43 +76,61 @@ async def runtime(sessions, connect):
 async def test_container_activity_spans_preparation_and_uses_exact_container(sessions, runtime):
     """未接手许可保护准备中的环境，结束后只给原容器留下空闲时钟。"""
     run, _, executor = runtime
-    assert executor.container_activity("original", thread_id=run.thread_id) == (False, None)
+    activity = SandboxRepository().container_activity
+    assert activity("original", thread_id=run.thread_id) == (False, None)
     async with sessions.begin() as db:
         assert await register(db, runtime)
-    assert executor.container_activity("original", thread_id=run.thread_id) == (True, None)
-    assert executor.container_activity("original") == (False, None)
-    candidate = executor.candidate(COMMAND_ID)
+    assert activity("original", thread_id=run.thread_id) == (True, None)
+    assert activity("original") == (False, None)
+    candidate = find_candidate(executor, COMMAND_ID)
     assert candidate["thread_id"] == run.thread_id
     assert executor.claim(candidate, {"backend": "container", "container_id": "original"})
-    active, claimed_at = executor.container_activity("original", thread_id=run.thread_id)
+    active, claimed_at = activity("original", thread_id=run.thread_id)
     assert active and claimed_at is not None
-    assert executor.container_activity("original") == (True, claimed_at)
-    assert executor.container_activity("replacement", thread_id=run.thread_id) == (False, None)
-    assert executor.finish(COMMAND_ID, CommandExecution("exited", 0), OutputSnapshot())
-    active, finished_at = executor.container_activity("original", thread_id=run.thread_id)
+    assert activity("original") == (True, claimed_at)
+    assert activity("replacement", thread_id=run.thread_id) == (False, None)
+    assert executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
+    active, finished_at = activity("original", thread_id=run.thread_id)
     assert not active and finished_at >= claimed_at
 
 
-async def test_runner_reads_current_environment_and_rechecks_workdir(sessions, runtime):
-    """从用户配置读取环境，旧工作目录的候选不能领取。"""
+async def test_runner_batches_candidates_with_persisted_workdir(sessions, runtime):
+    """批量发现按登记顺序读取持久 Workdir，用户环境仍在准备时读取。"""
     run, _scope, executor = runtime
+    first_id = "c" * 32
     async with sessions.begin() as db:
+        assert await register(db, runtime, first_id)
         assert await register(db, runtime)
-    candidate = executor.candidate(COMMAND_ID)
-    assert (candidate["workdir"], candidate["env"]) == (WORKDIR, {})
+        (await db.get(SessionCommand, first_id)).started_at -= timedelta(seconds=1)
+
+    assert [row["id"] for row in executor.pending_candidates(2, exclude=[])] == [first_id, COMMAND_ID]
+    [first] = executor.pending_candidates(1, exclude=[])
+    assert first["id"] == first_id
+    [candidate] = executor.pending_candidates(1, exclude=[first_id])
+    assert (candidate["id"], candidate["workdir"], candidate["env"]) == (COMMAND_ID, WORKDIR, {})
 
     async with sessions.begin() as db:
         db.add(AgentEnv(uid=run.uid, env={"AFTER": "new value"}))
         (await db.get(Project, "input-project")).workdir_path = "projects/renamed"
-    assert not executor.claim(candidate, {})
-    candidate = executor.candidate(COMMAND_ID)
-    assert (candidate["workdir"], candidate["env"]) == ("projects/renamed", {"AFTER": "new value"})
+    assert not executor.claim({**candidate, "workdir": "projects/renamed"}, {})
+    [candidate] = executor.pending_candidates(1, exclude=[first_id])
+    assert (candidate["id"], candidate["workdir"], candidate["env"]) == (COMMAND_ID, WORKDIR, {"AFTER": "new value"})
     assert executor.claim(candidate, {})
 
 
-async def test_finishing_cube_command_updates_idle_clock(sessions, runtime):
-    """命令终态推进空闲起点，其他 VM 操作不能覆盖较新的时间。"""
-    run, _, executor = runtime
+async def test_finishing_cube_command_updates_idle_clock(sessions, runtime, connect):
+    """命令终态与 VM 空闲起点一起提交或回滚。"""
+    run, _, _ = runtime
+    sandbox = SandboxRepository()
+    cube = CubeSandboxProvider(repository=sandbox)
+    rollback = True
+
+    def record_release(connection, uid, resource, observed_at):
+        cube.record_command_release(connection, uid, resource, observed_at)
+        if rollback:
+            raise RuntimeError("模拟结算中断")
+
+    executor = RunnerCommandRepository(connect, on_released=record_release)
     before = utc_now() - timedelta(minutes=10)
     async with sessions.begin() as db:
         db.add(
@@ -131,12 +146,19 @@ async def test_finishing_cube_command_updates_idle_clock(sessions, runtime):
             )
         )
         assert await register(db, runtime)
-    assert executor.claim(executor.candidate(COMMAND_ID), {"backend": "cube", "generation": 1, "cube_id": "original"})
-    sandbox = SandboxRepository()
+    assert executor.claim(find_candidate(executor, COMMAND_ID), {"backend": "cube", "generation": 1, "cube_id": "original"})
+    with pytest.raises(RuntimeError, match="模拟结算中断"):
+        executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
+    async with sessions() as db:
+        assert (await db.get(UserSandbox, run.uid)).last_active_at == before
+        command = await db.get(SessionCommand, COMMAND_ID)
+        assert command.status == "running" and command.cleanup_pending
+
+    rollback = False
     with sandbox.user_lock(run.uid) as connection, connection.transaction():
         stale = sandbox.environment(connection, run.uid)
         sandbox.add_command(connection, {"id": "independent", "uid": run.uid, "generation": 1, "kind": "file", "deadline": utc_now()})
-        assert executor.finish(COMMAND_ID, CommandExecution("exited", 0), OutputSnapshot())
+        assert executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
         latest = sandbox.environment(connection, run.uid)["last_active_at"]
         sandbox.save_environment(connection, stale)
         assert sandbox.environment(connection, run.uid)["last_active_at"] == latest
@@ -169,15 +191,15 @@ async def test_registration_replays_existing_command_after_lease_expiry(sessions
             await register(db, runtime, "c" * 32)
 
 
-async def test_expiring_permit_excludes_replay_waiting_on_run_lock(sessions, runtime):
-    """旧任务在 Run 锁上等待时已过期，结算后不能领取或再补发。"""
-    run, scope, executor = runtime
+async def test_expiring_permit_excludes_replay_waiting_on_command_lock(sessions, runtime):
+    """领取在命令锁上等待时已过期，结算后不再是待领取候选。"""
+    _, scope, executor = runtime
     async with sessions.begin() as db:
         assert await register(db, runtime)
-        assert await SessionCommandRepository(db).pending_dispatch_ids() == [COMMAND_ID]
-    candidate = executor.candidate(COMMAND_ID)
+    [candidate] = executor.pending_candidates(10, exclude=[])
+    assert candidate["id"] == COMMAND_ID
     async with sessions.begin() as db:
-        await db.scalar(select(AgentRun.id).where(AgentRun.id == run.id).with_for_update(key_share=True))
+        await db.scalar(select(SessionCommand.id).where(SessionCommand.id == COMMAND_ID).with_for_update())
         late = asyncio.create_task(asyncio.to_thread(executor.claim, candidate, {}))
         async with asyncio.timeout(4):
             while True:
@@ -192,15 +214,14 @@ async def test_expiring_permit_excludes_replay_waiting_on_run_lock(sessions, run
         await db.flush()
         assert (await SessionCommandRepository(db).expire_start(*scope, COMMAND_ID)).status == "not_started"
     assert not await late
+    assert executor.pending_candidates(10, exclude=[]) == []
     async with sessions() as db:
-        repo = SessionCommandRepository(db)
-        assert await repo.pending_dispatch_ids() == []
         assert (await db.get(SessionCommand, COMMAND_ID)).claimed_at is None
 
 
 async def test_runner_expires_only_unlocked_stale_permits(sessions, runtime):
-    """巡检跳过持锁的 Run，解锁后批量结算过期许可，不影响新许可。"""
-    run, _scope, executor = runtime
+    """巡检跳过持锁的命令，解锁后批量结算过期许可，不影响新许可。"""
+    _, _scope, executor = runtime
     stale = {"a" * 32, "c" * 32}
     async with sessions.begin() as db:
         for identity in stale:
@@ -209,12 +230,13 @@ async def test_runner_expires_only_unlocked_stale_permits(sessions, runtime):
             row.started_at -= timedelta(seconds=31)
         await register(db, runtime)
     async with sessions.begin() as db:
-        await db.scalar(select(AgentRun.id).where(AgentRun.id == run.id).with_for_update(key_share=True))
-        assert executor.expire_starting(limit=10) == []
-    assert set(executor.expire_starting(limit=10)) == stale
+        await db.execute(select(SessionCommand.id).where(SessionCommand.id.in_(stale)).with_for_update())
+        executor.expire_starting(limit=10)
+        for identity in stale:
+            assert (await db.get(SessionCommand, identity)).status == "starting"
+    executor.expire_starting(limit=10)
+    assert [row["id"] for row in executor.pending_candidates(10, exclude=[])] == [COMMAND_ID]
     async with sessions() as db:
-        repo = SessionCommandRepository(db)
-        assert await repo.pending_dispatch_ids() == [COMMAND_ID]
         for identity in stale:
             assert (await db.get(SessionCommand, identity)).status == "not_started"
 
@@ -225,7 +247,7 @@ async def test_claim_persists_output_and_independent_cursors(sessions, runtime, 
     async with sessions.begin() as db:
         assert await register(db, runtime)
         (await db.get(SessionCommand, COMMAND_ID)).started_at -= timedelta(seconds=25)
-    candidate = executor.candidate(COMMAND_ID)
+    candidate = find_candidate(executor, COMMAND_ID)
     assert executor.claim(candidate, {})
     assert not RunnerCommandRepository(connect).claim(candidate, {})
     executor.publish_output(COMMAND_ID, OutputSnapshot(6, "中文尾"))
@@ -247,7 +269,7 @@ async def test_claim_persists_output_and_independent_cursors(sessions, runtime, 
     assert (second.output, second.next_cursor, second.truncated) == ("文尾", 6, False)
     assert await read(0) == first
 
-    assert executor.finish(COMMAND_ID, CommandExecution("exited", exit_code=124), OutputSnapshot(9, "中文尾end"))
+    assert executor.finish(COMMAND_ID, ProcessProbeResult("exited", exit_code=124), OutputSnapshot(9, "中文尾end"))
     async with sessions() as db:
         repo = SessionCommandRepository(db)
         row = await db.get(SessionCommand, COMMAND_ID)
@@ -258,101 +280,97 @@ async def test_claim_persists_output_and_independent_cursors(sessions, runtime, 
         assert row.cancel_requested_at is None
 
 
-async def test_waiting_cancel_closes_own_run_and_waits_for_confirmed_stop(sessions, runtime):
-    """暂停保留已接手命令。后来取消同一等待点时，必须等 Runner 核实停止。"""
+async def test_waiting_cancel_keeps_running_command(sessions, runtime, monkeypatch):
+    """取消等待中的 Turn 只清理 Agent 等待点，命令继续且无需 Runner 确认。"""
     run, _scope, executor = runtime
+    async with sessions.begin() as db:
+        assert await register(db, runtime)
+    assert executor.claim(find_candidate(executor, COMMAND_ID), {})
+    async with sessions.begin() as db:
+        current = await db.get(AgentRun, run.id)
+        await run_lifecycle.settle_run(
+            db=db,
+            run=current,
+            worker_id="owner",
+            status="interrupted",
+            token_usage=None,
+            waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
+        )
+
+    monkeypatch.setattr(run_lifecycle, "_clear_waitpoint_checkpoint", AsyncMock())
+    async with sessions() as db:
+        await turns.cancel_turn(db=db, scope=SCOPE, thread_id=run.thread_id, turn_id=run.turn_id, idempotency_key="cancel-waiting")
+    async with sessions() as db:
+        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
+        assert (await db.get(AgentRun, run.id)).status == "interrupted"
+        command = await db.get(SessionCommand, COMMAND_ID)
+        assert (command.status, command.cancel_requested_at) == ("running", None)
+
+
+@pytest.mark.parametrize("stop_tree", [False, True], ids=["turn", "tree"])
+async def test_run_stop_leaves_submitted_commands_for_runner(sessions, runtime, stop_tree):
+    """停止本轮或整树可完成 Agent 收尾；已提交的两种许可均由 Runner 继续处理。"""
+    run, _, executor = runtime
     pending = "c" * 32
     async with sessions.begin() as db:
         assert await register(db, runtime)
         assert await register(db, runtime, pending)
-    assert executor.claim(executor.candidate(COMMAND_ID), {})
+    assert executor.claim(find_candidate(executor, COMMAND_ID), {})
 
-    async with sessions.begin() as db:
-        _, changed = await AgentRunRepository(db).set_terminal_status(run.id, status="interrupted", worker_id="owner")
-        assert changed
     async with sessions() as db:
-        attempt = await db.scalar(select(AgentRunAttempt).where(AgentRunAttempt.run_id == run.id))
-        assert attempt.finished_at is not None
-        assert (await db.get(SessionCommand, pending)).status == "not_started"
-        assert (await db.get(SessionCommand, COMMAND_ID)).cancel_requested_at is None
-        assert await db.scalar(select(has_session_commands([run.thread_id], run.uid)))
-
+        if stop_tree:
+            await control_tree(db=db, scope=SCOPE, thread_id=run.thread_id, idempotency_key="stop-tree", stopped=True)
+        else:
+            await turns.cancel_turn(db=db, scope=SCOPE, thread_id=run.thread_id, turn_id=run.turn_id, idempotency_key="stop-turn")
     async with sessions.begin() as db:
-        paused = await AgentRunRepository(db).request_waiting_run_stop(run_id=run.id, uid=run.uid)
-        assert paused.status == "interrupted"
-    assert executor.heartbeat([COMMAND_ID]) == {COMMAND_ID: True}
-    assert not await run_lifecycle.complete_run_runtime_cleanup(paused)
-    assert executor.finish(COMMAND_ID, CommandExecution("cancelled"), OutputSnapshot())
-    assert await run_lifecycle.complete_run_runtime_cleanup(paused)
+        current = await db.get(AgentRun, run.id)
+        await run_lifecycle.settle_run(db=db, run=current, worker_id="owner", status="cancelled", token_usage=None)
+    async with sessions() as db:
+        assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
+        assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
+        running_command = await db.get(SessionCommand, COMMAND_ID)
+        waiting_command = await db.get(SessionCommand, pending)
+        assert (running_command.status, running_command.cancel_requested_at) == ("running", None)
+        assert (waiting_command.status, waiting_command.cancel_requested_at) == ("starting", None)
+    assert executor.claim(find_candidate(executor, pending), {})
+    assert executor.finish(pending, ProcessProbeResult("exited", 0), OutputSnapshot())
 
 
-async def test_cancel_waits_for_target_run_and_keeps_prior_background_command(sessions, runtime):
-    """正常完成保留后台命令，取消下一轮时仅等待目标 Run 的停止确认。"""
-    original, scope, executor = runtime
+async def test_expired_run_lease_leaves_sandbox_permit_claimable(sessions, runtime):
+    """Worker 失联由 Agent 结算，已经提交的命令仍由 Runner 接手。"""
+    run, _, executor = runtime
     async with sessions.begin() as db:
         assert await register(db, runtime)
-    assert executor.claim(executor.candidate(COMMAND_ID), {})
+        current = await db.get(AgentRun, run.id)
+        current.lease_expires_at = utc_now() - timedelta(seconds=1)
 
-    accepted = await send_input(sessions, "next run", mode="follow_up")
     async with sessions.begin() as db:
-        previous = await db.get(AgentRun, original.id)
-        output = Message(
-            session_record_id=original.session_record_id, role="assistant", content="finished", run_id=original.id, turn_id=original.turn_id
-        )
-        db.add(output)
-        await db.flush()
-        previous.output_message_id = output.id
-        await run_lifecycle.settle_run(db=db, run=previous, worker_id="owner", status="completed", token_usage=None)
-    assert await run_lifecycle.complete_run_runtime_cleanup(previous)
-    async with sessions() as db:
-        previous = await db.get(AgentRun, original.id)
-    await run_lifecycle.finish_run_lifecycle(previous)
-    async with sessions() as db:
-        target_id = (await db.get(AgentInput, accepted["input_id"])).consumed_run_id
-    assert target_id is not None and target_id != original.id
-    target_command = "c" * 32
-    async with sessions.begin() as db:
-        target, acquired = await AgentRunRepository(db).mark_running(target_id, worker_id="owner", lease_seconds=60)
-        assert acquired
-        assert await register(db, (target, scope, executor), target_command)
-    assert executor.claim(executor.candidate(target_command), {})
+        expired = await run_lifecycle.reconcile_expired_run(db, run_id=run.id)
+        assert (expired.status, expired.error_type, expired.runtime_cleanup_pending) == ("failed", "worker_lease_expired", False)
 
-    async with sessions() as db:
-        await turns.cancel_turn(db=db, scope=SCOPE, thread_id=target.thread_id, turn_id=target.turn_id, idempotency_key="cancel-target")
-    async with sessions.begin() as db:
-        target = await db.get(AgentRun, target_id)
-        await run_lifecycle.settle_run(db=db, run=target, worker_id="owner", status="cancelled", token_usage=None)
-    assert not await run_lifecycle.complete_run_runtime_cleanup(target)
-    async with sessions() as db:
-        assert (await db.get(AgentTurn, target.turn_id)).status == "cancelling"
-        assert (await db.get(AgentRun, target_id)).runtime_cleanup_pending
-        prior = await db.get(SessionCommand, COMMAND_ID)
-        assert prior.status == "running" and prior.cancel_requested_at is None
-        assert (await db.get(SessionCommand, target_command)).cancel_requested_at is not None
-
-    assert executor.finish(target_command, CommandExecution("cancelled"), OutputSnapshot())
-    assert await run_lifecycle.complete_run_runtime_cleanup(target)
-    async with sessions() as db:
-        assert (await db.get(AgentTurn, target.turn_id)).status == "cancelled"
-        assert not (await db.get(AgentRun, target_id)).runtime_cleanup_pending
-        assert (await db.get(SessionCommand, COMMAND_ID)).status == "running"
+    assert executor.claim(find_candidate(executor, COMMAND_ID), {})
+    assert executor.heartbeat([COMMAND_ID]) == {COMMAND_ID: False}
 
 
-async def test_wait_reads_unclaimed_permit_closed_by_run(sessions, runtime, monkeypatch):
-    """等待中的未接手命令能读到 Run 事务撤销的许可。"""
-    run, _, _ = runtime
+async def test_wait_reads_result_after_origin_run_ends(sessions, runtime, monkeypatch):
+    """Run 已结束时，原命令仍能领取并把结果交给等待者。"""
+    run, _, executor = runtime
     command_id = uuid.uuid4().hex
     async with sessions.begin() as db:
         assert await register(db, runtime, command_id)
 
     waiting = asyncio.Event()
 
-    async def observe_wait(command_id, cursor, timeout):
-        """在工具已看到 starting 后让独立事务结算 Run。"""
-        waiting.set()
-        return await wait_sandbox_event(command_id, cursor, timeout)
+    get_with_clock = SessionCommandRepository.get_with_clock
 
-    monkeypatch.setattr(run_commands, "wait_sandbox_event", observe_wait)
+    async def observe_read(self, *args, **kwargs):
+        """在工具已看到 starting 后让独立事务结算 Run。"""
+        result = await get_with_clock(self, *args, **kwargs)
+        if result[0].status == "starting":
+            waiting.set()
+        return result
+
+    monkeypatch.setattr(SessionCommandRepository, "get_with_clock", observe_read)
     commands = run_commands.RunCommands(
         SimpleNamespace(
             run_id=run.id,
@@ -368,27 +386,23 @@ async def test_wait_reads_unclaimed_permit_closed_by_run(sessions, runtime, monk
         async with sessions.begin() as db:
             _, changed = await AgentRunRepository(db).set_terminal_status(run.id, status="interrupted", worker_id=run.worker_id)
             assert changed
+        assert executor.claim(find_candidate(executor, command_id), {})
+        assert executor.finish(command_id, ProcessProbeResult("exited", 0), OutputSnapshot())
         receipt = await asyncio.wait_for(result, 5)
-    assert receipt.status == "not_started"
+    assert (receipt.status, receipt.exit_code, receipt.cancel_requested) == ("exited", 0, False)
 
 
-@pytest.mark.parametrize("command_status", ["starting", "running", "exited"])
-async def test_worker_retries_only_before_any_command_claim(sessions, connect, monkeypatch, command_status):
-    """可重试异常只交还未领取过命令的 Run，已退出的命令也算领取过。"""
+@pytest.mark.parametrize("submit_command", [False, True])
+async def test_connection_failure_settles_run_without_replaying(sessions, connect, monkeypatch, submit_command):
+    """连接失败直接结算 Run，已提交的命令仍可由 Runner 领取。"""
     run = await start_input_run(sessions, running=False)
-    executor = RunnerCommandRepository(connect)
     scope = (run.uid, run.app_id, run.thread_id)
-    snapshot = OutputSnapshot(4, "once")
 
     async def stream_with_transient_failure(**kwargs):
-        """在真实登记和领取之后，从模型流注入临时连接错误。"""
-        async with sessions.begin() as db:
-            assert await SessionCommandRepository(db).register(*scope, COMMAND_ID, run.id, kwargs["meta"]["worker_id"], "echo once", 60)
-        if command_status != "starting":
-            assert executor.claim(executor.candidate(COMMAND_ID), {})
-            executor.publish_output(COMMAND_ID, snapshot)
-        if command_status == "exited":
-            assert executor.finish(COMMAND_ID, CommandExecution("exited", 0), snapshot)
+        """从模型流注入临时连接错误，保留已提交的沙盒工作。"""
+        if submit_command:
+            async with sessions.begin() as db:
+                assert await SessionCommandRepository(db).register(*scope, COMMAND_ID, run.id, kwargs["meta"]["worker_id"], "echo once", 60)
         raise ConnectionError("transient connection failure")
         yield
 
@@ -406,183 +420,67 @@ async def test_worker_retries_only_before_any_command_claim(sessions, connect, m
     monkeypatch.setattr(runner, "get_agent_state_view", AsyncMock(return_value={"agent_state": None}))
     monkeypatch.setattr(runner, "stream_agent_execution", stream_with_transient_failure)
 
-    if command_status == "starting":
-        with pytest.raises(runner.RetryableRunError, match="transient connection failure"):
-            await runner.process_agent_run({"job_try": 1}, run.id)
-    elif command_status == "running":
-        with pytest.raises(runner.RuntimeCleanupPendingError):
-            await runner.process_agent_run({"job_try": 1}, run.id)
-        assert executor.heartbeat([COMMAND_ID]) == {COMMAND_ID: True}
-        assert executor.finish(COMMAND_ID, CommandExecution("cancelled"), OutputSnapshot())
-    else:
-        await runner.process_agent_run({"job_try": 1}, run.id)
-    if command_status != "starting":
-        await runner.process_agent_run({"job_try": 2}, run.id)
+    await runner.process_agent_run({"job_try": 1}, run.id)
+    await runner.process_agent_run({"job_try": 2}, run.id)
 
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
         command = await db.get(SessionCommand, COMMAND_ID)
         (attempt,) = (await db.scalars(select(AgentRunAttempt).where(AgentRunAttempt.run_id == run.id))).all()
-        assert not current.runtime_cleanup_pending
-        if command_status == "starting":
-            assert (current.status, attempt.outcome) == ("pending", "retry_released")
-            assert (command.status, command.claimed_at) == ("cancelled", None)
-        else:
-            assert (current.status, attempt.outcome) == ("failed", "failed")
-            assert (await db.get(AgentTurn, run.turn_id)).status == "failed"
-            assert "可在本对话中查询命令结果" in current.error_message
-            assert (command.output, command.output_position, command.cleanup_pending) == ("once", 4, False)
-            if command_status == "running":
-                assert command.status == "cancelled" and command.cancel_requested_at is not None
-            else:
-                assert (command.status, command.exit_code, command.cancel_requested_at) == ("exited", 0, None)
-
-
-async def test_previously_requeued_run_with_claimed_command_fails_before_execution(sessions, runtime, monkeypatch):
-    """消费旧版本已交还的任务时，仍禁止重新提交原输入。"""
-    run, _scope, executor = runtime
-    async with sessions.begin() as db:
-        assert await register(db, runtime)
-    assert executor.claim(executor.candidate(COMMAND_ID), {})
-    assert executor.finish(COMMAND_ID, CommandExecution("exited", 0), OutputSnapshot(4, "once"))
-
-    async with sessions.begin() as db:
-        current = await db.get(AgentRun, run.id)
-        current.status = "pending"
-        current.worker_id = current.lease_expires_at = current.heartbeat_at = None
-        attempt = await db.scalar(select(AgentRunAttempt).where(AgentRunAttempt.run_id == run.id))
-        attempt.finished_at, attempt.outcome = utc_now(), "retry_released"
-
-    preparation = AsyncMock(side_effect=AssertionError("已领取命令的 Run 不应重新准备执行"))
-    monkeypatch.setattr(runner, "prepare_and_record_run_execution", preparation)
-    await runner.process_agent_run({"job_try": 2}, run.id)
-    async with sessions() as db:
+        assert (current.status, current.error_type, current.error_message) == ("failed", "worker_error", "transient connection failure")
+        assert (attempt.attempt_no, attempt.outcome) == (1, "failed")
+        assert current.worker_id is None and not current.runtime_cleanup_pending
         assert (await db.get(AgentTurn, run.turn_id)).status == "failed"
-        current = await db.get(AgentRun, run.id)
-        assert current.status == "failed" and "可在本对话中查询命令结果" in current.error_message
-        assert (await db.get(SessionCommand, COMMAND_ID)).output == "once"
+        if submit_command:
+            assert (command.status, command.cancel_requested_at) == ("starting", None)
+        else:
+            assert command is None
+    if submit_command:
+        executor = RunnerCommandRepository(connect)
+        assert executor.claim(find_candidate(executor, COMMAND_ID), {})
 
 
-async def test_migration_preserves_legacy_output_and_never_reissues_legacy_permits(sessions, runtime):
-    """从真实 10 升级，保留历史窗口且关闭旧许可，确认新版活动时拒绝回退。"""
-    run, scope, executor = runtime
-    manager = scoped_manager(sessions.kw["bind"])
-    await create_schema_version_table(manager)
-    await record_schema_version(manager, "business", 12)
-    await record_schema_version(manager, "knowledge", 2)
-    await downgrade_session_commands(manager)
-    async with manager.async_engine.begin() as conn:
-        # 还原 10 的业务列，detached 只有旧 ORM 提供的默认值。
-        await conn.execute(
-            text(
-                "ALTER TABLE session_commands DROP COLUMN claimed_at, DROP COLUMN executor_id, "
-                "DROP COLUMN cancel_requested_at, DROP COLUMN process_ref, DROP COLUMN cleanup_pending, DROP COLUMN output_incomplete, "
-                "ALTER COLUMN detached DROP DEFAULT"
-            )
-        )
-        for identity, status, output, position in (
-            (COMMAND_ID, "running", "尾段", 300),
-            ("c" * 32, "starting", "", 0),
-        ):
-            await conn.execute(
-                text(
-                    "INSERT INTO session_commands (id,run_id,uid,thread_id,owner,command,started_at,observed_at,timeout_seconds,"
-                    "status,output,output_position,truncated,detached,read_position,last_receipt) "
-                    "VALUES (:id,:run_id,:uid,:thread_id,'owner','demo',now(),now(),30,:status,:output,:position,false,true,2,'{}')"
-                ),
-                {
-                    "id": identity,
-                    "run_id": run.id,
-                    "uid": run.uid,
-                    "thread_id": run.thread_id,
-                    "status": status,
-                    "output": output,
-                    "position": position,
-                },
-            )
-    assert (await get_schema_versions(manager))["business"] == 10
-    await upgrade_session_commands(manager)
-    await upgrade_session_commands(manager)
-    await require_current_schema(manager)
-
-    async with sessions.begin() as db:
-        repo = SessionCommandRepository(db)
-        legacy = CommandReceipt.read(await db.get(SessionCommand, COMMAND_ID), 0)
-        assert (legacy.status, legacy.output, legacy.next_cursor, legacy.truncated) == ("unknown", "尾段", 300, True)
-        assert legacy.output_incomplete
-        assert (await db.get(SessionCommand, "c" * 32)).status == "not_started"
-        assert await repo.pending_dispatch_ids() == []
-        assert await register(db, runtime, "d" * 32)
-    assert executor.candidate(COMMAND_ID) is None
-    with pytest.raises(RuntimeError, match="排空沙盒命令"):
-        await downgrade_session_commands(manager)
-    await require_current_schema(manager)
-
-    async with sessions.begin() as db:
-        await SessionCommandRepository(db).stop(*scope, "d" * 32, run_id=run.id, owner="owner")
-    await downgrade_session_commands(manager)
-    await downgrade_session_commands(manager)
-    assert (await get_schema_versions(manager))["business"] == 10
-    async with manager.async_engine.connect() as conn:
-        result = await conn.execute(
-            text("SELECT status, output, output_position, detached, read_position, last_receipt FROM session_commands WHERE id=:id"),
-            {"id": COMMAND_ID},
-        )
-        assert result.one() == ("unknown", "尾段", 300, True, 2, {})
-
-    await upgrade_session_commands(manager)
-    async with sessions() as db:
-        assert (await db.get(SessionCommand, COMMAND_ID)).output_incomplete
-
-
-async def test_upgrade_early_business_eleven_requires_drain_and_preserves_results(sessions, runtime):
-    """缺列的早期 11 需要离线迁移，排空后保留退出证据并撤销旧启动许可。"""
+async def test_failed_preparation_does_not_block_next_command(sessions, runtime, monkeypatch):
+    """唯一执行槽遇到准备失败时，结清原许可并继续领取下一条。"""
     _run, _scope, executor = runtime
-    pending = "c" * 32
+    next_id = "c" * 32
     async with sessions.begin() as db:
         assert await register(db, runtime)
-        assert await register(db, runtime, pending)
-    assert executor.claim(executor.candidate(COMMAND_ID), {})
-    executor.publish_output(COMMAND_ID, OutputSnapshot(9, "saved"))
+        assert await register(db, runtime, next_id)
 
-    manager = scoped_manager(sessions.kw["bind"])
-    await create_schema_version_table(manager)
-    await record_schema_version(manager, "business", 11)
-    await record_schema_version(manager, "knowledge", 2)
-    async with manager.async_engine.begin() as conn:
-        await conn.execute(text("ALTER TABLE session_commands DROP COLUMN output_incomplete"))
-        await conn.execute(text("ALTER TABLE agent_run_attempts ADD COLUMN command_workdir text, ADD COLUMN command_env_ciphertext text"))
-        await conn.execute(text("UPDATE agent_run_attempts SET command_env_ciphertext='legacy-snapshot'"))
+    def prepare(request, ref):
+        """首条命令的执行环境无法准备。"""
+        if request.identity.command_id == COMMAND_ID:
+            raise OSError("workspace unavailable")
+        return {"backend": "container", "container_id": "original", "exec_id": "exec", "ref": ref}
 
-    with pytest.raises(RuntimeError, match="business=11"):
-        await require_current_schema(manager)
-    with pytest.raises(RuntimeError, match="排空沙盒命令"):
-        await upgrade_session_commands(manager)
-    assert (await get_schema_versions(manager))["business"] == 11
-    async with manager.async_engine.begin() as conn:
-        assert await conn.scalar(text("SELECT command_env_ciphertext FROM agent_run_attempts")) == "legacy-snapshot"
-        await conn.execute(
-            text("UPDATE session_commands SET status='exited', exit_code=7, cleanup_pending=false WHERE id=:id"),
-            {"id": COMMAND_ID},
-        )
+    def execute(request, _resource, observe, claim, _started):
+        """后续命令成功领取并产出结果。"""
+        assert request.identity.command_id == next_id
+        assert claim()
+        observe(b"next")
+        return 0
 
-    await upgrade_session_commands(manager)
-    await upgrade_session_commands(manager)
-    await require_current_schema(manager)
-    assert (await get_schema_versions(manager))["business"] == 12
-    async with sessions() as db:
-        saved = CommandReceipt.read(await db.get(SessionCommand, COMMAND_ID), 0)
-        assert (saved.status, saved.exit_code, saved.output, saved.next_cursor) == ("exited", 7, "saved", 9)
-        assert (await db.get(SessionCommand, pending)).status == "not_started"
-    assert executor.candidate(pending) is None
-    async with manager.async_engine.connect() as conn:
-        columns = (await conn.execute(text("SELECT * FROM agent_run_attempts LIMIT 0"))).keys()
-        assert {"command_workdir", "command_env_ciphertext"}.isdisjoint(columns)
+    backend = SimpleNamespace(
+        health=lambda: {"ok": True},
+        prepare_managed=prepare,
+        execute_managed=execute,
+        probe_managed=lambda *_: ProcessProbeResult("exited", 0),
+        release_managed=Mock(),
+    )
+    runner = SandboxCommandRunner(backend, executor, max_jobs=1)
+    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_KEY", f"pytest-sandbox-health:{uuid.uuid4().hex}")
+    async with consumer.sandbox_consumer(runner):
+        succeeded = await wait_for_command(sessions, lambda row: row.status == "exited", command_id=next_id)
+        assert (succeeded.output, succeeded.exit_code) == ("next", 0)
+        async with sessions() as db:
+            failed = await db.get(SessionCommand, COMMAND_ID)
+            assert failed.status == "not_started" and failed.claimed_at is None
 
 
 @pytest.mark.parametrize("isolation_fails", [False, True], ids=["isolated", "cleanup-pending"])
-async def test_stop_settles_while_output_stream_is_blocked(sessions, runtime, isolation_fails):
-    """输出流不返回时独立升级停止，保留现有输出并阻止迟到流改写。"""
+async def test_stop_settles_while_output_stream_is_blocked(sessions, runtime, isolation_fails, monkeypatch):
+    """从 PostgreSQL 发现命令，执行槽占满时仍可停止并保留输出。"""
     run, scope, executor = runtime
     async with sessions.begin() as db:
         assert await register(db, runtime)
@@ -607,15 +505,15 @@ async def test_stop_settles_while_output_stream_is_blocked(sessions, runtime, is
             stop_probed.set()
         if not isolation_fails:
             release_stream.wait()
-            return CommandExecution("exited", 3)
-        return CommandExecution("running")
+            return ProcessProbeResult("exited", 3)
+        return ProcessProbeResult("running")
 
     def isolate(identity, resource):
         """记录被隔离的原命令资源，注入隔离失败。"""
         isolated.append((identity.command_id, resource))
         if isolation_fails:
             raise OSError("isolation unavailable")
-        return CommandExecution("unknown")
+        return ProcessProbeResult("unknown")
 
     backend = SimpleNamespace(
         prepare_managed=lambda _request, ref: {"backend": "container", "container_id": "original", "exec_id": "exec", "ref": ref},
@@ -623,38 +521,35 @@ async def test_stop_settles_while_output_stream_is_blocked(sessions, runtime, is
         probe_managed=probe,
         isolate_managed=isolate,
         release_managed=Mock(),
+        health=lambda: {"ok": True},
     )
-    runner = SandboxCommandRunner(backend, executor, max_jobs=1, notify=AsyncMock())
-    processing = asyncio.create_task(runner.process(COMMAND_ID))
-    try:
-        running = await maintain_until(runner, sessions, lambda row: row.output == "kept")
-        assert running.status == "running" and running.claimed_at is not None
-        async with sessions.begin() as db:
-            row = await SessionCommandRepository(db).stop(*scope, COMMAND_ID, run_id=run.id, owner="owner")
-            assert row.cancel_requested_at is not None
-
-        stopped = await maintain_until(runner, sessions, lambda row: row.status != "running")
-        assert not stream_finished.is_set()
-        assert stop_probed.is_set()
-        assert isolated == [(COMMAND_ID, running.process_ref)]
-        assert (stopped.status, stopped.exit_code, stopped.cleanup_pending) == ("unknown", None, isolation_fails)
-        receipt = CommandReceipt.read(stopped, 0)
-        assert receipt.cancel_requested and receipt.output_incomplete and not receipt.truncated
-        assert (receipt.output, receipt.next_cursor) == ("kept", 4)
-
-        release_stream.set()
-        assert await asyncio.to_thread(stream_finished.wait, 5)
-        await asyncio.wait_for(processing, timeout=5)
-        async with sessions() as db:
-            row = await db.get(SessionCommand, COMMAND_ID)
-            assert CommandReceipt.read(row, 0) == receipt
-            assert row.cleanup_pending is isolation_fails
-    finally:
-        release_stream.set()
+    runner = SandboxCommandRunner(backend, executor, max_jobs=1)
+    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_KEY", f"pytest-sandbox-health:{uuid.uuid4().hex}")
+    async with consumer.sandbox_consumer(runner):
         try:
-            await asyncio.wait_for(processing, timeout=5)
+            running = await wait_for_command(sessions, lambda row: row.output == "kept")
+            assert running.status == "running" and running.claimed_at is not None
+            async with sessions.begin() as db:
+                row = await SessionCommandRepository(db).stop(*scope, COMMAND_ID, run_id=run.id, owner="owner")
+                assert row.cancel_requested_at is not None
+
+            stopped = await wait_for_command(sessions, lambda row: row.status != "running")
+            assert not stream_finished.is_set()
+            assert stop_probed.is_set()
+            assert isolated == [(COMMAND_ID, running.process_ref)]
+            assert (stopped.status, stopped.exit_code, stopped.cleanup_pending) == ("unknown", None, isolation_fails)
+            receipt = CommandReceipt.read(stopped, 0)
+            assert receipt.cancel_requested and receipt.output_incomplete and not receipt.truncated
+            assert (receipt.output, receipt.next_cursor) == ("kept", 4)
+
+            release_stream.set()
+            assert await asyncio.to_thread(stream_finished.wait, 5)
+            async with sessions() as db:
+                row = await db.get(SessionCommand, COMMAND_ID)
+                assert CommandReceipt.read(row, 0) == receipt
+                assert row.cleanup_pending is isolation_fails
         finally:
-            await runner.close()
+            release_stream.set()
 
 
 async def test_runner_recovery_marks_output_incomplete_with_trusted_exit(sessions, runtime, connect):
@@ -663,7 +558,7 @@ async def test_runner_recovery_marks_output_incomplete_with_trusted_exit(session
     async with sessions.begin() as db:
         assert await register(db, runtime)
     reference = {"backend": "container", "container_id": "original", "exec_id": "exec", "ref": COMMAND_ID}
-    assert executor.claim(executor.candidate(COMMAND_ID), reference)
+    assert executor.claim(find_candidate(executor, COMMAND_ID), reference)
     executor.publish_output(COMMAND_ID, OutputSnapshot(10, "kept"))
     async with sessions.begin() as db:
         row = await db.get(SessionCommand, COMMAND_ID)
@@ -677,18 +572,18 @@ async def test_runner_recovery_marks_output_incomplete_with_trusted_exit(session
         assert (identity.command_id, resource) == (COMMAND_ID, reference)
         probe_started.set()
         release_probe.wait()
-        return CommandExecution("exited", 7)
+        return ProcessProbeResult("exited", 7)
 
     backend = SimpleNamespace(probe_managed=probe, release_managed=Mock())
-    runner = SandboxCommandRunner(backend, RunnerCommandRepository(connect), max_jobs=1, notify=AsyncMock())
+    runner = SandboxCommandRunner(backend, RunnerCommandRepository(connect), max_jobs=1)
     try:
         await runner.maintain()
         assert await asyncio.to_thread(probe_started.wait, 5)
         executor.publish_output(COMMAND_ID, OutputSnapshot(14, "late data"))
-        assert not executor.finish(COMMAND_ID, CommandExecution("exited", 0), OutputSnapshot())
+        assert not executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
 
         release_probe.set()
-        row = await maintain_until(runner, sessions, lambda row: row.status != "running")
+        row = await wait_for_command(sessions, lambda row: row.status != "running")
         first = CommandReceipt.read(row, 0)
         assert (first.status, first.exit_code, first.output, first.next_cursor) == ("exited", 7, "kept", 10)
         assert first.output_incomplete and first.truncated and not row.cleanup_pending
@@ -707,7 +602,7 @@ async def test_recovery_fences_old_executor_and_retains_unconfirmed_resources(se
     async with sessions.begin() as db:
         assert await register(db, runtime)
     reference = {"backend": "container", "container_id": "original", "exec_id": "exec", "ref": COMMAND_ID}
-    assert executor.claim(executor.candidate(COMMAND_ID), reference)
+    assert executor.claim(find_candidate(executor, COMMAND_ID), reference)
     executor.publish_output(COMMAND_ID, OutputSnapshot(4, "kept"))
     async with sessions.begin() as db:
         row = await db.get(SessionCommand, COMMAND_ID)
@@ -717,22 +612,57 @@ async def test_recovery_fences_old_executor_and_retains_unconfirmed_resources(se
     replacement = RunnerCommandRepository(connect)
     [recovered] = replacement.recover(1)
     assert recovered["process_ref"] == reference
-    assert executor.candidate(COMMAND_ID) is None
+    assert find_candidate(executor, COMMAND_ID) is None
     assert executor.heartbeat([COMMAND_ID]) == {}
     executor.publish_output(COMMAND_ID, OutputSnapshot(9, "late data"))
-    assert not executor.finish(COMMAND_ID, CommandExecution("exited", 0), OutputSnapshot())
+    assert not executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
 
-    assert replacement.finish(COMMAND_ID, CommandExecution("unknown", cleanup_pending=True), OutputSnapshot())
+    assert replacement.finish(COMMAND_ID, ProcessProbeResult("unknown", cleanup_pending=True), OutputSnapshot())
     async with sessions() as db:
         row = await db.get(SessionCommand, COMMAND_ID)
         assert (row.status, row.output, row.cleanup_pending) == ("unknown", "kept", True)
-    assert replacement.container_activity("original", thread_id=run.thread_id)[0]
+    assert sandbox.container_activity("original", thread_id=run.thread_id)[0]
     provider = CubeSandboxProvider(repository=sandbox)
     assert provider.status(run.uid)["active_operations"] == 1
 
-    assert replacement.finish(COMMAND_ID, CommandExecution("unknown"), OutputSnapshot())
-    assert not replacement.container_activity("original", thread_id=run.thread_id)[0]
+    assert replacement.finish(COMMAND_ID, ProcessProbeResult("unknown"), OutputSnapshot())
+    assert not sandbox.container_activity("original", thread_id=run.thread_id)[0]
     assert provider.status(run.uid)["active_operations"] == 0
+
+
+async def test_project_delete_waits_for_command_cleanup_after_run_ends(sessions, runtime):
+    """Run 和 Turn 已结束时，未结清的命令仍阻止软删除项目。"""
+    run, _, executor = runtime
+    async with sessions.begin() as db:
+        assert await register(db, runtime)
+    assert executor.claim(find_candidate(executor, COMMAND_ID), {"backend": "container", "container_id": "original"})
+    assert executor.finish(COMMAND_ID, ProcessProbeResult("unknown", cleanup_pending=True), OutputSnapshot())
+
+    async with sessions.begin() as db:
+        current = await db.get(AgentRun, run.id)
+        current.status = "failed"
+        current.finished_at = utc_now()
+        turn = await db.get(AgentTurn, run.turn_id)
+        turn.status = "failed"
+        turn.finished_at = current.finished_at
+
+    async with sessions.begin() as db:
+        project = await db.get(Project, "input-project")
+        with pytest.raises(ProjectHasPendingAgentWorkError):
+            await ProjectRepository(db).delete_project_and_archive_threads(project, deleted_at=utc_now())
+        assert project.status == "active"
+
+    assert executor.finish(COMMAND_ID, ProcessProbeResult("unknown"), OutputSnapshot())
+    async with sessions.begin() as db:
+        project = await db.get(Project, "input-project")
+        assert await ProjectRepository(db).delete_project_and_archive_threads(project, deleted_at=utc_now()) == 1
+    async with sessions() as db:
+        assert (await db.get(Project, "input-project")).status == "deleted"
+
+
+def find_candidate(executor, command_id):
+    """从当前测试登记的少量候选中查找指定许可。"""
+    return next((row for row in executor.pending_candidates(10, exclude=[]) if row["id"] == command_id), None)
 
 
 async def register(db, runtime, identity=COMMAND_ID):
@@ -741,18 +671,17 @@ async def register(db, runtime, identity=COMMAND_ID):
     return await SessionCommandRepository(db).register(*scope, identity, run.id, "owner", "stream", 60)
 
 
-async def maintain_until(runner, sessions, condition):
-    """运行独立维护循环，并从新事务回读满足条件的命令。"""
+async def wait_for_command(sessions, condition, *, command_id=COMMAND_ID):
+    """从新事务回读满足条件的持久命令。"""
     status = "unread"
     try:
         async with asyncio.timeout(12):
             while True:
-                await runner.maintain()
                 async with sessions() as db:
-                    row = await db.get(SessionCommand, COMMAND_ID)
+                    row = await db.get(SessionCommand, command_id)
                     status = row.status
                     if condition(row):
                         return row
                 await asyncio.sleep(0.1)
     except TimeoutError:
-        pytest.fail(f"Command {COMMAND_ID} did not reach the expected state; last status: {status}")
+        pytest.fail(f"Command {command_id} did not reach the expected state; last status: {status}")

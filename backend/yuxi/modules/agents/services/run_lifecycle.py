@@ -16,7 +16,6 @@ from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
-from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
@@ -183,10 +182,7 @@ async def settle_checkpoint(
         if terminal is None or not changed:
             return RunSettlement(status=terminal.status if terminal else status, changed=False)
         await pause_pending_queue(db, agent_session)
-        if status == "failed":
-            await turn_repo.set_terminal(turn, status="failed")
-        elif turn.status != "cancelling":
-            await turn_repo.set_cancelling(turn)
+        await turn_repo.set_terminal(turn, status=status)
 
         await notify_turn_state(db, run)
         return RunSettlement(status=status, changed=True)
@@ -219,21 +215,20 @@ async def finish_run_lifecycle(run: AgentRun) -> None:
         await purge_thread_checkpoint_history(run.thread_id)
 
 
-async def complete_run_runtime_cleanup(run: AgentRun) -> bool:
-    """确认原 Run 的命令已停止，并在同一事务内结算取消。"""
+async def complete_run_runtime_cleanup(run: AgentRun) -> AgentRun:
+    """收敛旧版 Run 的清理标记及尚未结算的取消。"""
     settled_turn_id = None
     async with pg_manager.get_async_session_context() as db:
         locked = await lock_run_lifecycle(db, run_id=run.id, require_current=False)
         current, turn = locked.run, locked.turn
-        if not await _release_run_cleanup(db, current):
-            return False
+        current.runtime_cleanup_pending = False
         if current.status == "cancelled" and turn.status == "cancelling" and turn.current_run_id == current.id:
             await AgentTurnRepository(db).set_terminal(turn, status="cancelled")
             await notify_turn_state(db, current)
             settled_turn_id = turn.id
     if settled_turn_id is not None:
         await finish_turn_observation_if_terminal(settled_turn_id)
-    return True
+    return current
 
 
 async def settle_waiting_cancel(*, thread_id: str, turn_id: str, uid: str, app_id: str | None) -> bool:
@@ -250,8 +245,9 @@ async def settle_waiting_cancel(*, thread_id: str, turn_id: str, uid: str, app_i
         if turn is None or turn.status != "cancelling" or not turn.waitpoint:
             return False
         run = await AgentRunRepository(db).get_for_scope(run_id=turn.current_run_id, **scope_keys, for_update=True)
-        if run is None or run.status != "interrupted" or not await _release_run_cleanup(db, run):
+        if run is None or run.status != "interrupted":
             return False
+        run.runtime_cleanup_pending = False
         await _clear_waitpoint_checkpoint(run)
         await turns.set_terminal(turn, status="cancelled")
         await notify_turn_state(db, run)
@@ -278,7 +274,7 @@ async def reconcile_cancelling_turns() -> None:
                     uid=candidate.uid,
                     app_id=candidate.app_id,
                 )
-            elif run.status == "cancelled" and not run.runtime_cleanup_pending:
+            elif run.status == "cancelled":
                 # 旧版可能已经单独提交了门禁释放，尚未提交 Turn 终态。
                 await complete_run_runtime_cleanup(run)
         except Exception:
@@ -286,26 +282,6 @@ async def reconcile_cancelling_turns() -> None:
             logger.exception("Failed to reconcile cancelling Turn: {}", candidate.id)
     if failures:
         raise RuntimeError(f"cancelling Turn recovery failed for {failures} records")
-
-
-async def _release_run_cleanup(db: AsyncSession, run: AgentRun) -> bool:
-    """持有 Run 锁时，只在 Runner 确认必要停止后释放门禁。"""
-    if not run.runtime_cleanup_pending:
-        return True
-    if await _has_unsettled_run_stop(db, run):
-        return False
-    run.runtime_cleanup_pending = False
-    return True
-
-
-async def _has_unsettled_run_stop(db: AsyncSession, run: AgentRun) -> bool:
-    """只在取消、异常结算或重试交还时等 Runner 核实停止。"""
-    commands = SessionCommandRepository(db)
-    if run.status in {"pending", "failed", "cancelled"}:
-        return await commands.run_has_unsettled_commands(run.id)
-    if run.status == "interrupted":
-        return await commands.run_has_unsettled_commands(run.id, stop_requested_only=True)
-    return False
 
 
 async def _lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: AgentTurn) -> list[AgentInput]:

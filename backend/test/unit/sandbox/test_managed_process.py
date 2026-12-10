@@ -10,12 +10,10 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from yuxi.modules.agents.runtime.sandbox.managed_process import (
+from yuxi.modules.sandbox.managed_process import (
     GUEST_COMMAND,
     GUEST_ENV_PREFIX,
-    CommandExecution,
-    CommandIdentity,
-    CommandRequest,
+    ProcessProbeResult,
     confirm_command_exit,
     guest_probe_command,
     guest_run_command,
@@ -38,7 +36,7 @@ def test_guest_start_can_only_be_claimed_once(tmp_path):
         assert duplicate.returncode != 0
         assert (tmp_path / "runs").read_text() == "x"
         result = subprocess.check_output([*program, "inspect"], timeout=5)
-        assert parse_command_probe(result) == CommandExecution("exited", 124)
+        assert parse_command_probe(result) == ProcessProbeResult("exited", 124)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -61,7 +59,7 @@ def test_guest_creates_state_only_for_launch_or_stop(tmp_path):
         subprocess.run([*program, "run", "5", "touch started"], cwd=tmp_path, timeout=5, check=True)
         assert not marker.exists()
         result = subprocess.check_output([*program, "purge"], timeout=5)
-        assert parse_command_probe(result) == CommandExecution("cancelled")
+        assert parse_command_probe(result) == ProcessProbeResult("cancelled")
         assert not directory.exists()
     finally:
         shutil.rmtree(directory, ignore_errors=True)
@@ -73,10 +71,9 @@ def test_force_recovers_live_child_after_supervisor_is_killed(tmp_path):
     leader_path = Path(f"/tmp/.yuxi-command-{ref}")
     ready = tmp_path / "child-pid"
     command = 'printf "%s\n" "$$" > "$CHILD_PID_PATH"; exec sleep 10'
-    request = CommandRequest(CommandIdentity(ref, "user", "thread"), str(tmp_path), 20, command, {"CHILD_PID_PATH": str(ready)})
-    program = guest_run_command(request, ref)
+    program = guest_run_command(ref, command=command, timeout=20)
     program[0] = GUEST_PYTHON
-    env = {**os.environ, **{f"{GUEST_ENV_PREFIX}{key}": value for key, value in request.envs.items()}}
+    env = {**os.environ, f"{GUEST_ENV_PREFIX}CHILD_PID_PATH": str(ready)}
     with subprocess.Popen(program, env=env) as supervisor:
         try:
             deadline = time.monotonic() + 5
@@ -89,11 +86,11 @@ def test_force_recovers_live_child_after_supervisor_is_killed(tmp_path):
 
             probe = guest_probe_command(ref, "unknown", supervisor.pid)
             probe[0] = GUEST_PYTHON
-            assert parse_command_probe(subprocess.check_output(probe, timeout=5)) == CommandExecution("running")
+            assert parse_command_probe(subprocess.check_output(probe, timeout=5)) == ProcessProbeResult("running")
             with Path(f"/proc/{pid}/stat").open() as stat_file:
                 assert stat_file.read().rsplit(")", 1)[1].split()[0] not in {"X", "Z"}
                 probe[-2] = "force"
-                assert parse_command_probe(subprocess.check_output(probe, timeout=5)) == CommandExecution("unknown")
+                assert parse_command_probe(subprocess.check_output(probe, timeout=5)) == ProcessProbeResult("unknown")
                 try:
                     stat_file.seek(0)
                     state = stat_file.read().rsplit(")", 1)[1].split()[0]
@@ -151,7 +148,7 @@ def test_force_stops_live_supervisor_without_prior_stop():
 
 def test_guest_exit_receipt_requires_agreement_with_available_stream_exit():
     """可信执行流显示 supervisor 被杀时，来宾回执不能宣称命令成功。"""
-    receipt = CommandExecution("exited", 0)
+    receipt = ProcessProbeResult("exited", 0)
 
     assert confirm_command_exit(receipt, 0) == receipt
-    assert confirm_command_exit(receipt, 137) == CommandExecution("unknown")
+    assert confirm_command_exit(receipt, 137) == ProcessProbeResult("unknown")

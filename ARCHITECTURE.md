@@ -18,7 +18,7 @@ Yuxi 是一个面向 RAG、知识图谱和多智能体工作流的知识库平�
 - `storage-init`：无网络的一次性进程，准备 API/worker/app-init 与 Milvus 挂载根的属主和模式，不递归修改已有文件；消费进程等待其成功退出。
 - `app-init`：普通用户运行的部署任务，在 PostgreSQL advisory lock 内先建立或校验当前 Schema，再同步系统配置定义、内置供应商、Agent、MCP 与 Skill 来源文件。API 与 worker 等待全部成功。空库基线由 [Schema 版本常量](backend/yuxi/infrastructure/postgres/schema.py)定义。当前版本跳过建表，版本不匹配时初始化失败。存量库先按[部署指南](docs/advanced/deployment.md#_3-数据库与文件目录)离线迁移。共享同步失败保留已提交内容，修正后幂等重跑。
 - Cube Linux/KVM 执行节点：每个用户拥有一个持久普通账号 VM，Workspace 与授权 Skills 共享宿主文件。
-- `sandbox-runner` 根据 `SANDBOX_BACKEND` 选择 Container 或 Cube。Worker 在 PostgreSQL 登记获批命令，向独立 ARQ 队列投递编号。Runner 在环境就绪后领取一次启动许可，管理进程组、输出、停止与恢复。`session_commands` 持有最终结果和清理责任。只有 Container Runner 挂载 Docker socket，按用户和会话创建临时容器并独立回收。容器查询和专用远程 Skill 获取走认证 HTTP。Cube Runner 通过 SDK 使用对应用户的 VM，Worker 根据本地沙盒活动巡检 Cube 空闲状态，满足休眠条件时检查 VM 内服务占用。
+- `sandbox-runner` 根据 `SANDBOX_BACKEND` 选择 Container 或 Cube。Worker 在 PostgreSQL 事务中提交获批命令和授权的 Workdir。提交后，命令由 Sandbox 独立结算。Runner 从 `session_commands` 发现待接手命令，在环境就绪后领取一次启动许可，管理进程组、输出、停止与恢复。`session_commands` 持有最终结果和清理责任。只有 Container Runner 挂载 Docker socket，按用户和会话创建临时容器并独立回收。容器查询和专用远程 Skill 获取走认证 HTTP。Cube Runner 通过 SDK 使用对应用户的 VM，巡检空闲状态并在暂停前检查 VM 内服务占用。
 - `postgres`：业务数据、知识库元数据、持久 Input 队列、Turn/Run 与 LangGraph checkpoint。
 - `redis`：ARQ 投递、运行事件、取消信号以及跨进程配置和模型缓存。
 - `minio`：附件草稿内容、知识库原始文件和其他对象数据；正式 Agent 附件归 Workdir，附件事实归 PostgreSQL。
@@ -42,6 +42,7 @@ API 在 `/api/mcp` 提供只读知识库 MCP，与 HTTP API 共用进程和端�
 
 - `yuxi/api/main.py` 创建 FastAPI 应用；`api/routers` 统一注册 HTTP 路由，`api/lifespan.py` 连接 FastAPI 生命周期。
 - `yuxi/workers/main.py` 暴露 ARQ `WorkerSettings`；`workers` 拥有任务入口和健康上报，`bootstrap/worker.py` 装配连接、恢复循环和关闭顺序。
+- `yuxi/sandbox_runner/main.py` 按部署装配一个 `SandboxProvider` 和内部 HTTP。`commands.py` 按空闲槽读取待接手命令，管理领取、续租、执行、停止、结算与恢复，并维护消费者心跳。Container 执行后端由挂载 Docker socket 的 Runner 装配。
 - `bootstrap/api.py` 装配 API 必需与可选组件；`infrastructure/postgres/models.py` 显式注册分域 ORM，维持 business 与 knowledge 两套 metadata。
 - `bootstrap/app.py` 是 app-init 入口，调用 `migrations/main.py` 的空库初始化与各域共享内容同步；`migrations/schema.py` 拥有 DDL；`infrastructure/postgres/schema.py` 向 API/worker 提供只读版本检查。
 
@@ -49,8 +50,10 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 
 ### 业务模块
 
-- `modules/agents` 拥有 Input 接收、优先队列调度、Turn/Run、消息、事件、运行租约与 LangGraph Agent runtime。`services/run_lifecycle.py` 拥有终态的 Thread→Turn→Input→Run 锁序、steer 裁决、Run/Turn 投影及提交后清理；checkpoint、runner 与 lease 恢复用例继续拥有各自事务提交。`services` 编排用例，`repositories` 查询持久状态，`models` 定义 ORM；`runtime/agent_backends` 拥有执行图实现与显式注册，`runtime/sandbox` 拥有沙盒执行与生命周期；`runtime/middlewares` 拥有模型与工具策略，Context 装配留在 runtime，知识库可见范围解析由 knowledge service 拥有。
+- `modules/agents` 拥有 Input 接收、优先队列调度、Turn/Run、消息、事件、运行租约与 LangGraph Agent runtime。`services/run_lifecycle.py` 拥有终态的 Thread→Turn→Input→Run 锁序、steer 裁决、Run/Turn 投影及提交后清理；checkpoint、runner 与 lease 恢复用例继续拥有各自事务提交。`services` 编排用例，`repositories` 查询持久状态，`models` 定义 ORM；`runtime/agent_backends` 拥有执行图实现与显式注册，`runtime/middlewares` 拥有模型与工具策略，Context 装配留在 runtime，知识库可见范围解析由 knowledge service 拥有。
+  `runtime/run_commands.py` 按可信 Run 上下文提交会话命令、读取结果和请求停止。会话侧与执行侧 Repository 共用 `repositories/session_commands.py`，由登记事务提交交接。
   定时任务的持久化模型、仓储查询和调度用例分别由 `modules/agents/{models,repositories,services}/scheduled_tasks.py` 维护。到期时调度服务向目标会话提交 Input，随后由会话队列领取。HTTP 与 worker 直接使用调度服务，Agent 通过 `modules/extensions/plugins/schedules` 的工具和入口 Skill 管理任务。
+- `modules/sandbox` 拥有两套后端及用户环境。Runner 通过 `provider.py` 的共同接口执行命令和巡检环境。API 与 Worker 通过 `environment.py` 访问用户环境，Cube 与 Runner 共用 VM 实现、用户锁和实例代次，Container 通过认证 HTTP 调用 Runner。`repositories/environments.py` 拥有 VM 登记与内部操作。会话命令终态与原 VM 活动时间的更新在同一个事务提交。[沙盒命令执行决定](docs/develop-guides/decisions/implemented/2026-12-07-sandbox-command-execution-phase-one.md)
 - `modules/knowledge` 拥有知识库、分块、检索、图谱与评估的业务状态；`services/uploads.py` 共用上传、URL 与工作区原件的哈希及独立 MinIO 暂存，路由校验权限并适配响应，`services/bases.py` 拥有库元数据生命周期，`access.py` 拥有可见性与权限筛选，`documents.py` 拥有本地文件读取/列表/搜索，`directories.py` 拥有目录用例；这些入口直接访问知识域 repository。manager 只负责执行器配置与装配、解析、索引、检索、外部阅读和外部资源清理。删除用例由 `services/administration.py` 直接编排能力校验与文件/目录删除，repository 和目录 service 在原事务内登记 tombstone 与清理 outbox。目录与导入 service 在同一 PostgreSQL 事务中发布真实目录、唯一名称、文件、幂等回执及作业，提交后投递；worker 处理已登记文件。`services/graph_build.py` 拥有图谱提交准入与 Job 登记，worker 独立消费 action，图谱执行器拥有配置及投影锁。`modules/documents` 解析配置与 MinIO 输入，并按调用方指定的位置发布资源；`infrastructure/document_parsing` 只生成完整本地 Markdown 目录，`parser.py` 拥有格式转换，`artifacts.py` 拥有产物路径与引用，`engines/` 集中 OCR 契约、注册与实现。
 - `modules/workspace` 拥有 UserWorkspace 的路径映射、no-follow 文件操作、Workdir 和预览；Agent 沙盒与 Viewer 共用的 runtime 虚拟路径映射由 `modules/workspace/runtime_paths.py` 拥有。Workspace 按 UID 合并宿主写入和沙盒启动、恢复的用量标记，worker 周期扫描有标记的目录，并将用量快照保存到 PostgreSQL。达到软配额时拒绝文件上传，调度器保留等待启动的用户输入。用量回落后按原序派发，执行中的任务可以继续。
 - `modules/identity` 拥有用户、部门、权限、凭据与 OIDC 账号用例，以及 Public API 的 Key 校验与 App/end_user 身份解析；`modules/extensions` 拥有 Skills、部署插件、MCP 与工具目录；`modules/models` 拥有模型适配和供应商配置。
@@ -101,10 +104,10 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 1. `AgentView` 装配 `SessionWorkspace`，其中的 `SessionThreadView` 收集文本、图片、附件、模型与审批配置，`frontend/src/apis/agent_api.js` 调用 Public Session API。Repository 批量读取事实，由唯一 Session 投影生成详情、列表、搜索和更新响应。
 2. `api/routers/public_v1/agents` 将 JWT 或 API Key 身份转为完整 ActorScope，并把有序消息和配置交给 `modules/agents/services/inputs.py`。接入事务锁定 Thread，验证作用域与幂等回执，保存独立 Input 原始内容、提交级文件引用和 Receipt，并绑定附件到 Input；配置在接收时冻结，正文与原始文件 ID 永久保留。
 3. `modules/agents/services/scheduler.py` 在线程锁下领取未暂停队列的就绪优先队头，原子创建 Turn、首个 pending Run 和正式 Message。follow-up 单条 FIFO；steer 按原接收序号消费连续就绪前缀，各 Input 保持独立。`services/queue_control.py` 从待办派生暂停，调用用例拥有 Thread 锁、事务与恢复意图；Input model 拥有恢复标记编码，repository 拥有排序与恢复边界。暂停后用户主动提交的恢复消息持久固定优先位置并单独消费，完成后继续原队列。消费固定 Input 的执行归属，并将各 Input 附件挂到自己的最后一条 Message；Receipt 保持接收时的命令目标，不回填执行归属。Message 的 received_at 保留接收时间，created_at 表示进入执行投影的时间。等待回答或审批时拒绝普通消息。
-4. owning transaction 提交后才向 ARQ 投递 pending Run。恢复扫描可补投未成功投递的同一个 Run，不自动重试已经失败的工作。
+4. owning transaction 提交后才向 ARQ 投递 pending Run。恢复扫描可补投仍为 pending 的同一个 Run。取得执行权后，未处理的错误结算为 Run 失败。模型调用中间件拥有局部重试。
 5. `worker` 中的 `modules/agents/services/runner.py` 使用进程 identity 与 job-attempt token 取得 Run lease；未取得 ownership 的重复任务不会执行。runner 依次核验输入、执行用户与 Workdir 授权，并共用拒绝结算；启动独立事务续租的心跳后，由 `services/preparation.py` 准备 Context，在有效 lease 下提交 write-once 运行清单后才进入 LangGraph。Langfuse 使用 Turn 级 trace 与 Run 级 observation；远端观测不拥有业务终态。
 6. 所有 Session 通过同一 Agent 后端与 middleware 组合 Workdir、Skills、插件、MCP、审批、摘要及协作能力。协作成员拥有独立上下文、Thread/Input/Turn/Run，以父关系和树内名称关联；不继承父历史。协作工具也可创建继承当前项目的独立顶层对话，跨树按同用户和 APP 协作，稳定 ID 负责全范围寻址，路径只在本树内解析。全树共享 Project Workdir，执行名额由系统配置 `max_cooperation_concurrency` 限制；同一用户的所有树共用一个 Cube VM，等待释放 worker 与执行名额。PostgreSQL 拥有协作消息、等待与终态事实；普通取消只影响指定 Turn，用户明确停止才停止整树。各 Run 的 lease、结果和终态发布独立；具体行为见[会话协作](docs/agents/session-cooperation.md)。
-7. 安全接管点在工具批次及 checkpoint 保存之后，或无工具的模型调用完成之后。pending steer 被固定为消费批次，旧 Run yielded，同一 Turn 创建下一 Run；提交后确认旧 Run 的 runtime 清理再投递接续，领取边界拒绝同 Thread 尚有清理责任的首次执行。普通工具循环保持同一 Run。人工等待使 Run interrupted、Turn waiting，并保存绑定该 Run 的等待点；结构化回答或审批消费等待点后，在同一 Turn 创建新 Run。
+7. 安全接管点在工具批次及 checkpoint 保存之后，或无工具的模型调用完成之后。pending steer 被固定为消费批次，旧 Run yielded，同一 Turn 创建下一 Run；提交后投递接续。旧版遗留的 Run 清理标记由 Worker 收敛。普通工具循环保持同一 Run。人工等待使 Run interrupted、Turn waiting，并保存绑定该 Run 的等待点；结构化回答或审批消费等待点后，在同一 Turn 创建新 Run。
 8. 完成、失败和取消由当前 owner 在数据库事务中收敛 Run 与 Turn。最终结果指向明确的顶层 result Run 的 output Message；Model/Tool 审计保留独立归属；普通历史只读取已登记的公开 item，不包含内部 prompt 或 checkpoint。父完成、失败或单轮取消保留后代独立工作；用户显式停止整树才取消所有成员在途 Turn。取消先持久化状态并暂停待消费输入队列，再发送 Redis 加速信号；失联 Run 由 lease reconciliation 形成可观察失败。外部副作用仍按 at-least-once 语义核对。
 9. 工具真实开始与进度来自 BaseTool 回调，最外层 `ToolErrorGuardMiddleware` 按最终 ToolMessage 发布结局，原始与最终结果均成功时保留压缩前原文，`BaseAgent` 将其转为统一工具事件；中间件直接返回的结果不伪造 `started_at`。LangGraph v3 ProtocolEvent 由 `RunMessageRecorder` 统一记录模型和工具消息事实。工具审计仅在 `extra_metadata.output` 保存原始结果，`content` 固定为空且由数据库约束保护；审计文本、Memory 与公开内容使用同一工具结果契约派生，再由公开适配器转换为 OpenAI Agents 事件。消息事实与公开快照各自提交后发布事件，checkpoint 留在独立执行结果。Redis 保存逐条公开事件，SSE data 为事件本身，逻辑 event_id 与恢复 cursor 分开；断线或过期时客户端读取 PostgreSQL 快照恢复，不从相邻 Run 推断结果。
 10. Thread 保存不可变 `project_id`，每个 Project 绑定一个 `workdir_path`，多个 Project 可以共享同一路径。managed Project 使用服务端创建的 `agents/tasks/YYYY-MM-DD/<前缀>-<六位标识>[-N]`，linked Project 绑定当前用户 UserWorkspace 内通过 no-follow 校验的已有目录。Thread 只归档；删除 Project 时拒绝仍有活跃 Turn、待处理 Input 或后台命令的情况，再软删除 Project 并归档所属 Thread。`yuxi.modules.workspace` 拥有宿主路径和 fd-relative 文件访问，Workdir resolver 为 Viewer、附件、Artifact、Run 和协作会话提供同一持久路径。环境空闲回收后 Workdir 保留。
@@ -116,7 +119,7 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 - 接收事务保存 Input 原始内容和 Receipt；消费事务原子生成正式 Message、执行与附件归属，提交后投递 ARQ。未消费取消不生成消息；数据库唯一来源约束防止重复投影。
 - 同一用户、APP、智能体和 Thread 的 follow-up Input 按 FIFO 单条领取，steer 优先并在消费时合并连续就绪前缀；未就绪队头阻止越过领取。每次提交身份独立，运行中在安全边界消费 steer；多个 Input 通过 consumed_run_id 归属于同一 Run。
 - PostgreSQL 保存业务事实状态；Redis 承担投递、事件、取消和缓存，不作为 AgentRun 最终状态的唯一来源。
-- `pending` Run 是持久化投递意图；`running` / `cancel_requested` Run 必须由唯一 attempt lease 拥有。Heartbeat 只能由当前 owner 续租，终态或 retry publication 清除 lease，过期 ownership 不能被另一个执行者静默接管。
+- `pending` Run 是持久化投递意图；`running` / `cancel_requested` Run 必须由唯一 attempt lease 拥有。Heartbeat 只能由当前 owner 续租，Run 进入终态时清除 lease，过期 ownership 由恢复扫描结算。
 - Turn 结果以 `result_run_id` 指向的顶层 Run 及其 `output_message_id` 为权威；消息、事件和 artifact 均绑定明确的 Input/Turn/Run，禁止从未完成、其他 Turn 的子 Run 或相邻 Run 猜测输出。每个子任务的 Turn 结果只属于自身 Run。
 - `/api/system/health` 只表达 API 进程 liveness。Compose 以 `/api/system/ready` 判断启动完成、PostgreSQL/Redis 可用且 Agent Worker 正在消费。Sandbox Runner 失联时 API 报告沙盒降级，新命令在登记前检查消费能力。Worker 续租 ARQ 消费、Run 租约和后台作业恢复健康，外部沙盒回收由独立循环处理。业务正确性由真实链路测试证明。
 - Yuxi 数据库空库 Schema 由 `app-init` 在 PostgreSQL advisory lock 内初始化并记录 business/knowledge 域版本，历史结构升级由显式离线迁移执行；API 与 worker 不建表或同步发布内置定义，并在任一域版本缺失、过旧或过新时拒绝启动；各自保留真实环境配置校验、连接和缓存初始化、运行恢复与 readiness。
@@ -128,7 +131,7 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 - Skill 只提供操作说明，不声明运行依赖，也不保存激活状态。插件随部署发布，由 Agent 显式选择；`load_plugin` 返回入口说明并写入平台 `activated_plugins`，下一轮按当前权限开放工具。插件入口不能独立选择，基础工具、直接选择与插件贡献在授权处按来源合并。
 - Shipping 默认装配知识库、图谱和评估能力；显式关闭 Knowledge 时集中停止相关入口与后台工作，保留数据库结构和数据，Agent 通过 MCP 不可用路径继续运行；实际动作使用的解析器保持惰性加载。
 - 文件边界只使用三种跨层路径：数据库中的 Project `workdir_path`、Viewer 当前 scope 相对 `/foo`、Agent/artifact runtime 绝对 `/home/user/workspace/...`；宿主 `Path` 由 `yuxi.modules.workspace` 持有，普通 Service/Repository 不得取得。
-- 沙盒虚拟路径由当前 Project Workdir、Workspace 与共享 Skills 根共同约束；个人 Skill 保存在 UserWorkspace 的 `agents/skills`，沙盒标准入口 `~/.agents/skills` 链接到该目录，CLI 全局安装直接写入个人目录，运行时直接扫描；Container 单独挂载个人目录。共享与内置 Skill 才投影到只读 `/home/user/skills`。Cube 的惰性创建与恢复不得绕过 uid、代次及 Run/attempt owner 校验。Run 结算和停止在 PostgreSQL 中处理 `session_commands` 的启动许可与停止意图。Runner 继续管理已接手的命令。Cube 独立来宾操作沿用自身的持久记录与恢复流程。命令保留原执行时限和有界结果，可在同一 Thread 查询。环境按实际活动回收，详见[沙盒生命周期](docs/mechanisms/sandbox.md#生命周期与并发)。重建保留 Workspace 与 Skills。文件工具直接读写用户 Workspace，只读访问已授权的共享 Skill 投影。访问其他 VM 路径使用独立的命令工具。用户可见路径、对象存储 URL 与宿主机真实路径不能混用。
+- 沙盒虚拟路径由当前 Project Workdir、Workspace 与共享 Skills 根共同约束；个人 Skill 保存在 UserWorkspace 的 `agents/skills`，沙盒标准入口 `~/.agents/skills` 链接到该目录，CLI 全局安装直接写入个人目录，运行时直接扫描；Container 单独挂载个人目录。共享与内置 Skill 才投影到只读 `/home/user/skills`。Cube 的惰性创建与恢复不得绕过 uid、代次及 Run/attempt owner 校验。Sandbox Runner 按 PostgreSQL 中的 `session_commands` 管理已经提交的许可和停止意图。Run 结算只处理 Agent 的状态。Cube 独立来宾操作沿用自身的持久记录与恢复流程。命令保留原执行时限和有界结果，可在同一 Thread 查询。环境按实际活动回收，详见[沙盒生命周期](docs/mechanisms/sandbox.md#生命周期与并发)。重建保留 Workspace 与 Skills。文件工具直接读写用户 Workspace，只读访问已授权的共享 Skill 投影。访问其他 VM 路径使用独立的命令工具。用户可见路径、对象存储 URL 与宿主机真实路径不能混用。
 - 面向用户和外部系统的输入在边界校验；内部服务优先依赖已有类型、事务和仓储约束，避免用静默回退掩盖设计错误。
 
 ## 跨切面关注点

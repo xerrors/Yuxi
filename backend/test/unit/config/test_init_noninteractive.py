@@ -55,8 +55,6 @@ def test_env_overrides_create_selected_file_and_preserve_secrets_on_rerun(tmp_pa
     assert values["YUXI_INSTANCE_ID"] == "Production"
     assert values["TAVILY_API_KEY"] == "test-search-key"
     assert values["SANDBOX_BACKEND"] == "container"
-    assert len(bytes.fromhex(values["SANDBOX_QUEUE_SIGNING_KEY"])) == 32
-    assert values["SANDBOX_QUEUE_SIGNING_KEY"] != values["YUXI_ENCRYPTION_KEY"]
     assert len(values["SANDBOX_RUNNER_TOKEN"]) >= 32
     assert "--profile container" in result.stdout
     assert len(values["JWT_SECRET_KEY"]) >= 32
@@ -184,11 +182,9 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
     assert all("docker.sock" not in volume["target"] for volume in runner["volumes"])
     assert "yuxi_sandbox:" in runner["environment"]["POSTGRES_URL"]
     assert "SANDBOX_RUNNER_TOKEN" not in runner["environment"]
-    values = read_env(tmp_path)
     assert "YUXI_ENCRYPTION_KEY" not in runner["environment"]
     for name in ("api", "worker", "app-init", "sandbox-runner"):
         env = services[name]["environment"]
-        assert env["SANDBOX_QUEUE_SIGNING_KEY"] == values["SANDBOX_QUEUE_SIGNING_KEY"]
         assert env["CUBE_NODE_USER_DATA_DIR"] == (f"{paths}/threads" if paths else "/data/shared/yuxi/threads")
         assert env["CUBE_NODE_SKILL_PROJECTION_DIR"] == (f"{paths}/skills" if paths else "/data/shared/yuxi/skill-projections")
         assert env["CUBE_PROXY_PORT_HTTP"] == "80"
@@ -244,7 +240,6 @@ def test_default_container_initialization_renders_complete_compose(tmp_path):
     assert len(token) >= 32
     assert "YUXI_ENCRYPTION_KEY" not in runner["environment"]
     for name in ("api", "worker", "sandbox-runner"):
-        assert services[name]["environment"]["SANDBOX_QUEUE_SIGNING_KEY"] == values["SANDBOX_QUEUE_SIGNING_KEY"]
         assert services[name]["environment"]["SANDBOX_RUNNER_TOKEN"] == token
     for name in ("api", "worker"):
         assert services[name]["environment"]["SANDBOX_BACKEND"] == "container"

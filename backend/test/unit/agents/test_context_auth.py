@@ -546,7 +546,7 @@ def test_persistent_config_cannot_replace_runtime_identity():
 
 def test_commands_require_worker_execution_scope():
     """只有运行 ID 的上下文无法取得可查询或启动命令的范围。"""
-    from yuxi.modules.agents.runtime.sandbox.run_commands import RunCommands
+    from yuxi.modules.agents.runtime.run_commands import RunCommands
 
     context = BaseContext(run_id="run", worker_id="worker", turn_id="turn")
     with pytest.raises(ValueError, match="缺少可信执行身份"):

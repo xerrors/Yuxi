@@ -206,7 +206,7 @@ Turn 等待用户回答或审批时普通消息被拒绝，协作等待时 follo
 {"events":[{"type":"yuxi.session.input.resume","turn_id":"<turn-id>","waitpoint_id":"<waitpoint-id>","response":{"type":"answer","answers":[{"question_id":"<question-id>","answer":"确认"}]}}]}
 ```
 
-官方取消事件为 `agent.session.input.cancel`，可用 `yuxi.turn_id`、`yuxi.expected_run_id` 固定目标。省略目标时，事务内选择当前 Turn；幂等重试仍取消首次选定的 Turn。取消使当前 Turn 收敛，有 pending 输入时暂停保留的队列，空队列不设置暂停。执行和必要清理完成后直接结束取消，等待点先清理 checkpoint。`yuxi.session.input.continue` 在清理完成后显式解除暂停并领取原优先队头。用户向暂停会话发送新的消息时，解除目标队列暂停并优先单独执行这条消息，之后恢复旧队列；附件未就绪时旧队列继续等待，旧 steer 不与恢复消息合批。幂等重放不再次恢复队列。`yuxi.session.input.cancel_input` 只移除指定的待处理 Input，不冒充尚未创建的 Turn。归档拒绝活跃 Turn 或待处理 Input；归档后的详情与历史仍可读。
+官方取消事件为 `agent.session.input.cancel`，可用 `yuxi.turn_id`、`yuxi.expected_run_id` 固定目标。省略目标时，事务内选择当前 Turn；幂等重试仍取消首次选定的 Turn。取消使当前 Turn 收敛，有 pending 输入时暂停保留的队列，空队列不设置暂停。当前 Run 收尾后结束取消，人工等待点先清理 checkpoint。已经提交的沙盒命令由 Runner 继续处理，按编号停止命令见[对话后台命令](../mechanisms/sandbox.md#对话后台命令)。`yuxi.session.input.continue` 在清理完成后显式解除暂停并领取原优先队头。用户向暂停会话发送新的消息时，解除目标队列暂停并优先单独执行这条消息，之后恢复旧队列；附件未就绪时旧队列继续等待，旧 steer 不与恢复消息合批。幂等重放不再次恢复队列。`yuxi.session.input.cancel_input` 只移除指定的待处理 Input，不冒充尚未创建的 Turn。归档拒绝活跃 Turn 或待处理 Input；归档后的详情与历史仍可读。
 
 ## 读取与事件
 

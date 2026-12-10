@@ -27,6 +27,7 @@ from yuxi.modules.extensions.skills.package import (
 from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions import ResourcePermission, resolve_skill_permission
+from yuxi.modules.workspace.paths import get_user_skills_root_dir
 
 _USER_SKILLS_LOCK = threading.Lock()
 _USER_SKILLS_LOCKS: dict[str, threading.Lock] = {}
@@ -149,14 +150,6 @@ async def lock_accessible_shared_skills_for_projection(db: AsyncSession, user: U
         for item in visible
         if item.id in locked and resolve_skill_permission(user, locked[item.id]) != ResourcePermission.NONE
     ]
-
-
-def get_user_skills_root_dir(uid: str) -> Path:
-    """计算当前用户共享 Skill 投影根路径，不创建目录。"""
-    from yuxi.modules.workspace.paths import workspace_uid_dirname
-
-    safe_uid = workspace_uid_dirname(uid)
-    return get_skill_projection_dir() / safe_uid
 
 
 def skill_dirs_equal(dir1: Path, dir2: Path) -> bool:

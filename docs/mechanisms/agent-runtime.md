@@ -94,7 +94,7 @@ manifest v3 的配置摘要来自准备后的可配置字段，包含模型覆�
 
 ## 文件和 Memory
 
-当前 Project 的 `workdir_path` 决定 Agent 的默认工作目录。同树会话共享 Project Workdir，各自拥有消息历史、Thread checkpoint、Run lease、heartbeat 和命令清理责任。Container 在同一会话跨 Run 复用临时环境，Cube 则在同一用户的多个会话间复用持久 VM。两种环境按实际活动回收，详见[沙盒生命周期](./sandbox.md#生命周期与并发)。
+当前 Project 的 `workdir_path` 决定 Agent 的默认工作目录。同树会话共享 Project Workdir，各自拥有消息历史、Thread checkpoint、Run lease 与 heartbeat。Sandbox Runner 独立持有已提交命令的清理责任。Container 在同一会话跨 Run 复用临时环境，Cube 则在同一用户的多个会话间复用持久 VM。两种环境按实际活动回收，详见[沙盒生命周期](./sandbox.md#生命周期与并发)。
 
 用户配置 `enable_memory=true` 时，Memory middleware 提供受限的记忆工具并读取 `agents/MEMORY.md`；文件不存在或内容为空时仍可写入第一条记忆。未保存配置的用户默认启用 Memory，已保存的关闭选择继续生效。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。Memory 读取和更新有独立的用户、Run、worker 和文件大小校验。
 
@@ -130,7 +130,7 @@ worker 在 PostgreSQL 事务中领取到期的任务，保存一次触发的指�
 
 worker 读取 Input 的完整配置快照，为当前 Run 重新准备工作区提示词与授权资源；动态文件与权限在各自读取或执行边界生效。等待恢复和 steer 接管复制原 Run 的配置；Run 与生命周期事件通过有序 `input_ids` 表达合批来源，消息通过 `source_input_id` 表达单条来源，执行归属由 `turn_id` 与 `run_id` 固定。
 
-准备期间收到取消时，worker 使用已提交的取消状态完成取消收尾；manifest 失败不能把取消请求留待 lease 超时。manifest 使用 write-once 指纹，已有旧版 manifest 的 Run 重试若与新准备结果不一致会显式失败；历史 manifest 保留原记录。
+准备期间收到取消时，worker 使用已提交的取消状态完成取消收尾；manifest 失败不能把取消请求留待 lease 超时。manifest 使用 write-once 指纹，已有 manifest 与新准备结果不一致时显式失败；历史 manifest 保留原记录。
 
 最终 AI 包含无法解析的工具调用时，checkpoint 结算拒绝正常完成，由既有失败通道保存原因。用户继续输入后，Chat Completions 发送边界将历史畸形调用转为失败文本，并移除同批补齐结果；合法调用与结果、原始 checkpoint 保留。参数不会被猜测修复后执行。
 

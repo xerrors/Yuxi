@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.agents.runtime.sandbox.cube import Environment, connect_events
-from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
-from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution, CommandIdentity
+from yuxi.modules.sandbox.cube.adapter import Environment, connect_events
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.managed_process import CommandIdentity, ProcessProbeResult
 
 
 @pytest.fixture
@@ -21,9 +21,9 @@ def provider(monkeypatch):
         """环境领取不连接数据库。"""
         yield None
 
-    def stream(environment, command, cwd, command_id, envs, **kwargs):
+    def stream(environment, child, cwd, command_id, envs, **kwargs):
         """协议输出可独立比对的配置，而非只记录调用次数。"""
-        yield {"data": {"stdout": json.dumps(envs).encode()}}
+        yield {"data": {"stdout": json.dumps({"argv": child, "env": envs}).encode()}}
         yield {"end": {"exitCode": 0}}
 
     repository = SimpleNamespace(
@@ -32,22 +32,26 @@ def provider(monkeypatch):
         add_command=lambda *args: None,
         finish_command=lambda *args: None,
     )
-    adapter = SimpleNamespace(stream=stream, cancel=lambda *args, **kwargs: None)
+    adapter = SimpleNamespace(stream_internal_command=stream, cancel_internal_command=lambda *args, **kwargs: None)
     value = CubeSandboxProvider(adapter=adapter, repository=repository)
     monkeypatch.setattr(value, "_ensure", lambda *args: Environment("fixture", "", ""))
     return value
 
 
-def test_standalone_operations_read_latest_while_file_processes_have_clean_environment(provider, monkeypatch):
-    """独立验证读取新值，文件进程不继承用户配置。"""
+def test_standalone_operations_pass_argv_and_choose_environment(provider, monkeypatch):
+    """内部入口保留参数边界，并按调用点显式选择环境。"""
     current = {"RUN_VALUE": "before"}
-    monkeypatch.setattr(
-        "yuxi.modules.agents.runtime.sandbox.cube_provider.AgentEnvRepository.load_for_sync_runtime", lambda uid: dict(current)
-    )
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
+    monkeypatch.setattr("yuxi.modules.sandbox.cube.provider.AgentEnvRepository.load_for_sync_runtime", lambda uid: dict(current))
+    shell = ["/bin/bash", "-lc", "printf '%s' \"$RUN_VALUE\""]
+    output, _, _ = provider._run_internal_operation("fixture", shell, "/", 10, kind="process", load_user_env=True)
+    assert json.loads(output) == {"argv": shell, "env": current}
     current["RUN_VALUE"] = "after"
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10, python=True)[0]) == {}
+    output, _, _ = provider._run_internal_operation("fixture", shell, "/", 10, kind="process", load_user_env=True)
+    assert json.loads(output) == {"argv": shell, "env": current}
+
+    direct = ["/usr/bin/python3", "-c", "import sys; print(sys.argv[1])", "path with spaces"]
+    output, _, _ = provider._run_internal_operation("fixture", direct, "/", 10, kind="file", load_user_env=False)
+    assert json.loads(output) == {"argv": direct, "env": {}}
 
 
 @pytest.mark.parametrize(
@@ -84,23 +88,23 @@ def test_stale_generation_command_handle_is_removed_without_touching_new_environ
     def user_lock(uid):
         yield None
 
-    commands = [
-        {"id": "stale", "uid": "one", "generation": 1, "pgid": 4242},
-        {"id": "fresh", "uid": "one", "generation": 2, "pgid": 777},
-    ]
+    commands = {
+        "stale": {"generation": 1, "pgid": 4242},
+        "fresh": {"generation": 2, "pgid": 777},
+    }
     repository = SimpleNamespace(
         user_lock=user_lock,
         environment=lambda *args: {"generation": 2, "sandbox_id": "new", "traffic_token": "", "envd_token": "t"},
-        commands=lambda *args, **kwargs: commands,
+        command=lambda connection, uid, command_id: commands.get(command_id),
         remove_command=lambda connection, uid, command_id: removed.append(command_id),
     )
-    adapter = SimpleNamespace(cancel=lambda *args, **kwargs: cancel_calls.append(args))
+    adapter = SimpleNamespace(cancel_internal_command=lambda *args, **kwargs: cancel_calls.append(args))
     value = CubeSandboxProvider(adapter=adapter, repository=repository)
 
-    value._cleanup_command({"id": "stale", "uid": "one", "generation": 1, "pgid": 4242})
+    value._cleanup_command("one", "stale")
     assert removed == ["stale"] and cancel_calls == []
 
-    value._cleanup_command({"id": "fresh", "uid": "one", "generation": 2, "pgid": 777})
+    value._cleanup_command("one", "fresh")
     assert removed == ["stale", "fresh"]
     assert cancel_calls == [(Environment("new", "", "t"), 777, "fresh")]
 
@@ -124,4 +128,4 @@ def test_stale_managed_command_cannot_reach_a_new_cube_generation():
     )
     identity = CommandIdentity("a" * 32, "one", "thread")
     ref = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": "b" * 32, "pgid": 4242}
-    assert value.probe_managed(identity, ref, "cancelled") == CommandExecution("unknown")
+    assert value.probe_managed(identity, ref, "cancelled") == ProcessProbeResult("unknown")

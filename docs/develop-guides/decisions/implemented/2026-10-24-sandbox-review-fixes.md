@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：bug-fix
-Owner：backend/yuxi/modules/agents/runtime/sandbox/cube.py
+Owner：backend/yuxi/modules/sandbox/cube/adapter.py
 
 ## 问题
 

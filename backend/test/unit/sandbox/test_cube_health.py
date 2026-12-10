@@ -11,9 +11,9 @@ import httpx
 import pytest
 from cubesandbox import Config
 
-from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter
-from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
-from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution, CommandIdentity
+from yuxi.modules.sandbox.cube.adapter import CubeAdapter
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.managed_process import CommandIdentity, ProcessProbeResult
 
 
 @contextmanager
@@ -103,4 +103,4 @@ def test_cube_command_isolation_requires_control_plane_confirmation_of_deletion(
         with pytest.raises(httpx.TransportError):
             provider.isolate_managed(identity, resource)
         routes[instance] = (404, {"message": "sandbox not found"})
-        assert provider.isolate_managed(identity, resource) == CommandExecution("unknown")
+        assert provider.isolate_managed(identity, resource) == ProcessProbeResult("unknown")

@@ -26,7 +26,6 @@ x-api-worker-env: &api-worker-env
   MINIO_URI: ${MINIO_URI:-http://minio:9000}
   # 沙盒后端：cube 使用执行节点 VM，container 使用独立 runner 的临时容器
   SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
-  SANDBOX_QUEUE_SIGNING_KEY: ${SANDBOX_QUEUE_SIGNING_KEY:-}
   SANDBOX_RUNNER_URL: ${SANDBOX_RUNNER_URL:-http://sandbox-runner:8090}
   SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
   # 固定用户 Cube 环境，文件与 Skills 共享节点本地目录
@@ -215,7 +214,6 @@ services:
     environment:
       POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-postgresql://yuxi_sandbox:${SANDBOX_POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-yuxi}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      SANDBOX_QUEUE_SIGNING_KEY: ${SANDBOX_QUEUE_SIGNING_KEY:-}
       SANDBOX_CONTAINER_IMAGE: *sandbox-image
       SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
       SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
@@ -463,7 +461,7 @@ services:
     restart: unless-stopped
 
 networks:
-  # 只有可信应用进程连接内置 Redis，沙盒命令另验签。
+  # 内置 Redis 仅供可信应用进程使用。
   queue-network:
     driver: bridge
   app-network:

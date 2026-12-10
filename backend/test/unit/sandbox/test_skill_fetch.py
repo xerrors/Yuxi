@@ -4,15 +4,38 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from test.unit.sandbox.test_sandbox_runner_manager import FakeEngine, settings
-from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.extensions.skills import remote
+from yuxi.modules.sandbox.container.client import ContainerSandboxClient
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, SandboxValidationError
 from yuxi.modules.workspace.usage_changes import pending_workspace_changes
-from yuxi.sandbox_runner.manager import ContainerManager, SandboxValidationError
 
 REQUEST_ID = "remote-skill-" + "a" * 32
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_remote_skill_request_uses_selected_environment(monkeypatch, truncated):
+    """业务侧统一调用环境入口，容器回执必须包含完整输出。"""
+    args = ["npx", "-y", "skills", "find", "demo"]
+
+    def fetch_skills(*, uid, request_id, args):
+        """核对请求只携带当前可信用户、本次目录标识和固定参数。"""
+        assert (uid, request_id, args[-2:]) == ("one", REQUEST_ID, ["find", "demo"])
+        return {"output": "demo", "exit_code": 0, "truncated": truncated}
+
+    provider = ContainerSandboxClient(client=SimpleNamespace(fetch_skills=fetch_skills))
+    monkeypatch.setattr(remote, "get_sandbox_provider", lambda: provider)
+    request = remote._RemoteSkillRequest(uid="one", home=f"/home/user/workspace/.remote-skills/{REQUEST_ID}")
+    if truncated:
+        with pytest.raises(ValueError, match="skills CLI 执行失败"):
+            await request.run(args)
+    else:
+        assert await request.run(args) == "demo"
 
 
 class SkillEngine(FakeEngine):
@@ -52,13 +75,13 @@ def fetch_manager(tmp_path, monkeypatch):
     (request / "workspace").mkdir(parents=True)
     (tmp_path / "shared/one/workspace/private.txt").write_text("PRIVATE_WORKSPACE_MARKER")
     engine = SkillEngine()
-    manager = ContainerManager(settings(tmp_path), engine=engine)
+    manager = ContainerSandboxProvider(settings(tmp_path), engine=engine)
 
     def reject_command_lookup(_repository, container_id, *, thread_id=None):
         """获取流程不查询会话命令活动。"""
         pytest.fail("Skill 获取不属于 Agent Run")
 
-    monkeypatch.setattr(RunnerCommandRepository, "container_activity", reject_command_lookup)
+    monkeypatch.setattr(SandboxRepository, "container_activity", reject_command_lookup)
     return manager, engine, request
 
 

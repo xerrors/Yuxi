@@ -387,20 +387,6 @@ async def _define_target_agent(tree, *, suffix="target", visibility="private", o
     return slug
 
 
-async def _retry_root_with_new_owner(tree):
-    """通过真实 retry 释放、运行时清理和重新领取切换执行身份。"""
-    factory, run_id, _, _ = tree
-    async with factory() as db:
-        run = await db.get(AgentRun, run_id)
-        assert await AgentRunRepository(db).release_lease_for_retry(run_id, worker_id="root-worker") == "released"
-        await db.commit()
-        await complete_run_runtime_cleanup(run)
-    async with factory() as db:
-        _, acquired = await AgentRunRepository(db).mark_running(run_id, worker_id="retry-worker", lease_seconds=120)
-        assert acquired
-        await db.commit()
-
-
 async def _wait_for_database_blocker(factory, waiting_pid, blocking_pid):
     """从独立连接确认 PostgreSQL 的真实阻塞边，而非凭协程时序推断。"""
     from sqlalchemy import text

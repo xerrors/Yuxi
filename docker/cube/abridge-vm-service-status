@@ -1,0 +1,19 @@
+#!/usr/local/bin/python3 -I
+"""以浏览器专用账号读取会话占用，只向 VM 巡检公布忙闲。"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+client = Path(__file__).resolve().with_name("abridge-client-browser")
+result = subprocess.run(
+    ["/usr/sbin/runuser", "-u", "managed-browser", "--", sys.executable, "-I", client, "status"],
+    stdout=subprocess.PIPE,
+    check=True,
+    timeout=4,
+)
+status = json.loads(result.stdout)
+if not isinstance(status, dict) or type(status.get("active")) is not bool:
+    sys.exit("Browser client must report boolean active")
+print("busy" if status["active"] else "idle")

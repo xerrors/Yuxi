@@ -196,13 +196,12 @@ export function commandStatus({ status, exit_code: code, cancel_requested: cance
   return COMMAND_STATES[status] || '结果未知'
 }
 
-/** 旧版 Shell 文本和工具错误沿用基础卡片，前台退出允许没有编号。 */
+/** 旧版 Shell 文本和工具错误沿用基础卡片。 */
 export function getCommandResult(toolCall) {
   const name = getToolCallId(toolCall)
   if (name !== 'execute' && name !== 'wait_command' && name !== 'stop_command') return null
   const value = unwrapToolResultContent(getToolCallResultContent(toolCall))
   if (name === 'wait_command' && Array.isArray(value)) return value.every(isCommandReceipt) ? value : null
-  if (name === 'execute' && value?.command_id === null && value.status === 'exited') return value
   return isCommandReceipt(value) ? value : null
 }
 

@@ -1,4 +1,4 @@
-"""模型沙盒命令的状态与有界输出。"""
+"""模型命令的工具回执和有界输出窗口。进程是否退出见 ProcessProbeResult。"""
 
 import codecs
 from dataclasses import dataclass

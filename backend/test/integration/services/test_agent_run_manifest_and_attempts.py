@@ -74,7 +74,8 @@ async def test_fresh_run_fact_schema_contains_manifest_and_attempt_constraints(f
         )
         unique_index_exists = await connection.scalar(
             text(
-                "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'agent_run_attempts' AND indexname = 'uq_agent_run_attempts_run_attempt_no')"
+                "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'agent_run_attempts' "
+                "AND indexname = 'uq_agent_run_attempts_run_attempt_no')"
             )
         )
 
@@ -89,66 +90,40 @@ async def test_fresh_run_fact_schema_contains_manifest_and_attempt_constraints(f
     assert unique_index_exists is True
 
 
-async def test_attempt_history_survives_retry_takeover_and_reconciliation(fact_database):
-    """重试、接管与失联收敛各自留下不可改写的 attempt 事实。"""
+async def test_expired_attempt_is_reconciled_without_takeover(fact_database):
+    """失联收敛保留原 attempt 和最后心跳，重投不能领取原 Run。"""
     _, session_factory = fact_database
     now = utc_now()
     owner_a = "worker-a:token-1"
-    owner_b = "worker-b:token-2"
     run_id, thread_id = await _create_run(session_factory)
 
     try:
         async with session_factory() as db:
             repository = AgentRunRepository(db)
-            _, first_claim = await repository.mark_running(run_id, worker_id=owner_a, lease_seconds=60, now=now)
+            _, first_claim = await repository.mark_running(run_id, worker_id=owner_a, lease_seconds=15, now=now)
             await db.commit()
         assert first_claim is True
 
         async with session_factory() as db:
             repository = AgentRunRepository(db)
-            renewed = await repository.renew_lease(run_id, worker_id=owner_a, lease_seconds=60, now=now + timedelta(seconds=10))
+            renewed = await repository.renew_lease(run_id, worker_id=owner_a, lease_seconds=15, now=now + timedelta(seconds=10))
             await db.commit()
         assert renewed is True
-
-        async with session_factory() as db:
-            repository = AgentRunRepository(db)
-            released = await repository.release_lease_for_retry(run_id, worker_id=owner_a, now=now + timedelta(seconds=11))
-            await db.commit()
-        assert released == "released"
-
-        async with session_factory() as db:
-            run = await db.get(AgentRun, run_id)
-            assert run is not None
-            assert run.runtime_cleanup_pending is True
-            run.runtime_cleanup_pending = False
-            await db.commit()
-
-        async with session_factory() as db:
-            repository = AgentRunRepository(db)
-            _, second_claim = await repository.mark_running(run_id, worker_id=owner_b, lease_seconds=5, now=now + timedelta(seconds=12))
-            await db.commit()
-        assert second_claim is True
 
         reconciled_at = now + timedelta(seconds=30)
         async with session_factory() as db:
             repository = AgentRunRepository(db)
+            _, acquired = await repository.mark_running(run_id, worker_id="replacement", lease_seconds=15, now=reconciled_at)
+            assert not acquired
             reconciled = await repository.reconcile_expired_lease(run_id, now=reconciled_at)
             await db.commit()
 
-        attempts = await _persisted_attempts(session_factory, run_id)
+        (attempt,) = await _persisted_attempts(session_factory, run_id)
 
-        assert reconciled is not None and reconciled.id == run_id
-        assert [attempt.attempt_no for attempt in attempts] == [1, 2]
-        first, second = attempts
-        assert first.worker_id == owner_a
-        assert first.outcome == "retry_released"
-        assert first.finished_at is not None
-        assert first.finished_at < second.finished_at
-        assert first.heartbeat_at == now + timedelta(seconds=10)
-        assert second.worker_id == owner_b
-        assert second.outcome == "lease_expired"
-        assert second.error_type == "worker_lease_expired"
-        assert second.finished_at == reconciled_at
+        assert reconciled is not None and (reconciled.id, reconciled.status) == (run_id, "failed")
+        assert (attempt.attempt_no, attempt.worker_id) == (1, owner_a)
+        assert attempt.heartbeat_at == now + timedelta(seconds=10)
+        assert (attempt.outcome, attempt.error_type, attempt.finished_at) == ("lease_expired", "worker_lease_expired", reconciled_at)
     finally:
         await cleanup_agent_run_threads(session_factory, [thread_id])
 

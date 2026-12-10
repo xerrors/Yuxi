@@ -31,6 +31,7 @@ services:
     environment:
       YUXI_USER_DATA_DIR: /sandbox-data
       YUXI_SKILL_PROJECTION_DIR: /sandbox-skill-projections
+      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
       CUBE_API_URL: ${CUBE_API_URL:-}
       CUBE_API_KEY: ${CUBE_API_KEY:-}
       CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}

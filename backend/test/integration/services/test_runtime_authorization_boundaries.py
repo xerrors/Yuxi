@@ -189,18 +189,16 @@ async def test_summary_threshold_counts_authorized_preloaded_root(authorized_con
             "output_incomplete": False,
         }
         receipt = json.dumps({**metadata, "output": output, "command_id": command_id}, ensure_ascii=False)
-        artifact = {**metadata, "request_cursor": 0, "command_id": command_id}
         history = [
             HumanMessage(content="old question"),
             AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": "echo hello"}}]),
-            ToolMessage(name="execute", tool_call_id="run", content=receipt, artifact=artifact),
+            ToolMessage(name="execute", tool_call_id="run", content=receipt),
             AIMessage(content="old answer"),
         ]
         result = await graph.ainvoke({"messages": [*history, HumanMessage(content="new question")]}, config=config, context=fixture.context)
         saved = await graph.aget_state(config)
         messages = saved.values["messages"]
         assert [m.content for m in messages[:5]] == ["old question", "", receipt, "old answer", "new question"]
-        assert messages[2].artifact == artifact
         event = saved.values["_summarization_event"]
         assert event["cutoff_index"] == len(history)
         archived = (workdir / event["file_path"].lstrip("/")).read_text()

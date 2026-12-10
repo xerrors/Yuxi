@@ -23,12 +23,7 @@ class EngineError(RuntimeError):
 
 
 class ExecDeadlineExceeded(EngineError):
-    """exec 超过绝对墙钟期限；携带已收到输出供调用方返回。"""
-
-    def __init__(self, output: bytes, truncated: bool):
-        super().__init__("exec 超过执行期限")
-        self.output = output
-        self.truncated = truncated
+    """exec 超过绝对墙钟期限。"""
 
 
 class DockerEngine:
@@ -160,9 +155,9 @@ class DockerEngine:
         ):
             self._check(response)
             for chunk in response.iter_raw():
-                # 先查期限再消费帧：超期时立即携带已收输出中断流。
+                # 先查期限再消费帧，超期立即中断流。
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise ExecDeadlineExceeded(bytes(output), truncated)
+                    raise ExecDeadlineExceeded("exec 超过执行期限")
                 for payload in decoder.feed(chunk):
                     if observe is not None:
                         observe(payload)
@@ -205,12 +200,11 @@ class DockerEngine:
         workdir: str,
         user: str,
         timeout: float = 15,
-        output_budget: int = 64 * 1024,
-    ) -> tuple[int, str]:
-        """执行 runner 自有短命令，返回退出码与合并输出。"""
+    ) -> int:
+        """执行 runner 自有短命令，排空输出并核对退出码。"""
         exec_id = self.create_exec(container_id, cmd=cmd, env=env, workdir=workdir, user=user)
-        output, _ = self.start_exec(exec_id, read_timeout=timeout, output_budget=output_budget)
-        return self.inspect_exec(exec_id, timeout=max(5, timeout)), output.decode("utf-8", errors="replace")
+        self.start_exec(exec_id, read_timeout=timeout, output_budget=0)
+        return self.inspect_exec(exec_id, timeout=max(5, timeout))
 
     def _client(self, *, read_timeout: float) -> httpx.Client:
         """每个请求独立客户端，避免跨线程共享连接状态。"""

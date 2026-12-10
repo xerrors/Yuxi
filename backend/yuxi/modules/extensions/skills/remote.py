@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
-import shlex
 import shutil
 import tempfile
 import uuid
@@ -13,19 +11,17 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from yuxi.infrastructure.filesystem import await_io
-from yuxi.modules.agents.runtime.sandbox import UserSandboxBackend
-from yuxi.modules.agents.runtime.sandbox.container import SandboxRunnerClient
-from yuxi.modules.agents.runtime.sandbox.download import download_sandbox_directory
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.options import remote_skill_source_policy
 from yuxi.modules.extensions.skills.package import is_valid_skill_slug
+from yuxi.modules.extensions.skills.sandbox_download import download_sandbox_directory
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.paths import ensure_user_workspace
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, workspace_scope_from_runtime_path
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 CONTROL_SEQUENCE_RE = re.compile(r"\x1B\][^\x07]*(?:\x07|\x1B\\)|\x1B[\(\)][A-Za-z0-9]")
-CLI_TIMEOUT_SECONDS = 300
 GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
 GITHUB_HOST = "github.com"
 INVALID_SOURCE_MESSAGE = "source 仅支持远程 Skill 来源白名单中的 HTTPS 地址"
@@ -164,11 +160,10 @@ class _RemoteSkillRequest:
 
     uid: str
     home: str
-    runner: SandboxRunnerClient | None = None
 
     @classmethod
     def create(cls, uid: str) -> _RemoteSkillRequest:
-        """为操作者创建独占目录，并使用部署所选的获取执行器。"""
+        """为操作者创建本次请求的独占目录。"""
         request_id = f"remote-skill-{uuid.uuid4().hex}"
         home = f"{WORKSPACE_PATH}/.remote-skills/{request_id}"
         ensure_user_workspace(uid)
@@ -179,32 +174,11 @@ class _RemoteSkillRequest:
             pass
         workspace.create_authorized_directory("/.remote-skills", request_id, root="/")
         workspace.create_authorized_directory(f"/.remote-skills/{request_id}", "workspace", root="/")
-        runner = SandboxRunnerClient() if os.environ.get("SANDBOX_BACKEND", "container").strip().lower() == "container" else None
-        return cls(uid=uid, home=home, runner=runner)
+        return cls(uid=uid, home=home)
 
     async def run(self, args: list[str]) -> str:
         """执行 Skills CLI，并返回原始命令输出。"""
-        if self.runner is not None:
-            # HTTP 请求没有 Agent Run；专用获取容器只挂载本请求目录，不借用聊天环境。
-            request_id = Path(self.home).name
-            result = await await_io(asyncio.to_thread(self.runner.fetch_skills, uid=self.uid, request_id=request_id, args=args))
-            if result.get("exit_code") != 0 or result.get("truncated") is not False or not isinstance(result.get("output"), str):
-                raise ValueError("skills CLI 执行失败，请检查来源或稍后重试")
-            return result["output"]
-
-        workspace = f"{self.home}/workspace"
-        command = " && ".join(
-            [
-                f"mkdir -p {shlex.quote(workspace)}",
-                f"cd {shlex.quote(workspace)}",
-                f"HOME={shlex.quote(self.home)} {shlex.join(args)}",
-            ]
-        )
-        result = await UserSandboxBackend(uid=self.uid).aexecute(command, timeout=CLI_TIMEOUT_SECONDS)
-        output = str(result.output or "")
-        if result.exit_code != 0:
-            raise ValueError("skills CLI 执行失败，请检查来源或稍后重试")
-        return output
+        return await get_sandbox_provider().fetch_skills(self.uid, self.home, args)
 
     async def download_skill(self, name: str, target_dir: Path) -> None:
         """将 Sandbox 内的一个 Skill 下载到宿主临时目录。"""

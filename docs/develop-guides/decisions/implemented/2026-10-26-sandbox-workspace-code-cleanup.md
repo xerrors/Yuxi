@@ -4,7 +4,7 @@
 类型：simplification
 Owner：backend/yuxi/modules/workspace/filesystem.py
 
-本决定跨越两个事实 Owner，正文分工如下：Workspace 文件边界与路径契约由 `backend/yuxi/modules/workspace/paths.py`、`filesystem.py` 与 `services/` 拥有，sandbox_runner 的装配与容器执行由 `backend/yuxi/sandbox_runner/main.py`、`manager.py`、`engine.py` 拥有；Owner 字段指向其中安全语义最集中的 no-follow 文件边界实现。
+Workspace 文件边界与路径契约归 `backend/yuxi/modules/workspace/`，Runner 装配归 `backend/yuxi/sandbox_runner/main.py`，容器执行归 `backend/yuxi/modules/sandbox/container/`。Owner 字段指向 no-follow 文件边界实现。
 
 ## 问题
 
@@ -16,7 +16,7 @@ sandbox_runner 与 workspace 两个模块经多轮功能迭代后积累了局部
 
 两个模块做一轮行为保持型整理：公开接口与主流程前置、私有实现收尾；相邻函数的重复校验与清理收敛到模块内单一私有 Owner；消除哨兵状态与魔法值。全部公开符号名、签名、异常类型与消息保持不变；no-follow、O_EXCL、0o600、advisory lock 等安全校验不削弱。
 
-- `sandbox_runner`：`main.py` 重排为请求模型 → lifespan → app → 依赖访问器 → 路由，消除 getter 对 `app` 的前向引用；`manager.py` 命令参数校验收敛为 `_validate_command`，超时上限具名为 `MAX_TIMEOUT_SECONDS`；`engine.py` 合并 exec 流双层上下文、`__all__` 补齐 `ExecDeadlineExceeded`。
+- `sandbox_runner/main.py` 按请求模型 → lifespan → app → 依赖访问器 → 路由组织。`modules/sandbox/container/provider.py` 通过 `_validate_command` 校验命令参数，以 `MAX_TIMEOUT_SECONDS` 限定超时。`container/engine.py` 管理 exec 流的上下文并导出 `ExecDeadlineExceeded`。
 - `workspace`：`paths.py` 的 managed Workdir 校验统一错误 Owner，fd 边界错误翻译提取为 `_workspace_fd_boundary`，默认上下文文件写入消除哨兵；`filesystem.py` 暂存文件骨架收敛为 `_staged_temp_file`、分块读取统一为 `_read_bounded`；`services/` 公开用例前置，上传目标规划提取为 `_plan_upload_targets`，viewer 的授权状态透传内联。
 
 有意的最小行为偏差共两处，均为严格改善：`download_workspace_file` 的临时文件回收改为单一 `finally`，未映射异常与请求取消时同样回收（原实现泄漏临时文件，无消费者依赖泄漏行为）；`create_viewer_directory` 响应条目改由共享 `file_entry` 装配，path 经 `PurePosixPath` 规范化（常规名称输出逐字段一致，仅 `//` 等畸形父路径回显不同）。

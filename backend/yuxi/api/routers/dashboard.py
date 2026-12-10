@@ -7,8 +7,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db, get_superadmin_user
-from yuxi.modules.agents.services.sandbox import get_vm_stats
 from yuxi.modules.identity.models import User
+from yuxi.modules.sandbox.services.environment import get_vm_stats
 from yuxi.modules.system.services.dashboard import DashboardService
 
 dashboard = APIRouter(prefix="/dashboard", tags=["Dashboard"])

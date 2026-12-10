@@ -1,4 +1,4 @@
-"""两种沙盒共用的命令进程组、退出回执与停止协议。"""
+"""模型命令的来宾进程组协议：宿主拼装参数，来宾回传探针事实。"""
 
 from __future__ import annotations
 
@@ -34,17 +34,17 @@ class CommandRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class CommandExecution:
-    """后端探针确认的状态及是否仍需要处理资源。"""
+class ProcessProbeResult:
+    """来宾探针确认的进程事实，以及宿主是否仍要清理资源。"""
 
     status: Literal["running", "exited", "timed_out", "cancelled", "unknown"]
     exit_code: int | None = None
     cleanup_pending: bool = False
 
 
-def guest_run_command(request: CommandRequest, ref: str) -> list[str]:
+def guest_run_command(ref: str, *, command: str, timeout: int) -> list[str]:
     """构造受隔离的 Python supervisor 启动命令。"""
-    return [*_GUEST_ARGV, ref, "run", str(request.timeout), request.command]
+    return [*_GUEST_ARGV, ref, "run", str(timeout), command]
 
 
 def guest_probe_command(ref: str, mode: str, pgid: int | None = None) -> list[str]:
@@ -55,7 +55,7 @@ def guest_probe_command(ref: str, mode: str, pgid: int | None = None) -> list[st
     return command
 
 
-def parse_command_probe(output: bytes) -> CommandExecution:
+def parse_command_probe(output: bytes) -> ProcessProbeResult:
     """只有符合来宾探针协议的结果可以作为退出事实。"""
     text = output.decode("utf-8")
     try:
@@ -63,13 +63,13 @@ def parse_command_probe(output: bytes) -> CommandExecution:
     except (TypeError, ValueError):
         raise RuntimeError("命令状态回执无效") from None
     if status == "exited" and type(exit_code) is int and 0 <= exit_code <= 255:
-        return CommandExecution("exited", exit_code)
+        return ProcessProbeResult("exited", exit_code)
     if status in ("running", "timed_out", "cancelled", "unknown") and exit_code is None:
-        return CommandExecution(status)
+        return ProcessProbeResult(status)
     raise RuntimeError("命令状态回执无效")
 
 
-def confirm_command_exit(result: CommandExecution, supervisor_exit_code: int | None) -> CommandExecution:
+def confirm_command_exit(result: ProcessProbeResult, supervisor_exit_code: int | None) -> ProcessProbeResult:
     """将独立执行流的退出码与来宾回执交叉核对。"""
     if supervisor_exit_code is None:
         return result
@@ -77,5 +77,5 @@ def confirm_command_exit(result: CommandExecution, supervisor_exit_code: int | N
     if result.status in ("cancelled", "timed_out"):
         expected = 0
     if expected is not None and supervisor_exit_code != expected:
-        return CommandExecution("unknown", cleanup_pending=result.cleanup_pending)
+        return ProcessProbeResult("unknown", cleanup_pending=result.cleanup_pending)
     return result

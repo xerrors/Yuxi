@@ -100,18 +100,18 @@ class ProjectRepository:
         )
         thread_ids = list(rows.scalars())
         if thread_ids:
-            active_turn = await self.db.scalar(
+            from yuxi.modules.agents.repositories.session_commands import has_session_commands
+
+            active_turn = (
                 select(AgentTurn.id)
                 .where(
                     AgentTurn.thread_id.in_(thread_ids),
                     AgentTurn.status.in_(("running", "waiting", "cancelling")),
                 )
-                .limit(1)
+                .exists()
             )
-            pending_input = await self.db.scalar(
-                select(AgentInput.id).where(AgentInput.thread_id.in_(thread_ids), AgentInput.status == "pending").limit(1)
-            )
-            active_run = await self.db.scalar(
+            pending_input = select(AgentInput.id).where(AgentInput.thread_id.in_(thread_ids), AgentInput.status == "pending").exists()
+            active_run = (
                 select(AgentRun.id)
                 .where(
                     AgentRun.uid == project.uid,
@@ -124,11 +124,10 @@ class ProjectRepository:
                         AgentRun.runtime_cleanup_pending.is_(True),
                     ),
                 )
-                .limit(1)
+                .exists()
             )
-            from yuxi.modules.agents.repositories.session_commands import has_session_commands
-
-            if active_turn or pending_input or active_run or await self.db.scalar(select(has_session_commands(thread_ids, project.uid))):
+            unfinished_work = or_(active_turn, pending_input, active_run, has_session_commands(thread_ids, project.uid))
+            if await self.db.scalar(select(unfinished_work)):
                 raise ProjectHasPendingAgentWorkError
 
         result = await self.db.execute(

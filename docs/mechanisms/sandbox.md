@@ -11,30 +11,30 @@
 
 两种后端复用 Agent 工具入口、Workspace 虚拟路径、审批、审计和 Run lease。Agent 从可信运行上下文取得用户 UID、当前会话的 `thread_id` 和获授权的相对 Workdir。Container 用 `thread_id` 作为环境键，按 UID 隔离。Cube 按 UID 定位个人 VM。APP 场景使用平台解析的终端用户 UID。
 
-Run 结算通过 PostgreSQL 的 `session_commands` 关闭未领取的许可，并在需要时记录停止意图。Run 释放 `runtime_cleanup_pending` 时从同一表核对需要停止的命令是否已结清。已交给对话的命令独立结算。环境回收独立于 Run 收尾。Runner 离线时，未登记命令的 Run 仍能完成并派发下一条输入。
+Sandbox Runner 独立结算已登记的命令，并按实际活动回收环境。Runner 离线时，纯聊天的 Run 仍能完成并派发下一条输入。
 
-Steer 在原事务中提交旧 Run 的 yielded 状态及新 pending Run，提交后先结清旧 Run 的清理责任再投递接续。即使周期补投提前到达，Run 领取边界也拒绝同 Thread 尚有清理责任的首次执行；清理恢复后由 pending 补投接续，不丢失已消费输入。
+Steer 在同一事务中提交旧 Run 的 yielded 状态及接续的 pending Run，提交后投递接续。旧 Run 已登记的沙盒命令继续由 Runner 处理。
 
 Container 模式的部署、挂载、资源限制和能力差异见[Container 沙盒](../advanced/container-sandbox.md)。以下“用户 VM”段落描述 Cube 后端。
 
 ## 对话后台命令
 
-模型命令先通过授权和审批。Worker 在 PostgreSQL 登记命令，提交后向独立的 `sandbox` 队列投递编号。Runner 准备环境后复核 Run、执行批次、租约和取消状态。登记满 30 秒仍未接手时，许可失效，返回 `not_started`。同一工具调用重放时沿用原编号和截止时间，最多启动一次。
+模型命令先通过授权和审批。Worker 核验 Run 的执行批次和租约，将命令与授权的 Workdir 一起登记到 PostgreSQL 的 `session_commands`。Runner 发现已提交的命令并准备环境，再按命令自身的期限和停止意图原子领取启动许可。启动准备失败或登记满 30 秒仍未接手时，关闭未领取的许可并返回 `not_started`。同一工具调用重放时沿用原编号和截止时间，最多启动一次。
 
 | 工具 | 等待和返回规则 |
 |---|---|
 | `execute(command, timeout?, wait_seconds=10)` | 从接手起等 2 到 30 秒。已登记的命令都返回稳定编号，即使立即退出 |
-| `wait_command(command_id, wait_seconds=30, cursor?)` | 从调用起等 2 到 600 秒，命令结束立即返回。中途输出不会提前结束等待 |
+| `wait_command(command_id, wait_seconds=30, cursor=0)` | 从调用起等 2 到 600 秒，查到命令结束即返回。中途输出不会提前结束等待 |
 | `wait_command()` | 立即列出本对话所有活动命令及最近 20 条终态命令的编号、状态和命令摘要 |
 | `stop_command(command_id)` | 沿用执行审批。批准后复核用户、应用和对话，可停止前几轮的指定命令。已接手时先返回 `cancel_requested=true`，可再查询确认结果 |
 
 `timeout` 从进程启动计时，可传 1 到 3600 秒，默认取 `SANDBOX_EXEC_TIMEOUT_SECONDS`（180 秒）。等待结束、关闭页面或 Worker 断开都不改变执行时限。自然退出返回 `exited` 和真实退出码，包括 124。确认超时或取消后，状态分别为 `timed_out` 或 `cancelled`。无法确认时返回 `unknown`，Runner 继续处理未清理的资源，禁止重跑。
 
-两种等待共用同一份输出。Runner 合并写入 PostgreSQL，退出时把末段与终态一起提交，按 `SANDBOX_MAX_OUTPUT_BYTES` 保留最新的完整 UTF-8 字符，默认 256 KiB。首次从 0 读取，续等使用本对话上次成功回执的 `next_cursor`。游标按 Unicode 码点计数，显式传 0 可重读保留内容。位置早于保留窗口时返回 `truncated=true`，负数或超过末尾会报错。查询不修改命令，多个读者互不影响。
+两种等待都轮询 PostgreSQL 中的命令状态，结束或到期时才读取输出正文。Runner 合并写入 PostgreSQL，退出时把末段与终态一起提交，按 `SANDBOX_MAX_OUTPUT_BYTES` 保留最新的完整 UTF-8 字符，默认 256 KiB。读取默认从 0 开始。续等时显式把上一份回执的 `next_cursor` 传给 `cursor`，即可只读取新增输出。游标按 Unicode 码点计数。位置早于保留窗口时返回 `truncated=true`，负数或超过末尾会报错。查询不修改命令，多个读者互不影响。
 
 Runner 失联或执行流中断时，回执保留已提交的输出，`output_incomplete=true` 表示末尾可能缺失。即使已知退出码，或从当前游标没有读到新内容，这个标记仍然有效。命令输出与其他工具结果一样参与摘要和归档。超过工具结果阈值时，完整回执自动保存到当前 Workdir 的 `outputs/large_tool_results/`。能访问该目录的会话也能读到文件，请避免在命令中打印凭据。
 
-Run 正常结束、暂停或让出后，未接手的命令关闭许可，已接手的命令仍可跨轮查询。用户取消或 Run 判失败时，Runner 在命令心跳中读取停止意图并处理该 Run 的命令，前一轮留下的命令继续运行。只要 Runner 领取过命令，Worker 遇到可重试错误也会将 Run 判失败，命令结果仍可查询。命令结果可在环境回收后继续读取。详见[沙盒命令执行决定](../develop-guides/decisions/implemented/2026-12-07-sandbox-command-execution-phase-one.md)。
+命令登记提交后，Runner 按命令自己的期限接手、执行和回收。停止本轮、停止整树、Run 完成或失败时，已提交的命令继续由 Runner 处理。需要停止指定命令时使用 `stop_command`。命令结果可在环境回收后继续读取。详见[沙盒命令执行决定](../develop-guides/decisions/implemented/2026-12-07-sandbox-command-execution-phase-one.md)。
 
 ## Cube 用户 VM
 
@@ -67,7 +67,7 @@ Run 正常结束、暂停或让出后，未接手的命令关闭许可，已接�
 
 ## 生命周期与并发
 
-Container 的空闲计时由 Runner 管理。配置和运维见[Container 生命周期](../advanced/container-sandbox.md#生命周期)。以下巡检和重建规则适用于 Cube。
+Runner 通过统一的 `maintain_environments()` 入口巡检。Container 后端销毁空闲容器，Cube 后端清理失联的来宾操作并暂停空闲 VM。Container 的配置和运维见[Container 生命周期](../advanced/container-sandbox.md#生命周期)。
 
 超级管理员的系统概览显示执行节点当前活跃 VM 数量与 VM 总数。`GET /api/dashboard/stats/vms` 只读配置节点的全部实例列表，运行中的实例计为活跃，休眠等其他实例计入总数。不会连接或唤醒 VM。数量在进入概览或点击 VM 总数旁的刷新按钮时更新，控制面不可用时显示未知值并提供重试，其他业务统计继续展示。
 
@@ -75,18 +75,22 @@ PostgreSQL 的 `user_sandboxes` 保存实例引用、代次、控制凭据和操
 
 首次远端操作创建 VM，休眠后恢复原实例。命令准备、执行、待清理进程及实际来宾操作会占用环境。纯聊天、只读状态查询和宿主文件编辑不延长空闲时间。API 或 Worker 关闭后仍保留环境。控制面断流或实例失联会报错，中断创建通过操作标识核对 Cube 实际实例。
 
-Worker 定时巡检。当前 VM 仍在运行、本地空闲已达阈值（默认五分钟），且没有活动命令或待清理操作时，Worker 检查 VM 内服务占用。普通账号先检查托管浏览器是否发布了由 root 所有的 `/opt/yuxi-managed-browser/vm-service-status` 链接。未发布入口的 VM 可按空闲规则暂停。入口存在时，Worker 直接以 `managed-browser` 账号调用客户端的 `status`。返回的布尔字段 `active` 为 `true` 时保留 VM，为 `false` 时可暂停。查询失败或结果无效时保留 VM 并报告巡检失败。服务占用不重置本地空闲计时，释放后可在下一轮巡检暂停。aBridge 的会话和部署见[Cube 托管浏览器](../advanced/abridge.md#cube-托管浏览器)。
+Cube 按 Runner 的巡检周期清理失联的 VM 内操作。当前 VM 仍在运行、空闲达到阈值且没有活动操作或待清理命令时，Cube 检查 VM 是否可暂停。
 
-Run 取消通过 `session_commands` 请求 Runner 停止命令。Cube 独立来宾操作的超时与租约失效清理由其持久句柄恢复。执行标识、环境代次和进程组一起核验，不能取消另一个 Run 或新代次 VM。清理直接启动普通用户 Python，不读取用户 shell 启动配置。终止未确认时保留待清理状态，阻止休眠与重建，无关命令可以继续。主动 `setsid` 脱离的守护进程不在普通进程组取消保证内。
+满足空闲条件时，Runner 查询 VM 中由管理员安装的固定入口 `/usr/local/libexec/yuxi/vm-service-status`。未安装服务探针时可按空闲规则暂停。探针返回 `busy` 时保留 VM，返回 `idle` 时允许暂停。查询失败或结果无效时保留 VM 并报告巡检失败。服务占用不重置本地空闲计时，释放后可在下一轮巡检暂停。浏览器镜像的探针安装和既有 VM 的更新步骤见[Cube 托管浏览器](../advanced/abridge.md#cube-托管浏览器)。
+
+`stop_command` 通过 `session_commands` 提交指定命令的停止意图。Cube 独立来宾操作的超时与租约失效清理由其持久句柄恢复。执行标识、环境代次和进程组一起核验，确保停止只作用于原进程组和原 VM。清理直接启动普通用户 Python，不读取用户 shell 启动配置。终止未确认时保留待清理状态，阻止休眠与重建，无关命令可以继续。主动 `setsid` 脱离的守护进程不在普通进程组取消保证内。
 
 用户运行环境通过 `GET /api/user/sandbox` 读取，通过 `POST /api/user/sandbox/rebuild` 重建。认证上下文决定用户身份，没有删除接口或 Public API。已登记命令、待清理资源和当前沙盒操作阻止重建，后端在用户锁内再次检查并返回 409。空闲确认后替换 VM 并增加代次，清除软件和 Home，保留 Workspace 与 Skills。
 
 单节点部署要求见[沙盒配置与运维](../advanced/sandbox-operations.md)。原生节点重启恢复和资源压力隔离需要按部署环境单独验证。后台进程在休眠恢复后的连续运行不是产品承诺。
 
-Container 和 Cube 的 Runner 在每条命令预检时读取用户当前保存的环境变量和会话绑定的工作目录。配置变更对之后预检的命令生效，已经运行的进程保持原有环境。配置和验证见[用户 Agent 环境变量](../advanced/configuration.md#用户-agent-环境变量)。
+Container 和 Cube 的 Runner 在每条命令预检时读取用户当前保存的环境变量和登记时保存的工作目录。配置变更对之后预检的命令生效，已经运行的进程保持原有环境。配置和验证见[用户 Agent 环境变量](../advanced/configuration.md#用户-agent-环境变量)。
 
 ## 源码定位与验证
 
-[Sandbox 公共入口](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/sandbox/__init__.py)提供 Backend、可信上下文、后端选择及就绪检查；业务 service 不选择具体实现。[Cube provider](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/sandbox/cube_provider.py)协调用户锁、环境代次、命令登记与清理，[Cube adapter](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/sandbox/cube.py)执行远端普通账号协议，[Sandbox repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/sandbox.py)保存环境与命令事实。[Workspace 路径契约](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/workspace/runtime_paths.py)和[文件边界](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/workspace/runtime_files.py)限定宿主挂载的访问范围。
+[Runner 命令消费](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/sandbox_runner/commands.py)通过共同的 [SandboxProvider 接口](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/sandbox/provider.py)调用 [Cube](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/sandbox/cube/provider.py) 或 [Container](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/sandbox/container/provider.py)。[用户环境入口](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/sandbox/environment.py)按部署向 API 和 Worker 提供 Cube 实现或 Container HTTP 客户端。
+
+[环境仓储](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/sandbox/repositories/environments.py)管理用户锁、VM 代次及 Cube 内部操作的清理句柄。[会话命令仓储](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/session_commands.py)保存命令、启动许可与执行结果。[Workspace 路径契约](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/workspace/runtime_paths.py)和[文件边界](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/workspace/runtime_files.py)限定宿主挂载的访问范围。
 
 [用户环境集成测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/sandbox/test_cube_user_environment.py)覆盖环境复用与生命周期，[文件边界测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/sandbox/test_cube_shared_mount_fuzz.py)检查共享挂载的路径约束，[Agent E2E](https://github.com/xerrors/Yuxi/blob/main/backend/test/e2e/test_cube_agent_execution_e2e.py)核对执行、产物和取消。命令返回成功后仍需读取目标文件及持久命令状态。Cube 节点不可用时，明确记录未执行范围。

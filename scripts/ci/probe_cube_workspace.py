@@ -9,7 +9,7 @@ def main() -> None:
     """只创建本探针的 VM 和临时目录，结束时回收 VM。"""
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("探针仅允许在 GitHub 临时托管执行器运行")
-    from yuxi.modules.agents.runtime.sandbox.cube import CubeAdapter
+    from yuxi.modules.sandbox.cube.adapter import CubeAdapter
 
     adapter = CubeAdapter()
     adapter.health()

@@ -6,7 +6,7 @@
 
 普通 Docker/Podman 与宿主共享内核，**不是**多租户强隔离。Container 模式只适合单租户部署、可信代码或本地开发；不可信用户代码应继续使用 Cube 的 Linux/KVM 隔离。本模式不引入 gVisor、Kata 或 Firecracker，也不承诺与 Cube 相同的隔离等级。
 
-只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Run 命令先登记，再走专用 ARQ 队列。Runner 使用独立数据库账号复核执行归属并写入命令结果。容器查询和专用 Skill 获取使用内网 HTTP 和 Bearer token。配置见[部署指南](deployment.md#对话命令迁移)。
+只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Runner 使用独立数据库账号读取已登记的 Run 命令、复核执行归属并写入结果。容器查询和专用 Skill 获取使用内网 HTTP 和 Bearer token。配置见[部署指南](deployment.md#对话命令迁移)。
 
 ## 配置
 
@@ -42,10 +42,12 @@ Runner 直接运行在宿主机（不在 Compose 内）时，需要把 `SANDBOX_
 
 ## 生命周期
 
-1. Worker 登记命令并投递编号。Runner 按部署、用户 UID 和会话的 `thread_id` 创建或复用容器。环境就绪后，Runner 复核 Workdir、执行批次和租约，在 30 秒内领取启动许可。等待与输出规则见[对话后台命令](../mechanisms/sandbox.md#对话后台命令)。
+1. Worker 提交命令登记。Runner 轮询到待接手命令后，按部署、用户 UID 和会话的 `thread_id` 创建或复用容器。Worker 在登记时核验执行批次和租约并保存授权的 Workdir。环境就绪后，Runner 根据命令许可在 30 秒内领取。等待与输出规则见[对话后台命令](../mechanisms/sandbox.md#对话后台命令)。
 2. 同一会话的命令可复用临时文件、安装的软件和仍在运行的本地服务。两个会话即使使用同一 Project Workdir，也分别使用各自的容器。命令准备、运行及清理期间保留环境。
 3. 最后一项活动结束后开始计时。`sandbox-runner` 定时回收达到空闲期限的容器。再次执行时按需创建新容器，Workdir 和持久 Skills 保留。容器异常退出时，后续执行可替换容器。
-4. 枚举、容量和清理均限定在部署 scope，Runner 在删除前核对原容器 ID。容器列表由认证接口 `GET /v1/containers` 提供，统计区分正在执行和空闲保留的容器。Run 取消或失败通过 PostgreSQL 的 `session_commands` 请求 Runner 停止该 Run 的命令。Run 收尾与容器回收各自结算。
+4. 枚举、容量和清理均限定在部署 scope，Runner 在删除前核对原容器 ID。容器列表由认证接口 `GET /v1/containers` 提供，统计区分正在执行和空闲保留的容器。获批的 `stop_command` 通过 `session_commands` 停止指定命令。Run 收尾与容器回收各自结算。
+
+Workspace 用量扫描通过认证接口 `GET /v1/workspace-mount-owners` 读取可写挂载的归属。已停止的容器仍计入，直到容器删除。
 
 部署 scope 由 Docker 宿主数据根派生。不同数据槽位可共享 Docker daemon，同一数据根使用一个 Runner。空闲会话仅保留临时容器，执行名额与每条命令的时限仍按配置独立约束。
 
@@ -93,7 +95,7 @@ runner 从自身容器的 `/sandbox-data`、`/sandbox-skill-projections` 挂载�
 
 每条模型命令使用独立进程组，包装进程在来宾内执行硬超时，数据库断开时仍然有效。正常结束、主动停止或超时后，包装进程先发送 TERM，必要时发送 KILL，核实同组进程退出。自然退出码 124 与硬超时分开记录。
 
-输出流中断后，Runner 核对原容器 ID 和命令的退出回执。局部停止失败时可能需要销毁整个容器，其他命令各自核实结果。无法确认时返回 `unknown`，保留未完成的清理责任。
+输出流中断后，Runner 核对原容器 ID 和命令的退出回执。停止仅针对原进程组。无法确认时返回 `unknown`，保留未完成的清理责任。
 
 ## 能力差异
 
@@ -108,7 +110,7 @@ Shell 命名空间包含当前会话的 Workdir、当前用户个人 Skill 目�
 - 容器内 Home、安装的软件和 `/tmp` 可跨 Run 复用，随容器回收而清除。
 - `--network none` 下，需要联网的 Skill（如图片生成、在线安装依赖）会失败。
 - 「设备与运行环境」中的重建和磁盘查询不适用；状态卡显示临时环境。
-- 每条命令准备时读取当前用户环境变量。「设备与运行环境」中的「验证配置」仅支持 Cube。
+- 每条命令准备时读取当前用户环境变量。「验证配置」使用一次性容器，独立于会话容器和 Workspace。
 - 对话中的个人安装可执行 `npx -y skills add <source> -g -y`，联网安装需要 `bridge`。管理页远程安装使用[独立获取容器](#远程-skill-获取)。网页上传直接进入草稿与确认流程。
 - 不提供多镜像、模型自建沙盒、持久 Home 或多租户强隔离。
 

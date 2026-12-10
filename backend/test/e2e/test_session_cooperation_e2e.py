@@ -39,12 +39,13 @@ from test.live_api_cleanup import (
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.redis import close_async_redis_client
-from yuxi.modules.agents.runtime.sandbox import UserSandboxBackend, get_sandbox_provider
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.system.options import system_options
 from yuxi.modules.system.repositories.options import get_option
 from yuxi.modules.system.services.options import invalidate_option_cache
 from yuxi.modules.workspace.paths import user_workspace_dir
+from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(240)]
 OUTPUT = "DETERMINISTIC_AGENT_E2E_OK"
@@ -240,10 +241,9 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             assert read_result.error is None and read_result.file_data["content"] == "write then read verified"
         temporary = f"/tmp/cooperation-{uuid.uuid4().hex}"
         if sandbox_backend == "cube":
-            sandbox = UserSandboxBackend(uid=uid, workdir_path=root["workdir_path"])
             connection = await asyncio.to_thread(provider.get, uid)
             assert connection is not None
-            assert (await asyncio.to_thread(sandbox.execute, f"printf transient > {temporary}")).exit_code == 0
+            assert (await asyncio.to_thread(provider.adapter.run, connection, f"printf transient > {temporary}")).exit_code == 0
         # 两种后端都保留 Project 文件；持久 VM 额外保留同一 /tmp 与执行身份。
         for target in (thread_id, child["thread_id"]):
             compressed = await e2e_client.post(f"/api/v1/agents/sessions/{target}/compress", headers=e2e_headers)
@@ -251,14 +251,16 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             preserved = await backend.aread(path)
             assert preserved.error is None and preserved.file_data["content"] == "cooperation verified"
             if sandbox_backend == "cube":
-                preserved = await asyncio.to_thread(sandbox.execute, f"cat {temporary}")
-                assert preserved.exit_code == 0 and preserved.output == "transient"
+                preserved = await asyncio.to_thread(provider.adapter.run, connection, f"cat {temporary}")
+                assert preserved.exit_code == 0 and preserved.stdout == "transient"
                 assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
         if sandbox_backend == "cube":
-            preserved = await asyncio.to_thread(sandbox.execute, f"cat {path} && cat {temporary}")
-            assert preserved.exit_code == 0 and preserved.output == "cooperation verifiedtransient"
+            preserved = await asyncio.to_thread(
+                provider.adapter.run, connection, f"cat {path} && cat {temporary}", cwd=runtime_workdir_path(root["workdir_path"])
+            )
+            assert preserved.exit_code == 0 and preserved.stdout == "cooperation verifiedtransient"
             assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
-            assert (await asyncio.to_thread(sandbox.execute, f"rm -- {temporary}")).exit_code == 0
+            assert (await asyncio.to_thread(provider.adapter.run, connection, f"rm -- {temporary}")).exit_code == 0
         else:
             async with asyncio.timeout(30):
                 while True:
@@ -266,7 +268,9 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
                     assert status.status_code == 200, status.text
                     state = status.json()
                     assert state["backend"] == "container", state
-                    if not state["active_runs"] and not state["busy"] and state["state"] == "not_created":
+                    assert state["error"] is None, state
+                    # 命令结束后，会话容器仍可保温以复用临时状态。
+                    if not state["active_runs"] and not state["busy"] and state["state"] in {"running", "not_created"}:
                         break
                     await asyncio.sleep(0.1)
 

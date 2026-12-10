@@ -14,12 +14,12 @@ from yuxi.infrastructure.postgres.models import load_models
 from yuxi.migrations.main import initialize_schema
 from yuxi.migrations.sandbox_role import ensure_sandbox_role
 from yuxi.migrations.schema import schema_migration_lock
-from yuxi.modules.agents.runtime.sandbox import validate_sandbox_configuration
 from yuxi.modules.agents.services.configuration import initialize_agent_presets
 from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.builtin.sync import init_builtin_skills
 from yuxi.modules.models.providers.service import ensure_builtin_model_providers_in_db
+from yuxi.modules.sandbox.environment import validate_sandbox_configuration
 
 
 async def main() -> None:

@@ -35,8 +35,8 @@ from yuxi.migrations.schema import (
     record_schema_version,
 )
 from yuxi.migrations.session_commands import upgrade_session_commands
-from yuxi.modules.agents.models.sandbox import UserSandbox
 from yuxi.modules.knowledge.models import KnowledgeBase
+from yuxi.modules.sandbox.models import UserSandbox
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
@@ -167,21 +167,65 @@ async def test_schema_version_is_persisted_and_runtime_validation_fails_closed()
 
 
 async def test_session_command_upgrade_from_business_nine() -> None:
-    """business 9 直接进入当前基线，不创建仅用于回滚的旧列。"""
+    """排空旧版 Cube 命令后从 business 9 建表，重复执行保留已完成的迁移。"""
     schema, admin, engine, manager = await _create_isolated_manager("pytest_commands_nine")
     try:
         await create_business_tables(manager)
         async with engine.begin() as conn:
             await conn.execute(text("DROP TABLE session_commands"))
+            await conn.execute(
+                text(
+                    "INSERT INTO user_sandboxes (uid, generation, traffic_token, envd_token, state, operation_id, last_active_at) "
+                    "VALUES ('cube-user',1,'','','active','op',now())"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO sandbox_commands (id, uid, generation, kind, pgid, phase, deadline) "
+                    "VALUES ('legacy-exec','cube-user',1,'process',1234,'running',now() + interval '1 minute')"
+                )
+            )
         await create_schema_version_table(manager)
-        await record_schema_version(manager, "business", 9)
+        await record_schema_version(manager, "business", 12)
         await record_schema_version(manager, "knowledge", KNOWLEDGE_SCHEMA_VERSION)
+        with pytest.raises(RuntimeError, match="迁移需要 business 9"):
+            await upgrade_session_commands(manager)
+        assert await get_schema_versions(manager) == {"business": 12, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+        await record_schema_version(manager, "business", 9)
+
+        with pytest.raises(RuntimeError, match="排空旧版沙盒命令"):
+            await upgrade_session_commands(manager)
+        assert await get_schema_versions(manager) == {"business": 9, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('session_commands')")) is None
+            assert await conn.scalar(text("SELECT pgid FROM sandbox_commands WHERE id='legacy-exec'")) == 1234
+            await conn.execute(text("DELETE FROM sandbox_commands WHERE id='legacy-exec'"))
+
+        await upgrade_session_commands(manager)
+        async with engine.connect() as conn:
+            applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
         await upgrade_session_commands(manager)
         await require_current_schema(manager)
+        assert await get_schema_versions(manager) == {"business": 10, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT count(*) FROM session_commands")) == 0
-            columns = (await conn.execute(text("SELECT * FROM session_commands LIMIT 0"))).keys()
-            assert {"read_position", "last_receipt", "detached"}.isdisjoint(columns)
+            assert await conn.scalar(
+                text("""
+                SELECT attnotnull FROM pg_attribute
+                WHERE attrelid = 'session_commands'::regclass AND attname = 'workdir_path'
+                """)
+            )
+            assert not await conn.scalar(
+                text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'session_commands'::regclass AND confrelid = 'agent_runs'::regclass
+                )
+                """)
+            )
+            assert await conn.scalar(text("SELECT generation FROM user_sandboxes WHERE uid='cube-user'")) == 1
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == applied_at
     finally:
         await _drop_isolated_schema(schema, admin, engine)
 

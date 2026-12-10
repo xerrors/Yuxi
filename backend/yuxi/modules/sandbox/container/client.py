@@ -1,14 +1,18 @@
-"""会话按需复用容器的轻量执行后端。"""
+"""业务进程访问 Container Runner 的 HTTP 客户端与环境接口。"""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
+from pathlib import Path
 
 import httpx
 
+from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.runtime_settings import get_int_env
-from yuxi.modules.agents.repositories.sandbox import SandboxRepository
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.modules.workspace.paths import workspace_uid_dirname
 from yuxi.shared.datetime import format_utc_datetime, utc_now
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -26,6 +30,11 @@ class SandboxRunnerClient:
         """专用 CLI 获取请求不创建业务 Run，也不接受任意 shell 命令。"""
         return self._json("POST", f"/v1/skill-fetches/{request_id}", timeout=390, payload={"uid": uid, "args": args})
 
+    def verify_env(self, uid: str, expected: dict[str, str]) -> dict[str, bool]:
+        """只发送期望摘要，读取固定探针的匹配结果。"""
+        digests = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in expected.items()}
+        return self._json("POST", "/v1/environment-verifications", timeout=90, payload={"uid": uid, "digests": digests})
+
     def list(self) -> list[dict]:
         """列出 runner 标记为受管的全部容器。"""
         payload = self._json("GET", "/v1/containers", timeout=15)
@@ -35,6 +44,14 @@ class SandboxRunnerClient:
         ):
             raise UpstreamError("容器执行服务返回了无效的容器列表")
         return containers
+
+    def workspace_mount_owners(self) -> set[str]:
+        """读取持有挂载的用户目录名，不查询命令占用。"""
+        payload = self._json("GET", "/v1/workspace-mount-owners", timeout=15)
+        owners = payload.get("owners")
+        if not isinstance(owners, list) or any(not isinstance(owner, str) or not owner for owner in owners):
+            raise UpstreamError("容器执行服务返回了无效的工作区挂载归属")
+        return set(owners)
 
     def stats(self) -> dict[str, int]:
         """读取受管容器计数。"""
@@ -125,7 +142,7 @@ class SandboxRunnerClient:
         return fallback
 
 
-class ContainerSandboxProvider:
+class ContainerSandboxClient:
     """业务进程通过 Runner 查询容器状态和发起专用请求。"""
 
     backend = "container"
@@ -144,14 +161,15 @@ class ContainerSandboxProvider:
         error = None
         try:
             safe_uid = workspace_uid_dirname(uid)
-            containers = [item for item in self.client.list() if item.get("labels", {}).get("yuxi.uid") == safe_uid]
+            for item in self.client.list():
+                labels = item.get("labels", {})
+                if labels.get("yuxi.uid") == safe_uid and labels.get("yuxi.purpose") not in {"skill-fetch", "env-verify"}:
+                    containers.append(item)
             if any(item.get("state") != "running" for item in containers):
                 error = "存在已停止的容器，下一次执行会创建新的会话环境"
         except Exception:
             error = "容器执行服务不可用，无法读取任务环境"
-        running = [
-            item for item in containers if item.get("state") == "running" and item.get("labels", {}).get("yuxi.purpose") != "skill-fetch"
-        ]
+        running = [item for item in containers if item.get("state") == "running"]
         busy = bool(active_operations) or any(item["active"] for item in running)
         last_active = [item["last_active_at"] for item in running if item.get("last_active_at")]
         idle_deadlines = [item["idle_deadline_at"] for item in running if item.get("idle_deadline_at")]
@@ -172,8 +190,8 @@ class ContainerSandboxProvider:
 
     def active_workspace_uids(self, uids: list[str]) -> set[str]:
         """容器仍持有挂载时保留用量标记，包括保温期间。"""
-        active = {item.get("labels", {}).get("yuxi.uid") for item in self.client.list()}
-        return {uid for uid in uids if workspace_uid_dirname(uid) in active}
+        owners = self.client.workspace_mount_owners()
+        return {uid for uid in uids if workspace_uid_dirname(uid) in owners}
 
     def rebuild(self, uid: str) -> dict:
         """容器按会话创建，没有可重建的用户级环境。"""
@@ -183,9 +201,20 @@ class ContainerSandboxProvider:
         """没有持久 Home，磁盘事实由宿主 Workspace 拥有。"""
         raise UpstreamError("容器沙盒没有持久主目录，磁盘用量由宿主工作区管理")
 
+    def verify_env(self, uid: str, expected: dict[str, str]) -> dict[str, bool]:
+        """由独立容器探针验证新 Shell 实际收到的环境。"""
+        return self.client.verify_env(uid, expected)
+
+    async def fetch_skills(self, uid: str, home: str, args: list[str]) -> str:
+        """等待专用获取容器清理，并返回完整的 CLI 输出。"""
+        result = await await_io(asyncio.to_thread(self.client.fetch_skills, uid=uid, request_id=Path(home).name, args=args))
+        if result.get("exit_code") != 0 or result.get("truncated") is not False or not isinstance(result.get("output"), str):
+            raise ValueError("skills CLI 执行失败，请检查来源或稍后重试")
+        return result["output"]
+
     def vm_stats(self) -> dict[str, int]:
         """把受管容器计数映射到系统概览的现有字段。"""
         return self.client.stats()
 
 
-__all__ = ["ContainerSandboxProvider", "SandboxRunnerClient"]
+__all__ = ["ContainerSandboxClient", "SandboxRunnerClient"]

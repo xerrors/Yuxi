@@ -249,8 +249,8 @@ async def prepare_run_execution(
 
 
 def _require_persisted_manifest_match(persisted_run: AgentRun | None, *, recorded: bool, fingerprint: str) -> None:
-    """重试只能复用与 write-once manifest 完全一致的运行资产。"""
+    """如果 Run 已保存 manifest，只允许使用与原记录一致的运行资产。"""
     if recorded:
         return
     if persisted_run is None or persisted_run.manifest_fingerprint != fingerprint:
-        raise RuntimeError("运行资产已在重试前变化，与已固化 manifest 不一致")
+        raise RuntimeError("运行资产与已固化 manifest 不一致")

@@ -8,7 +8,6 @@ RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
     && test -f /opt/yuxi-managed-browser/extension/connection.html \
     && test -x /opt/yuxi-managed-browser/abridge-client-browser \
     && test "$(python3 -c 'import importlib.metadata; print("playwright==" + importlib.metadata.version("playwright"))')" = "$(cat /opt/yuxi-managed-browser/requirements.txt)" \
-    && touch /opt/yuxi-managed-browser/service-v2 \
     && useradd --system --create-home --home-dir /var/lib/yuxi-managed-browser --shell /usr/sbin/nologin managed-browser \
     && chmod 0700 /var/lib/yuxi-managed-browser \
     && mv /home/user/.cache/ms-playwright /opt/yuxi-managed-browser/chromium \
@@ -16,6 +15,9 @@ RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
     && chown -R root:root /opt/yuxi-managed-browser \
     && chmod -R a+rX,go-w /opt/yuxi-managed-browser
 
-RUN status="$(runuser -u managed-browser -- /usr/local/bin/python3 -I /opt/yuxi-managed-browser/abridge-client-browser status)" \
-    && printf '%s\n' "$status" | /usr/local/bin/python3 -Ic 'import json, sys; status = json.load(sys.stdin); sys.exit(0 if isinstance(status, dict) and type(status.get("active")) is bool else "Browser client must report boolean active")' \
-    && ln -s abridge-client-browser /opt/yuxi-managed-browser/vm-service-status
+COPY --chmod=0700 abridge-vm-service-status /opt/yuxi-managed-browser/abridge-vm-service-status
+
+RUN install -d -m 0755 /usr/local/libexec/yuxi \
+    && ln -s /opt/yuxi-managed-browser/abridge-vm-service-status /usr/local/libexec/yuxi/vm-service-status \
+    && /usr/local/libexec/yuxi/vm-service-status \
+    && install -m 0644 /dev/null /opt/yuxi-managed-browser/service-v3

@@ -9,16 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
-from yuxi.modules.agents.runtime.sandbox.managed_process import CommandIdentity, CommandRequest
-from yuxi.sandbox_runner.manager import (
-    ContainerManager,
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.sandbox.container.provider import (
+    ContainerSandboxProvider,
     SandboxCapacityError,
     SandboxConflictError,
     SandboxError,
     SandboxValidationError,
 )
-from yuxi.sandbox_runner.settings import RunnerSettings
+from yuxi.modules.sandbox.container.settings import ContainerSettings
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest
 from yuxi.shared.datetime import utc_now
 
 
@@ -30,8 +30,7 @@ class FakeEngine:
         self.configs: list[dict] = []
         self.removed: list[str] = []
         self.created = 0
-        self.probe_result = (0, "")
-        self.probes: list[list[str]] = []
+        self.probe_result = 0
 
     def image_identity(self, image):
         return {"id": "sha256:" + "a" * 64, "repo_digests": []}
@@ -81,16 +80,15 @@ class FakeEngine:
         self.removed.append(container_id)
         self.container = None
 
-    def run_probe(self, container_id, *, cmd, env, workdir, user, timeout=15, output_budget=65536):
-        self.probes.append(cmd)
+    def run_probe(self, container_id, *, cmd, env, workdir, user, timeout=15):
         return self.probe_result
 
 
-def settings(tmp_path: Path, *, uid: int | None = None, max_containers: int = 2) -> RunnerSettings:
+def settings(tmp_path: Path, *, uid: int | None = None, max_containers: int = 2) -> ContainerSettings:
     """构造与宿主机当前用户一致的测试配置。"""
     skills = tmp_path / "skills"
     skills.mkdir(exist_ok=True)
-    return RunnerSettings(
+    return ContainerSettings(
         token="t" * 32,
         socket_path="/nonexistent",
         image="yuxi-sandbox:test",
@@ -117,9 +115,8 @@ def settings(tmp_path: Path, *, uid: int | None = None, max_containers: int = 2)
 def activity(monkeypatch):
     """固定持久活动事实，测试只替换 PostgreSQL 边界。"""
     states = {}
-    monkeypatch.setattr(RunnerCommandRepository, "health", lambda _self: None)
     monkeypatch.setattr(
-        RunnerCommandRepository,
+        SandboxRepository,
         "container_activity",
         lambda _self, container_id, *, thread_id=None: states.get(container_id, (False, None)),
     )
@@ -140,7 +137,7 @@ def manager(tmp_path):
     (workdir / "a.txt").write_text("bytes")
     (tmp_path / "skills" / "one" / "demo").mkdir(parents=True)
     engine = FakeEngine()
-    value = ContainerManager(settings(tmp_path), engine=engine)
+    value = ContainerSandboxProvider(settings(tmp_path), engine=engine)
     return value, engine, workdir
 
 
@@ -151,12 +148,12 @@ def test_unpinned_or_mismatched_image_fails_startup(tmp_path, environment):
     config = replace(settings(tmp_path), environment=environment)
     if environment == "production":
         with pytest.raises(SandboxError, match="digest"):
-            ContainerManager(config, engine=FakeEngine())
+            ContainerSandboxProvider(config, engine=FakeEngine())
     else:
-        ContainerManager(config, engine=FakeEngine())
+        ContainerSandboxProvider(config, engine=FakeEngine())
     config = replace(config, image_digest="sha256:" + "b" * 64)
     with pytest.raises(SandboxError, match="digest"):
-        ContainerManager(config, engine=FakeEngine())
+        ContainerSandboxProvider(config, engine=FakeEngine())
 
 
 def test_create_mounts_workdir_personal_skills_and_readonly_shared_skills(manager):
@@ -199,7 +196,7 @@ def test_local_workdir_is_separate_from_docker_host_source(tmp_path):
         host_skill_dir=str(tmp_path / "host-skills"),
     )
     engine = FakeEngine()
-    value = ContainerManager(config, engine=engine)
+    value = ContainerSandboxProvider(config, engine=engine)
     local, host, _ = value._validated_workdir("one", "projects/demo")
     assert local == workdir
     assert host == tmp_path / "host-only-not-mounted" / "shared" / "one" / "workspace" / "projects" / "demo"
@@ -269,7 +266,7 @@ def test_capacity_limit_rejects_new_container(tmp_path):
         def list_containers(self, *, scope):
             return [{"Id": f"cid{index}", "State": "running", "Labels": {"yuxi.managed": "true"}} for index in range(2)]
 
-    value = ContainerManager(settings(tmp_path, max_containers=2), engine=Full())
+    value = ContainerSandboxProvider(settings(tmp_path, max_containers=2), engine=Full())
     with pytest.raises(SandboxCapacityError):
         prepare(value, uid="one", key="run-2", workdir="projects/demo")
 
@@ -280,11 +277,11 @@ def test_sweep_uses_last_completed_operation_across_runner_restart(manager, acti
     container_id = prepare(value)["container_id"]
     engine.container["Config"]["Labels"]["yuxi.created_at"] = str(time.time() - 1000)
     activity[container_id] = (False, utc_now())
-    restarted = ContainerManager(value.settings, engine=engine)
+    restarted = ContainerSandboxProvider(value.settings, engine=engine)
 
     assert restarted.sweep_containers() == 0
     assert restarted.list_containers()["containers"][0]["active"] is False
-    monkeypatch.setattr("yuxi.sandbox_runner.manager.time.time", lambda: activity[container_id][1].timestamp() + 301)
+    monkeypatch.setattr("yuxi.modules.sandbox.container.provider.time.time", lambda: activity[container_id][1].timestamp() + 301)
     assert restarted.sweep_containers() == 1
     assert engine.removed == [container_id]
 
@@ -335,7 +332,7 @@ def test_independent_data_roots_cannot_manage_each_others_containers(manager, tm
     created = prepare(value, uid="one", key="run-1", workdir="projects/demo")
     other_root = tmp_path / "other-deployment"
     other_root.mkdir()
-    other = ContainerManager(settings(other_root), engine=engine)
+    other = ContainerSandboxProvider(settings(other_root), engine=engine)
 
     assert other.list_containers() == {"containers": []}
     assert other.stats() == {"active_containers": 0, "total_containers": 0}
@@ -358,7 +355,7 @@ def test_container_without_deployment_scope_cannot_be_removed_or_reused(manager)
 
 def test_trusted_env_rejects_reserved_override_and_keeps_markers_last(tmp_path):
     """用户环境不能覆盖 runner 的执行标识。"""
-    value = ContainerManager.__new__(ContainerManager)
+    value = ContainerSandboxProvider.__new__(ContainerSandboxProvider)
     value.settings = settings(tmp_path)
     env = value._trusted_env(
         {"A": "B", "YUXI_EXECUTION_ID": "forged"},
@@ -419,7 +416,7 @@ def test_personal_skill_mount_rejects_symlinked_components(manager, tmp_path, co
 def test_skill_link_initialization_failure_removes_container(manager):
     """映射建立失败不能返回可用环境，已创建的容器必须回收。"""
     value, engine, _ = manager
-    engine.probe_result = (1, "failed")
+    engine.probe_result = 1
     with pytest.raises(SandboxError, match="个人 Skill"):
         prepare(value, uid="one", key="run-1", workdir="projects/demo")
     assert engine.container is None

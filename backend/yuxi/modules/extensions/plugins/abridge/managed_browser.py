@@ -9,9 +9,6 @@ from pydantic import BaseModel
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.repositories.sandbox import RegisteredSandbox, registered_sandbox
-from yuxi.modules.agents.runtime.sandbox.context import sandbox_run_owner
-from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import (
     BrowserBinding,
@@ -24,6 +21,9 @@ from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, c
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.modules.sandbox.context import sandbox_run_owner
+from yuxi.modules.sandbox.environment import get_sandbox_provider
+from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox, registered_sandbox
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 

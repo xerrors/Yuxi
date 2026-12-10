@@ -47,7 +47,7 @@ from test.support.openai_replay_server import (
 from test.support.public_events import read_events
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.agents.services.tracing import get_langfuse_client
-from yuxi.modules.agents.services.transport import get_redis_client
+from yuxi.modules.agents.services.transport import get_redis_client, list_recent_run_stream_events
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(240)]
@@ -434,6 +434,12 @@ async def test_first_input_and_follow_up_fifo_cross_worker(e2e_client, e2e_heade
                     break
         terminal_events = [event for event in streamed if event["type"] == "agent.session.turn.completed"]
         assert [event["turn_id"] for event in terminal_events] == [first_turn["id"], second_turn["id"]]
+        first_run_tail = await list_recent_run_stream_events(first["run_id"], limit=1)
+        assert first_run_tail[0]["event"]["type"] == "yuxi.session.run.settled"
+        assert [event["yuxi"]["run_id"] for event in streamed if event["type"] == "yuxi.session.run.settled"] == [
+            first["run_id"],
+            consumed["run_id"],
+        ]
         assert [event["input_ids"] for event in streamed if event["type"] == "yuxi.session.run.created"] == [
             [first["input_id"]],
             [next_input["input_id"]],
@@ -458,6 +464,7 @@ async def test_first_input_and_follow_up_fifo_cross_worker(e2e_client, e2e_heade
         )
         redis = await get_redis_client()
         await redis.delete(f"run:events:v2:{first['run_id']}")
+        replayed = []
         async with e2e_client.stream(
             "GET",
             f"/api/v1/agents/sessions/{thread_id}/events",
@@ -466,6 +473,7 @@ async def test_first_input_and_follow_up_fifo_cross_worker(e2e_client, e2e_heade
             assert response.status_code == 200, await response.aread()
             async for cursor, event in read_events(response):
                 cursors[event["event_id"]] = cursor
+                replayed.append(event)
                 if event["type"] == "yuxi.session.resync":
                     assert event["reason"] == "run_events_expired"
                     snapshot = await e2e_client.get(
@@ -474,9 +482,14 @@ async def test_first_input_and_follow_up_fifo_cross_worker(e2e_client, e2e_heade
                     )
                     assert OUTPUT in output_text(snapshot.json()["data"])
                     assert {item["turn_id"] for item in snapshot.json()["data"]} == {first_turn["id"]}
+                if event["type"] == "agent.session.turn.completed":
                     break
-            else:
-                pytest.fail("Redis 增量过期后未发送持久快照 resync")
+        assert [event["type"] for event in replayed] == [
+            "yuxi.session.resync",
+            "yuxi.session.run.settled",
+            "agent.session.turn.completed",
+        ]
+        assert all(event["yuxi"]["run_id"] == first["run_id"] for event in replayed)
 
         rejected = await e2e_client.get(
             f"/api/v1/agents/sessions/{thread_id}/turns/{second_turn['id']}/items",

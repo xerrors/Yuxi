@@ -178,9 +178,7 @@ async def cancel_turn(
             if not run.runtime_cleanup_pending:
                 await turn_repo.set_terminal(turn, status="cancelled")
                 terminal_changed = True
-        elif run.status == "interrupted" and waiting_cleanup:
-            run = await AgentRunRepository(db).request_waiting_run_stop(run_id=run.id, uid=scope.uid)
-        else:
+        elif run.status != "interrupted" or not waiting_cleanup:
             raise StateConflictError("当前 Run 已结束，取消目标已变化")
 
     receipt = await receipt_repo.create(

@@ -12,6 +12,7 @@ import pytest
 from agent_run_test_helpers import cleanup_agent_run_threads, create_agent_run
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
+from sqlalchemy import text
 
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.modules.agents.services.leases as lease_worker
@@ -26,6 +27,7 @@ from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
 from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
 from yuxi.modules.agents.services.openai_events import OpenAIEventAdapter
+from yuxi.modules.sandbox.locks import user_environment_lock_key
 from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -78,6 +80,28 @@ async def test_owner_heartbeat_and_terminal_are_lease_fenced(postgres_sessions):
             assert run.status == "failed"
             assert run.worker_id is None and run.lease_expires_at is None
             assert [(item.worker_id, item.outcome) for item in attempts] == [("owner-a", "failed")]
+    finally:
+        await cleanup_agent_run_threads(sessions, [thread_id])
+
+
+async def test_claim_run_during_user_sandbox_maintenance(postgres_sessions):
+    """Cube 持有用户环境锁时，普通 Run 仍可取得并提交执行租约。"""
+    sessions = postgres_sessions
+    run_id, thread_id, _ = await _create_run(sessions)
+    try:
+        async with sessions.begin() as maintenance:
+            pending = await maintenance.get(AgentRun, run_id)
+            await maintenance.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": user_environment_lock_key(pending.uid)},
+            )
+            async with sessions.begin() as worker:
+                _, acquired = await AgentRunRepository(worker).mark_running(run_id, worker_id="chat-owner", lease_seconds=60)
+                assert acquired
+            async with sessions() as db:
+                run = await db.get(AgentRun, run_id)
+                assert (run.status, run.worker_id) == ("running", "chat-owner")
+                assert run.lease_expires_at is not None
     finally:
         await cleanup_agent_run_threads(sessions, [thread_id])
 

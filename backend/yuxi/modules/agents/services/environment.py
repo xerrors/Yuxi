@@ -1,15 +1,12 @@
 """用户 Agent 环境配置的校验、读取、提交与生效验证。"""
 
 import asyncio
-import json
 import re
-import shlex
 from typing import Any
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository, AgentEnvWriteResult
-from yuxi.modules.agents.runtime.sandbox import get_sandbox_provider
-from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.shared.datetime import format_utc_datetime, utc_now
 from yuxi.shared.errors import InvalidOperationError, StateConflictError, UpstreamError
 
@@ -47,33 +44,10 @@ async def verify_agent_env(db, *, uid: str) -> dict:
     saved = await read_agent_env(db, uid=uid)
     matches = {}
     if saved.env:
-        provider = get_sandbox_provider()
-        if provider.backend != "cube":
-            raise InvalidOperationError("环境变量验证仅支持 Cube 沙盒")
-        expected = json.dumps(saved.env, ensure_ascii=False).encode()
-        # 密钥通过 stdin 传入，避免进入命令参数和错误输出。
-        code = f"""import json
-import os
-import sys
-
-expected = json.loads(sys.stdin.buffer.read({len(expected)}))
-matches = {{key: os.environ.get(key) == value for key, value in expected.items()}}
-print(json.dumps(matches))
-"""
         try:
-            output, exit_code, truncated = await await_io(
-                asyncio.to_thread(
-                    provider.execute,
-                    uid,
-                    "/usr/bin/python3 -I -c " + shlex.quote(code),
-                    WORKSPACE_PATH,
-                    30,
-                    stdin_data=expected,
-                )
-            )
-            matches = json.loads(output)
-            if exit_code != 0 or truncated or not isinstance(matches, dict):
-                raise ValueError("验证命令未正常完成")
+            matches = await await_io(asyncio.to_thread(get_sandbox_provider().verify_env, uid, saved.env))
+            if not isinstance(matches, dict):
+                raise ValueError("验证结果无效")
             if matches.keys() != saved.env.keys() or any(type(value) is not bool for value in matches.values()):
                 raise ValueError("验证结果无效")
         except Exception as exc:

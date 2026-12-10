@@ -1,4 +1,4 @@
-"""模型命令的登记、投递、等待和停止请求。"""
+"""模型命令的登记、等待和停止请求。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.worker_health import require_sandbox_consumer
 from yuxi.modules.agents.repositories.session_commands import COMMAND_CLAIM_WINDOW_SECONDS, SessionCommandRepository
 from yuxi.modules.agents.runtime.context import BaseContext
-from yuxi.modules.agents.runtime.sandbox.command_result import ACTIVE_COMMAND_STATES, CommandReceipt
-from yuxi.modules.agents.services.transport import enqueue_sandbox_command, wait_sandbox_event
+from yuxi.modules.sandbox.command_result import ACTIVE_COMMAND_STATES, CommandReceipt
 
 EXECUTE_TOOL_NAME = "execute"
 _DATABASE_TIMEOUT_SECONDS = 3
+_RESULT_POLL_SECONDS = 0.5
 
 
 class SandboxConsumerUnavailable(RuntimeError):
@@ -40,9 +40,8 @@ class RunCommands:
         return uuid5(NAMESPACE_URL, identity).hex
 
     async def execute(self, command_id: str, command: str, timeout: int, wait_seconds: int) -> CommandReceipt:
-        """登记一次并在事务提交后投递，按原领取时间计算结果等待。"""
-        if await self._register(command_id, command, timeout):
-            await enqueue_sandbox_command(command_id)
+        """登记一次，按原领取时间计算结果等待。"""
+        await self._register(command_id, command, timeout)
         return await self._wait_result(command_id, wait_seconds, cursor=0, wait_from_claim=True)
 
     async def wait(self, command_id: str, wait_seconds: int, cursor: int) -> CommandReceipt:
@@ -64,7 +63,7 @@ class RunCommands:
             "cancel_requested": row.cancel_requested_at is not None,
         }
 
-    async def _register(self, command_id: str, command: str, timeout: int) -> bool:
+    async def _register(self, command_id: str, command: str, timeout: int) -> None:
         """仅新登记依赖消费者就绪，已有许可仍可重放原结果。"""
         try:
             async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS):
@@ -72,11 +71,11 @@ class RunCommands:
         except (RuntimeError, TimeoutError) as exc:
             async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS), pg_manager.get_async_session_context() as db:
                 if await SessionCommandRepository(db).registered_run_id(*self.scope, command_id) is not None:
-                    return False
+                    return
             raise SandboxConsumerUnavailable("沙盒命令执行器未就绪") from exc
 
         async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS), pg_manager.get_async_session_context() as db:
-            return await SessionCommandRepository(db).register(
+            await SessionCommandRepository(db).register(
                 *self.scope,
                 command_id,
                 self.run_id,
@@ -86,16 +85,16 @@ class RunCommands:
             )
 
     async def _wait_result(self, command_id: str, wait_seconds: int, cursor: int, *, wait_from_claim: bool = False) -> CommandReceipt:
-        """按通知唤醒并复查记录，接手期限由数据库裁决。"""
+        """有界回查状态，返回时从同一快照读取输出及游标。"""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_seconds
-        event_cursor = "0-0"
         while True:
             async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS), pg_manager.get_async_session_context() as db:
-                row, db_now = await SessionCommandRepository(db).get_with_clock(*self.scope, command_id)
-            receipt = CommandReceipt.read(row, cursor)
+                row, db_now = await SessionCommandRepository(db).get_with_clock(*self.scope, command_id, include_output=False)
+            if not 0 <= cursor <= row.output_position:
+                raise ValueError("Cursor must be between zero and the latest output position.")
             if row.status not in ACTIVE_COMMAND_STATES:
-                return receipt
+                break
 
             if wait_from_claim and row.status == "starting":
                 # 首次等待给 Runner 单独的接手时间。过期时由数据库和领取事务裁决。
@@ -113,8 +112,9 @@ class RunCommands:
                 remaining = deadline - loop.time()
 
             if remaining <= 0:
-                return receipt
-            # 领取前的许可也可由 Run 事务收回。领取后由 Runner 通知结果。
-            if row.status == "starting":
-                remaining = min(1, remaining)
-            event_cursor = await wait_sandbox_event(command_id, event_cursor, remaining)
+                break
+            await asyncio.sleep(min(_RESULT_POLL_SECONDS, remaining))
+
+        async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS), pg_manager.get_async_session_context() as db:
+            row, _ = await SessionCommandRepository(db).get_with_clock(*self.scope, command_id)
+        return CommandReceipt.read(row, cursor)

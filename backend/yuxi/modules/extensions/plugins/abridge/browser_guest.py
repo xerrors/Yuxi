@@ -43,7 +43,7 @@ async def require_browser_client(provider, uid: str, generation: int) -> None:
         generation,
         user="user",
         command="/usr/bin/test",
-        arguments=["-r", "/opt/yuxi-managed-browser/service-v2"],
+        arguments=["-r", "/opt/yuxi-managed-browser/service-v3"],
         timeout=5,
     )
     if code == 1:

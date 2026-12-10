@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,7 +53,10 @@ LONG_COMMAND = (
 BACKGROUND_TIMEOUT = "BACKGROUND_HARD_TIMEOUT_E2E"
 TIMEOUT_COMMAND = "printf 'before-timeout'; sleep 90; touch timed-out-too-late.txt"
 CANCEL_INPUT = "LONG_COMMAND_CANCEL_E2E"
-CANCEL_COMMAND = "printf 'before-cancel'; printf 'once\\n' >> cancel-started.txt; sleep 100; touch cancelled-too-late.txt"
+CANCEL_COMMAND = (
+    "printf 'before-cancel'; printf 'once\\n' >> cancel-started.txt; "
+    "while [ ! -f allow-command-finish ]; do sleep .1; done; printf finished > command-after-cancel.txt"
+)
 BATCH_INPUT = "LONG_COMMAND_BATCH_E2E"
 APPROVAL_INPUT = "LONG_COMMAND_APPROVAL_E2E"
 DENIED_INPUT = "LONG_COMMAND_DENIED_E2E"
@@ -69,30 +73,27 @@ OFFLINE_CHAT_REPLIES = {
 
 
 @pytest.mark.skipif(os.getenv("SANDBOX_BACKEND") == "cube", reason="临时容器身份只适用于 Container")
-@pytest.mark.parametrize("handoff", [False, True])
-async def test_agent_execute_reuses_session_container(container_agent, handoff):
+async def test_agent_execute_reuses_session_container(container_agent):
     """真实 Agent 跨 Run 保留会话容器内的临时文件。"""
     client, headers, slug, replay = container_agent
-    replay.handoff = handoff
     consumed = await start_turn(client, headers, slug, f"Use the terminal to run exactly this command: `{COMMAND}`. Then reply {DONE}.")
     thread_id = consumed["thread_id"]
-    if handoff:
-        assert await asyncio.to_thread(replay.started.wait, 60), "旧 Run 未执行命令并到达模型安全点"
-        response = await client.post(
-            f"/api/v1/agents/sessions/{thread_id}/events",
-            headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
-            json={
-                "events": [
-                    {
-                        "type": "agent.session.input.message",
-                        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": MARKER}]}],
-                        "yuxi": {"mode": "steer"},
-                    }
-                ]
-            },
-        )
-        assert response.status_code == 202, response.text
-        replay.release.set()
+    assert await asyncio.to_thread(replay.started.wait, 60), "旧 Run 未执行命令并到达模型安全点"
+    response = await client.post(
+        f"/api/v1/agents/sessions/{thread_id}/events",
+        headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
+        json={
+            "events": [
+                {
+                    "type": "agent.session.input.message",
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": MARKER}]}],
+                    "yuxi": {"mode": "steer"},
+                }
+            ]
+        },
+    )
+    assert response.status_code == 202, response.text
+    replay.release.set()
     turn = await wait_for_terminal_turn(client, headers, thread_id, consumed["turn_id"], timeout=180)
     assert turn["status"] == "completed", turn
     assert output_text(turn["yuxi"]["output"]) == DONE
@@ -103,21 +104,20 @@ async def test_agent_execute_reuses_session_container(container_agent, handoff):
     containers = await viewer_file(client, headers, thread_id, "containers.txt")
     assert containers.status_code == 200, containers.text
     identities = containers.json()["content"].splitlines()
-    assert len(identities) == (2 if handoff else 1) and len(set(identities)) == 1, identities
+    assert len(identities) == 2 and len(set(identities)) == 1, identities
     counts = await viewer_file(client, headers, thread_id, "counts.txt")
     assert counts.status_code == 200, counts.text
-    assert counts.json()["content"].split() == (["1", "2"] if handoff else ["1"])
+    assert counts.json()["content"].split() == ["1", "2"]
     connection = await asyncpg.connect(postgres_dsn())
     try:
         runs = await connection.fetch(
             "SELECT id,status,resume_from_run_id,runtime_cleanup_pending FROM agent_runs WHERE thread_id=$1 ORDER BY created_at",
             thread_id,
         )
-        assert [row["status"] for row in runs] == (["yielded", "completed"] if handoff else ["completed"])
+        assert [row["status"] for row in runs] == ["yielded", "completed"]
         assert all(not row["runtime_cleanup_pending"] for row in runs)
         assert turn["yuxi"]["result_run_id"] == runs[-1]["id"]
-        if handoff:
-            assert runs[1]["resume_from_run_id"] == runs[0]["id"]
+        assert runs[1]["resume_from_run_id"] == runs[0]["id"]
     finally:
         await connection.close()
 
@@ -288,8 +288,8 @@ async def test_execute_distinguishes_hard_timeout_from_shell_exit_124(container_
         await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
 
 
-async def test_cancel_cleans_command_after_execute_returned_running(container_agent):
-    """用户取消已交还模型的执行，保留早期文件且后续写入无法发生。"""
+async def test_cancel_run_leaves_sandbox_command_running(container_agent):
+    """取消 Run 后，已提交的沙盒命令仍可执行到自然退出。"""
     client, headers, slug, replay = container_agent
     consumed = await start_turn(client, headers, slug, CANCEL_INPUT)
     thread_id, turn_id = consumed["thread_id"], consumed["turn_id"]
@@ -303,13 +303,24 @@ async def test_cancel_cleans_command_after_execute_returned_running(container_ag
         assert response.status_code == 202, response.text
         turn = await wait_for_terminal_turn(client, headers, thread_id, turn_id, timeout=180)
         assert turn["status"] == "cancelled", turn
-        await wait_sandbox_idle(client, headers)
         start = await viewer_file(client, headers, thread_id, "cancel-started.txt")
-        late = await viewer_file(client, headers, thread_id, "cancelled-too-late.txt")
-        assert start.status_code == 200 and late.status_code == 404, (start.text, late.text)
+        assert start.status_code == 200, start.text
     finally:
         replay.release.set()
-        await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
+        # Run 的终态可见后，释放命令仍在等待的文件信号。
+        released = await client.post(
+            "/api/viewer/filesystem/upload",
+            headers=headers,
+            data={"thread_id": thread_id, "parent_path": "/"},
+            files={"files": ("allow-command-finish", b"go", "text/plain")},
+        )
+        assert released.status_code == 200, released.text
+        await wait_sandbox_idle(client, headers)
+        try:
+            after = await viewer_file(client, headers, thread_id, "command-after-cancel.txt")
+            assert after.status_code == 200 and after.json()["content"] == "finished", after.text
+        finally:
+            await archive_public_thread(client, headers, thread_id, turn_id=turn_id)
 
 
 async def test_execute_shares_a_batch_with_a_question(container_agent):
@@ -484,10 +495,10 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 self.server.failure = str(exc) or "模型请求偏离预期"
                 self.send_error(500, "Unexpected command receipt")
             return
-        if "execute" in tool_names and MARKER in user_text and not tool_messages:
-            return self._tool(payload, "execute", {"command": COMMAND})
-        elif "execute" in tool_names and MARKER in user_text:
-            if self.server.handoff and not self.server.started.is_set():
+        if "execute" in tool_names and MARKER in user_text:
+            if not tool_messages:
+                return self._tool(payload, "execute", {"command": COMMAND})
+            if not self.server.started.is_set():
                 self.server.started.set()
                 if not self.server.release.wait(90):
                     self.send_error(504, "steer gate timed out")
@@ -564,13 +575,21 @@ class ReplayHandler(BaseHTTPRequestHandler):
             return self._stream(payload, [{"role": "assistant", "content": "已处理审批"}], "stop")
         if scenario == READ_INPUT and len(tool_messages) == 2:
             assert last["tool_call_id"] == READ_OUTPUT_CALL
-            self.server.read_output_path = saved_receipt_path(last)
-            return self._tool(payload, "wait_command", {"command_id": turn.command_id})
+            turn.read_output_path = saved_receipt_path(last)
+            assert f'"command_id": "{turn.command_id}"' in last["content"]
+            cursor = re.search(r'"next_cursor": (\d+)', last["content"])
+            assert cursor is not None
+            return self._tool(payload, "wait_command", {"command_id": turn.command_id, "cursor": int(cursor[1])})
         result = json.loads(last["content"])
         if scenario == READ_INPUT and isinstance(result, list):
             [original] = result
             assert original["command"] == LONG_COMMAND and original["command_id"] == turn.command_id, result
-            return self._tool(payload, "wait_command", {"command_id": original["command_id"], "wait_seconds": 75}, call_id=READ_OUTPUT_CALL)
+            return self._tool(
+                payload,
+                "wait_command",
+                {"command_id": original["command_id"], "wait_seconds": 75, "cursor": turn.next_cursor},
+                call_id=READ_OUTPUT_CALL,
+            )
         if scenario == CANCEL_INPUT:
             assert result["status"] == "running" and result["output"] == "before-cancel", result
             first_request = not turn.started.is_set()
@@ -582,14 +601,19 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if len(tool_messages) == 1:
                 assert result["status"] == "running" and result["output"] == "started\n", result
                 turn.command_id = result["command_id"]
-                return self._tool(payload, "wait_command", {"command_id": result["command_id"], "wait_seconds": 7})
+                return self._tool(
+                    payload, "wait_command", {"command_id": turn.command_id, "wait_seconds": 7, "cursor": result["next_cursor"]}
+                )
             assert result["command_id"] == turn.command_id and result["status"] == "running" and result["output"] == "middle\n", result
+            turn.next_cursor = result["next_cursor"]
             return self._stream(payload, [{"role": "assistant", "content": "测试还在后台运行"}], "stop")
         if scenario == BACKGROUND_TIMEOUT and result["status"] == "running":
             assert result["output"] == ("before-timeout" if len(tool_messages) == 1 else ""), result
             assert len(tool_messages) <= 2, "wait did not eventually return a terminal result"
             wait_seconds = 2 if len(tool_messages) == 1 else 600
-            return self._tool(payload, "wait_command", {"command_id": result["command_id"], "wait_seconds": wait_seconds})
+            return self._tool(
+                payload, "wait_command", {"command_id": result["command_id"], "wait_seconds": wait_seconds, "cursor": result["next_cursor"]}
+            )
         if scenario == BACKGROUND_TIMEOUT:
             assert len(tool_messages) == 3, "first wait should return the still-running original command"
             assert result["status"] == "timed_out" and result["exit_code"] is None and result["output"] == "", result
@@ -696,9 +720,9 @@ class ReplayHandler(BaseHTTPRequestHandler):
 def replay_server():
     """启动确定性 OpenAI HTTP 服务，并给出 API 容器可达的地址。"""
     server = ThreadingHTTPServer(("0.0.0.0", 0), ReplayHandler)
-    server.handoff = False
     server.started = threading.Event()
     server.command_id = None
+    server.next_cursor = 0
     server.failure = None
     server.release = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)

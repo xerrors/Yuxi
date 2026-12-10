@@ -98,8 +98,7 @@ test('后台命令回执区分工具返回和进程退出，列表不继承单�
   assert.deepEqual(getCommandResult(call), running)
   assert.equal(getToolCallDisplayStatus(call), 'completed')
   const failed = { ...running, status: 'exited', exit_code: 7 }
-  const quick = { ...failed, command_id: null }
-  assert.equal(getToolCallDisplayStatus({ name: 'execute', result: JSON.stringify(quick) }), 'error')
+  assert.equal(getToolCallDisplayStatus({ name: 'execute', result: JSON.stringify(failed) }), 'error')
   const wait = { name: 'wait_command', result: [{ type: 'text', text: JSON.stringify(failed) }] }
   assert.equal(getToolCallDisplayStatus(wait), 'error')
   assert.equal(getToolCallDisplayStatus({ ...wait, result: [failed] }), 'completed')

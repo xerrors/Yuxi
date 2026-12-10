@@ -1,4 +1,4 @@
-"""Sandbox runner 的部署配置；所有限制在启动时校验。"""
+"""Container Runner 的部署配置；所有限制在启动时校验。"""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
-class RunnerSettings:
-    """保存 runner 的资源、镜像、挂载与认证契约。"""
+class ContainerSettings:
+    """保存 Container Runner 的资源、镜像、挂载与认证配置。"""
 
     token: str
     socket_path: str
@@ -32,7 +32,7 @@ class RunnerSettings:
     environment: str = "development"
 
     @classmethod
-    def from_env(cls) -> RunnerSettings:
+    def from_env(cls) -> ContainerSettings:
         """只读取部署环境，非法值直接阻止 runner 提供执行能力。"""
         token = os.environ.get("SANDBOX_RUNNER_TOKEN", "").strip()
         if len(token) < 16:

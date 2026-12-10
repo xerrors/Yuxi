@@ -10,19 +10,20 @@ import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
-from yuxi.modules.agents.runtime.sandbox.command_result import CommandOutput
-from yuxi.modules.agents.runtime.sandbox.container import ContainerSandboxProvider
-from yuxi.modules.agents.runtime.sandbox.managed_process import CommandExecution, CommandIdentity, CommandRequest
-from yuxi.sandbox_runner.engine import EngineError
-from yuxi.sandbox_runner.manager import ContainerManager
-from yuxi.sandbox_runner.settings import RunnerSettings
+from yuxi.modules.sandbox.command_result import CommandOutput
+from yuxi.modules.sandbox.container.client import ContainerSandboxClient, SandboxRunnerClient
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider
+from yuxi.modules.sandbox.container.settings import ContainerSettings
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
 
 pytestmark = [
@@ -39,9 +40,8 @@ pytestmark = [
 def activity(monkeypatch):
     """Docker 专项固定持久活动，真实 PostgreSQL 接线另行验证。"""
     states = {}
-    monkeypatch.setattr(RunnerCommandRepository, "health", lambda _self: None)
     monkeypatch.setattr(
-        RunnerCommandRepository,
+        SandboxRepository,
         "container_activity",
         lambda _self, container_id, *, thread_id=None: states.get(container_id, states.get(thread_id, (False, None))),
     )
@@ -67,8 +67,8 @@ def manager(tmp_path_factory):
     if os.getuid() == 0:
         for path in (root, *root.rglob("*")):
             os.chown(path, run_uid, run_gid)
-    value = ContainerManager(
-        RunnerSettings(
+    value = ContainerSandboxProvider(
+        ContainerSettings(
             token="integration-token-1234567890",
             socket_path=os.environ.get("SANDBOX_CONTAINER_SOCKET", "/var/run/docker.sock"),
             image=image,
@@ -88,16 +88,13 @@ def manager(tmp_path_factory):
             skill_mount=str(root / "skills"),
             run_uid=run_uid,
             run_gid=run_gid,
-        )
+        ),
     )
     try:
         yield value, root, workdir
     finally:
-        for container in value.list_containers()["containers"]:
-            try:
-                value.engine.remove_container(container["id"])
-            except Exception:
-                pass
+        for container in value.engine.list_containers(scope=value.scope):
+            value.engine.remove_container(container["Id"])
 
 
 def run(manager, run_id, command, *, timeout=30, budget=65536, workdir="projects/demo"):
@@ -124,42 +121,49 @@ def remove_environment(manager, environment_key):
             manager.engine.remove_container(info["Id"])
 
 
-def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch):
-    """Docker 返回 EOF 后一次退出码读取失败，另一个真实进程仍能写完文件。"""
+async def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch):
+    """停止时持续读取不到 Docker 退出码，同容器的命令仍能写完文件。"""
     value, _, directory = manager
     run_id = uuid.uuid4().hex
     started = directory / f"{run_id}-started"
     done = directory / f"{run_id}-finished"
+    release = directory / f"{run_id}-release"
+    runner = SandboxCommandRunner(value, RunnerCommandRepository(), max_jobs=1)
     try:
+        sibling, sibling_resource, sibling_output = managed(
+            value, run_id, f"touch {started.name}; while [ ! -f {release.name} ]; do sleep .1; done; printf done > {done.name}"
+        )
+        request, resource, output = managed(value, run_id, "printf ended")
+        assert sibling_resource["container_id"] == resource["container_id"]
         with ThreadPoolExecutor(1) as pool:
-            sibling = pool.submit(
-                run, value, run_id, f"touch {started.name}; while [ ! -f {run_id}-release ]; do sleep .1; done; printf done > {done.name}"
-            )
-            deadline = time.monotonic() + 15
-            while not started.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert started.exists()
-
-            def unavailable(*_args, **_kwargs):
-                """整个 Docker inspect 通道故障，控制进程也无法通过它确认退出码。"""
-                raise EngineError("injected exit-code read failure")
-
-            request, resource, output = managed(value, run_id, "printf ended")
-            value.execute_managed(request, resource, output.append, lambda: True)
-            assert output.snapshot.tail == "ended" and output.snapshot.position == 5
-            with monkeypatch.context() as patcher:
-                patcher.setattr(value.engine, "exec_status", unavailable)
-                with pytest.raises(EngineError, match="injected exit-code read failure"):
-                    value.probe_managed(request.identity, resource, "inspect")
-                assert not sibling.done()
+            running = pool.submit(value.execute_managed, sibling, sibling_resource, sibling_output.append, lambda: True)
             try:
-                assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("exited", 0)
+                deadline = time.monotonic() + 15
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert started.exists()
+
+                def unavailable(_exec_id):
+                    """Docker inspect 故障，无法确认命令的退出码。"""
+                    raise httpx.ReadTimeout("injected Docker exec inspect timeout")
+
+                value.execute_managed(request, resource, output.append, lambda: True)
+                assert (output.snapshot.tail, output.snapshot.position) == ("ended", 5)
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(value.engine, "exec_status", unavailable)
+                    result = await runner._settle(request.identity, resource, "cancelled")
             finally:
-                (directory / f"{run_id}-release").touch()
-            assert sibling.result()["exit_code"] == 0
+                release.touch()
+            running.result(timeout=10)
             assert done.read_text() == "done"
+            assert value.probe_managed(sibling.identity, sibling_resource, "inspect") == ProcessProbeResult("exited", 0)
+            assert result == ProcessProbeResult("unknown", cleanup_pending=True)
+            assert await runner._settle(request.identity, resource, "cancelled") == ProcessProbeResult("exited", 0)
     finally:
+        await runner.close()
         remove_environment(value, run_id)
+        for path in (started, done, release):
+            path.unlink(missing_ok=True)
 
 
 def test_workspace_roundtrip_isolation_and_fail_closed_canaries(manager):
@@ -213,7 +217,7 @@ def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkey
         acknowledge_workspace_change(previous)
     assert pending_workspace_changes() == []
 
-    provider = ContainerSandboxProvider(client=SimpleNamespace(list=lambda: value.list_containers()["containers"]))
+    provider = ContainerSandboxClient(client=SimpleNamespace(workspace_mount_owners=value.workspace_mount_owners))
     run_id = str(uuid.uuid4())
     try:
         container = managed(value, run_id, "true")[1]
@@ -226,8 +230,8 @@ def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkey
         subprocess.run([*docker, "stop", "--time", "1", container["container_id"]], check=True, capture_output=True, timeout=10)
         # 旧版 Docker 的 stop 可能先于列表状态更新返回。
         subprocess.run([*docker, "wait", container["container_id"]], check=True, capture_output=True, timeout=10)
-        states = {item["id"]: item["state"] for item in value.list_containers()["containers"]}
-        assert states[container["container_id"]] == "exited"
+        stopped = value.engine.inspect_container(container["container_id"])
+        assert stopped["State"]["Status"] == "exited"
         assert provider.active_workspace_uids(["one", "two"]) == {"one"}
     finally:
         remove_environment(value, run_id)
@@ -283,25 +287,25 @@ def test_timeout_output_budget_and_cleanup(manager):
     run_id = str(uuid.uuid4())
     natural, resource, output = managed(value, run_id, "printf prefix-middle-tail; exit 124", budget=6)
     value.execute_managed(natural, resource, output.append, lambda: True)
-    assert value.probe_managed(natural.identity, resource, "inspect") == CommandExecution("exited", 124)
+    assert value.probe_managed(natural.identity, resource, "inspect") == ProcessProbeResult("exited", 124)
     assert output.snapshot.tail == "e-tail"
     assert output.snapshot.position == len("prefix-middle-tail")
     assert output.snapshot.truncated
 
     timed, resource, output = managed(value, run_id, "printf ready; sleep 30", timeout=1)
     value.execute_managed(timed, resource, output.append, lambda: True)
-    assert value.probe_managed(timed.identity, resource, "inspect") == CommandExecution("timed_out")
+    assert value.probe_managed(timed.identity, resource, "inspect") == ProcessProbeResult("timed_out")
     assert output.snapshot.tail == "ready"
 
     # 来宾写出超时回执后，Docker 报告主管进程被杀，两份证据冲突。
     original = value.engine.exec_status(resource["exec_id"])
     with patch.object(value.engine, "exec_status", return_value={**original, "ExitCode": 137}):
-        assert value.probe_managed(timed.identity, resource, "inspect") == CommandExecution("unknown")
+        assert value.probe_managed(timed.identity, resource, "inspect") == ProcessProbeResult("unknown")
 
     assert "sleep 30" not in run(value, run_id, "ps -eo args || true")["output"]
     value.release_managed(timed.identity, resource)
     assert value.engine.inspect_container(resource["container_id"]) is not None
-    with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+    with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
         assert value.sweep_containers() == 1
     assert value.engine.inspect_container(resource["container_id"]) is None
 
@@ -317,13 +321,13 @@ def test_stop_before_container_exec_launch_has_no_side_effect(manager, grant_per
     def before_start():
         """模拟 Runner 在 Docker exec 发送前收到已提交的停止。"""
         if grant_permit:
-            assert value.probe_managed(request.identity, resource, "cancelled") == CommandExecution("cancelled")
+            assert value.probe_managed(request.identity, resource, "cancelled") == ProcessProbeResult("cancelled")
         return grant_permit
 
     try:
         value.execute_managed(request, resource, output.append, before_start)
         if grant_permit:
-            assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("cancelled")
+            assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("cancelled")
         assert not target.exists()
     finally:
         remove_environment(value, run_id)
@@ -356,10 +360,13 @@ def test_managed_stop_keeps_parallel_command_and_protects_container(manager, act
             assert stopped_ready.exists() and sibling_ready.exists()
             value.probe_managed(target.identity, resource, "cancelled")
             first.result(timeout=10)
-            assert value.probe_managed(target.identity, resource, "inspect") == CommandExecution("cancelled")
+            assert value.probe_managed(target.identity, resource, "inspect") == ProcessProbeResult("cancelled")
             assert not second.done() and not unwanted.exists()
             activity[resource["container_id"]] = (True, utc_now())
-            with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+            with patch(
+                "yuxi.modules.sandbox.container.provider.time.time",
+                return_value=time.time() + value.settings.idle_seconds + 1,
+            ):
                 assert value.sweep_containers() == 0
             assert value.engine.inspect_container(resource["container_id"])["State"]["Running"]
             release.touch()
@@ -397,14 +404,14 @@ def test_managed_isolation_stops_frozen_supervisor_and_keeps_parallel_command(ma
             group = int(target_output.snapshot.tail)
             assert run(value, run_id, f"ps -o stat= -p {group}")["output"].startswith("T")
             # 软停止请求在送达来宾前超时，强制收尾仍须只停止原组。
-            assert value.isolate_managed(target.identity, resource) == CommandExecution("unknown")
+            assert value.isolate_managed(target.identity, resource) == ProcessProbeResult("unknown")
             info = value.engine.inspect_container(resource["container_id"])
             assert info is not None and info["State"]["Running"], "隔离终止了同 Run 的容器"
             first.result(timeout=10)
             assert run(value, run_id, f"ps -eo pgid=,stat= | awk '$1 == {group} && $2 !~ /^[ZX]/'")["output"] == ""
             release.touch()
             second.result(timeout=10)
-            assert value.probe_managed(sibling.identity, sibling_resource, "inspect") == CommandExecution("exited", 0)
+            assert value.probe_managed(sibling.identity, sibling_resource, "inspect") == ProcessProbeResult("exited", 0)
             assert sibling_output.snapshot.tail == "ready\nsurvived\n"
         finally:
             remove_environment(value, run_id)
@@ -419,7 +426,7 @@ def test_timeout_stops_continuous_output(manager):
     request, resource, output = managed(value, run_id, "while true; do echo flood; done", timeout=2, budget=1024)
     value.execute_managed(request, resource, output.append, lambda: True)
     assert time.monotonic() - started < 15
-    assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("timed_out")
+    assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("timed_out")
     assert output.snapshot.truncated
     remove_environment(value, run_id)
 
@@ -437,7 +444,7 @@ def test_environment_reuse_and_expiry_preserve_only_workspace(manager, activity)
         assert run(value, second, "test ! -e /tmp/session-proof && cat workspace-proof")["output"] == "durable"
 
         activity[original["container_id"]] = (False, utc_now())
-        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+        with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
             assert value.sweep_containers() == 2
         replacement = managed(value, first, "true")[1]
         assert replacement["container_id"] != original["container_id"]
@@ -453,7 +460,7 @@ def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
     value, _, _ = manager
     (tmp_path / "shared/one/workspace/projects/demo").mkdir(parents=True)
     (tmp_path / "skills").mkdir()
-    other = ContainerManager(
+    other = ContainerSandboxProvider(
         replace(
             value.settings,
             host_data_dir=str(tmp_path),
@@ -461,7 +468,7 @@ def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
             host_skill_dir=str(tmp_path / "skills"),
             skill_mount=str(tmp_path / "skills"),
             max_containers=1,
-        )
+        ),
     )
     run_id = str(uuid.uuid4())
     try:
@@ -472,12 +479,12 @@ def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
         assert first["container_id"] in {item["id"] for item in value.list_containers()["containers"]}
         assert second["container_id"] not in {item["id"] for item in value.list_containers()["containers"]}
         # 让两个容器都到期，验证批量回收仍只触达自己的部署范围。
-        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + other.settings.idle_seconds + 1):
+        with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + other.settings.idle_seconds + 1):
             assert other.sweep_containers() == 1
         assert other.engine.inspect_container(second["container_id"]) is None
         assert value.engine.inspect_container(first["container_id"])["State"]["Running"] is True
         # 同一宿主数据根的 runner 重启继续识别自己的容器。
-        restarted = ContainerManager(value.settings)
+        restarted = ContainerSandboxProvider(value.settings)
         assert managed(restarted, run_id, "true")[1]["container_id"] == first["container_id"]
     finally:
         remove_environment(value, run_id)
@@ -556,7 +563,7 @@ def test_reconciliation_snapshot_cannot_remove_replacement_container(manager, mo
         assert replacement["container_id"] != old["container_id"]
         assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
         value.execute_managed(old_request, old, output.append, lambda: pytest.fail("原 Docker ID 已移除，不得领取"))
-        assert value.isolate_managed(old_request.identity, old) == CommandExecution("unknown")
+        assert value.isolate_managed(old_request.identity, old) == ProcessProbeResult("unknown")
         assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
     finally:
         remove_environment(value, run_id)
@@ -595,69 +602,54 @@ def test_memory_limit_is_enforced(manager):
     remove_environment(value, run_id)
 
 
-def test_runner_http_auth_and_retired_run_mutations(tmp_path, monkeypatch):
-    """旧的 Run 写入路径返回 404，受管容器仍可经认证查询。"""
+def test_runner_http_queries_respect_auth_and_workspace_mounts(manager, monkeypatch):
+    """认证查询返回实际挂载归属，目录事实无需读取持久命令。"""
     from fastapi.testclient import TestClient
 
     from yuxi.sandbox_runner import main as runner_main
 
-    (tmp_path / "shared" / "one" / "workspace" / "projects" / "demo").mkdir(parents=True)
-    (tmp_path / "skills" / "one").mkdir(parents=True)
-    monkeypatch.setenv("SANDBOX_RUNNER_TOKEN", "integration-token-1234567890")
-    monkeypatch.setenv("SANDBOX_CONTAINER_IMAGE", os.environ.get("SANDBOX_CONTAINER_IMAGE", "yuxi-sandbox:0.8.1.beta2"))
-    monkeypatch.setenv("SANDBOX_CONTAINER_IMAGE_DIGEST", os.environ.get("SANDBOX_CONTAINER_IMAGE_DIGEST", ""))
-    monkeypatch.setenv("SANDBOX_CONTAINER_HOST_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SANDBOX_CONTAINER_HOST_SKILL_DIR", str(tmp_path / "skills"))
-    monkeypatch.setenv("SANDBOX_CONTAINER_DATA_MOUNT", str(tmp_path))
-    monkeypatch.setenv("SANDBOX_CONTAINER_SKILL_MOUNT", str(tmp_path / "skills"))
-    run_uid = os.getuid() or 65534
-    run_gid = os.getgid() or 65534
-    if os.getuid() == 0:
-        for path in (tmp_path, *tmp_path.rglob("*")):
-            os.chown(path, run_uid, run_gid)
-    monkeypatch.setenv("SANDBOX_CONTAINER_UID", str(run_uid))
-    monkeypatch.setenv("SANDBOX_CONTAINER_GID", str(run_gid))
+    runner, root, _ = manager
+    monkeypatch.setattr(runner_main.app.state, "provider", runner, raising=False)
+    client = TestClient(runner_main.app)
+    headers = {"Authorization": f"Bearer {runner.settings.token}"}
+    assert client.get("/v1/workspace-mount-owners").status_code == 401
 
-    @asynccontextmanager
-    async def http_only_consumer(*args):
-        """HTTP 专项隔离 ARQ，消费者由正式 Compose 用例验证。"""
-        yield
-
-    async def ready():
-        """此用例只验证内部 HTTP 的认证与命令协议。"""
-        return None
-
-    monkeypatch.setattr(runner_main, "sandbox_consumer", http_only_consumer)
-    monkeypatch.setattr(runner_main, "require_sandbox_consumer", ready)
-    monkeypatch.setenv("SANDBOX_QUEUE_SIGNING_KEY", "test-queue-signing-key-at-least-32-bytes")
-    monkeypatch.setenv("SANDBOX_BACKEND", "container")
     run_id = str(uuid.uuid4())
-    with TestClient(runner_main.app) as client:
-        assert client.get("/v1/stats").status_code == 401
-        assert client.get("/v1/health").status_code == 401
-        headers = {"Authorization": "Bearer integration-token-1234567890"}
-        assert client.get("/v1/health", headers=headers).status_code == 200
-        created = client.post(
-            f"/v1/runs/{run_id}/container",
-            headers=headers,
-            json={"uid": "one", "owner": "http-owner", "workdir": "projects/demo"},
+    _, resource, _ = managed(runner, run_id, "true")
+    listing = client.get("/v1/containers", headers=headers)
+    (container,) = listing.json()["containers"]
+    assert container["id"] == resource["container_id"] and container["active"] is False
+    assert client.post(f"/v1/runs/{run_id}/exec", headers=headers).status_code == 404
+
+    def unavailable_command_table(*args, **kwargs):
+        raise AssertionError("挂载归属不读取命令台账")
+
+    monkeypatch.setattr(SandboxRepository, "container_activity", unavailable_command_table)
+    runner_client = SandboxRunnerClient()
+    monkeypatch.setattr(runner_client, "_request", lambda method, path, **_: client.request(method, path, headers=headers))
+    provider = ContainerSandboxClient(client=runner_client)
+
+    for purpose, mounts, expected in (
+        ("env-verify", [], {"one"}),
+        (
+            "skill-fetch",
+            [{"Type": "bind", "Source": str(root / "shared/two/workspace"), "Target": "/home/user/workspace/.remote-skills/probe"}],
+            {"one", "two"},
+        ),
+    ):
+        isolated = runner.engine.create_container(
+            name=f"mount-probe-{purpose}-{run_id}",
+            config={
+                "Image": runner.image_id,
+                "Labels": {"yuxi.managed": "true", "yuxi.scope": runner.scope, "yuxi.uid": "two", "yuxi.purpose": purpose},
+                "HostConfig": {"Mounts": mounts},
+            },
         )
-        assert created.status_code == 404, "显式创建不属于 runner 对外协议"
-        for path in (f"/v1/runs/{run_id}/exec", f"/v1/runs/{run_id}/exec/{uuid.uuid4().hex}/cancel"):
-            assert client.post(path, headers=headers, json={"uid": "one", "owner": "http-owner"}).status_code == 404
-        runner = runner_main.app.state.provider
-        assert runner.list_containers()["containers"] == []
-        identity = CommandIdentity(uuid.uuid4().hex, "one", run_id)
-        request = CommandRequest(identity, "projects/demo", 10, "true", {})
-        resource = runner.prepare_managed(request, uuid.uuid4().hex)
-        assert runner.engine.inspect_container(resource["container_id"]) is not None
-        removed = client.delete(f"/v1/runs/{run_id}", headers=headers, params={"uid": "one"})
-        assert removed.status_code == 404
-        listing = client.get("/v1/containers", headers=headers)
-        assert listing.status_code == 200, listing.text
-        (container,) = listing.json()["containers"]
-        assert container["id"] == resource["container_id"] and container["active"] is False
-        remove_environment(runner, run_id)
+        try:
+            assert provider.active_workspace_uids(["one", "two"]) == expected
+        finally:
+            runner.engine.remove_container(isolated["Id"])
+    remove_environment(runner, run_id)
 
 
 def test_matches_plain_docker_exit_code_and_output(manager):
@@ -696,10 +688,10 @@ def test_sweep_protects_environment_between_prepare_and_claim(manager, activity)
     request, resource, output = managed(value, key, "printf claimed")
     activity[key] = (True, None)
     try:
-        with patch("yuxi.sandbox_runner.manager.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+        with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
             assert value.sweep_containers() == 0
         value.execute_managed(request, resource, output.append, lambda: True)
-        assert value.probe_managed(request.identity, resource, "inspect") == CommandExecution("exited", 0)
+        assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("exited", 0)
         assert output.snapshot.tail == "claimed"
     finally:
         remove_environment(value, key)
@@ -738,7 +730,9 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
     source.mkdir(exist_ok=True)
     content = "---\nname: cli-probe\ndescription: CLI integration fixture\n---\nCLI_FILE_MARKER\n"
     (source / "SKILL.md").write_text(content)
-    cli = ContainerManager(replace(value.settings, network="bridge", home_bytes=256 * 1024 * 1024, memory_bytes=512 * 1024 * 1024))
+    cli = ContainerSandboxProvider(
+        replace(value.settings, network="bridge", home_bytes=256 * 1024 * 1024, memory_bytes=512 * 1024 * 1024),
+    )
     run_id = str(uuid.uuid4())
     try:
         installed = run(cli, run_id, "npx -y skills add ./cli-source -g -y", timeout=300)

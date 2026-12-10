@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from yuxi.infrastructure.filesystem import open_directory_fd
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.infrastructure.runtime_settings import get_user_data_dir
+from yuxi.infrastructure.runtime_settings import get_skill_projection_dir, get_user_data_dir
 from yuxi.modules.workspace.usage_changes import workspace_mutation
 from yuxi.shared.datetime import ensure_shanghai, shanghai_now
 
@@ -124,6 +124,12 @@ def global_user_data_dir(uid: str) -> Path:
 def user_workspace_dir(uid: str) -> Path:
     """返回用户级实时 Workspace 根。"""
     return global_user_data_dir(uid) / WORKSPACE_DIR_NAME
+
+
+def get_user_skills_root_dir(uid: str) -> Path:
+    """计算当前用户共享 Skill 投影根路径，不创建目录。"""
+    safe_uid = workspace_uid_dirname(uid)
+    return get_skill_projection_dir() / safe_uid
 
 
 async def measure_allocated_bytes(uid: str) -> int:

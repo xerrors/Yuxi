@@ -33,10 +33,7 @@ async def test_cleanup_reconciler_keeps_pending_run_for_dispatch_recovery(monkey
         async def list_pending_runtime_cleanups(self):
             return [run]
 
-        async def get_run(self, _run_id):
-            return run
-
-    cleanup = AsyncMock(return_value=True)
+    cleanup = AsyncMock(return_value=SimpleNamespace(id=run.id, status="pending", runtime_cleanup_pending=False))
     dispatch = AsyncMock()
     settlement = AsyncMock()
     monkeypatch.setattr(leases.pg_manager, "get_async_session_context", session_context)

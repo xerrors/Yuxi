@@ -3,8 +3,8 @@
 from fastapi import APIRouter, Depends, Query
 
 from yuxi.api.dependencies.auth import get_required_user
-from yuxi.modules.agents.services.sandbox import get_user_sandbox, get_user_sandbox_disk_usage, rebuild_user_sandbox
 from yuxi.modules.identity.models import User
+from yuxi.modules.sandbox.services.environment import get_user_sandbox, get_user_sandbox_disk_usage, rebuild_user_sandbox
 
 router = APIRouter(prefix="/user/sandbox", tags=["user"])
 

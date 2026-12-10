@@ -1,14 +1,15 @@
 """用户环境查询与跨进程生命周期锁。"""
 
 from contextlib import contextmanager
+from datetime import datetime
 from typing import NamedTuple
 
 from sqlalchemy import select
 
 from yuxi.infrastructure.postgres.connection import connect_postgres
-from yuxi.modules.agents.models.sandbox import UserSandbox
-from yuxi.modules.agents.repositories.session_commands import COMMAND_OBLIGATION
-from yuxi.modules.agents.runtime_locks import user_environment_lock_key
+from yuxi.modules.agents.models.session_commands import COMMAND_OBLIGATION
+from yuxi.modules.sandbox.locks import user_environment_lock_key
+from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.shared.errors import StateConflictError
 
 
@@ -88,9 +89,9 @@ class SandboxRepository:
             (uid,),
         ).fetchall()
 
-    def commands(self, connection, uid: str) -> list[dict]:
-        """查询尚未确认停止的命令。"""
-        return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
+    def command(self, connection, uid: str, command_id: str) -> dict | None:
+        """在所属 VM 锁内读取待清理的命令句柄。"""
+        return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s AND id=%s", (uid, command_id)).fetchone()
 
     def active_operation_count(self, connection, uid: str) -> int:
         """统计占用用户 VM 的同步操作、模型命令和待清理资源。"""
@@ -99,6 +100,32 @@ class SandboxRepository:
             f"(SELECT count(*) FROM session_commands WHERE uid=%s AND {COMMAND_OBLIGATION}) AS total",
             (uid, uid),
         ).fetchone()["total"]
+
+    def update_activity(self, connection, uid: str, generation: int, sandbox_id: str, observed_at: datetime) -> None:
+        """与命令结算同时推进同一 VM 代次的活动时间。"""
+        connection.execute(
+            "UPDATE user_sandboxes SET last_active_at=greatest(last_active_at, %s) WHERE uid=%s AND generation=%s AND sandbox_id=%s",
+            (observed_at, uid, generation, sandbox_id),
+        )
+
+    def container_activity(self, container_id: str, *, thread_id: str | None = None) -> tuple[bool, datetime | None]:
+        """按原容器核对占用和最近活动，准备中的许可通过会话预留环境。"""
+        with self.connect() as connection:
+            connection.execute("SET statement_timeout = '5s'; SET lock_timeout = '3s'")
+            row = connection.execute(
+                """
+                SELECT coalesce(bool_or(
+                    (thread_id = %(thread_id)s AND status = 'starting') OR
+                    (process_ref->>'container_id' = %(container_id)s AND (status = 'running' OR cleanup_pending))
+                ), false) AS active,
+                max(observed_at) FILTER (WHERE process_ref->>'container_id' = %(container_id)s) AS last_active_at
+                FROM session_commands
+                WHERE thread_id = %(thread_id)s
+                   OR (%(thread_id)s IS NULL AND process_ref->>'container_id' = %(container_id)s)
+                """,
+                {"container_id": container_id, "thread_id": thread_id},
+            ).fetchone()
+        return row["active"], row["last_active_at"]
 
     def add_command(self, connection, row: dict) -> None:
         """在独立操作启动前登记 VM 代次与清理期限。"""
@@ -141,10 +168,10 @@ class SandboxRepository:
         connection.execute("UPDATE user_sandboxes SET last_active_at=greatest(last_active_at,now()) WHERE uid=%s", (uid,))
 
     def stale_commands(self) -> list[dict]:
-        """查找超时或执行者未确认清理的独立操作。"""
+        """只枚举待清理的编号；执行前在对应 VM 锁内读取句柄。"""
         with self.connect() as connection:
             return connection.execute(
-                "SELECT * FROM sandbox_commands WHERE phase='cleanup' OR deadline<=now()",
+                "SELECT uid,id FROM sandbox_commands WHERE phase='cleanup' OR deadline<=now()",
             ).fetchall()
 
     def environments(self) -> list[dict]:

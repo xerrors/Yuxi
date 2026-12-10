@@ -56,9 +56,9 @@ Message 是消费后的执行投影：`source_input_id + input_position` 唯一�
 
 附件 Input 先持久接收来源，再准备 Workdir 文件并提交就绪事实。队头未就绪时不创建 Turn/Run，也不跳过它；pending steer 未就绪时不能安全接管。恢复扫描补全同一文件，取消只停止执行，仍完成已接收的文件提交；会话归档或 Project 软删除后准备恢复也继续，执行领取仍拒绝归档会话。准备失败与状态通过 Input/queue 的 `attachment_status`、`attachment_error` 回读，详细文件规则见[公开 API](../advanced/agents-public-api.md#图片与文件附件)。
 
-ARQ 投递只发生在 owning transaction 提交后。持久 `pending` Run 可由恢复扫描补投同一个 Run；已经失败的工作不会自动创建新业务 Run。Worker 取得 Run 时记录唯一 attempt token、heartbeat 和 lease；过期的 `running` 或 `cancel_requested` 会收敛为可观察的 `worker_lease_expired` 失败。该失败只说明执行 ownership 丢失，外部工具副作用仍需核对。
+ARQ 投递只发生在 owning transaction 提交后。恢复扫描补投仍为 `pending` 的同一个 Run。Worker 取得 Run 时记录唯一 attempt token、heartbeat 和 lease。未处理的执行错误结算为 `failed`，已领取的 Run 不会回到 `pending`。过期的 `running` 或 `cancel_requested` 由恢复扫描结算为 `worker_lease_expired` 失败。已提交的沙盒命令按自己的生命周期执行。
 
-`YUXI_JOB_TIMEOUT_SECONDS` 拥有单次 Agent 执行的业务时限，默认 3600 秒。到期后 runner 关闭执行流并持久化 `failed / execution_timeout`，ARQ 在外层额外保留 30 秒用于清理与提交。worker 退出继续使用 lease 释放与恢复路径。模型网络重试预算和工具局部超时由各自 runtime 拥有。
+`YUXI_JOB_TIMEOUT_SECONDS` 拥有单次 Agent 执行的业务时限，默认 3600 秒。到期后 runner 关闭执行流并持久化 `failed / execution_timeout`，ARQ 在外层额外保留 30 秒用于清理与提交。Worker 中断时若仍有执行权且能提交，Run 结算为 `failed / worker_interrupted`，否则由租约恢复扫描收尾。模型中间件的调用重试和工具局部超时由各自 runtime 拥有。
 
 Thread SSE 把输入接收、Input 消费、Run 结束、Turn 结束和短期增量分开通知。断线时按 `Last-Event-ID` 续订，并重读 Input、Turn、Run 和历史的持久事实；Redis 的短期事件不是业务终态。
 

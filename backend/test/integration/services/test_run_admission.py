@@ -89,7 +89,7 @@ async def test_admission_rejection_persists_original_reason_and_finishes_cleanup
 
 
 async def test_preparation_commits_manifest_once_before_returning(sessions, monkeypatch):
-    """实际准备事务提交清单后才返回，重试只允许相同指纹，错误 owner 不能写入。"""
+    """准备事务提交清单后才返回，已有清单只接受相同指纹和有效 owner。"""
     run = await start_input_run(sessions, running=False)
     manifest = {"manifest_version": 2, "agent": {"slug": "main"}, "model": {"spec": "test:fixed"}}
     prepared = preparation.PreparedRunExecution(manifest=manifest, context=SimpleNamespace(), backend_id="test")
@@ -114,7 +114,7 @@ async def test_preparation_commits_manifest_once_before_returning(sessions, monk
         "prepare_run_execution",
         AsyncMock(return_value=preparation.PreparedRunExecution(manifest={"changed": True}, context=SimpleNamespace(), backend_id="test")),
     )
-    with pytest.raises(RuntimeError, match="运行资产已在重试前变化"):
+    with pytest.raises(RuntimeError, match="运行资产与已固化 manifest 不一致"):
         await preparation.prepare_and_record_run_execution(**arguments, worker_id="manifest-owner")
     async with sessions() as observer:
         persisted = await observer.get(AgentRun, run.id)

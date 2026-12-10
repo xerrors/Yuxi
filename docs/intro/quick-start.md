@@ -204,7 +204,7 @@ curl --fail http://localhost:5050/api/system/ready
 
 ::: details 手动配置或无人值守初始化
 
-可以复制 `.env.template` 为 `.env`，填写模型 Key、两个独立安全密钥、`YUXI_INSTANCE_ID` 和所选沙盒配置，跳过初始化脚本。队列签名和沙盒数据库凭据见[对话命令部署配置](../advanced/deployment.md#对话命令迁移)。Container 还需要独立随机 `SANDBOX_RUNNER_TOKEN`，建议至少 32 个字符。
+可以复制 `.env.template` 为 `.env`，填写模型 Key、两个独立安全密钥、`YUXI_INSTANCE_ID` 和所选沙盒配置，跳过初始化脚本。沙盒数据库凭据见[对话命令部署配置](../advanced/deployment.md#对话命令迁移)。Container 还需要独立随机 `SANDBOX_RUNNER_TOKEN`，建议至少 32 个字符。
 
 Linux/macOS 初始化脚本接受环境变量覆盖 `.env` 中的同名配置。无人值守时先提供 `SILICONFLOW_API_KEY` 和所选沙盒配置，再设置 `YUXI_INIT_NON_INTERACTIVE=1`；仅生成配置而暂不准备镜像时可设置 `YUXI_INIT_SKIP_IMAGES=1`。已有安全密钥应保留，不要用临时环境变量覆盖。PowerShell 脚本不提供这些开关，也不会把进程环境中的 `CUBE_*` 写入 `.env`。
 
