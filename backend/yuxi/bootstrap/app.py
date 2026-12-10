@@ -12,18 +12,19 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.migrations.main import initialize_schema
+from yuxi.migrations.sandbox_role import ensure_sandbox_role
 from yuxi.migrations.schema import schema_migration_lock
-from yuxi.modules.agents.runtime.sandbox import validate_sandbox_configuration
 from yuxi.modules.agents.services.configuration import initialize_agent_presets
 from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.builtin.sync import init_builtin_skills
 from yuxi.modules.models.providers.service import ensure_builtin_model_providers_in_db
+from yuxi.modules.sandbox.environment import validate_sandbox_configuration
 
 
 async def main() -> None:
     """串行准备共享内容；部分阶段失败保留已提交数据，修正后幂等重跑。"""
-    validate_sandbox_configuration()
+    backend = validate_sandbox_configuration()
     get_plugins()
     load_models()
     pg_manager.initialize()
@@ -31,6 +32,7 @@ async def main() -> None:
         async with schema_migration_lock(pg_manager):
             logger.info("app-init: schema")
             await initialize_schema(pg_manager)
+            await ensure_sandbox_role(backend)
             logger.info("app-init: options and model providers")
             async with pg_manager.get_async_session_context() as session:
                 await ensure_options_in_db(session)

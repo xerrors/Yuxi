@@ -174,6 +174,11 @@ class BaseContext:
         metadata={"name": "运行 ID", "configurable": False, "hide": True},
     )
 
+    turn_id: str | None = field(
+        default=None,
+        metadata={"name": "轮次 ID", "configurable": False, "hide": True},
+    )
+
     steer_before_model: bool = field(
         default=False,
         metadata={"name": "模型前安全让位", "configurable": False, "hide": True},

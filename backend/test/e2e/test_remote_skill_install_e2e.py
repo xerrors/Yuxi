@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from test.support.postgres import postgres_dsn
-from yuxi.modules.agents.runtime.sandbox.container import SandboxRunnerClient
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.sandbox.container.client import SandboxRunnerClient
 from yuxi.modules.workspace.paths import user_workspace_dir, workspace_uid_dirname
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources]

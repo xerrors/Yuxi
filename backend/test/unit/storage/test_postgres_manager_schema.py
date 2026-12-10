@@ -1,12 +1,7 @@
 """当前业务与知识 Schema 的只读契约。"""
 
-from unittest.mock import AsyncMock
-
-import pytest
-
-from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.postgres.base import BusinessBase, KnowledgeBase
-from yuxi.infrastructure.postgres import schema as schema_versions
+from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.runs import AgentRun
 
 
@@ -33,31 +28,6 @@ def test_current_project_and_run_shape_is_declared_in_metadata():
     assert "fk_projects_uid_users" in {constraint.name for constraint in projects.foreign_key_constraints}
     assert {"turn_id", "runtime_scope_id", "execution_seq"} <= set(runs.c.keys())
     assert "last_event_id" not in AgentRun.__table__.c
-
-
-@pytest.mark.asyncio
-async def test_runtime_rejects_missing_or_incompatible_schema_versions(monkeypatch):
-    """运行进程只接受两个域均精确匹配当前版本。"""
-    versions = AsyncMock(return_value={})
-    monkeypatch.setattr(schema_versions, "get_schema_versions", versions)
-    require_workspace_schema = AsyncMock()
-    monkeypatch.setattr(schema_versions, "require_workspace_schema", require_workspace_schema)
-    manager = object()
-
-    with pytest.raises(RuntimeError, match=r"business=missing .*knowledge=missing"):
-        await schema_versions.require_current_schema(manager)
-
-    versions.return_value = {"business": 99, "knowledge": schema_versions.KNOWLEDGE_SCHEMA_VERSION}
-    with pytest.raises(RuntimeError, match="business=99"):
-        await schema_versions.require_current_schema(manager)
-    require_workspace_schema.assert_not_awaited()
-
-    versions.return_value = {
-        "business": schema_versions.BUSINESS_SCHEMA_VERSION,
-        "knowledge": schema_versions.KNOWLEDGE_SCHEMA_VERSION,
-    }
-    await schema_versions.require_current_schema(manager)
-    require_workspace_schema.assert_awaited_once_with(manager)
 
 
 def test_ownership_columns_can_store_enterprise_identity_without_truncation():

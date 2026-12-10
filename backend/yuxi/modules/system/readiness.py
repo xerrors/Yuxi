@@ -20,6 +20,7 @@ from yuxi.infrastructure.worker_health import (
     WORKER_HEALTH_MAX_TTL_MS,
     WORKER_RECONCILIATION_HEALTH_KEY,
     WORKER_RECONCILIATION_HEALTH_TTL_SECONDS,
+    require_sandbox_consumer,
 )
 
 READINESS_PROBE_TIMEOUT_SECONDS = float(os.getenv("READINESS_PROBE_TIMEOUT_SECONDS", "2"))
@@ -93,10 +94,11 @@ def _component_snapshot(components: dict[str, dict[str, Any]] | None) -> tuple:
 async def _compute_readiness(*, startup_complete: bool, component_snapshot: tuple) -> dict[str, Any]:
     """执行一次真实探针并合并启动组件事实。"""
 
-    postgres, redis, worker = await asyncio.gather(
+    postgres, redis, worker, sandbox = await asyncio.gather(
         _run_probe(_probe_postgres),
         _run_probe(_probe_redis),
         _run_probe(_probe_worker),
+        _run_probe(require_sandbox_consumer),
     )
     components = {
         name: {
@@ -106,6 +108,7 @@ async def _compute_readiness(*, startup_complete: bool, component_snapshot: tupl
         }
         for name, status, required, code in component_snapshot
     }
+    components["sandbox"] = {**sandbox, "required": False}
     checks = {
         "startup": {"status": "ok"} if startup_complete else {"status": "error", "code": "not_complete"},
         "postgres": postgres,

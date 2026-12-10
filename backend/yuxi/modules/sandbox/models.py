@@ -1,4 +1,4 @@
-"""用户环境及待清理命令的持久事实。"""
+"""Cube 用户环境及内部操作清理句柄的持久事实。"""
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 
@@ -23,7 +23,7 @@ class UserSandbox(Base):
 
 
 class SandboxCommand(Base):
-    """命令终止被确认前保留句柄，不依赖 worker 内存。"""
+    """Cube 内部操作的进程句柄保留到终止被确认。"""
 
     __tablename__ = "sandbox_commands"
     id = Column(String(64), primary_key=True)

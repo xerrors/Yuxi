@@ -1,16 +1,15 @@
-"""Run 快照与独立操作的环境变量边界。"""
+"""独立操作的环境变量与资源边界。"""
 
-import asyncio
-import base64
 import json
+import struct
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.agents.runtime.sandbox.cube import Environment
-from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
-from yuxi.modules.agents.runtime.sandbox import sandbox_run_env
+from yuxi.modules.sandbox.cube.adapter import Environment, connect_events
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.managed_process import CommandIdentity, ProcessProbeResult
 
 
 @pytest.fixture
@@ -22,59 +21,62 @@ def provider(monkeypatch):
         """环境领取不连接数据库。"""
         yield None
 
-    def stream(environment, command, cwd, command_id, envs, **kwargs):
+    def stream(environment, child, cwd, command_id, envs, **kwargs):
         """协议输出可独立比对的配置，而非只记录调用次数。"""
-        yield {"data": {"stdout": base64.b64encode(json.dumps(envs).encode()).decode()}}
+        yield {"data": {"stdout": json.dumps({"argv": child, "env": envs}).encode()}}
         yield {"end": {"exitCode": 0}}
 
-    repository = SimpleNamespace(user_lock=user_lock, environment=lambda *args: {"generation": 1}, finish_command=lambda *args: None)
-    adapter = SimpleNamespace(stream=stream, cancel=lambda *args, **kwargs: None)
+    repository = SimpleNamespace(
+        user_lock=user_lock,
+        environment=lambda *args: {"generation": 1},
+        add_command=lambda *args: None,
+        finish_command=lambda *args: None,
+    )
+    adapter = SimpleNamespace(stream_internal_command=stream, cancel_internal_command=lambda *args, **kwargs: None)
     value = CubeSandboxProvider(adapter=adapter, repository=repository)
     monkeypatch.setattr(value, "_ensure", lambda *args: Environment("fixture", "", ""))
-    monkeypatch.setattr(value, "_add_command", lambda *args: None)
     return value
 
 
-@pytest.mark.parametrize("env", [{}, {"RUN_VALUE": "original"}])
-async def test_parallel_run_commands_use_snapshot_including_empty_configuration(provider, monkeypatch, env):
-    """空配置也必须固定，线程和并发 Run 不能串用或重新查询配置。"""
-
-    def unexpected_read(uid):
-        """恢复逐命令读库时，测试必须在正确原因上失败。"""
-        raise AssertionError("Run command must not read current configuration")
-
-    monkeypatch.setattr("yuxi.modules.agents.runtime.sandbox.cube_provider.AgentEnvRepository.load_for_sync_runtime", unexpected_read)
-
-    async def execute(snapshot):
-        """每个并发执行拥有独立上下文。"""
-        token = sandbox_run_env.set(snapshot)
-        try:
-            results = await asyncio.gather(*(asyncio.to_thread(provider.execute, "fixture", "print-env", "/", 10) for _ in range(2)))
-            return [json.loads(result[0]) for result in results]
-        finally:
-            sandbox_run_env.reset(token)
-
-    assert await asyncio.gather(execute(env), execute({"RUN_VALUE": "other"})) == [
-        [env, env],
-        [{"RUN_VALUE": "other"}, {"RUN_VALUE": "other"}],
-    ]
-    assert sandbox_run_env.get() is None
-
-
-def test_standalone_operations_read_latest_while_file_processes_have_clean_environment(provider, monkeypatch):
-    """独立验证读取新值，文件进程不继承用户配置。"""
+def test_standalone_operations_pass_argv_and_choose_environment(provider, monkeypatch):
+    """内部入口保留参数边界，并按调用点显式选择环境。"""
     current = {"RUN_VALUE": "before"}
-    monkeypatch.setattr(
-        "yuxi.modules.agents.runtime.sandbox.cube_provider.AgentEnvRepository.load_for_sync_runtime", lambda uid: dict(current)
-    )
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
+    monkeypatch.setattr("yuxi.modules.sandbox.cube.provider.AgentEnvRepository.load_for_sync_runtime", lambda uid: dict(current))
+    shell = ["/bin/bash", "-lc", "printf '%s' \"$RUN_VALUE\""]
+    output, _, _ = provider._run_internal_operation("fixture", shell, "/", 10, kind="process", load_user_env=True)
+    assert json.loads(output) == {"argv": shell, "env": current}
     current["RUN_VALUE"] = "after"
-    assert json.loads(provider.execute("fixture", "print-env", "/", 10)[0]) == current
-    token = sandbox_run_env.set(current)
-    try:
-        assert json.loads(provider.execute("fixture", "print-env", "/", 10, python=True)[0]) == {}
-    finally:
-        sandbox_run_env.reset(token)
+    output, _, _ = provider._run_internal_operation("fixture", shell, "/", 10, kind="process", load_user_env=True)
+    assert json.loads(output) == {"argv": shell, "env": current}
+
+    direct = ["/usr/bin/python3", "-c", "import sys; print(sys.argv[1])", "path with spaces"]
+    output, _, _ = provider._run_internal_operation("fixture", direct, "/", 10, kind="file", load_user_env=False)
+    assert json.loads(output) == {"argv": direct, "env": {}}
+
+
+@pytest.mark.parametrize(
+    ("end", "exit_code"),
+    [({"status": "exit status 124"}, 124), ({"exitCode": -1, "status": "signal: terminated"}, 143)],
+)
+def test_cube_frames_decode_output_and_normalize_exit(end, exit_code):
+    """普通退出和 envd 的信号终态都转换为 POSIX 退出码。"""
+    data = b'{"event":{"data":{"stdout":"b3V0","stderr":"ZXJy"}}}'
+    end_frame = json.dumps({"event": {"end": end}}).encode()
+    chunks = iter(struct.pack(">BI", 0, len(body)) + body for body in (data, end_frame))
+
+    assert list(connect_events(chunks)) == [
+        {"data": {"stdout": b"out", "stderr": b"err"}},
+        {"end": {**end, "exitCode": exit_code}},
+    ]
+
+
+def test_cube_frame_rejects_invalid_native_exit_code():
+    """布尔值不能成为退出码，所有调用方共用该校验。"""
+    end = b'{"event":{"end":{"exitCode":true}}}'
+    frame = struct.pack(">BI", 0, len(end)) + end
+
+    with pytest.raises(RuntimeError, match="退出码无效"):
+        list(connect_events(iter([frame])))
 
 
 def test_stale_generation_command_handle_is_removed_without_touching_new_environment():
@@ -86,22 +88,44 @@ def test_stale_generation_command_handle_is_removed_without_touching_new_environ
     def user_lock(uid):
         yield None
 
-    commands = [
-        {"id": "stale", "uid": "one", "generation": 1, "pgid": 4242},
-        {"id": "fresh", "uid": "one", "generation": 2, "pgid": 777},
-    ]
+    commands = {
+        "stale": {"generation": 1, "pgid": 4242},
+        "fresh": {"generation": 2, "pgid": 777},
+    }
     repository = SimpleNamespace(
         user_lock=user_lock,
         environment=lambda *args: {"generation": 2, "sandbox_id": "new", "traffic_token": "", "envd_token": "t"},
-        commands=lambda *args, **kwargs: commands,
+        command=lambda connection, uid, command_id: commands.get(command_id),
         remove_command=lambda connection, uid, command_id: removed.append(command_id),
     )
-    adapter = SimpleNamespace(cancel=lambda *args, **kwargs: cancel_calls.append(args))
+    adapter = SimpleNamespace(cancel_internal_command=lambda *args, **kwargs: cancel_calls.append(args))
     value = CubeSandboxProvider(adapter=adapter, repository=repository)
 
-    value._cleanup_command({"id": "stale", "uid": "one", "generation": 1, "pgid": 4242})
+    value._cleanup_command("one", "stale")
     assert removed == ["stale"] and cancel_calls == []
 
-    value._cleanup_command({"id": "fresh", "uid": "one", "generation": 2, "pgid": 777})
+    value._cleanup_command("one", "fresh")
     assert removed == ["stale", "fresh"]
     assert cancel_calls == [(Environment("new", "", "t"), 777, "fresh")]
+
+
+def test_stale_managed_command_cannot_reach_a_new_cube_generation():
+    """Runner 的旧控制句柄不得触达同用户新一代 Cube。"""
+    row = {"generation": 2, "sandbox_id": "replacement", "traffic_token": "", "envd_token": "t"}
+
+    @contextmanager
+    def connect():
+        """由新代次记录模拟数据库已完成环境重建。"""
+        yield None
+
+    def unexpected_probe(*args, **kwargs):
+        """原代次失配时，不应向 Cube 送任何进程控制。"""
+        pytest.fail("stale command contacted the replacement Cube")
+
+    value = CubeSandboxProvider(
+        adapter=SimpleNamespace(run_guest_program=unexpected_probe),
+        repository=SimpleNamespace(connect=connect, environment=lambda *_: row),
+    )
+    identity = CommandIdentity("a" * 32, "one", "thread")
+    ref = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": "b" * 32, "pgid": 4242}
+    assert value.probe_managed(identity, ref, "cancelled") == ProcessProbeResult("unknown")

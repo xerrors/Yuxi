@@ -272,6 +272,7 @@ async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypa
 
     remote_calls = []
     remote = private_tool.model_copy(update={"func": lambda: remote_calls.append("wrong")})
+    context.run_id = None
     context.workdir_relative_path = "projects/11111111-1111-4111-8111-111111111111"
     context.mcps = ["deepwiki-official"]
     monkeypatch.setattr(chatbot, "get_plugins", lambda: (ExamplePlugin,))

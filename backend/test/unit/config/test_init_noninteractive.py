@@ -1,8 +1,9 @@
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 from test.unit.config._shared import project_root
 
@@ -147,7 +148,19 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
     assert result.returncode == 0, result.stderr
     env_file = tmp_path / ".env.prod"
     rendered = subprocess.run(
-        ["docker", "compose", "--env-file", str(env_file), "-f", str(project_root() / filename), "config", "--format", "json"],
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_file),
+            "-f",
+            str(project_root() / filename),
+            "--profile",
+            "cube",
+            "config",
+            "--format",
+            "json",
+        ],
         env={**isolated_environment(), "YUXI_ENV_FILE": str(env_file)},
         capture_output=True,
         text=True,
@@ -155,7 +168,22 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
     )
     assert rendered.returncode == 0, rendered.stderr
     services = json.loads(rendered.stdout)["services"]
-    for name in ("api", "worker", "app-init"):
+    assert "sandbox-image" not in services
+    assert set(services["redis"]["networks"]) == {"queue-network"}
+    assert "queue-network" not in services["frontend"]["networks"]
+    runner = services["sandbox-runner"]
+    assert runner["user"] == "1000:1000"
+    assert "sandbox-image" not in runner["depends_on"]
+    assert runner["environment"]["SANDBOX_BACKEND"] == "cube"
+    mounts = {volume["target"]: volume for volume in runner["volumes"]}
+    assert runner["environment"]["YUXI_USER_DATA_DIR"] in mounts
+    assert mounts[runner["environment"]["YUXI_SKILL_PROJECTION_DIR"]]["read_only"]
+    assert "queue-network" in runner["networks"]
+    assert all("docker.sock" not in volume["target"] for volume in runner["volumes"])
+    assert "yuxi_sandbox:" in runner["environment"]["POSTGRES_URL"]
+    assert "SANDBOX_RUNNER_TOKEN" not in runner["environment"]
+    assert "YUXI_ENCRYPTION_KEY" not in runner["environment"]
+    for name in ("api", "worker", "app-init", "sandbox-runner"):
         env = services[name]["environment"]
         assert env["CUBE_NODE_USER_DATA_DIR"] == (f"{paths}/threads" if paths else "/data/shared/yuxi/threads")
         assert env["CUBE_NODE_SKILL_PROJECTION_DIR"] == (f"{paths}/skills" if paths else "/data/shared/yuxi/skill-projections")
@@ -201,8 +229,16 @@ def test_default_container_initialization_renders_complete_compose(tmp_path):
         timeout=20,
     )
     services = json.loads(rendered.stdout)["services"]
-    token = read_env(tmp_path)["SANDBOX_RUNNER_TOKEN"]
+    values = read_env(tmp_path)
+    Fernet(values["YUXI_ENCRYPTION_KEY"].encode())
+    assert len(values["SANDBOX_POSTGRES_PASSWORD"]) == 64
+    runner = services["sandbox-runner"]
+    assert runner["user"] == "0:0"
+    assert "sandbox-image" in runner["depends_on"]
+    assert any(volume["target"] == "/var/run/docker.sock" for volume in runner["volumes"])
+    token = values["SANDBOX_RUNNER_TOKEN"]
     assert len(token) >= 32
+    assert "YUXI_ENCRYPTION_KEY" not in runner["environment"]
     for name in ("api", "worker", "sandbox-runner"):
         assert services[name]["environment"]["SANDBOX_RUNNER_TOKEN"] == token
     for name in ("api", "worker"):

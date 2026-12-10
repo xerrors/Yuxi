@@ -72,6 +72,8 @@ uv run --locked --group test pytest \
     test/integration/services/test_session_title_generation.py \
     test/integration/services/test_session_mentions.py \
     test/integration/services/test_agent_run_lease.py \
+    test/integration/services/test_session_command_scope.py \
+    test/integration/services/test_runtime_authorization_boundaries.py::test_summary_threshold_counts_authorized_preloaded_root \
     test/integration/services/test_session_stream_metrics.py \
     test/integration/services/test_checkpoint_retention.py \
     test/integration/services/test_agent_run_manifest_and_attempts.py \

@@ -217,6 +217,7 @@ async def prepare_run_execution(
             "uid": str(user.uid),
             "actor_scope": ActorScope(uid=run.uid, app_id=run.app_id, api_key_id=run.api_key_id),
             "run_id": run.id,
+            "turn_id": run.turn_id,
             "worker_id": worker_id,
             "runtime_scope_id": run.runtime_scope_id or run.thread_id,
             "workdir_relative_path": workdir_binding.workdir_path,
@@ -248,8 +249,8 @@ async def prepare_run_execution(
 
 
 def _require_persisted_manifest_match(persisted_run: AgentRun | None, *, recorded: bool, fingerprint: str) -> None:
-    """重试只能复用与 write-once manifest 完全一致的运行资产。"""
+    """如果 Run 已保存 manifest，只允许使用与原记录一致的运行资产。"""
     if recorded:
         return
     if persisted_run is None or persisted_run.manifest_fingerprint != fingerprint:
-        raise RuntimeError("运行资产已在重试前变化，与已固化 manifest 不一致")
+        raise RuntimeError("运行资产与已固化 manifest 不一致")

@@ -410,6 +410,7 @@ class RuntimeTopologyTests(unittest.TestCase):
         services = config["services"]
         runner = services["sandbox-runner"]
         token = runner["environment"]["SANDBOX_RUNNER_TOKEN"]
+        self.assertNotIn("YUXI_ENCRYPTION_KEY", runner["environment"])
         self.assertGreaterEqual(len(token), 16)
         self.assertEqual(runner["environment"]["SANDBOX_CONTAINER_IMAGE"], services["sandbox-image"]["image"])
         for name in ("api", "worker"):

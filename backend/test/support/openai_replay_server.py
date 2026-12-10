@@ -22,6 +22,7 @@ BLOCK_BEFORE_RESPONSE_MARKER = "DETERMINISTIC_BLOCK_BEFORE_RESPONSE"
 TOOL_ERROR_MARKER = "DETERMINISTIC_TOOL_ERROR"
 LARGE_TOOL_RESULT_MARKER = "DETERMINISTIC_LARGE_TOOL_RESULT"
 LARGE_TOOL_CALL_ID = "call-large-tool-result"
+LARGE_TOOL_OUTPUT = "X\n" * 6_500
 BLOCKING_REQUEST_TOKENS: set[str] = set()
 BLOCKING_REQUEST_TOKENS_LOCK = Lock()
 BLOCKING_GATES: dict[str, Event] = {}
@@ -170,21 +171,62 @@ def validate_request(authorization: str | None, request: dict) -> str | None:
         return None
     if EXPECTED_PRELOADED_TOOL not in tool_names:
         return "preloaded_tool_missing"
-    if LARGE_TOOL_RESULT_MARKER in serialized_messages and "execute" not in tool_names:
-        return "execute_tool_missing"
+    if LARGE_TOOL_RESULT_MARKER in serialized_messages:
+        if "execute" not in tool_names:
+            return "execute_tool_missing"
+        return _validate_large_tool_result(tool_messages) if tool_messages else None
     if tool_messages and not any(
-        (
-            message.get("tool_call_id") == EXPECTED_TOOL_CALL_ID
-            and (EXPECTED_TOOL_RESULT_MARKER in str(message.get("content", "")) or TOOL_ERROR_MARKER in serialized_messages)
-        )
-        or (
-            LARGE_TOOL_RESULT_MARKER in serialized_messages
-            and message.get("tool_call_id") == LARGE_TOOL_CALL_ID
-            and "Tool result too large" in str(message.get("content", ""))
-        )
+        message.get("tool_call_id") == EXPECTED_TOOL_CALL_ID
+        and (EXPECTED_TOOL_RESULT_MARKER in str(message.get("content", "")) or TOOL_ERROR_MARKER in serialized_messages)
         for message in tool_messages
     ):
         return "tool_execution_result_missing"
+    return None
+
+
+def _validate_large_tool_result(tool_messages: list[dict]) -> str | None:
+    """核对模型实际收到的调用编号与转存引用。"""
+    if len(tool_messages) != 1 or tool_messages[0].get("tool_call_id") != LARGE_TOOL_CALL_ID:
+        return "large_tool_call_mismatch"
+    if large_tool_result_path(tool_messages[0].get("content")) is None:
+        return "large_tool_reference_missing"
+    return None
+
+
+def large_tool_result_path(content: str | None) -> str | None:
+    """从模型实际收到的转存消息提取文件路径。"""
+    if not isinstance(content, str):
+        return None
+    prefix = f"Tool result too large, the result of this tool call {LARGE_TOOL_CALL_ID} was saved in the filesystem at this path: "
+    first_line = content.partition("\n")[0]
+    if first_line.startswith(prefix):
+        path = first_line.removeprefix(prefix)
+        if path.startswith("/") and "/outputs/large_tool_results/" in path:
+            return path
+    return None
+
+
+def validate_large_tool_receipt(receipt: dict) -> str | None:
+    """核对从转存文件读回的原命令完整回执。"""
+    if not isinstance(receipt, dict):
+        return "large_tool_receipt_invalid"
+    command_id = receipt.get("command_id")
+    if (
+        not isinstance(command_id, str)
+        or re.fullmatch(r"[0-9a-f]{32}", command_id) is None
+        or receipt.get("status") != "exited"
+        or type(receipt.get("exit_code")) is not int
+        or receipt["exit_code"] != 0
+        or receipt.get("cancel_requested") is not False
+    ):
+        return "large_tool_receipt_invalid"
+    if (
+        receipt.get("output") != LARGE_TOOL_OUTPUT
+        or receipt.get("next_cursor") != len(LARGE_TOOL_OUTPUT)
+        or receipt.get("truncated") is not False
+        or receipt.get("output_incomplete") is not False
+    ):
+        return "large_tool_output_mismatch"
     return None
 
 
@@ -227,13 +269,16 @@ def _stream_payloads(model: str, messages: list[dict]) -> list[dict]:
             },
         ]
     if tool_results:
+        output = EXPECTED_OUTPUT
+        if LARGE_TOOL_RESULT_MARKER in serialized_messages:
+            output = f"{output}\n{large_tool_result_path(tool_results[LARGE_TOOL_CALL_ID])}"
         return [
             {
                 **common,
                 "choices": [
                     {
                         "index": 0,
-                        "delta": {"role": "assistant", "content": EXPECTED_OUTPUT},
+                        "delta": {"role": "assistant", "content": output},
                         "finish_reason": None,
                     }
                 ],
@@ -273,7 +318,7 @@ def _stream_payloads(model: str, messages: list[dict]) -> list[dict]:
             ensure_ascii=False,
         )
     elif large_result:
-        tool_arguments = json.dumps({"command": "yes X | head -c 13000"})
+        tool_arguments = json.dumps({"command": f"yes X | head -c {len(LARGE_TOOL_OUTPUT)}"})
     elif TOOL_ERROR_MARKER in serialized_messages:
         tool_arguments = "{}"
     else:

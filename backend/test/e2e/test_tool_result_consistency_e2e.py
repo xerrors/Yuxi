@@ -23,7 +23,7 @@ from test.e2e.e2e_helpers import (
 from test.integration.api.helpers import get_thread_workdir_path
 from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import serve_replay_handler
-from yuxi.modules.agents.runtime.sandbox.backend import UserSandboxBackend
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.workspace.filesystem import Workspace
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.self_managed_resources, pytest.mark.timeout(240)]
@@ -145,7 +145,8 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
             assert turn["status"] == "completed", turn
             assert "P2_CONSISTENCY_OK" in output_text(turn["yuxi"]["output"])
             assert set(observed) == {f"call-p2-{index}" for index in range(6)}
-            assert "Command succeeded with exit code 0" in observed["call-p2-0"]
+            setup = json.loads(observed["call-p2-0"])
+            assert setup["status"] == "exited" and setup["exit_code"] == 0, setup
             for index, count, truncated in [(1, 2, False), (2, 1, True)]:
                 text = str(observed[f"call-p2-{index}"])
                 assert f"{workdir}/matches.txt" in text, text
@@ -178,10 +179,12 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
             if thread_id:
                 await archive_public_thread(e2e_client, e2e_headers, thread_id, turn_id=turn_id)
                 if os.environ.get("SANDBOX_BACKEND", "cube") == "cube":
-                    cleanup = UserSandboxBackend(uid=uid).execute(
-                        f"rm -f -- {shlex.quote(guest_path)} && test ! -e {shlex.quote(guest_path)}"
+                    provider = get_sandbox_provider()
+                    environment = await asyncio.to_thread(provider.get, uid)
+                    cleanup = await asyncio.to_thread(
+                        provider.adapter.run, environment, f"rm -f -- {shlex.quote(guest_path)} && test ! -e {shlex.quote(guest_path)}"
                     )
-                    assert cleanup.exit_code == 0, cleanup.output
+                    assert cleanup.exit_code == 0, cleanup.stderr
                 else:
                     # container 的 guest 文件属于已终态 Run，持久 Project 文件归 Workspace 清理。
                     async with asyncio.timeout(30):

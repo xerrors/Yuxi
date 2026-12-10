@@ -10,7 +10,6 @@ from yuxi.bootstrap.capabilities import knowledge_enabled
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.schema import require_current_schema
-from yuxi.modules.agents.runtime.sandbox import check_sandbox_provider
 from yuxi.modules.agents.services.transport import get_redis_client
 from yuxi.modules.identity.oidc import get_oidc_config
 from yuxi.modules.identity.provider import require_provider_config
@@ -71,8 +70,6 @@ async def startup(app: FastAPI) -> None:
         await redis.ping()
     except Exception as exc:
         logger.warning(f"Run queue redis unavailable on startup: error_type={type(exc).__name__}")
-
-    await _initialize_startup_component(app, name="sandbox_provider", required=True, operation=check_sandbox_provider)
 
     app.state.startup_complete = True
     logger.info(f"""

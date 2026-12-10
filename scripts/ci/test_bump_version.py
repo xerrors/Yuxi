@@ -19,7 +19,7 @@ class BumpVersionScriptTests(unittest.TestCase):
             "backend/pyproject.toml": 'version = "0.7.2.beta1"\n',
             "backend/uv.lock": ('name = "yuxi"\nversion = "0.7.2b1"\n'),
             "frontend/package.json": '{\n  "version": "0.7.2.beta1"\n}\n',
-            "backend/yuxi/sandbox_runner/settings.py": 'image = "yuxi-sandbox:0.7.2.beta1"\n',
+            "backend/yuxi/modules/sandbox/container/settings.py": 'image = "yuxi-sandbox:0.7.2.beta1"\n',
             "backend/test/integration/sandbox/test_container_sandbox.py": 'image = "yuxi-sandbox:0.7.2.beta1"\n' * 3,
             "docs/advanced/container-sandbox.md": 'docker build -t yuxi-sandbox:0.7.2.beta1 .\n' * 2,
             "backend/test/e2e/web-tools.compose.yml": "image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.7.2.beta1}\n",
@@ -103,7 +103,7 @@ class BumpVersionScriptTests(unittest.TestCase):
                 ".env.template",
                 "backend/pyproject.toml",
                 "frontend/package.json",
-                "backend/yuxi/sandbox_runner/settings.py",
+                "backend/yuxi/modules/sandbox/container/settings.py",
                 "backend/test/integration/sandbox/test_container_sandbox.py",
                 "docs/advanced/container-sandbox.md",
                 "backend/test/e2e/web-tools.compose.yml",
@@ -201,7 +201,7 @@ class BumpVersionScriptTests(unittest.TestCase):
             )
             for relative_path in (
                 ".env.template",
-                "backend/yuxi/sandbox_runner/settings.py",
+                "backend/yuxi/modules/sandbox/container/settings.py",
                 "backend/test/integration/sandbox/test_container_sandbox.py",
             ):
                 self.assertIn("yuxi-sandbox:0.7.2.dev2", (root / relative_path).read_text())

@@ -8,8 +8,9 @@ import pytest_asyncio
 from arq import create_pool
 from arq.constants import in_progress_key_prefix
 from arq.worker import Retry, Worker
-from yuxi.workers.arq import YuxiWorker
+
 from yuxi.infrastructure.redis import get_arq_redis_settings
+from yuxi.workers.arq import YuxiWorker
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -152,3 +153,71 @@ async def test_finished_task_can_be_retried_before_poll_cleanup(isolated_queue, 
     await asyncio.wait_for(worker.start_jobs([job_id.encode()]), timeout=3)
     assert await job.result(timeout=3, poll_delay=0.01) == 2
     assert await redis.lrange(worker.ctx["results_key"], 0, -1) == [b"attempt-1", b"attempt-2"]
+
+
+async def test_sandbox_readiness_requires_database_control_and_backend(isolated_queue, monkeypatch):
+    """真实 Redis 心跳只能由正常的数据库轮询和后端检查共同续写。"""
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from yuxi.infrastructure import worker_health
+    from yuxi.sandbox_runner import commands as consumer
+
+    redis, namespace, _, _ = isolated_queue
+    key = f"{namespace}:sandbox-health"
+    database_available = False
+    backend_available = Event()
+    backend_checked = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def client():
+        return redis
+
+    async def maintain():
+        if not database_available:
+            raise RuntimeError("database unavailable")
+
+    def health():
+        loop.call_soon_threadsafe(backend_checked.set)
+        if not backend_available.is_set():
+            raise RuntimeError("backend unavailable")
+
+    monkeypatch.setattr(worker_health, "SANDBOX_HEALTH_KEY", key)
+    monkeypatch.setattr(worker_health, "get_async_redis_client", client)
+    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_KEY", key)
+    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_INTERVAL_SECONDS", 0.2)
+    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_TTL_SECONDS", 1)
+    monkeypatch.setattr(consumer, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(consumer, "close_async_redis_client", AsyncMock())
+    runner = SimpleNamespace(
+        backend=SimpleNamespace(health=health),
+        repository=SimpleNamespace(pending_candidates=lambda limit, *, exclude: []),
+        max_jobs=1,
+        maintain=maintain,
+        close=AsyncMock(),
+    )
+
+    async with consumer.sandbox_consumer(runner):
+        await asyncio.sleep(0.2)
+        assert not backend_checked.is_set()
+        with pytest.raises(RuntimeError, match="未就绪"):
+            await worker_health.require_sandbox_consumer()
+
+        database_available = True
+        await asyncio.wait_for(backend_checked.wait(), timeout=2)
+        with pytest.raises(RuntimeError, match="未就绪"):
+            await worker_health.require_sandbox_consumer()
+
+        backend_available.set()
+        async with asyncio.timeout(2):
+            while await redis.pttl(key) <= 0:
+                await asyncio.sleep(0.05)
+        await worker_health.require_sandbox_consumer()
+
+        database_available = False
+        async with asyncio.timeout(3):
+            while await redis.pttl(key) > 0:
+                await asyncio.sleep(0.05)
+        with pytest.raises(RuntimeError, match="未就绪"):
+            await worker_health.require_sandbox_consumer()

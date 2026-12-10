@@ -39,7 +39,7 @@ YUXI_INIT_NON_INTERACTIVE=1 ./scripts/init.sh
 
 初始化脚本当前无条件要求 `SILICONFLOW_API_KEY`；即使生产使用其他供应商，也需提供该变量完成初始化，其他供应商在启动后于「系统管理 → 模型供应商」接入。
 
-Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，并配置 `CUBE_*` 连接与路径；Cube 启动命令去掉 `--profile container`。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
+Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，并配置 `CUBE_*` 连接与路径；Cube 启动命令将 `--profile container` 换为 `--profile cube`。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
 
 脚本接受环境变量覆盖，并生成缺失的 PostgreSQL、Neo4j、MinIO 凭据、两个独立应用安全密钥及 runner 认证密钥；已有非空安全密钥无效时明确失败，不自动轮换。重建时保留配置文件及原有密钥，避免用临时环境变量覆盖已有生产凭据。开关、优先级和模型 Key 输入见[常见配置](../intro/quick-start.md#常见配置)。
 
@@ -61,6 +61,8 @@ JWT_SECRET_KEY=<random-value-at-least-32-characters>
 API_KEY_DERIVATION_SECRET=<another-random-value-at-least-32-characters>
 SANDBOX_BACKEND=container
 SANDBOX_RUNNER_TOKEN=<another-random-value-at-least-32-characters>
+YUXI_ENCRYPTION_KEY=<fernet-key>
+SANDBOX_POSTGRES_PASSWORD=<independent-hex-password>
 SANDBOX_CONTAINER_IMAGE=<prebuilt-sandbox-image>
 SANDBOX_CONTAINER_IMAGE_DIGEST=sha256:<image-id>
 YUXI_INSTANCE_ID=<stable-instance-name>
@@ -117,7 +119,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 9 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 10 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -233,7 +235,22 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 回读版本应为 business 9 / knowledge 2。已有周期任务继续每次新建会话，保留启停状态、下一次时间和运行历史。迁移按原接收回执修正已提交但仍在派发或被标记为取消、失败的记录，并清除未提交记录的占位 Input ID。已有触发的未知派发失败次数从零开始。
 
-回读目标版本后，让现有 Cube VM 休眠或结束旧版本容器。重建或拉取新版 `storage-init` 镜像并重新执行服务，再部署新版 API、worker 和 runner。
+继续执行[对话命令迁移](#对话命令迁移)。
+
+### 对话命令迁移
+
+两种后端都需要独立的 Runner 从 PostgreSQL 读取待接手命令。重新运行初始化脚本可补齐内置数据库的 `SANDBOX_POSTGRES_PASSWORD`。手动配置时可用 `openssl rand -hex 32` 生成密码。保留原 `YUXI_ENCRYPTION_KEY` 供 API 与 Worker 读取已有 OAuth 凭据。
+
+内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。Runner 从命令登记读取已授权的 Workdir，并查询 `agent_envs` 的 `uid` 和 `env` 列。Cube Runner 清理失联的来宾操作需要 `sandbox_commands` 的 `SELECT` 和 `DELETE` 权限。内置库在重新执行 `app-init` 时按所选后端更新权限，切换到 Container 时撤销 Cube 专用授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。Runner 使用 Redis 发布就绪心跳。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
+
+升级前停止接收新请求，排空旧版沙盒命令。Cube 部署须确认旧进程已清理并让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。随后停止 API 和 worker 并备份。以下离线迁移将 business 9 / knowledge 2 升级到 business 10 / knowledge 2。已有会话继续保留原工具输出。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.session_commands
+```
+
+迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
 
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 

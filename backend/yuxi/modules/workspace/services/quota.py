@@ -11,7 +11,7 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_int_env
-from yuxi.modules.agents.runtime.sandbox.provider import get_sandbox_provider
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.workspace.paths import measure_allocated_bytes
 from yuxi.modules.workspace.repositories.usage import get_usage, save_usage, usage_attempts
 from yuxi.modules.workspace.usage_changes import acknowledge_workspace_change, pending_workspace_changes, workspace_usage_scan_lock

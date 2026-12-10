@@ -7,6 +7,7 @@ import importlib.metadata
 import os
 import pwd
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,8 @@ from urllib.parse import urlsplit
 INSTALLATION = Path("/opt/yuxi-managed-browser")
 ACCOUNT = "managed-browser"
 ACCOUNT_HOME = Path("/var/lib/yuxi-managed-browser")
+PROBE = Path("/usr/local/libexec/yuxi/vm-service-status")
+PROBE_NAME = "abridge-vm-service-status"
 
 COPY_PROFILE = """
 import os, re, shutil, sys
@@ -45,9 +48,11 @@ def install(archive: Path, checksum: str, origin: str) -> None:
     prior = INSTALLATION.with_name(INSTALLATION.name + ".before-upgrade")
     _check_trusted_installation()
     origin_dir = _origin_key(origin)
-    marker = INSTALLATION / "service-v2"
+    marker = INSTALLATION / "service-v3"
+    probe_target = INSTALLATION / PROBE_NAME
+    probe_published = _prepare_probe_entry(probe_target)
     installed = f"{checksum} {origin_dir}"
-    if marker.is_file() and marker.read_text().strip() == installed:
+    if probe_published and probe_target.is_file() and marker.is_file() and marker.read_text().strip() == installed:
         return
     if prior.exists():
         raise ValueError("已有升级备份，请先核对当前安装")
@@ -66,6 +71,18 @@ def install(archive: Path, checksum: str, origin: str) -> None:
         bundle = Path(temp) / "abridge-client-browser"
         _prepare_dependencies(bundle)
         _prepare_account()
+        subprocess.run(["chmod", "-R", "a+rX,go-w", str(bundle)], check=True)
+        # 专用账号只能穿过临时目录执行已校验的 launcher。
+        staged_archive.unlink()
+        Path(temp).chmod(0o711)
+        staged_probe = bundle / PROBE_NAME
+        staged_probe.unlink(missing_ok=True)
+        shutil.copyfile(Path(__file__).with_name(PROBE_NAME), staged_probe)
+        staged_probe.chmod(0o700)
+        subprocess.run([staged_probe], stdout=subprocess.DEVNULL, check=True, timeout=5)
+        staged_marker = bundle / marker.name
+        staged_marker.write_text(installed + "\n")
+        staged_marker.chmod(0o644)
         subprocess.run(
             [
                 "runuser",
@@ -80,16 +97,32 @@ def install(archive: Path, checksum: str, origin: str) -> None:
             ],
             check=True,
         )
-        (bundle / "service-v2").write_text(installed + "\n")
-        subprocess.run(["chmod", "-R", "a+rX,go-w", str(bundle)], check=True)
-        if INSTALLATION.exists():
-            INSTALLATION.rename(prior)
+        if not probe_published:
+            PROBE.symlink_to(probe_target)
         try:
+            if INSTALLATION.exists():
+                INSTALLATION.rename(prior)
             bundle.rename(INSTALLATION)
         except OSError:
+            if not probe_published:
+                PROBE.unlink()
             if prior.exists():
                 prior.rename(INSTALLATION)
             raise
+
+
+def _prepare_probe_entry(target: Path) -> bool:
+    """保障管理员入口不经过可写目录，并检查是否已经发布同一个探针。"""
+    for directory in (PROBE.parent.parent, PROBE.parent):
+        directory.mkdir(mode=0o755, exist_ok=True)
+        entry = directory.lstat()
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != 0 or entry.st_mode & 0o022:
+            raise ValueError("VM 服务占用入口目录不受系统保护")
+    if PROBE.is_symlink() and PROBE.readlink() == target:
+        return True
+    if PROBE.exists() or PROBE.is_symlink():
+        raise ValueError("VM 服务占用入口已被占用")
+    return False
 
 
 def _origin_key(origin: str) -> str:

@@ -102,7 +102,7 @@ async def test_plugin_private_skill_uses_entry_permission_and_projection(tmp_pat
     (state / "shared").mkdir(parents=True)
     monkeypatch.setattr(sync, "get_skills_root_dir", lambda: state / "shared")
     monkeypatch.setattr(projection, "get_skill_data_dir", lambda: state)
-    monkeypatch.setattr(projection, "get_skill_projection_dir", lambda: tmp_path / "projections")
+    monkeypatch.setenv("YUXI_SKILL_PROJECTION_DIR", str(tmp_path / "projections"))
     uid = "plugin-reader"
 
     async with isolated_audit_store(monkeypatch) as (_, sessions):

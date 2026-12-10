@@ -5,7 +5,7 @@ import asyncio
 import httpx
 
 from yuxi.infrastructure.filesystem import await_io
-from yuxi.modules.agents.runtime.sandbox import get_sandbox_provider
+from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.shared.errors import StateConflictError, UpstreamError
 
 

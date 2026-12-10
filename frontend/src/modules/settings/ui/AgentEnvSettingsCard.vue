@@ -124,8 +124,8 @@ import { Check, CircleAlert, Eye, EyeOff, Plus, RefreshCw, Trash2 } from '@lucid
 import { agentEnvApi } from '@/apis/agent_env_api'
 
 const emit = defineEmits(['environment-checked'])
-const saveHint = '保存后用于新运行，当前运行继续使用原配置。'
-const verifyHint = '使用最新保存值执行验证，必要时创建或恢复环境。当前运行继续使用启动时的配置。'
+const saveHint = '保存后，后续命令使用新配置。已启动的进程保持原有环境。'
+const verifyHint = '使用最新保存值执行验证，必要时创建或恢复环境。'
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const MAX_ENV_COUNT = 200
@@ -267,7 +267,7 @@ const saveAgentEnv = async (event) => {
     const restoreFocus = submitButton && submitButton === submitButton.ownerDocument.activeElement
     resetRows()
     if (restoreFocus) nextTick(() => document.getElementById('env-add')?.focus())
-    message.success('配置已保存，将在新启动的运行中生效')
+    message.success('配置已保存，后续命令将使用新配置')
   } catch (error) {
     message.error(error.message || '环境变量保存失败')
   } finally {

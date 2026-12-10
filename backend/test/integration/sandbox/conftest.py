@@ -1,14 +1,15 @@
 """真实 Cube 场景共用的请求资源，仅回收各测试创建的数据。"""
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.agents.runtime.sandbox.backend import UserSandboxBackend
-from yuxi.modules.agents.runtime.sandbox.cube_provider import CubeSandboxProvider
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir
+from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
 
 
 @pytest.fixture
@@ -28,9 +29,15 @@ def resources():
             "VALUES (%s,%s,%s,'user','human',0,0,now(),%s)",
             (uid, uid, AuthUtils.hash_password(password), department),
         )
-    backend = UserSandboxBackend(uid=uid)
-    backend._provider = provider
-    yield uid, password, provider, backend
+
+    def execute(command, *, timeout=None):
+        """让集成测试检查内部进程行为与输出。"""
+        output, exit_code, truncated = provider._run_internal_operation(
+            uid, ["/bin/bash", "-lc", command], WORKSPACE_PATH, timeout or 180, kind="process", load_user_env=True
+        )
+        return SimpleNamespace(output=output, exit_code=exit_code, truncated=truncated)
+
+    yield uid, password, provider, SimpleNamespace(execute=execute)
     with repo.user_lock(uid) as conn:
         row = repo.environment(conn, uid)
         if row and row["sandbox_id"]:

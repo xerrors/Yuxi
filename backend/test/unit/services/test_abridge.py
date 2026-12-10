@@ -14,13 +14,13 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 
-from yuxi.modules.agents.repositories.sandbox import RegisteredSandbox
 from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.mcp.service import runtime_mcp_failure
 from yuxi.modules.extensions.plugins.abridge import browser_enrollment, client, managed_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, abridge_options
+from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError, UpstreamError
 

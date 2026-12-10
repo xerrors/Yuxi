@@ -1,4 +1,4 @@
-"""Sandbox runner 的部署配置；所有限制在启动时校验。"""
+"""Container Runner 的部署配置；所有限制在启动时校验。"""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
-class RunnerSettings:
-    """保存 runner 的资源、镜像、挂载与认证契约。"""
+class ContainerSettings:
+    """保存 Container Runner 的资源、镜像、挂载与认证配置。"""
 
     token: str
     socket_path: str
@@ -22,7 +22,7 @@ class RunnerSettings:
     tmp_bytes: int
     max_containers: int
     max_execs: int
-    max_lifetime_seconds: int
+    idle_seconds: int
     host_data_dir: str | None
     host_skill_dir: str | None
     data_mount: str
@@ -32,7 +32,7 @@ class RunnerSettings:
     environment: str = "development"
 
     @classmethod
-    def from_env(cls) -> RunnerSettings:
+    def from_env(cls) -> ContainerSettings:
         """只读取部署环境，非法值直接阻止 runner 提供执行能力。"""
         token = os.environ.get("SANDBOX_RUNNER_TOKEN", "").strip()
         if len(token) < 16:
@@ -73,7 +73,7 @@ class RunnerSettings:
             tmp_bytes=_env_int("SANDBOX_CONTAINER_TMP_BYTES", 256 * 1024 * 1024),
             max_containers=_env_int("SANDBOX_CONTAINER_MAX_CONTAINERS", 32),
             max_execs=_env_int("SANDBOX_CONTAINER_MAX_EXECS", 8),
-            max_lifetime_seconds=_env_int("SANDBOX_CONTAINER_MAX_LIFETIME_SECONDS", 7200),
+            idle_seconds=_env_int("SANDBOX_IDLE_SECONDS", 300),
             host_data_dir=host_data_dir,
             host_skill_dir=host_skill_dir,
             data_mount=data_mount,

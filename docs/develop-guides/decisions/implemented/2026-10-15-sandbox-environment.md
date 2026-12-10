@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：architecture
-Owner：backend/yuxi/modules/agents/runtime/sandbox/provider.py
+Owner：backend/yuxi/modules/sandbox/cube/provider.py
 
 ## 问题
 
@@ -48,7 +48,7 @@ Agent 环境设置只能显示状态和固定五分钟说明，无法判断何�
 
 #### 实现方案
 
-统一工具 Backend 将 Workspace 和获授权 Skills 路径交给宿主 no-follow 文件边界，将其他文件和命令交给固定普通账号的 Cube VM 进程。Cube HTTP 文件接口实际可读 root 文件，即使传入 username=user 仍不满足权限要求，因此删除该通道；所有 VM 文件操作进入持久命令句柄与进程组清理。CubeAdapter 由正式 runtime/sandbox/cube.py 拥有；实验 sandbox-lab 已删除。旧环境数据直接清除，不迁移软件与 Home。个人 Skills 属于 Workspace，共享 Skills 只挂用户授权投影且只读。远程 Skill CLI 在操作者的同一环境运行，只清理请求临时目录。
+统一工具 Backend 将 Workspace 和获授权 Skills 路径交给宿主 no-follow 文件边界，将其他文件和命令交给固定普通账号的 Cube VM 进程。Cube HTTP 文件接口实际可读 root 文件，即使传入 username=user 仍不满足权限要求，因此删除该通道；所有 VM 文件操作进入持久命令句柄与进程组清理。`CubeAdapter` 位于 `modules/sandbox/cube/adapter.py`，实验 sandbox-lab 已删除。旧环境数据直接清除，不迁移软件与 Home。个人 Skills 属于 Workspace，共享 Skills 只挂用户授权投影且只读。远程 Skill CLI 在操作者的同一环境运行，只清理请求临时目录。
 
 用户环境和活动命令句柄由 PostgreSQL repository 拥有。用户生命周期锁协调首次创建、恢复、空闲暂停、重建与执行领取，命令不串行。Run/attempt 仍拥有执行租约、结果、取消与失联收尾。待清理命令阻止暂停和重建；旧代次取消不能影响新实例。进程关闭不销毁环境，失联不自动重建。
 

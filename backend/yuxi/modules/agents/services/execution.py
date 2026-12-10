@@ -471,7 +471,7 @@ async def stream_agent_execution(
             )
             if terminal_status != "running":
                 break
-            # 让位批次在提交前被取消：同 owner 从已有 checkpoint 继续，不重放用户输入。
+            # 让位批次在提交前被取消，同一 worker 从已有 checkpoint 续图。
             graph_input, is_resume = [], False
             kwargs["on_prepared"] = None
             sequence_offset = last_sequence + 1

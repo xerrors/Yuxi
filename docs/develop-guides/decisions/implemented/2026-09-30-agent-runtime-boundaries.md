@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/runtime/agent_backends/__init__.py
 
 `runtime/agent_backends/` 拥有执行实现与显式注册。`AGENT_BACKENDS` 注册稳定 ID `ChatbotAgent`。协作复用同一执行后端，见[会话协作决策](2026-10-03-session-cooperation.md)。配置和独立实例仍遵循[显式注册决定](2026-09-17-builtin-discovery.md)。
 
-`runtime/sandbox/` 聚合沙盒执行、provider、Cube 适配、下载与 CompositeBackend 装配，虚拟路径由 Workspace 模块拥有。`runtime/middlewares/filesystem.py` 拥有文件工具注册与大结果处理策略，文件和摘要 middleware 仍共用本次构图创建的后端。Context 装配属于 `runtime/context.py`，知识库范围解析与工具执行授权由[知识库可见范围决定](2026-09-30-knowledge-access-resolution.md)部分取代本记录中的资源解析归属。
+虚拟路径由 Workspace 模块拥有，`runtime/middlewares/filesystem.py` 拥有文件工具注册与大结果处理策略，文件和摘要 middleware 仍共用本次构图创建的后端。当前沙盒执行和环境管理的归属见[沙盒命令执行决定](2026-12-07-sandbox-command-execution-phase-one.md)。Context 装配属于 `runtime/context.py`，知识库范围解析与工具执行授权由[知识库可见范围决定](2026-09-30-knowledge-access-resolution.md)部分取代本记录中的资源解析归属。
 
 沙盒装配入口位于 `sandbox/backend.py`，运行作用域必须显式提供，具体取舍与验证由[沙盒环境决策](2026-10-15-sandbox-environment.md)维护。
 

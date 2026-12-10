@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  getCommandResult,
+  getToolCallDisplayStatus,
   getToolCallResultContent,
   getToolResultParts,
   parseToolCallResult,
@@ -88,4 +90,17 @@ test('MCP 文本信封解包为内嵌 JSON，恢复知识库工具被误判为�
   const rows = [{ rows: [1, 2] }, { other: '保留' }]
   assert.deepEqual(unwrapToolResultContent(rows), rows)
   assert.deepEqual(unwrapToolResultContent({ kb_id: 'kb_1' }), { kb_id: 'kb_1' })
+})
+
+test('后台命令回执区分工具返回和进程退出，列表不继承单条命令的失败状态', () => {
+  const running = { command_id: 'abc', status: 'running', output: 'start', exit_code: null }
+  const call = { name: 'execute', tool_call_result: { content: JSON.stringify(running) } }
+  assert.deepEqual(getCommandResult(call), running)
+  assert.equal(getToolCallDisplayStatus(call), 'completed')
+  const failed = { ...running, status: 'exited', exit_code: 7 }
+  assert.equal(getToolCallDisplayStatus({ name: 'execute', result: JSON.stringify(failed) }), 'error')
+  const wait = { name: 'wait_command', result: [{ type: 'text', text: JSON.stringify(failed) }] }
+  assert.equal(getToolCallDisplayStatus(wait), 'error')
+  assert.equal(getToolCallDisplayStatus({ ...wait, result: [failed] }), 'completed')
+  assert.equal(getCommandResult({ name: 'execute', result: 'ok' }), null)
 })

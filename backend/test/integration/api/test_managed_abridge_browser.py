@@ -24,7 +24,6 @@ from yuxi.api.routers.public_v1.agents import public_agents_router
 from yuxi.api.routers.system import system
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.sandbox import UserSandbox
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.runtime.context import BaseContext
@@ -38,6 +37,7 @@ from yuxi.modules.extensions.plugins.abridge.options import abridge_options
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.provider import ProviderError
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.modules.system.models import ConfigOption
 from yuxi.modules.workspace.models import Project
 from yuxi.shared.datetime import utc_now
@@ -273,7 +273,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                 """单独记录本地进程存活和 aBridge 设备在线。"""
                 assert generation == 7
                 if command == "/usr/bin/test":
-                    assert user == "user" and arguments == ["-r", "/opt/yuxi-managed-browser/service-v2"] and not touch_idle
+                    assert user == "user" and arguments == ["-r", "/opt/yuxi-managed-browser/service-v3"] and not touch_idle
                     return (0 if template_installed else 1), b""
                 assert command == "/usr/local/bin/python3" and user == "managed-browser"
                 assert arguments[:2] == ["-I", "/opt/yuxi-managed-browser/abridge-client-browser"]

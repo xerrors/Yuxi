@@ -98,14 +98,13 @@ async def test_file_middleware_preserves_external_tools_when_archiving_messages(
     middleware = create_agent_filesystem_middleware(backend=backend)
     assert {item.name for item in middleware.tools} == {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
 
-    commands = CommandMiddleware()
-    assert [item.name for item in commands.tools] == ["execute"]
+    command_tools = CommandMiddleware().tools
     content = "long message " * 20000
-    request = ModelRequest(model=FakeListChatModel(responses=["ok"]), tools=commands.tools, messages=[HumanMessage(content=content)])
+    request = ModelRequest(model=FakeListChatModel(responses=["ok"]), tools=command_tools, messages=[HumanMessage(content=content)])
 
     async def invoke(view):
         """核对实际发给模型的工具和消息视图。"""
-        assert view.tools == commands.tools
+        assert view.tools == command_tools
         assert len(view.messages[-1].content) < len(content)
         return ModelResponse(result=[AIMessage(content="ok")])
 

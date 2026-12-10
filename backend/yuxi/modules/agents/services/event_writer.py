@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.services.openai_events import OpenAIEventAdapter
 from yuxi.modules.agents.services.transport import append_run_stream_events
 
@@ -71,20 +71,14 @@ def contains_model_output(event: dict) -> bool:
     )
 
 
-async def publish_run_settlement(run_id: str, status: str, *, thread_id: str | None = None) -> None:
+async def publish_run_settlement(run: AgentRun) -> None:
     """只根据已提交的 Run 事实发布执行段收敛，整轮事件由 Turn Owner 投影。"""
-    from yuxi.modules.agents.repositories.runs import AgentRunRepository
-
-    async with pg_manager.get_async_session_context() as db:
-        run = await AgentRunRepository(db).get_run(run_id)
-        if run is None or run.status != status:
-            raise ValueError("执行段通知缺少相同 PostgreSQL 事实")
     adapter = OpenAIEventAdapter(run_id=run.id, turn_id=run.turn_id, thread_id=run.thread_id, worker_id="")
     await append_run_event_best_effort(
-        run_id,
+        run.id,
         adapter.extension(
             "run.settled",
-            f"settled:{status}",
-            status=status,
+            f"settled:{run.status}",
+            status=run.status,
         ),
     )

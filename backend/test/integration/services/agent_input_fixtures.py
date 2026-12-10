@@ -170,7 +170,6 @@ async def sessions(monkeypatch, tmp_path):
     notify = AsyncMock()
 
     monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda spec: SimpleNamespace(model_type="chat"))
-    monkeypatch.setattr(lifecycle, "get_sandbox_provider", lambda: SimpleNamespace(cleanup_run=lambda *_: None))
     monkeypatch.setattr(lifecycle, "finish_turn_observation_if_terminal", notify)
     monkeypatch.setattr(turns, "finish_turn_observation_if_terminal", notify)
     monkeypatch.setattr(turns, "publish_cancel_signals", notify)

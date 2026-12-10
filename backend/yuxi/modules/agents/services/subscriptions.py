@@ -158,9 +158,10 @@ async def stream_thread_events(
                 for row in events:
                     cursor.event_seq = row["seq"]
                     event = row["event"]
-                    owner = event
-                    if owner["session_id"] != thread_id or owner.get("turn_id") != turn.id:
+                    if event["session_id"] != thread_id or event.get("turn_id") != turn.id:
                         raise ValueError("Redis 公开事件与订阅执行归属不一致")
+                    if event["type"] == "yuxi.session.run.settled":
+                        continue
                     yield cursor.encode(), event
                     emitted = True
                 if len(events) == 200:
@@ -172,6 +173,9 @@ async def stream_thread_events(
                 except Exception:
                     latest = []
                 has_settled = bool(latest and latest[0]["event"]["type"] == "yuxi.session.run.settled")
+                # 标记可能在读取增量后才写入，先读完标记前的事件。
+                if has_settled and _redis_id(latest[0]["seq"]) > _redis_id(cursor.event_seq):
+                    break
                 age = (utc_now() - run.finished_at).total_seconds() if run.finished_at else 0
                 if not has_settled and not expired and age < 2:
                     break

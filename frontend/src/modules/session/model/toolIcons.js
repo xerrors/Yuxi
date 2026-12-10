@@ -76,6 +76,8 @@ export const TOOL_ICON_MAP = {
   cmd: SquareTerminal,
   edit_file: FilePen,
   execute: SquareTerminal,
+  wait_command: Clock,
+  stop_command: Square,
   find_kb_document: FolderSearch,
   glob: FolderSearch,
   grep: FolderSearch,

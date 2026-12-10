@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -44,6 +46,31 @@ async def test_agent_env_rejects_invalid_keys(test_client, standard_user):
         headers=standard_user["headers"],
     )
     assert response.status_code == 400
+
+
+@pytest.mark.self_managed_resources
+@pytest.mark.skipif(os.getenv("SANDBOX_BACKEND", "container").strip().lower() != "container", reason="requires Container backend")
+async def test_container_agent_env_verifies_actual_shell_and_returns_only_matches(test_client, standard_user):
+    """执行新 Shell，实际执行标识覆盖同名用户变量。"""
+    headers = standard_user["headers"]
+    secret = "verify-密钥 '$HOME'\nsecond line"
+    saved = await test_client.put(
+        AGENT_ENV_PATH,
+        json={"env": {"YUXI_TEST_VERIFY": secret, "YUXI_TEST_EMPTY": "", "YUXI_EXECUTION_ID": "user-supplied-value"}},
+        headers=headers,
+    )
+    assert saved.status_code == 200, saved.text
+
+    verified = await test_client.post(f"{AGENT_ENV_PATH}/verify", headers=headers)
+    assert verified.status_code == 200, verified.text
+    result = verified.json()
+    assert set(result) == {"updated_at", "verified_at", "variables"}
+    assert result["updated_at"] == saved.json()["updated_at"] and result["verified_at"]
+    assert sorted(result["variables"], key=lambda item: item["key"]) == [
+        {"key": "YUXI_EXECUTION_ID", "matches": False},
+        {"key": "YUXI_TEST_EMPTY", "matches": True},
+        {"key": "YUXI_TEST_VERIFY", "matches": True},
+    ]
 
 
 async def test_agent_env_rejects_duplicate_normalized_keys(test_client, standard_user):

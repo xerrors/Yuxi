@@ -9,10 +9,9 @@ import stat
 from pathlib import PurePosixPath
 
 from yuxi.infrastructure.filesystem import copy_file_fd, open_directory_fd, open_regular_file_fd
-from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
 from yuxi.modules.workspace.errors import FileTransferLimitError
 from yuxi.modules.workspace.filesystem import Workspace
-from yuxi.modules.workspace.paths import normalize_workdir_path, user_workspace_dir
+from yuxi.modules.workspace.paths import get_user_skills_root_dir, normalize_workdir_path, user_workspace_dir
 from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH, normalize_runtime_path
 
 MAX_FILE_BYTES = 100 * 1024 * 1024

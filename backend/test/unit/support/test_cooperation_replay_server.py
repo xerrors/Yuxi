@@ -208,12 +208,22 @@ def test_parallel_wait_replay_rejects_wrong_or_unfinished_results(mutation):
 
 @pytest.mark.parametrize("index", [0, 1])
 def test_parallel_child_gate_publishes_started_and_preserves_own_result(tmp_path, index):
-    """子任务实际命令使用自己的 gate、原子 started 文件和独立结果。"""
+    """子任务续等自己的实际命令，检查原子 started 文件和独立结果。"""
     gate = tmp_path / "parallel-gate"
     gate.with_name(f"{gate.name}-{index}").write_text("released")
     messages = [{"role": "user", "content": f"COOP_PARALLEL_WAIT_CHILD:{index} WAIT_GATE:{gate}"}]
     calls, output = parallel_wait_completion(messages, {})
-    completed = subprocess.run(shlex.split(calls[0][2]["command"]), check=True, capture_output=True, text=True, timeout=5)
+    [(call_id, name, args)] = calls
+    assert name == "execute" and 2 <= args["wait_seconds"] <= 30
+    completed = subprocess.run(shlex.split(args["command"]), check=True, capture_output=True, text=True, timeout=5)
     assert (tmp_path / f"parallel-gate-{index}-started").read_text() == "started"
     assert completed.stdout.strip() == output == f"PARALLEL_CHILD_RESULT_{index}"
-    assert parallel_wait_completion(messages, {"parallel-delay": completed.stdout}) == ([], output)
+    command_id = "1234567890abcdef" * 2
+    running = {"command_id": command_id, "status": "running"}
+    exited = {"command_id": command_id, "status": "exited", "exit_code": completed.returncode, "output": completed.stdout}
+    results = {call_id: json.dumps(running)}
+    calls, _ = parallel_wait_completion(messages, results)
+    assert calls == [(f"{call_id}-wait", "wait_command", {"command_id": command_id, "wait_seconds": 135, "cursor": 0})]
+    results[f"{call_id}-wait"] = json.dumps(exited)
+    assert parallel_wait_completion(messages, results) == ([], output)
+    assert parallel_wait_completion(messages, {call_id: json.dumps(exited)}) == ([], output)

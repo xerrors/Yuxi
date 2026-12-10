@@ -1,54 +1,34 @@
-"""Sandbox runner HTTP 入口：唯一持有 Docker socket 的进程。"""
+"""沙盒命令消费者与 Container 内部 HTTP 入口。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import secrets
-import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from yuxi.sandbox_runner.engine import EngineError
-from yuxi.sandbox_runner.manager import (
-    ContainerManager,
+from yuxi.infrastructure.runtime_settings import get_int_env
+from yuxi.infrastructure.worker_health import require_sandbox_consumer
+from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
+from yuxi.modules.sandbox.container.engine import EngineError
+from yuxi.modules.sandbox.container.provider import (
+    ContainerSandboxProvider,
     SandboxError,
 )
-from yuxi.sandbox_runner.settings import RunnerSettings
+from yuxi.modules.sandbox.container.settings import ContainerSettings
+from yuxi.modules.sandbox.environment import validate_sandbox_configuration
+from yuxi.modules.sandbox.provider import SandboxProvider
+from yuxi.sandbox_runner.commands import SandboxCommandRunner, sandbox_consumer
 
 logger = logging.getLogger("yuxi.sandbox_runner")
-
-_settings_lock = threading.Lock()
-_manager_lock = threading.Lock()
-_executor_lock = threading.Lock()
-_settings: RunnerSettings | None = None
-
-
-class ExecRequest(BaseModel):
-    """执行一条归属于 Run 与 attempt 的命令。"""
-
-    uid: str
-    owner: str
-    command_id: str
-    command: str
-    cwd: str
-    workdir: str | None = None
-    timeout_seconds: int
-    output_budget: int
-    stdin_b64: str | None = None
-    python: bool = False
-    envs: dict[str, str] = Field(default_factory=dict)
-
-
-class CancelRequest(BaseModel):
-    """取消指定命令的进程组。"""
-
-    uid: str
-    owner: str
 
 
 class SkillFetchRequest(BaseModel):
@@ -58,33 +38,61 @@ class SkillFetchRequest(BaseModel):
     args: list[str] = Field(..., min_length=5, max_length=205)
 
 
+class EnvironmentVerificationRequest(BaseModel):
+    """可信应用提交已保存变量的摘要，探针命令由 runner 固定。"""
+
+    model_config = ConfigDict(extra="forbid")
+    uid: str
+    digests: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = (
+        Field(max_length=200)
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """启动兜底 TTL 清理；runner 不持久化任何 Run 状态。"""
-    task = asyncio.create_task(_expiry_loop())
-    try:
-        yield
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    """按部署装配命令消费者和环境维护，只有 Container 提供独立 Skill 获取与环境验证。"""
+    provider: SandboxProvider
+    backend = validate_sandbox_configuration()
+    if backend == "cube":
+        from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+
+        cube = CubeSandboxProvider()
+        provider = cube
+        repository = RunnerCommandRepository(on_released=cube.record_command_release)
+    else:
+        provider = ContainerSandboxProvider(ContainerSettings.from_env())
+        repository = RunnerCommandRepository()
+    await asyncio.to_thread(provider.health)
+    max_jobs = get_int_env("SANDBOX_COMMAND_MAX_JOBS", 16)
+    runner = SandboxCommandRunner(provider, repository, max_jobs=max_jobs)
+    app.state.provider = provider
+
+    async with sandbox_consumer(runner):
+        skill_executor = None
+        if isinstance(provider, ContainerSandboxProvider):
+            settings = provider.settings
+            skill_workers = max(8, min(256, settings.max_containers * settings.max_execs))
+            skill_executor = ThreadPoolExecutor(max_workers=skill_workers, thread_name_prefix="sandbox-skill")
+            app.state.skill_executor = skill_executor
+
+        maintenance = asyncio.create_task(_maintain_environments(provider.maintain_environments, provider.maintenance_interval_seconds))
         try:
-            await asyncio.to_thread(get_manager().remove_all)
-        except Exception:
-            logger.exception("Sandbox container shutdown cleanup failed")
-        if app.state.executor is not None:
-            app.state.executor.shutdown(wait=False, cancel_futures=True)
+            yield
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+            if skill_executor is not None:
+                skill_executor.shutdown(wait=False, cancel_futures=True)
 
 
-async def _expiry_loop() -> None:
-    """每 60 秒清理超过最大存活时间的受管容器。"""
+async def _maintain_environments(operation: Callable[[], None], interval: int) -> None:
+    """独立巡检当前后端的环境，失败后按原周期重试。"""
     while True:
         try:
-            removed = await asyncio.to_thread(get_manager().remove_expired)
-            if removed:
-                logger.warning("Removed expired sandbox containers: count=%s", removed)
+            await asyncio.to_thread(operation)
         except Exception:
-            logger.exception("Sandbox container expiry sweep failed")
-        await asyncio.sleep(60)
+            logger.exception("Sandbox environment maintenance failed: operation=%s", operation.__name__)
+        await asyncio.sleep(interval)
 
 
 app = FastAPI(
@@ -94,125 +102,82 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
-app.state.manager = None
-app.state.executor = None
 
 
-def get_settings() -> RunnerSettings:
-    """首次请求时读取并校验部署配置。"""
-    global _settings
-    if _settings is None:
-        with _settings_lock:
-            if _settings is None:
-                _settings = RunnerSettings.from_env()
-    return _settings
-
-
-def get_manager() -> ContainerManager:
-    """懒初始化 Docker 与镜像，失败后允许下一次请求重试。"""
-    if app.state.manager is None:
-        with _manager_lock:
-            if app.state.manager is None:
-                app.state.manager = ContainerManager(get_settings())
-    return app.state.manager
-
-
-def get_executor() -> ThreadPoolExecutor:
-    """长命令使用独立线程池，避免占满 ASGI 的短请求线程池。"""
-    if app.state.executor is None:
-        with _executor_lock:
-            if app.state.executor is None:
-                settings = get_settings()
-                # 线程数按容器与单容器并发 exec 的乘积推导，并夹在固定上下界内
-                workers = max(8, min(256, settings.max_containers * settings.max_execs))
-                app.state.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sandbox-exec")
-    return app.state.executor
-
-
-def require_token(authorization: str | None = Header(default=None)) -> None:
-    """只接受共享 Bearer token，比较使用常量时间。"""
-    expected = f"Bearer {get_settings().token}"
+def authenticated_container(authorization: str | None = Header(default=None)) -> ContainerSandboxProvider:
+    """只在 Container 部署对持有内部令牌的请求提供 Docker 能力。"""
+    provider = app.state.provider
+    if not isinstance(provider, ContainerSandboxProvider):
+        raise HTTPException(status_code=404)
+    expected = f"Bearer {provider.settings.token}"
     if not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="unauthorized")
+    return provider
 
 
-router = APIRouter(dependencies=[Depends(require_token)])
+Container = Annotated[ContainerSandboxProvider, Depends(authenticated_container)]
 
 
 @app.get("/healthz")
 def health() -> JSONResponse:
-    """健康检查同时证明 Docker、镜像和挂载根可用。"""
+    """核对当前执行后端的可用性。"""
     try:
-        return JSONResponse(get_manager().health())
+        return JSONResponse(app.state.provider.health())
     except Exception:
         logger.exception("Sandbox runner health check failed")
         return JSONResponse(status_code=503, content={"ok": False, "error": "sandbox_unavailable"})
 
 
-@router.get("/v1/health")
-def authenticated_health() -> dict:
-    """认证后的就绪检查，证明 API/worker 与 runner 共享同一 token。"""
-    return get_manager().health()
+@app.get("/ready")
+async def ready() -> dict:
+    """最近核实命令轮询及后端可用时允许接流量。"""
+    try:
+        await require_sandbox_consumer()
+    except Exception:
+        raise HTTPException(status_code=503, detail="sandbox_unavailable") from None
+    return {"ok": True}
 
 
-@router.post("/v1/runs/{run_id}/exec")
-async def execute(run_id: str, body: ExecRequest) -> dict:
-    """执行命令；长任务使用专用线程池，健康检查和取消不被饿死。"""
-    loop = asyncio.get_running_loop()
-
-    def operation() -> dict:
-        return get_manager().execute(run_id=run_id, **body.model_dump())
-
-    return await loop.run_in_executor(get_executor(), operation)
+@app.get("/v1/health")
+def authenticated_health(manager: Container) -> dict:
+    """核对内部认证及 Container 后端的可用性。"""
+    return manager.health()
 
 
-@router.post("/v1/skill-fetches/{request_id}")
-async def fetch_skills(request_id: str, body: SkillFetchRequest) -> dict:
+@app.post("/v1/skill-fetches/{request_id}")
+async def fetch_skills(request_id: str, body: SkillFetchRequest, manager: Container) -> dict:
     """在独立一次性容器获取包，结束后确认容器清理再返回。"""
-    loop = asyncio.get_running_loop()
-
-    def operation() -> dict:
-        """专用线程持有完整获取与清理生命周期。"""
-        return get_manager().fetch_skills(uid=body.uid, request_id=request_id, args=body.args)
-
-    return await loop.run_in_executor(get_executor(), operation)
+    operation = partial(manager.fetch_skills, uid=body.uid, request_id=request_id, args=body.args)
+    return await asyncio.get_running_loop().run_in_executor(app.state.skill_executor, operation)
 
 
-@router.post("/v1/runs/{run_id}/exec/{command_id}/cancel")
-def cancel_exec(run_id: str, command_id: str, body: CancelRequest) -> dict:
-    """只终止指定执行标识的进程组。"""
-    return {
-        "cancelled": get_manager().cancel_exec(
-            uid=body.uid,
-            run_id=run_id,
-            owner=body.owner,
-            command_id=command_id,
-        )
-    }
+@app.post("/v1/environment-verifications")
+def verify_environment(body: EnvironmentVerificationRequest, manager: Container) -> dict[str, bool]:
+    """只返回变量的匹配结果。"""
+    try:
+        return manager.verify_env(uid=body.uid, digests=body.digests)
+    except EngineError as exc:
+        # Docker 可能在执行错误中反射环境值，只记录故障类型和状态。
+        logger.error("Sandbox environment verification failed: type=%s status=%s", type(exc).__name__, exc.status_code)
+        raise HTTPException(status_code=503, detail="容器环境验证不可用") from None
 
 
-@router.delete("/v1/runs/{run_id}")
-def remove_run(run_id: str, uid: str = Query(...), owner: str | None = Query(default=None)) -> dict:
-    """删除 Run 容器；owner 缺省表示终态清理。"""
-    return get_manager().remove_run(uid=uid, run_id=run_id, owner=owner)
+@app.get("/v1/containers")
+def list_containers(manager: Container) -> dict:
+    """读取受管容器及实际占用。"""
+    return manager.list_containers()
 
 
-@router.delete("/v1/containers/{container_id}")
-def remove_container(container_id: str) -> dict:
-    """按容器 ID 清理 label 异常的受管容器。"""
-    return get_manager().remove_container(container_id)
+@app.get("/v1/workspace-mount-owners")
+def workspace_mount_owners(manager: Container) -> dict[str, list[str]]:
+    """读取本部署仍持有可写 Workspace 挂载的用户目录名。"""
+    return {"owners": manager.workspace_mount_owners()}
 
 
-@router.get("/v1/runs")
-def list_runs() -> dict:
-    """列出全部受管容器与 label。"""
-    return get_manager().list_containers()
-
-
-@router.get("/v1/stats")
-def stats() -> dict:
+@app.get("/v1/stats")
+def stats(manager: Container) -> dict:
     """读取运行中与全部受管容器数量。"""
-    return get_manager().stats()
+    return manager.stats()
 
 
 @app.exception_handler(SandboxError)
@@ -226,6 +191,3 @@ def engine_error_handler(_, exc: EngineError) -> JSONResponse:
     """Docker/Podman 故障对外只暴露不可用，不泄露宿主路径。"""
     logger.error("Sandbox engine request failed: %s", exc)
     return JSONResponse(status_code=503, content={"detail": "容器运行时不可用"})
-
-
-app.include_router(router)

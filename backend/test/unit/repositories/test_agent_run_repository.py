@@ -495,62 +495,8 @@ async def test_owned_run_requires_exact_owner_for_terminal_transition(session):
     assert persisted.lease_expires_at is None
 
 
-async def test_attempt_owner_blocks_duplicate_until_retry_release(session):
-    repo = AgentRunRepository(session)
-    run = await _create_run(
-        repo,
-        run_id="retry-run",
-        thread_id="retry-thread",
-        agent_slug="main",
-        uid="user-1",
-        turn_id="retry-turn",
-        input_payload={},
-    )
-    now = utc_now()
-
-    _, first_acquired = await repo.mark_running(
-        run.id,
-        worker_id="worker-1:attempt-1",
-        lease_seconds=60,
-        now=now,
-    )
-    _, duplicate_acquired = await repo.mark_running(
-        run.id,
-        worker_id="worker-1:attempt-2",
-        lease_seconds=60,
-        now=now + timedelta(seconds=1),
-    )
-    released = await repo.release_lease_for_retry(
-        run.id,
-        worker_id="worker-1:attempt-1",
-        now=now + timedelta(seconds=1),
-    )
-    _, blocked_before_cleanup = await repo.mark_running(
-        run.id,
-        worker_id="worker-1:attempt-2",
-        lease_seconds=60,
-        now=now + timedelta(seconds=2),
-    )
-    run.runtime_cleanup_pending = False
-    await session.flush()
-    _, retry_acquired = await repo.mark_running(
-        run.id,
-        worker_id="worker-1:attempt-2",
-        lease_seconds=60,
-        now=now + timedelta(seconds=3),
-    )
-
-    assert first_acquired is True
-    assert duplicate_acquired is False
-    assert released is True
-    assert blocked_before_cleanup is False
-    assert retry_acquired is True
-    assert run.status == "running"
-    assert run.worker_id == "worker-1:attempt-2"
-
-
-async def test_expired_owner_cannot_finish_or_release_before_reconciliation(session):
-    """过期 attempt 不能抢在 reconciler 前伪装成功或触发自动重试。"""
+async def test_expired_owner_cannot_finish_before_reconciliation(session):
+    """过期 attempt 不能抢在 reconciler 前伪装成功。"""
     repo = AgentRunRepository(session)
     run = await _create_run(
         repo,
@@ -569,11 +515,6 @@ async def test_expired_owner_cannot_finish_or_release_before_reconciliation(sess
         now=now,
     )
 
-    released = await repo.release_lease_for_retry(
-        run.id,
-        worker_id="worker-expired:attempt-1",
-        now=now + timedelta(seconds=11),
-    )
     _, completed = await repo.set_terminal_status(
         run.id,
         status="completed",
@@ -583,7 +524,6 @@ async def test_expired_owner_cannot_finish_or_release_before_reconciliation(sess
     reconciled = await repo.reconcile_expired_lease(run.id, now=now + timedelta(seconds=11))
 
     assert acquired is True
-    assert released is False
     assert completed is False
     assert reconciled is run
     assert run.status == "failed"
@@ -769,30 +709,6 @@ async def test_mark_running_creates_single_attempt_for_initial_claim_and_live_ow
     assert [attempt.attempt_no for attempt in attempts] == [1]
     assert attempts[0].worker_id == "worker-a:token-1"
     assert attempts[0].finished_at is None
-
-
-async def test_retry_release_then_reclaim_uses_new_attempt_no_and_keeps_old_fact(session):
-    repository = AgentRunRepository(session)
-    run = await _seed_running_run(session)
-    now = utc_now()
-
-    await repository.mark_running(run.id, worker_id="worker-a:token-1", lease_seconds=60, now=now)
-    released = await repository.release_lease_for_retry(run.id, worker_id="worker-a:token-1", now=now + timedelta(seconds=1))
-    _, blocked_before_cleanup = await repository.mark_running(
-        run.id, worker_id="worker-b:token-2", lease_seconds=60, now=now + timedelta(seconds=2)
-    )
-    run.runtime_cleanup_pending = False
-    await session.flush()
-    await repository.mark_running(run.id, worker_id="worker-b:token-2", lease_seconds=60, now=now + timedelta(seconds=3))
-    attempts = await _read_attempts(session, run.id)
-
-    assert released is True
-    assert blocked_before_cleanup is False
-    assert [attempt.attempt_no for attempt in attempts] == [1, 2]
-    assert attempts[0].outcome == "retry_released"
-    assert attempts[0].finished_at is not None
-    assert attempts[1].worker_id == "worker-b:token-2"
-    assert attempts[1].outcome is None
 
 
 async def test_terminal_status_finishes_owner_attempt_with_matching_outcome(session):
