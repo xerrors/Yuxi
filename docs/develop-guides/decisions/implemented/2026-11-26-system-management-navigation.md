@@ -6,15 +6,15 @@ Owner：frontend/src/pages/SystemManageView.vue
 
 ## 问题
 
-管理员需要从侧栏管理模型供应商、API 接入、用户和部门，所有登录用户都需要管理自己可见的 API Key。用户从「智能体」入口配置智能体与定时任务，已有书签会携带标签、目标智能体和锚点。
+管理员需要从侧栏管理模型供应商、API 接入、用户和部门，所有登录用户都需要管理自己可见的 API Key。已发布的书签会携带标签和锚点。
 
 ## 决策
 
-智能体页承担智能体配置和定时任务。系统管理的侧栏入口和路由对管理员开放，包含「模型供应商」和「用户管理」。超级管理员还能访问「API 集成」「系统概览」和「智能体反馈」。所有登录用户都从「设置 → API Key」管理后端授权范围内的 Key。部门目录并入用户管理，见[用户管理与部门目录合并](./2026-12-05-user-management-department-sidebar.md)。
+系统管理的侧栏入口和路由对管理员开放，包含「模型供应商」和「用户管理」。超级管理员还能访问「API 集成」「系统概览」和「智能体反馈」。所有登录用户都从「设置 → API Key」管理后端授权范围内的 Key。部门目录并入用户管理，见[用户管理与部门目录合并](./2026-12-05-user-management-department-sidebar.md)。智能体配置与定时任务的入口拆分见[智能体管理内嵌编辑](./2026-11-29-agent-management-detail-pane.md)。
 
 ### 实现方案
 
-`frontend/src/app/router/index.js` 将 `/agent-manage` 的模型供应商和 API 集成书签迁移到 `/system-manage`，保留其他查询参数和锚点，并执行管理员路由守卫。智能体配置和定时任务在 `/agent-manage` 打开。系统管理页按角色提供标签，旧 `tab=departments` 书签落到用户管理。设置弹窗按需加载 API Key 面板，知识库 MCP 弹窗复用应用布局的设置入口。Key 的可见性及 APP 概览授权由后端身份服务和仓储执行。统计和接入说明见[API 集成入口与知识库 MCP 接入说明](./2026-10-28-api-integration-surface.md)。
+`frontend/src/app/router/index.js` 将 `/agent-manage` 的模型供应商和 API 集成书签迁移到 `/system-manage`，保留其他查询参数和锚点，并执行管理员路由守卫。系统管理页按角色提供标签，旧 `tab=departments` 书签落到用户管理。设置弹窗按需加载 API Key 面板，知识库 MCP 弹窗复用应用布局的设置入口。Key 的可见性及 APP 概览授权由后端身份服务和仓储执行。统计和接入说明见[API 集成入口与知识库 MCP 接入说明](./2026-10-28-api-integration-surface.md)。
 
 旧 `/dashboard` 书签迁移到系统概览，旧反馈链接迁移到智能体反馈，并保留其他参数和锚点。两个面板共用系统管理页头。
 

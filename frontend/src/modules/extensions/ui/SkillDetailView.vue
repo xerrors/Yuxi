@@ -418,7 +418,7 @@ const selectedFilePreview = computed(() => ({
 
 const goBack = () => {
   if (route.query.agent)
-    router.push({ name: 'AgentManageComp', query: { agent: route.query.agent } })
+    router.push({ path: '/extensions', query: { tab: 'agents', agent: route.query.agent } })
   else router.push({ path: '/extensions', query: { tab: 'skills' } })
 }
 
@@ -630,7 +630,7 @@ const confirmDeleteSkill = () => {
         skillDeleted.value = true
         message.success(`已${actionText}`)
         if (route.query.agent)
-          router.push({ name: 'AgentManageComp', query: { agent: route.query.agent } })
+          router.push({ path: '/extensions', query: { tab: 'agents', agent: route.query.agent } })
         else router.push({ path: '/extensions', query: { tab: 'skills' } })
       } catch {
         message.error(`${actionText}失败`)

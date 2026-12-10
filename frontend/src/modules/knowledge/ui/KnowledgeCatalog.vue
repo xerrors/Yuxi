@@ -10,33 +10,39 @@
       aria-label="知识库视图切换"
     />
 
-    <PageShoulder v-model:search="searchQuery" search-placeholder="搜索知识库...">
-      <template #filters>
-        <label for="knowledge-type-filter" class="filter-label">知识库类型</label>
-        <a-select
-          id="knowledge-type-filter"
-          v-model:value="typeFilter"
-          style="width: 120px"
-          placeholder="全部类型"
-          allow-clear
-        >
-          <a-select-option :value="null">全部类型</a-select-option>
-          <a-select-option v-for="t in kbTypes" :key="t" :value="t">
-            {{ getKbTypeLabel(t) }}
-          </a-select-option>
-        </a-select>
-      </template>
-      <template #actions>
-        <a-button
-          type="primary"
-          class="lucide-icon-btn"
-          :disabled="!kbTypes.length"
-          @click="state.openNewKnowledgeBaseModel = true"
-        >
-          <Plus :size="16" /> 新建知识库
-        </a-button>
-      </template>
-    </PageShoulder>
+    <Teleport defer :disabled="!props.embedded" to="#extensions-header-actions">
+      <PageShoulder
+        v-model:search="searchQuery"
+        :inline="props.embedded"
+        search-placeholder="搜索知识库..."
+      >
+        <template #filters>
+          <label for="knowledge-type-filter" class="filter-label">知识库类型</label>
+          <a-select
+            id="knowledge-type-filter"
+            v-model:value="typeFilter"
+            style="width: 120px"
+            placeholder="全部类型"
+            allow-clear
+          >
+            <a-select-option :value="null">全部类型</a-select-option>
+            <a-select-option v-for="t in kbTypes" :key="t" :value="t">
+              {{ getKbTypeLabel(t) }}
+            </a-select-option>
+          </a-select>
+        </template>
+        <template #actions>
+          <a-button
+            type="primary"
+            class="lucide-icon-btn"
+            :disabled="!kbTypes.length"
+            @click="state.openNewKnowledgeBaseModel = true"
+          >
+            <Plus :size="16" /> 新建知识库
+          </a-button>
+        </template>
+      </PageShoulder>
+    </Teleport>
 
     <KnowledgeBaseCreateFlowModal
       v-model:open="state.openNewKnowledgeBaseModel"

@@ -9,7 +9,7 @@ import {
   PanelLeft,
   PanelLeftOpen,
   MessageCircle,
-  SquarePen,
+  MessageCirclePlus,
   Search,
   UserRoundCog,
 } from '@lucide/vue'
@@ -182,21 +182,37 @@ const activeJobCount = computed(() => activeCountRef.value || 0)
 const productName = computed(() => infoStore.branding.name || 'Yuxi')
 
 // 下面是导航菜单部分，添加智能体项
-const mainList = computed(() => {
-  const items = [
-    {
-      name: '对话',
-      path: lastThreadId.value
-        ? router.resolve({ name: 'AgentCompWithThreadId', params: { thread_id: lastThreadId.value } }).path
-        : '/agent',
+/** 展开时主导航直接新建对话，收起时仍回到最近会话。 */
+const primaryNavItem = computed(() => {
+  if (!sidebarCollapsed.value) {
+    return {
+      name: '新对话',
+      path: router.resolve({ name: 'AgentComp' }).path,
       activePaths: ['/agent'],
-      icon: MessageCircle,
-      activeIcon: MessageCircle
+      // 只有停在新建页才算激活，router-link 的包含匹配会把会话路由也算进来。
+      exactActive: true,
+      linkActiveClass: '',
+      icon: MessageCirclePlus,
+      activeIcon: MessageCirclePlus
     }
-  ]
+  }
+  return {
+    name: '对话',
+    path: lastThreadId.value
+      ? router.resolve({ name: 'AgentCompWithThreadId', params: { thread_id: lastThreadId.value } }).path
+      : '/agent',
+    activePaths: ['/agent'],
+    linkActiveClass: 'active',
+    icon: MessageCircle,
+    activeIcon: MessageCircle
+  }
+})
+
+const secondaryNavItems = computed(() => {
+  const items = []
 
   items.push({
-    name: '智能体',
+    name: '助理',
     path: '/agent-manage',
     icon: AgentNavIcon,
     activeIcon: AgentNavIcon
@@ -211,7 +227,11 @@ const mainList = computed(() => {
 
   items.push({
     name: userStore.isAdmin && knowledgeEnabled.value ? '知识库 · 技能' : '技能',
-    path: '/extensions',
+    // 扩展页默认落在专家智能体，侧栏入口要显式指向自己名字对应的标签。
+    path:
+      userStore.isAdmin && knowledgeEnabled.value
+        ? '/extensions?tab=knowledge'
+        : '/extensions?tab=skills',
     activePaths: ['/extensions'],
     icon: LibraryBig,
     activeIcon: LibraryBig
@@ -229,9 +249,6 @@ const mainList = computed(() => {
 
   return items
 })
-
-const primaryNavItem = computed(() => mainList.value[0] || null)
-const secondaryNavItems = computed(() => mainList.value.slice(1))
 
 const isNavItemActive = (item) => {
   const activePaths = item.activePaths || [item.path]
@@ -336,39 +353,27 @@ provide('settingsModal', {
         </div>
       </div>
       <div class="nav">
-        <div v-if="primaryNavItem" class="primary-nav-row">
-          <RouterLink
-            :to="primaryNavItem.path"
-            class="nav-item"
-            :class="{ active: isNavItemActive(primaryNavItem) }"
-            :aria-label="primaryNavItem.name"
-            :active-class="primaryNavItem.action ? '' : 'active'"
-            @click.stop
-          >
-            <a-tooltip placement="right" :open="sidebarCollapsed ? undefined : false">
-              <template #title>{{ primaryNavItem.name }}</template>
-              <component
-                class="icon"
-                :is="
-                  isNavItemActive(primaryNavItem) ? primaryNavItem.activeIcon : primaryNavItem.icon
-                "
-                size="18"
-                aria-hidden="true"
-              />
-            </a-tooltip>
-            <span class="nav-text">{{ primaryNavItem.name }}</span>
-          </RouterLink>
-          <RouterLink
-            v-if="!sidebarCollapsed"
-            :to="{ name: 'AgentComp' }"
-            class="primary-new-chat"
-            active-class=""
-            aria-label="新建对话"
-            title="新建对话"
-          >
-            <SquarePen :size="16" aria-hidden="true" />
-          </RouterLink>
-        </div>
+        <RouterLink
+          :to="primaryNavItem.path"
+          class="nav-item"
+          :class="{ active: isNavItemActive(primaryNavItem) }"
+          :aria-label="primaryNavItem.name"
+          :active-class="primaryNavItem.linkActiveClass"
+          @click.stop
+        >
+          <a-tooltip placement="right" :open="sidebarCollapsed ? undefined : false">
+            <template #title>{{ primaryNavItem.name }}</template>
+            <component
+              class="icon"
+              :is="
+                isNavItemActive(primaryNavItem) ? primaryNavItem.activeIcon : primaryNavItem.icon
+              "
+              size="18"
+              aria-hidden="true"
+            />
+          </a-tooltip>
+          <span class="nav-text">{{ primaryNavItem.name }}</span>
+        </RouterLink>
         <RouterLink
           v-for="(item, index) in secondaryNavItems"
           :key="index"
@@ -669,48 +674,6 @@ div.header,
     }
   }
 
-  .primary-nav-row {
-    position: relative;
-
-    .nav-item {
-      padding-right: 38px;
-    }
-
-    &:hover .primary-new-chat,
-    &:has(:focus-visible) .primary-new-chat {
-      opacity: 1;
-      pointer-events: auto;
-    }
-  }
-
-  .primary-new-chat {
-    position: absolute;
-    top: 2px;
-    right: 2px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--gray-600);
-    opacity: 0;
-    pointer-events: none;
-    transition: color 0.15s ease;
-
-    &:hover,
-    &:focus-visible {
-      color: var(--gray-1000);
-    }
-
-    &:focus-visible {
-      outline: 2px solid var(--main-color);
-      outline-offset: -2px;
-    }
-  }
-
   .nav-item {
     display: flex;
     align-items: center;
@@ -956,10 +919,6 @@ div.header,
           display: block;
         }
       }
-    }
-
-    .primary-nav-row {
-      width: @sidebar-item-height;
     }
 
     .nav {

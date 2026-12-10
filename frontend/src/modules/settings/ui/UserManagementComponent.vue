@@ -1,30 +1,44 @@
 <template>
   <div class="user-management settings-page">
-    <!-- 头部区域 -->
-    <div class="settings-header">
-      <div class="settings-header-copy">
-        <div class="settings-section-title">用户管理</div>
-        <p class="settings-section-description">
-          管理系统用户，请谨慎操作。删除用户后该用户将无法登录系统。
-        </p>
-      </div>
-      <div class="settings-header-actions">
-        <a-button
-          @click="handleRefresh"
-          :loading="userManagement.refreshing"
-          title="刷新"
-          class="yuxi-refresh-button lucide-icon-btn"
-        >
-          <template #icon>
-            <RefreshCw :size="16" :class="{ 'yuxi-rotate': userManagement.refreshing }" />
-          </template>
-        </a-button>
-        <a-button type="primary" @click="showAddUserModal" class="lucide-icon-btn">
-          <template #icon><Plus :size="16" /></template>
-          添加用户
-        </a-button>
-      </div>
-    </div>
+    <Teleport defer to="#system-manage-header-actions">
+      <PageShoulder
+        inline
+        v-model:search="userManagement.searchKeyword"
+        search-placeholder="搜索用户名 / ID / 手机号"
+      >
+        <template #filters>
+          <label for="managed-user-kind" class="user-kind-label">用户类型</label>
+          <a-select
+            id="managed-user-kind"
+            v-model:value="userManagement.userKindFilter"
+            class="user-kind-select"
+          >
+            <a-select-option value="human">系统用户</a-select-option>
+            <a-select-option value="end_user">APP 终端用户</a-select-option>
+            <a-select-option value="all">全部用户类型</a-select-option>
+          </a-select>
+        </template>
+        <template #actions>
+          <a-button
+            @click="handleRefresh"
+            :disabled="userManagement.refreshing"
+            title="刷新"
+            aria-label="刷新用户"
+            class="yuxi-refresh-button lucide-icon-btn"
+          >
+            <RefreshCw
+              :size="14"
+              class="page-shoulder-refresh-icon"
+              :class="{ 'is-spinning': userManagement.refreshing }"
+            />
+          </a-button>
+          <a-button type="primary" @click="showAddUserModal" class="lucide-icon-btn">
+            <Plus :size="14" />
+            添加用户
+          </a-button>
+        </template>
+      </PageShoulder>
+    </Teleport>
 
     <div class="user-management-body">
       <DepartmentDirectoryPanel
@@ -39,35 +53,17 @@
       />
 
       <div class="user-management-main">
-        <div class="user-table-toolbar">
-          <div class="user-table-filters">
-            <a-input
-              v-model:value="userManagement.searchKeyword"
-              class="search-input"
-              placeholder="搜索用户名 / ID / 手机号"
-              allow-clear
-            >
-              <template #prefix><Search :size="16" /></template>
-            </a-input>
-            <label for="managed-user-kind" class="filter-label">用户类型</label>
-            <a-select id="managed-user-kind" v-model:value="userManagement.userKindFilter" class="user-kind-select">
-              <a-select-option value="human">系统用户</a-select-option>
-              <a-select-option value="end_user">APP 终端用户</a-select-option>
-              <a-select-option value="all">全部用户类型</a-select-option>
-            </a-select>
-          </div>
-          <div v-if="selectedUserIds.length" class="user-selection-actions" role="group" aria-label="所选用户操作">
-            <a-button type="text" @click="selectedUserIds = []">清空选择</a-button>
-            <a-button
-              danger
-              class="lucide-icon-btn"
-              :disabled="selectionUnavailable"
-              @click="deleteSelectedUsers"
-            >
-              <Trash2 :size="14" />
-              批量删除 ({{ selectedUserIds.length }})
-            </a-button>
-          </div>
+        <div v-if="selectedUserIds.length" class="user-selection-actions" role="group" aria-label="所选用户操作">
+          <a-button type="text" @click="selectedUserIds = []">清空选择</a-button>
+          <a-button
+            danger
+            class="lucide-icon-btn"
+            :disabled="selectionUnavailable"
+            @click="deleteSelectedUsers"
+          >
+            <Trash2 :size="14" />
+            批量删除 ({{ selectedUserIds.length }})
+          </a-button>
         </div>
 
         <!-- 主内容区域 -->
@@ -327,10 +323,11 @@ import { reactive, ref, onMounted, onUnmounted, watch, computed } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { useUserStore } from '@/modules/identity'
 import { authApi, departmentApi } from '@/apis'
-import { Plus, SquarePen, Trash2, User, UserLock, UserStar, RefreshCw, Search, ListFilter } from '@lucide/vue'
+import { Plus, SquarePen, Trash2, User, UserLock, UserStar, RefreshCw, ListFilter } from '@lucide/vue'
 import { formatDateTime } from '@/shared/lib/time'
 import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '@/modules/identity'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
+import PageShoulder from '@/shared/ui/PageShoulder.vue'
 import DepartmentDirectoryPanel from './DepartmentDirectoryPanel.vue'
 import { confirmManagementBatchDeletion } from '../model/confirmManagementBatchDeletion'
 
@@ -838,6 +835,21 @@ onUnmounted(() => {
   overflow-wrap: anywhere;
 }
 
+// 用户类型筛选随搜索框一起传送到页头，样式不能依赖面板内的祖先。
+.user-kind-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.user-kind-select {
+  flex: 0 0 auto;
+  width: 150px;
+}
+
 .user-management {
   .user-management-body {
     display: flex;
@@ -850,52 +862,13 @@ onUnmounted(() => {
     min-width: 0;
   }
 
-  .user-table-toolbar,
-  .user-table-filters,
   .user-selection-actions {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .user-table-toolbar {
-    gap: 8px 16px;
-    margin-bottom: 12px;
-  }
-
-  .user-table-filters {
-    flex: 1 1 398px;
-    min-width: 0;
-
-    .search-input {
-      width: 240px;
-      max-width: 100%;
-
-      :deep(.ant-input-prefix) {
-        color: var(--gray-500);
-        margin-right: 6px;
-      }
-    }
-
-    .user-kind-select {
-      width: 150px;
-      max-width: 100%;
-    }
-
-    .filter-label {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-  }
-
-  .user-selection-actions {
-    margin-inline-start: auto;
     justify-content: flex-end;
+    gap: 8px;
+    margin-bottom: 12px;
   }
 
   .user-table-cell {

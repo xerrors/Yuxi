@@ -43,7 +43,7 @@
                   </div>
                   <div v-if="value?.type === 'list' && !isReadOnlyConfig" class="resource-heading-actions">
                     <a-button
-                      v-if="isResourceConfigKind(value.kind) && value.kind !== 'plugins'"
+                      v-if="isResourceConfigKind(value.kind) && value.kind !== 'plugins' && value.kind !== 'tools'"
                       type="text"
                       size="small"
                       class="inline-action-btn lucide-icon-btn"

@@ -21,6 +21,9 @@ import { compareScheduledJobs, describeScheduledJob, scheduleStatus } from '@/mo
 
 const router = useRouter()
 const agentStore = useAgentStore()
+defineProps({
+  title: { type: String, default: '' }
+})
 const jobs = ref([])
 const historyRevision = ref(0)
 const loading = ref(false)
@@ -231,15 +234,13 @@ onMounted(async () => {
 })
 
 onBeforeRouteLeave(() => flushAutoSave())
-
-defineExpose({ beforeLeave: flushAutoSave })
 </script>
 
 <template>
   <div class="scheduled-view">
     <AgentManageHeader
       v-model:search="searchQuery"
-      title="定时任务"
+      :title="title"
       search-label="搜索已安排任务"
       refresh-label="刷新定时任务"
       create-label="新建任务"

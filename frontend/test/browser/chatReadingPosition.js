@@ -198,7 +198,7 @@ async page => {
   await assertAnchor(userTop, '手动上滚后保持阅读')
   check(await chat.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight > 1000), '重排把用户拉回底部')
   await page.getByRole('button', { name: '折叠侧边栏', exact: true }).click()
-  for (const label of ['对话', '智能体', '个人空间']) {
+  for (const label of ['对话', '助理', '个人空间']) {
     const link = page.getByRole('link', { name: label, exact: true })
     check(await link.getAttribute('aria-label') === label, '折叠导航缺少稳定名称：' + label)
     check(await link.locator('svg[aria-hidden="true"]').count() > 0, '装饰导航图标未隐藏：' + label)

@@ -387,7 +387,7 @@ const manageRuntimeResource = async (kind) => {
     message.warning('请先创建智能体；新增连接器或共享 Skill 可使用旁边的创建按钮')
     return
   }
-  const tabs = { knowledges: 'knowledge', tools: 'tools', mcps: 'mcp', skills: 'skills' }
+  const tabs = { knowledges: 'knowledge', mcps: 'mcp', skills: 'skills' }
   await navigateToSkill({ path: '/extensions', query: { tab: tabs[kind] } })
 }
 

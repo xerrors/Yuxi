@@ -4,8 +4,13 @@
       <div class="page-header-loading-bar"></div>
     </div>
     <div class="page-header-left">
-      <h1 class="page-header-title">{{ title }}</h1>
-      <nav v-if="tabs.length > 0" class="page-header-tabs" :aria-label="ariaLabel">
+      <h1 v-if="title" class="page-header-title">{{ title }}</h1>
+      <nav
+        v-if="tabs.length > 0"
+        class="page-header-tabs"
+        :class="{ 'page-header-tabs--standalone': !title }"
+        :aria-label="ariaLabel"
+      >
         <template v-for="item in tabs" :key="item.key">
           <RouterLink
             v-if="item.path"
@@ -40,7 +45,7 @@
 import { RouterLink } from 'vue-router'
 
 defineProps({
-  title: { type: String, required: true },
+  title: { type: String, default: '' },
   activeKey: { type: String, default: '' },
   tabs: { type: Array, default: () => [] },
   loading: { type: Boolean, default: false },
@@ -104,6 +109,12 @@ function emitChange(item) {
   line-height: 18px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.page-header-tabs--standalone {
+  padding-left: 0;
+  margin-left: 0;
+  border-left: 0;
 }
 
 .tab-item {

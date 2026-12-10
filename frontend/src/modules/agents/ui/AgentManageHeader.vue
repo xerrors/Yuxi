@@ -5,7 +5,7 @@ import PageHeader from '@/shared/ui/PageHeader.vue'
 const search = defineModel('search', { type: String, required: true })
 
 defineProps({
-  title: { type: String, required: true },
+  title: { type: String, default: '' },
   searchLabel: { type: String, required: true },
   refreshLabel: { type: String, required: true },
   createLabel: { type: String, required: true },
@@ -16,7 +16,12 @@ defineEmits(['refresh', 'create'])
 </script>
 
 <template>
-  <PageHeader class="agent-manage-header" :title="title" :loading="loading || saving" show-border>
+  <PageHeader
+    class="agent-manage-header"
+    :title="title"
+    :loading="loading || saving"
+    show-border
+  >
     <template #actions>
       <a-input
         v-model:value="search"

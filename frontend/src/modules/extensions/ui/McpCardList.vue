@@ -1,27 +1,29 @@
 <template>
   <div class="mcp-cards-page extension-page-root">
-    <PageShoulder search-placeholder="搜索连接器..." v-model:search="searchQuery">
-      <template #actions>
-        <a-tooltip title="刷新连接器" placement="bottom">
-          <a-button
-            class="yuxi-refresh-button lucide-icon-btn"
-            aria-label="刷新连接器"
-            :disabled="loading"
-            @click="fetchServers"
-          >
-            <RefreshCw
-              :size="14"
-              class="page-shoulder-refresh-icon"
-              :class="{ 'is-spinning': loading }"
-            />
+    <Teleport defer to="#extensions-header-actions">
+      <PageShoulder inline search-placeholder="搜索连接器..." v-model:search="searchQuery">
+        <template #actions>
+          <a-tooltip title="刷新连接器" placement="bottom">
+            <a-button
+              class="yuxi-refresh-button lucide-icon-btn"
+              aria-label="刷新连接器"
+              :disabled="loading"
+              @click="fetchServers"
+            >
+              <RefreshCw
+                :size="14"
+                class="page-shoulder-refresh-icon"
+                :class="{ 'is-spinning': loading }"
+              />
+            </a-button>
+          </a-tooltip>
+          <a-button v-if="userStore.isSuperAdmin" type="primary" @click="handleMcpAdd" class="lucide-icon-btn">
+            <Plus :size="14" />
+            <span>新增连接器</span>
           </a-button>
-        </a-tooltip>
-        <a-button v-if="userStore.isSuperAdmin" type="primary" @click="handleMcpAdd" class="lucide-icon-btn">
-          <Plus :size="14" />
-          <span>新增连接器</span>
-        </a-button>
-      </template>
-    </PageShoulder>
+        </template>
+      </PageShoulder>
+    </Teleport>
 
     <div v-if="loading" class="extension-card-grid-empty-state mcp-load-state" role="status">
       <a-spin />

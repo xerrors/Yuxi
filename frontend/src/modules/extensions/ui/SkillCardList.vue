@@ -1,65 +1,67 @@
 <template>
   <div class="skill-cards-page extension-page-root">
-    <PageShoulder search-placeholder="搜索技能..." v-model:search="searchQuery">
-      <template #actions>
-        <template v-if="!isBatchDeleteMode">
-          <a-button
-            class="yuxi-refresh-button lucide-icon-btn"
-            aria-label="刷新 Skills"
-            :disabled="loading"
-            @click="fetchSkills"
-          >
-            <RefreshCw
-              :size="14"
-              class="page-shoulder-refresh-icon"
-              :class="{ 'is-spinning': loading }"
-            />
-          </a-button>
-          <a-button
-            @click="isBatchDeleteMode = true"
-            :disabled="loading || importing || filteredDeletableSkills.length === 0"
-            class="lucide-icon-btn"
-          >
-            <span>批量管理</span>
-          </a-button>
-          <a-button
-            @click="handleOpenRemoteInstall"
-            :disabled="loading || importing"
-            class="lucide-icon-btn"
-          >
-            <Computer :size="14" />
-            <span>远程安装</span>
-          </a-button>
-          <a-upload
-            accept=".zip,.md"
-            :show-upload-list="false"
-            :custom-request="handleImportUpload"
-            :before-upload="beforeSkillUpload"
-            :disabled="loading || importing"
-          >
-            <a-button type="primary" :loading="importing" class="lucide-icon-btn">
-              <Upload :size="14" />
-              <span>上传 Skill</span>
+    <Teleport defer to="#extensions-header-actions">
+      <PageShoulder inline search-placeholder="搜索技能..." v-model:search="searchQuery">
+        <template #actions>
+          <template v-if="!isBatchDeleteMode">
+            <a-button
+              class="yuxi-refresh-button lucide-icon-btn"
+              aria-label="刷新 Skills"
+              :disabled="loading"
+              @click="fetchSkills"
+            >
+              <RefreshCw
+                :size="14"
+                class="page-shoulder-refresh-icon"
+                :class="{ 'is-spinning': loading }"
+              />
             </a-button>
-          </a-upload>
+            <a-button
+              @click="isBatchDeleteMode = true"
+              :disabled="loading || importing || filteredDeletableSkills.length === 0"
+              class="lucide-icon-btn"
+            >
+              <span>批量管理</span>
+            </a-button>
+            <a-button
+              @click="handleOpenRemoteInstall"
+              :disabled="loading || importing"
+              class="lucide-icon-btn"
+            >
+              <Computer :size="14" />
+              <span>远程安装</span>
+            </a-button>
+            <a-upload
+              accept=".zip,.md"
+              :show-upload-list="false"
+              :custom-request="handleImportUpload"
+              :before-upload="beforeSkillUpload"
+              :disabled="loading || importing"
+            >
+              <a-button type="primary" :loading="importing" class="lucide-icon-btn">
+                <Upload :size="14" />
+                <span>上传 Skill</span>
+              </a-button>
+            </a-upload>
+          </template>
+          <template v-else>
+            <a-button size="small" type="link" @click="handleBatchSelectAll">全选</a-button>
+            <a-button size="small" type="link" @click="handleBatchSelectInvert">反选</a-button>
+            <a-button size="small" type="link" @click="handleBatchSelectNone">清空</a-button>
+            <a-button
+              type="primary"
+              danger
+              :disabled="selectedCardSlugs.length === 0"
+              :loading="loading"
+              @click="handleBatchDelete"
+            >
+              批量删除 ({{ selectedCardSlugs.length }})
+            </a-button>
+            <a-button :disabled="loading" @click="exitBatchDeleteMode">退出管理</a-button>
+          </template>
         </template>
-        <template v-else>
-          <a-button size="small" type="link" @click="handleBatchSelectAll">全选</a-button>
-          <a-button size="small" type="link" @click="handleBatchSelectInvert">反选</a-button>
-          <a-button size="small" type="link" @click="handleBatchSelectNone">清空</a-button>
-          <a-button
-            type="primary"
-            danger
-            :disabled="selectedCardSlugs.length === 0"
-            :loading="loading"
-            @click="handleBatchDelete"
-          >
-            批量删除 ({{ selectedCardSlugs.length }})
-          </a-button>
-          <a-button :disabled="loading" @click="exitBatchDeleteMode">退出管理</a-button>
-        </template>
-      </template>
-    </PageShoulder>
+      </PageShoulder>
+    </Teleport>
 
     <div
       v-if="visibleSkillGroups.length === 0"

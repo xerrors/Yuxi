@@ -180,8 +180,12 @@ test('知识库关闭时，管理员的扩展入口显示技能并接住旧知�
     { withExtensions: true }
   )
 
-  assert.equal(layout.mainList.value.find(item => item.path === '/extensions').name, '技能')
+  const entry = layout.secondaryNavItems.value.find((item) =>
+    item.activePaths?.includes('/extensions')
+  )
+  assert.equal(entry.name, '技能')
+  assert.equal(entry.path, '/extensions?tab=skills')
   assert.equal(extensions.extensionTabs.value.some(tab => tab.key === 'knowledge'), false)
   assert.equal(extensions.activeTab.value, 'skills')
-  assert.equal(router.currentRoute.value.fullPath, '/extensions')
+  assert.equal(router.currentRoute.value.fullPath, '/extensions?tab=skills')
 })
