@@ -159,12 +159,14 @@ class ModelMessageAuditRepository:
             message.extra_metadata = {**metadata, "model_stream_metrics": samples[metadata["model_run_id"]]}
 
     async def session_stream_metrics(self, session_record_id: int) -> dict[str, Any]:
-        """聚合会话和各配置模型已完成调用的流采样。"""
+        """聚合会话和各配置模型的 TTFT，以及调用起点到最后一帧生成的 TPS。"""
         sample = Message.extra_metadata["model_stream_metrics"]
         model_spec = sample["model_spec"].as_string()
         ttft = sample["ttft_ns"].as_string().cast(BigInteger)
         generation = sample["generation_ns"].as_string().cast(BigInteger)
         tokens = sample["output_tokens"].as_string().cast(BigInteger)
+        # 缺 generation_ns 时和为 NULL，该次调用的 ttft 不进入 TPS 分母。
+        window = ttft + generation
         rows = (
             await self.db.execute(
                 select(
@@ -172,7 +174,7 @@ class ModelMessageAuditRepository:
                     func.grouping(model_spec),
                     func.avg(ttft),
                     func.count(ttft),
-                    func.sum(generation),
+                    func.sum(window),
                     func.sum(tokens),
                     func.count(generation),
                 )
@@ -194,11 +196,11 @@ class ModelMessageAuditRepository:
             "tps_samples": 0,
         }
         # 旧样本参与会话汇总，但没有足够信息归入某个配置模型。
-        for spec, is_summary, ttft_ns, ttft_samples, generation_ns, output_tokens, tps_samples in rows:
+        for spec, is_summary, ttft_ns, ttft_samples, window_ns, output_tokens, tps_samples in rows:
             metrics = {
                 "average_ttft_ms": float(ttft_ns) / 1_000_000 if ttft_ns is not None else None,
                 "ttft_samples": ttft_samples,
-                "output_tokens_per_second": float(output_tokens * 1_000_000_000 / generation_ns) if generation_ns else None,
+                "output_tokens_per_second": float(output_tokens * 1_000_000_000 / window_ns) if window_ns else None,
                 "tps_samples": tps_samples,
             }
             if is_summary:

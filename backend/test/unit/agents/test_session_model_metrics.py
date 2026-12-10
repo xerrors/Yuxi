@@ -96,7 +96,7 @@ async def test_only_generated_frames_bound_sampling_window(stream):
     ("provider", "primary", "single_candidate", "contents", "usage", "expected"),
     [
         ("openai", True, True, ["", ""], USAGE, {}),
-        ("openai", True, True, ["one"], USAGE, {"ttft_ns": 10, "model_spec": "fixture:chat"}),
+        ("openai", True, True, ["one"], USAGE, {"ttft_ns": 10, "model_spec": "fixture:chat", "generation_ns": 0, "output_tokens": 12}),
         ("openai", True, True, ["one", "two"], None, {"ttft_ns": 10, "model_spec": "fixture:chat"}),
         ("openai", True, True, ["one", "two"], {"output_tokens": True}, {"ttft_ns": 10, "model_spec": "fixture:chat"}),
         ("openai", True, True, ["one", "two"], {"output_tokens": 0}, {"ttft_ns": 10, "model_spec": "fixture:chat"}),
@@ -106,7 +106,7 @@ async def test_only_generated_frames_bound_sampling_window(stream):
     ],
 )
 async def test_ineligible_calls_and_windows(stream, provider, primary, single_candidate, contents, usage, expected):
-    """按各自前置条件返回空样本或仅 TTFT。"""
+    """按各自前置条件返回空样本、仅 TTFT，或把单帧跨度记为 0。"""
     metrics, begin, drain, finish = stream
     run_id = await begin(provider=provider, primary=primary)
     await drain(run_id, [(10 * i, {"content": value}) for i, value in enumerate(contents, 1)], single_candidate=single_candidate)
@@ -131,7 +131,15 @@ async def test_failed_call_retry_and_another_call_keep_separate_windows(stream):
         "generation_ns": 40,
         "output_tokens": 12,
     }
-    assert await finish(other, USAGE) == {"ttft_ns": 20, "model_spec": "fixture:chat"}
+    assert await finish(other, USAGE) == {"ttft_ns": 20, "model_spec": "fixture:chat", "generation_ns": 0, "output_tokens": 12}
+
+
+async def test_frame_at_call_start_has_no_positive_window(stream):
+    """唯一有效帧与调用起点同时到达时，没有可做分母的正时长。"""
+    _, begin, drain, finish = stream
+    run_id = await begin(at=0)
+    await drain(run_id, [(0, {"content": "one"})])
+    assert await finish(run_id, USAGE) == {"ttft_ns": 0, "model_spec": "fixture:chat"}
 
 
 async def test_cache_replay_without_sdk_frames_has_no_sample(stream):

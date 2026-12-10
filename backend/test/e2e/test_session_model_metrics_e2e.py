@@ -122,15 +122,17 @@ async def test_session_metrics_from_completed_streams(e2e_client, e2e_headers, s
                 assert sample["output_tokens"] == tokens
 
             def aggregate(*run_ids):
-                """从各次真实采样计算 HTTP 统计预期。"""
+                """从各次真实采样计算 HTTP 统计预期。分母含 TTFT，止于最后一帧生成。"""
                 measured = [samples[run_id] for run_id in run_ids]
                 count = len(measured)
+                tokens = sum(item["output_tokens"] for item in measured)
+                generation = sum(item["generation_ns"] for item in measured)
+                window = sum(item["ttft_ns"] + item["generation_ns"] for item in measured)
+                assert window > generation
                 return {
                     "average_ttft_ms": pytest.approx(sum(item["ttft_ns"] for item in measured) / (count * 1e6)),
                     "ttft_samples": count,
-                    "output_tokens_per_second": pytest.approx(
-                        sum(item["output_tokens"] for item in measured) * 1e9 / sum(item["generation_ns"] for item in measured)
-                    ),
+                    "output_tokens_per_second": pytest.approx(tokens * 1e9 / window),
                     "tps_samples": count,
                 }
 

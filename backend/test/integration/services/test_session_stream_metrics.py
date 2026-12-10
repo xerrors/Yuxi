@@ -87,11 +87,14 @@ async def test_only_successful_model_retry_survives_later_graph_failure(sessions
 
 
 async def test_legacy_model_sample_only_contributes_to_session_summary(sessions):
-    """旧样本仍计入会话汇总，只有带配置模型标识的样本进入各模型分组。"""
+    """旧样本仍计入会话汇总；TPS 分母只累加合格调用从起点到最后一帧的时长。"""
     run = await start_input_run(sessions)
+    # model-a 只有 TTFT。无 spec 的调用窗口 0.2s、40 token；model-b 是单帧，窗口等于 0.8s 的 TTFT、40 token。
+    # 总和之比是 80 tok/s。分母若漏掉 TTFT 只剩 0.1s，会得到 800；若把 model-a 的 TTFT 也加进去，会得到约 61.5。
     samples = [
-        ("fixture:model-a", 100_000_000, None, None),
-        (None, 900_000_000, 1_000_000_000, 99),
+        ("fixture:model-a", 300_000_000, None, None),
+        (None, 100_000_000, 100_000_000, 40),
+        ("fixture:model-b", 800_000_000, 0, 40),
     ]
     async with sessions() as db:
         for index, (model_spec, ttft_ns, generation_ns, output_tokens) in enumerate(samples):
@@ -118,16 +121,22 @@ async def test_legacy_model_sample_only_contributes_to_session_summary(sessions)
     assert metrics == {
         "models": {
             "fixture:model-a": {
-                "average_ttft_ms": 100.0,
+                "average_ttft_ms": 300.0,
                 "ttft_samples": 1,
                 "output_tokens_per_second": None,
                 "tps_samples": 0,
-            }
+            },
+            "fixture:model-b": {
+                "average_ttft_ms": 800.0,
+                "ttft_samples": 1,
+                "output_tokens_per_second": 50.0,
+                "tps_samples": 1,
+            },
         },
         "summary": {
-            "average_ttft_ms": 500.0,
-            "ttft_samples": 2,
-            "output_tokens_per_second": 99.0,
-            "tps_samples": 1,
+            "average_ttft_ms": 400.0,
+            "ttft_samples": 3,
+            "output_tokens_per_second": 80.0,
+            "tps_samples": 2,
         },
     }
