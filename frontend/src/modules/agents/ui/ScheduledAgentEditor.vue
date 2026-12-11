@@ -6,6 +6,7 @@ import ActionDropdown from '@/shared/ui/ActionDropdown.vue'
 import ActionTrigger from '@/shared/ui/ActionTrigger.vue'
 
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
+import ScheduledAgentSelect from '@/modules/agents/ui/ScheduledAgentSelect.vue'
 import ProjectSelectionSection from '@/modules/projects/ui/ProjectSelectionSection.vue'
 import ToolApprovalModeSelector from '@/modules/session/ui/ToolApprovalModeSelector.vue'
 import { DEFAULT_TOOL_APPROVAL_MODE } from '@/modules/session'
@@ -27,11 +28,13 @@ const props = defineProps({
   job: { type: Object, default: null },
   agents: { type: Array, default: () => [] },
   saving: { type: Boolean, default: false },
-  saveState: { type: String, default: 'idle' },
+  actionBusy: { type: Boolean, default: false },
+  hasUnconfirmedFields: { type: Boolean, default: false },
   error: { type: String, default: '' }
 })
-const emit = defineEmits(['change'])
+const emit = defineEmits(['save-script'])
 
+const MAX_TRIGGER_COUNT = 2_147_483_647
 const defaultSchedule = {
   frequency: 'daily',
   time: '09:00',
@@ -49,10 +52,12 @@ function initialForm(job) {
   const { at, cron_expression: cron, target } = job ?? {}
   const schedule = cron ? parseCronExpression(cron) : defaultSchedule
   return {
-    name: job?.name ?? '新建定时任务',
+    name: job?.name ?? '新建计划任务',
+    checkScriptPath: job?.check_script_path ?? '',
+    maxTriggerCount: job?.max_trigger_count ?? null,
     prompt: job?.prompt || '',
     target: target ?? 'new',
-    project_id: job?.project_id || '',
+    project_id: job?.project_id || AUTO_PROJECT_ID,
     agent_slug: job?.agent_slug || agentValues.value[0] || '',
     ...schedule,
     cronExpression:
@@ -60,6 +65,8 @@ function initialForm(job) {
     frequency: at ? 'once' : schedule.frequency,
     originalAt: at ?? null,
     atLocal: at?.slice(0, 19) ?? '',
+    originalEnd: job?.ends_at ?? null,
+    endLocal: job?.ends_at?.slice(0, 19) ?? '',
     model_spec: job?.model_spec || '',
     timezone: job?.timezone || browserTimezone,
     tool_approval_mode: job?.tool_approval_mode || DEFAULT_TOOL_APPROVAL_MODE
@@ -67,6 +74,10 @@ function initialForm(job) {
 }
 
 const form = reactive(initialForm(props.job))
+const targetOptions = [
+  { value: 'new', label: '每次新建会话' },
+  { value: 'new_once', label: '新建会话并复用' }
+]
 const sessionBound = computed(() => form.target === 'this_session')
 const scheduleTimezone = computed(() =>
   form.frequency === 'once' || !isFixedOffset(form.timezone) ? form.timezone : browserTimezone
@@ -75,6 +86,22 @@ const scheduledAt = computed(() => {
   if (form.frequency !== 'once') return null
   if (form.originalAt?.slice(0, 19) === form.atLocal) return form.originalAt
   return oneTimeScheduleAt(form.atLocal, scheduleTimezone.value)
+})
+const endsAt = computed(() => {
+  if (!form.endLocal) return null
+  if (form.originalEnd?.slice(0, 19) === form.endLocal) return form.originalEnd
+  return oneTimeScheduleAt(form.endLocal, scheduleTimezone.value)
+})
+const deadlineError = computed(() => {
+  if (!form.endLocal) return ''
+  if (!endsAt.value) return '请选择当前时区内有效且唯一的结束时间'
+  if (scheduledAt.value && Date.parse(endsAt.value) <= Date.parse(scheduledAt.value)) {
+    return '结束时间须晚于单次执行时间'
+  }
+  if (endsAt.value !== form.originalEnd && Date.parse(endsAt.value) <= Date.now()) {
+    return '请选择将来的结束时间'
+  }
+  return ''
 })
 const oneTimeError = computed(() => {
   if (form.frequency !== 'once') return ''
@@ -89,7 +116,6 @@ const oneTimeError = computed(() => {
   }
   return ''
 })
-let hydrating = false
 const nameInput = ref(null)
 const agentDropdownOpen = ref(false)
 const agentSearch = ref('')
@@ -132,43 +158,79 @@ const daysInSelectedMonth = computed(() => {
 })
 const availableDayOptions = computed(() => dayOptions.slice(0, daysInSelectedMonth.value))
 
-const saveLabel = computed(() => {
-  if (!props.job && props.saveState === 'invalid') return '填写完整后自动创建'
-  if (props.saveState === 'dirty') return '等待自动保存'
-  if (props.saveState === 'saving' || props.saving) return '正在保存'
-  if (props.saveState === 'saved') return '已自动保存'
-  if (props.saveState === 'error') return '保存失败'
-  if (props.saveState === 'invalid') return '补全必填项后自动保存'
-  return props.job ? '修改会自动保存' : '填写完整后自动创建'
+const editor = ref(null)
+const showErrors = ref(false)
+const checkScriptPath = computed(() => form.checkScriptPath.trim() || null)
+
+const errors = computed(() => {
+  const result = {}
+  if (!form.name.trim()) result.name = '请输入任务名称'
+  if (!form.prompt.trim()) result.prompt = '请输入任务描述'
+  if (!form.agent_slug) result.agent = '请选择执行智能体'
+
+  const path = checkScriptPath.value
+  if (
+    path &&
+    (!path.endsWith('.sh') ||
+      path.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[\\:]/.test(path) ||
+      path.includes('\0'))
+  ) {
+    result.checkScriptPath = '请输入个人空间内的相对 .sh 路径'
+  }
+
+  const triggerLimit = form.maxTriggerCount
+  if (
+    triggerLimit != null &&
+    (!Number.isInteger(triggerLimit) || triggerLimit < 1 || triggerLimit > MAX_TRIGGER_COUNT)
+  ) {
+    result.maxTriggerCount = '最大执行次数须为正整数'
+  }
+  if (form.frequency === 'weekly' && !form.weekdays.length) result.weekdays = '请至少选择一个执行日'
+  if (form.frequency === 'once' && oneTimeError.value) result.time = oneTimeError.value
+  if (!['custom', 'once'].includes(form.frequency) && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.time)) {
+    result.time = '请选择执行时间'
+  }
+  if (form.frequency === 'custom' && form.cronExpression.trim().split(/\s+/).length !== 5) {
+    result.time = '请输入有效的五段 Cron 表达式'
+  }
+  if (deadlineError.value) result.deadline = deadlineError.value
+  return result
 })
 
-function validationMessage() {
-  if (!form.name.trim()) return '请输入任务名称'
-  if (!form.prompt.trim()) return '请输入任务指令'
-  if (!form.project_id || form.project_id === AUTO_PROJECT_ID) return '请选择一个 Project'
-  if (!form.agent_slug) return '请选择执行智能体'
-  if (form.frequency === 'weekly' && !form.weekdays.length) return '请至少选择一个执行日'
-  if (oneTimeError.value) return oneTimeError.value
-  if (
-    !['custom', 'once'].includes(form.frequency) &&
-    !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.time)
-  ) {
-    return '请选择执行时间'
+const visibleErrors = computed(() => {
+  if (showErrors.value) return errors.value
+  const messages = {}
+  if (form.endLocal && errors.value.deadline) messages.deadline = errors.value.deadline
+  if (form.frequency === 'once' && form.atLocal && errors.value.time) {
+    messages.time = errors.value.time
   }
-  if (form.frequency === 'custom' && (form.cronExpression || '').trim().split(/\s+/).length !== 5) {
-    return '请输入有效的五段 Cron 表达式'
-  }
-  return ''
+  return messages
+})
+
+/** 保存时返回快照与基线，或定位第一个待修正字段。 */
+async function validatedChanges() {
+  const firstField = Object.keys(errors.value)[0]
+  if (!firstField) return { payload: serializeForm(), baseline }
+  showErrors.value = true
+  await nextTick()
+  const target = editor.value?.querySelector(`[data-plan-field="${firstField}"]`)
+  const control = target?.matches('input, textarea, button') ? target : target?.querySelector('input, button')
+  control?.focus()
+  return null
 }
 
 function serializeForm() {
   return {
     name: form.name.trim(),
     prompt: form.prompt.trim(),
-    project_id: form.project_id,
+    project_id: form.project_id === AUTO_PROJECT_ID ? null : form.project_id,
     agent_slug: form.agent_slug,
+    check_script_path: checkScriptPath.value,
+    max_trigger_count: form.maxTriggerCount,
     cron_expression: buildCronExpression(form),
     at: scheduledAt.value,
+    ends_at: endsAt.value,
     model_spec: form.model_spec,
     timezone: isFixedOffset(scheduleTimezone.value) ? null : scheduleTimezone.value,
     tool_approval_mode: form.tool_approval_mode,
@@ -177,11 +239,28 @@ function serializeForm() {
 }
 
 let baseline = serializeForm()
+const baselineSnapshot = ref(draftSnapshot())
+const dirty = computed(() => draftSnapshot() !== baselineSnapshot.value)
 
-function changePayload() {
-  const error = validationMessage()
-  return { error, payload: error ? null : serializeForm(), baseline }
+/** 未通过校验的时间也属于草稿，避免刷新时因序列化结果相同而丢失。 */
+function draftSnapshot() {
+  return JSON.stringify({
+    ...serializeForm(),
+    invalidTime: errors.value.time && (form.frequency === 'once' ? form.atLocal : form.time),
+    invalidEnd: errors.value.deadline && form.endLocal,
+    invalidWeekdays: Boolean(errors.value.weekdays)
+  })
 }
+
+/** 用已持久化的回执更新表单及其比较基线。 */
+function resetForm(job) {
+  Object.assign(form, initialForm(job))
+  baseline = serializeForm()
+  baselineSnapshot.value = draftSnapshot()
+  showErrors.value = false
+}
+
+defineExpose({ validatedChanges, checkScriptPath, dirty, resetForm })
 
 function toggleWeekday(day) {
   const selected = new Set(form.weekdays)
@@ -191,33 +270,18 @@ function toggleWeekday(day) {
 }
 
 watch(agentValues, (values) => {
-  if (!form.agent_slug && values.length) form.agent_slug = values[0]
+  if (props.job || form.agent_slug || !values.length) return
+  if (dirty.value) form.agent_slug = values[0]
+  else resetForm(null)
 })
 
 watch(daysInSelectedMonth, (days) => {
   if (form.dayOfMonth > days) form.dayOfMonth = days
 })
 
-watch(
-  () => props.job?.id,
-  async (jobId, previousJobId) => {
-    if (jobId === previousJobId) return
-    hydrating = true
-    Object.assign(form, initialForm(props.job))
-    baseline = serializeForm()
-    await nextTick()
-    hydrating = false
-    if (previousJobId || !jobId) focusName()
-  }
-)
-
-watch(
-  form,
-  () => {
-    if (!hydrating) emit('change', changePayload())
-  },
-  { deep: true }
-)
+watch(() => props.job, (job) => {
+  if (!dirty.value && !props.saving && !props.hasUnconfirmedFields) resetForm(job)
+})
 
 /** 切换频率并保留切换前的结构化 Cron。 */
 function changeFrequency(frequency) {
@@ -226,7 +290,7 @@ function changeFrequency(frequency) {
 </script>
 
 <template>
-  <section class="inline-editor" aria-label="任务配置">
+  <section ref="editor" class="inline-editor" aria-label="任务配置">
     <div class="title-line">
       <input
         ref="nameInput"
@@ -234,17 +298,27 @@ function changeFrequency(frequency) {
         class="name-input"
         maxlength="255"
         aria-label="任务名称"
+        data-plan-field="name"
+        :aria-invalid="Boolean(visibleErrors.name)"
         placeholder="未命名任务"
       />
-      <span class="save-state" :class="saveState">{{ saveLabel }}</span>
+    </div>
+
+    <div v-if="showErrors && Object.keys(visibleErrors).length" class="validation-summary" role="alert">
+      <strong>请检查以下字段</strong>
+      <ul><li v-for="(text, field) in visibleErrors" :key="field">{{ text }}</li></ul>
     </div>
 
     <label class="prompt-field">
-      <span class="sr-only">任务指令</span>
+      <span class="prompt-label">任务描述 <small>必填</small></span>
       <textarea
         v-model="form.prompt"
+        aria-label="任务描述"
+        aria-required="true"
+        data-plan-field="prompt"
+        :aria-invalid="Boolean(visibleErrors.prompt)"
         maxlength="32000"
-        rows="4"
+        rows="3"
         placeholder="描述每次触发时智能体需要完成的工作"
       />
     </label>
@@ -252,14 +326,15 @@ function changeFrequency(frequency) {
     <p v-if="error" class="save-error" role="alert">{{ error }}</p>
 
     <section class="settings-section" aria-labelledby="context-settings-heading">
-      <h3 id="context-settings-heading">详情</h3>
+      <h3 id="context-settings-heading">运行设置</h3>
       <div class="settings-card">
         <div class="setting-row">
           <span>运行于</span>
-          <div class="setting-control">
+          <div class="setting-control" data-plan-field="agent">
             <ActionDropdown
               v-model:open="agentDropdownOpen"
               v-model:search="agentSearch"
+              align="end"
               search-placeholder="搜索智能体"
               :disabled="saving || sessionBound"
             >
@@ -301,22 +376,19 @@ function changeFrequency(frequency) {
           <span>执行位置</span>
           <span class="setting-control">已绑定会话</span>
         </div>
-        <label v-else class="setting-row">
-          <span>执行位置</span>
-          <span class="setting-control">
-            <select v-model="form.target" aria-label="执行位置">
-              <option value="new">每次新建会话</option>
-              <option value="new_once">新建会话并复用</option>
-            </select>
-          </span>
-        </label>
+        <div v-else class="setting-row">
+          <label for="plan-target">执行位置</label>
+          <ScheduledAgentSelect id="plan-target" v-model:value="form.target" :options="targetOptions" />
+        </div>
         <div class="setting-row">
-          <span>Project</span>
+          <span>项目 <small>选填</small></span>
           <div class="setting-control">
             <ProjectSelectionSection
               v-model="form.project_id"
+              dropdown-align="end"
               :disabled="saving || sessionBound"
-              :allow-auto="false"
+              auto-label="不使用项目"
+              auto-hint="由任务会话自动创建独立工作目录"
               eager-load
               aria-label="任务 Project"
             />
@@ -327,6 +399,7 @@ function changeFrequency(frequency) {
           <div class="setting-control">
             <ModelSelectorComponent
               :model_spec="form.model_spec"
+              dropdown-align="end"
               clearable
               size="nano"
               display-name="mini"
@@ -338,37 +411,28 @@ function changeFrequency(frequency) {
         <div class="setting-row">
           <span>工具审批</span>
           <div class="setting-control">
-            <ToolApprovalModeSelector v-model="form.tool_approval_mode" />
+            <ToolApprovalModeSelector v-model="form.tool_approval_mode" dropdown-align="end" />
           </div>
         </div>
       </div>
-      <p v-if="form.tool_approval_mode === 'always_trust'" class="trust-warning">
-        允许敏感工具无人值守执行，仅用于可信的智能体和 Project。
-      </p>
     </section>
 
-    <section class="settings-section" aria-labelledby="schedule-settings-heading">
-      <h3 id="schedule-settings-heading">频率</h3>
+    <section class="settings-section trigger-settings" aria-labelledby="schedule-settings-heading">
+      <h3 id="schedule-settings-heading">触发条件</h3>
       <div class="settings-card">
-        <fieldset class="setting-row frequency-row">
-          <legend class="sr-only">执行频率</legend>
-          <div class="frequency-content">
-            <span aria-hidden="true">频率</span>
-            <div class="frequency-options">
-              <label v-for="frequency in scheduleFrequencies" :key="frequency.value">
-                <input
-                  type="radio"
-                  name="schedule-frequency"
-                  :value="frequency.value"
-                  :checked="form.frequency === frequency.value"
-                  @change="changeFrequency(frequency.value)"
-                />
-                <span>{{ frequency.label }}</span>
-              </label>
-            </div>
-          </div>
-        </fieldset>
-        <div v-if="form.frequency === 'weekly'" class="setting-row weekday-row">
+        <div class="setting-row">
+          <span id="plan-frequency">频率</span>
+          <a-radio-group
+            :value="form.frequency"
+            :options="scheduleFrequencies"
+            class="choice-group"
+            name="schedule-frequency"
+            role="radiogroup"
+            aria-labelledby="plan-frequency"
+            @update:value="changeFrequency"
+          />
+        </div>
+        <div v-if="form.frequency === 'weekly'" class="setting-row weekday-row" data-plan-field="weekdays">
           <span>执行日</span>
           <div class="weekday-options" aria-label="每周执行日">
             <button
@@ -384,67 +448,141 @@ function changeFrequency(frequency) {
           </div>
         </div>
         <div v-if="form.frequency === 'yearly'" class="setting-row">
-          <span>月份</span>
-          <div class="setting-control">
-            <select v-model.number="form.month" aria-label="执行月份">
-              <option v-for="month in monthOptions" :key="month.value" :value="month.value">
-                {{ month.label }}
-              </option>
-            </select>
-          </div>
+          <label for="plan-month">月份</label>
+          <ScheduledAgentSelect id="plan-month" v-model:value="form.month" :options="monthOptions" />
         </div>
         <div v-if="['monthly', 'yearly'].includes(form.frequency)" class="setting-row">
-          <span>日期</span>
-          <div class="setting-control">
-            <select v-model.number="form.dayOfMonth" aria-label="执行日期">
-              <option v-for="day in availableDayOptions" :key="day.value" :value="day.value">
-                {{ day.label }}
-              </option>
-            </select>
-          </div>
+          <label for="plan-day">日期</label>
+          <ScheduledAgentSelect id="plan-day" v-model:value="form.dayOfMonth" :options="availableDayOptions" />
         </div>
-        <label class="setting-row">
-          <span v-if="form.frequency === 'custom'">Cron</span>
-          <span v-else-if="form.frequency === 'once'">日期和时间</span>
-          <span v-else>时间</span>
-          <input
+        <div class="setting-row">
+          <label for="plan-time">
+            {{ form.frequency === 'custom' ? 'Cron' : form.frequency === 'once' ? '日期和时间' : '时间' }}
+          </label>
+          <a-input
             v-if="form.frequency === 'custom'"
-            v-model="form.cronExpression"
+            id="plan-time"
+            v-model:value="form.cronExpression"
+            class="plan-control"
             aria-label="Cron 表达式"
+            data-plan-field="time"
+            :status="visibleErrors.time ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.time)"
             placeholder="0 9 * * *"
           />
-          <input
+          <a-input
             v-else-if="form.frequency === 'once'"
-            v-model="form.atLocal"
+            id="plan-time"
+            v-model:value="form.atLocal"
+            class="plan-control"
             type="datetime-local"
             step="1"
             aria-label="执行日期和时间"
-            :aria-invalid="Boolean(form.atLocal && oneTimeError)"
-            :aria-describedby="form.atLocal && oneTimeError ? 'schedule-time-error' : undefined"
+            data-plan-field="time"
+            :status="visibleErrors.time ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.time)"
           />
-          <input v-else v-model="form.time" type="time" aria-label="执行时间" />
-        </label>
+          <a-input
+            v-else
+            id="plan-time"
+            v-model:value="form.time"
+            class="plan-control"
+            type="time"
+            aria-label="执行时间"
+            data-plan-field="time"
+            :status="visibleErrors.time ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.time)"
+          />
+        </div>
+        <div class="setting-row">
+          <label for="plan-check-script">检查脚本 <small>选填</small></label>
+          <a-input
+            id="plan-check-script"
+            v-model:value="form.checkScriptPath"
+            class="plan-control"
+            placeholder="agents/tasks/check.sh"
+            :maxlength="1024"
+            data-plan-field="checkScriptPath"
+            :status="visibleErrors.checkScriptPath ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.checkScriptPath)"
+          />
+        </div>
+        <div class="setting-row" data-plan-field="maxTriggerCount">
+          <label for="plan-max-trigger-count">最大执行次数 <small>选填</small></label>
+          <a-input-number
+            id="plan-max-trigger-count"
+            v-model:value="form.maxTriggerCount"
+            class="plan-control"
+            inputmode="numeric"
+            placeholder="不限次数"
+            :min="1"
+            :max="MAX_TRIGGER_COUNT"
+            :controls="false"
+            :status="visibleErrors.maxTriggerCount ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.maxTriggerCount)"
+            aria-describedby="plan-execution-count-help"
+          />
+        </div>
+        <div class="setting-row">
+          <label for="plan-deadline">结束时间 <small>选填</small></label>
+          <a-input
+            id="plan-deadline"
+            v-model:value="form.endLocal"
+            class="plan-control"
+            type="datetime-local"
+            step="1"
+            aria-label="结束时间"
+            data-plan-field="deadline"
+            :status="visibleErrors.deadline ? 'error' : undefined"
+            :aria-invalid="Boolean(visibleErrors.deadline)"
+          />
+        </div>
         <div class="setting-row">
           <span>时区</span>
           <span class="setting-control">{{ scheduleTimezone }}</span>
         </div>
       </div>
-      <p
-        v-if="form.atLocal && oneTimeError"
-        id="schedule-time-error"
-        class="schedule-note schedule-time-error"
-        role="alert"
-      >
-        {{ oneTimeError }}
+      <p v-if="!showErrors && visibleErrors.deadline" class="schedule-note schedule-time-error" role="status">
+        {{ visibleErrors.deadline }}
       </p>
-      <p v-if="ended" class="schedule-note">修改执行计划会重新安排任务。</p>
+      <p id="plan-execution-count-help" class="schedule-note">
+        每次触发计 1 次。配置检查脚本后，仅检查成功且有输出时触发。
+      </p>
+      <p v-if="job?.trigger_count" class="schedule-note">已触发 {{ job.trigger_count }} 次。</p>
+      <p v-if="job?.check_error" class="schedule-note schedule-time-error" role="status">
+        {{ job.check_error }}
+      </p>
+      <a-button
+        v-if="job?.check_script_path && checkScriptPath === job.check_script_path"
+        type="link"
+        size="small"
+        :disabled="actionBusy"
+        @click="emit('save-script')"
+      >
+        重新保存脚本
+      </a-button>
+      <p v-if="!showErrors && visibleErrors.time" class="schedule-note schedule-time-error" role="status">
+        {{ visibleErrors.time }}
+      </p>
+      <p v-if="ended" class="schedule-note">可调整计划时间、截止时间或最大执行次数。</p>
     </section>
   </section>
 </template>
 
 <style lang="less" scoped>
 .inline-editor {
+  :is(input, textarea)[aria-invalid='true'] {
+    border-color: var(--color-error-700);
+  }
+
+  .prompt-field:has([aria-invalid='true']) {
+    border-color: var(--color-error-700);
+  }
+
+  width: 100%;
+  max-width: 820px;
   min-width: 0;
+  margin-inline: auto;
   color: var(--gray-1000);
 }
 
@@ -474,37 +612,46 @@ function changeFrequency(frequency) {
   }
 }
 
-.save-state {
-  color: var(--gray-400);
+.validation-summary {
+  margin: 8px 22px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--color-error-50);
+  color: var(--color-error-700);
   font-size: 12px;
-  white-space: nowrap;
 
-  &.saving,
-  &.dirty {
+  ul {
+    margin: 4px 0 0;
+    padding-inline-start: 18px;
+  }
+}
+
+.prompt-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--gray-800);
+  font-size: 13px;
+  font-weight: 550;
+
+  small {
+    margin-inline-start: 4px;
     color: var(--gray-600);
-  }
-
-  &.saved {
-    color: var(--color-success-700);
-  }
-
-  &.error,
-  &.invalid {
-    color: var(--color-error-700);
+    font-size: 11px;
+    font-weight: 400;
   }
 }
 
 .prompt-field {
   display: block;
-  padding: 10px 14px;
+  padding: 12px 14px;
   border: 1px solid var(--gray-150);
   border-radius: 10px;
   margin: 8px 22px 18px;
-  background: var(--gray-25);
+  background: var(--gray-0);
 
   textarea {
     width: 100%;
-    min-height: 72px;
+    min-height: 64px;
     padding: 0;
     border: 0;
     outline: 0;
@@ -533,15 +680,6 @@ function changeFrequency(frequency) {
   color: var(--color-error-700);
 }
 
-.trust-warning {
-  padding: 0 2px;
-  margin: 6px 0 0;
-  color: var(--color-warning-900);
-  font-size: 12px;
-  line-height: 18px;
-  text-align: right;
-}
-
 .schedule-note {
   margin: 6px 0 0;
   color: var(--gray-600);
@@ -556,14 +694,15 @@ function changeFrequency(frequency) {
   padding: 0 22px 18px;
 
   h3 {
-    margin: 0 0 6px;
-    color: var(--gray-500);
-    font-size: 11px;
-    font-weight: 500;
+    margin: 0 0 8px;
+    color: var(--gray-800);
+    font-size: 13px;
+    font-weight: 600;
   }
 }
 
 .settings-card {
+  --control-value-inset: 27px;
   overflow: hidden;
   border: 1px solid var(--gray-150);
   border-radius: 10px;
@@ -583,87 +722,77 @@ function changeFrequency(frequency) {
   grid-template-columns: 110px minmax(0, 1fr);
   align-items: center;
 
-  > span {
+  > span,
+  > label {
     color: var(--gray-600);
     font-size: 13px;
   }
 
-  input,
-  select {
-    width: min(240px, 100%);
-    height: 30px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: 5px;
-    outline: none;
-    background: transparent;
+  small {
+    margin-inline-start: 4px;
+    color: var(--gray-500);
+    font-size: 11px;
+  }
+}
+
+.plan-control {
+  width: min(240px, 100%);
+  min-width: 0;
+  justify-self: end;
+
+  :deep(.ant-select-arrow) {
+    inset-inline-end: 8px;
     color: var(--gray-900);
-    font: inherit;
-    font-size: 13px;
-    justify-self: end;
-    text-align: right;
+  }
+
+  :deep(.ant-select-selector) {
+    padding-inline-end: 8px;
+  }
+
+  :deep(.ant-select-selection-item) {
+    text-align: end;
+  }
+
+  &:not(:focus-within, .ant-select-open, .ant-input-status-error, .ant-input-number-status-error) {
+    border-color: transparent;
+
+    :deep(.ant-select-selector) {
+      border-color: transparent;
+      background: transparent;
+    }
 
     &:hover {
       background: var(--gray-50);
     }
+  }
 
-    &:focus {
-      border-color: var(--gray-200);
-      background: var(--gray-0);
-      box-shadow: 0 0 0 2px color-mix(in srgb, var(--main-color) 10%, transparent);
+  &.ant-input:not([type='time'], [type='datetime-local']),
+  :deep(.ant-input-number-input) {
+    padding-inline-end: var(--control-value-inset);
+    text-align: end;
+  }
+
+  &[type='time'],
+  &[type='datetime-local'] {
+    padding-inline-end: 5px;
+    text-align: end;
+
+    &::-webkit-datetime-edit {
+      text-align: end;
     }
-  }
-
-  select {
-    cursor: pointer;
-    text-align-last: right;
-  }
-
-  input[type='time'] {
-    width: min(130px, 100%);
   }
 }
 
-.frequency-row {
-  display: block;
-
-  .frequency-content {
-    display: grid;
-    min-height: 30px;
-    grid-template-columns: 110px minmax(0, 1fr);
-    align-items: center;
-
-    > span {
-      color: var(--gray-600);
-      font-size: 13px;
-    }
-  }
-
-  min-inline-size: 0;
-  border-top: 0;
-  border-inline: 0;
-}
-
-.frequency-options {
+.choice-group {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 4px 8px;
+  padding-inline-end: calc(var(--control-value-inset) - 8px);
 
-  label {
-    display: inline-flex;
-    color: var(--gray-700);
-    cursor: pointer;
+  :deep(label) {
+    margin-inline: 0;
     font-size: 12px;
-    align-items: center;
-    gap: 3px;
-  }
-
-  input {
-    width: auto;
-    height: auto;
-    padding: 0;
-    accent-color: var(--main-color);
   }
 }
 
@@ -673,6 +802,10 @@ function changeFrequency(frequency) {
   min-width: 0;
   justify-self: end;
   justify-content: flex-end;
+}
+
+span.setting-control {
+  padding-inline-end: var(--control-value-inset);
 }
 
 .weekday-options {
@@ -713,6 +846,22 @@ function changeFrequency(frequency) {
   color: var(--gray-900);
 }
 
+// 模型清空按钮占用行尾留白，已选模型的箭头仍与其他选择器对齐。
+.setting-control :deep(.action-trigger-shell:has(.model-clear-btn)) {
+  .config-dropdown-trigger {
+    padding-inline-end: 0;
+  }
+
+  .action-trigger-actions {
+    margin-inline-end: -12px;
+    padding-inline-end: 0;
+  }
+
+  .model-clear-btn {
+    margin-inline-start: 0;
+  }
+}
+
 .setting-control :deep(.config-dropdown-text),
 .setting-control :deep(.config-dropdown-chevron) {
   display: block;
@@ -734,19 +883,25 @@ function changeFrequency(frequency) {
   text-align: center;
 }
 
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
 @media (max-width: 720px) {
+  .trigger-settings {
+    .setting-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 4px;
+      padding-block: 8px;
+    }
+
+    .plan-control {
+      width: 100%;
+    }
+
+    .choice-group,
+    .weekday-options {
+      justify-content: flex-start;
+      padding-inline-end: 0;
+    }
+  }
+
   .title-line,
   .settings-section {
     padding-inline: 14px;
@@ -770,16 +925,11 @@ function changeFrequency(frequency) {
     width: 100%;
   }
 
-  .setting-row,
-  .frequency-row .frequency-content {
+  .setting-row {
     grid-template-columns: 80px minmax(0, 1fr);
   }
 
   .weekday-options {
-    flex-wrap: wrap;
-  }
-
-  .frequency-options {
     flex-wrap: wrap;
   }
 }

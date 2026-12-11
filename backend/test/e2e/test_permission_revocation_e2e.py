@@ -285,6 +285,7 @@ async def test_queued_input_after_revocation_fails_without_another_model_call(ac
         await client.delete(f"/api/system/model-providers/{provider}", headers=actors["root"])
 
 
+@pytest.mark.self_managed_resources
 async def test_due_schedule_rechecks_permission_before_creating_thread(actors, replay):
     """真实 worker 到期调度失权任务，保存失败意图且不创建会话或 Run。"""
     client, db = actors["client"], actors["db"]
@@ -320,12 +321,12 @@ async def test_due_schedule_rechecks_permission_before_creating_thread(actors, r
         await db.execute("UPDATE scheduled_agent_jobs SET next_run_at=$1 WHERE id=$2", datetime(2020, 1, 1), job)
         for _ in range(300):
             record = await db.fetchrow("SELECT status,error_message,thread_id FROM scheduled_agent_runs WHERE job_id=$1", job)
-            if record and record["status"] == "failed":
+            if record and record["status"] == "dispatch_failed":
                 break
             await asyncio.sleep(0.1)
         else:
             pytest.fail("真实 worker 未处理失权的到期任务")
-        assert "不可访问" in record["error_message"]
+        assert record["error_message"] == "智能体不存在"
         assert await db.fetchval("SELECT count(*) FROM sessions WHERE thread_id=$1", record["thread_id"]) == 0
         assert not replay["requests"]
     finally:

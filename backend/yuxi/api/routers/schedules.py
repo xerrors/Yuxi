@@ -7,7 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db, get_required_user
-from yuxi.modules.agents.services.scheduled_tasks import (
+from yuxi.modules.identity.models import User
+from yuxi.modules.schedules.service import (
     create_scheduled_job,
     delete_scheduled_job,
     list_scheduled_job_history,
@@ -15,7 +16,6 @@ from yuxi.modules.agents.services.scheduled_tasks import (
     run_scheduled_job_now,
     update_scheduled_job,
 )
-from yuxi.modules.identity.models import User
 
 scheduled_agents = APIRouter(prefix="/scheduled-tasks", tags=["scheduled-tasks"])
 
@@ -27,12 +27,15 @@ class ScheduledAgentCreate(BaseModel):
 
     request_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
     name: str = Field(..., max_length=255)
-    project_id: str = Field(..., max_length=64)
+    project_id: str | None = Field(None, max_length=64)
     agent_slug: str = Field(..., max_length=64)
     prompt: str = Field(..., max_length=32_000)
+    check_script_path: str | None = Field(None, max_length=1024)
+    max_trigger_count: int | None = Field(None, ge=1, le=2**31 - 1, strict=True)
     cron_expression: str | None = Field(None, max_length=100)
     at: str | None = Field(None, max_length=64)
     timezone: str | None = Field(None, max_length=64)
+    ends_at: str | None = Field(None, max_length=64)
     tool_approval_mode: str = Field("default", max_length=32)
     model_spec: str | None = Field(None, max_length=512)
     target: Literal["new", "new_once"] | None = None
@@ -48,9 +51,12 @@ class ScheduledAgentUpdate(BaseModel):
     project_id: str | None = Field(None, max_length=64)
     agent_slug: str | None = Field(None, max_length=64)
     prompt: str | None = Field(None, max_length=32_000)
+    check_script_path: str | None = Field(None, max_length=1024)
+    max_trigger_count: int | None = Field(None, ge=1, le=2**31 - 1, strict=True)
     cron_expression: str | None = Field(None, max_length=100)
     at: str | None = Field(None, max_length=64)
     timezone: str | None = Field(None, max_length=64)
+    ends_at: str | None = Field(None, max_length=64)
     tool_approval_mode: str | None = Field(None, max_length=32)
     model_spec: str | None = Field(None, max_length=512)
     target: Literal["new", "new_once"] | None = None
@@ -96,11 +102,12 @@ async def list_job_history(
     job_id: str,
     limit: int = Query(10, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    kind: Literal["all", "check", "execution"] = Query("all"),
     current_user: User = Depends(get_required_user),
     db: AsyncSession = Depends(get_db),
 ):
     """分页读取当前用户任务的完整执行历史。"""
-    result = await list_scheduled_job_history(job_id=job_id, user=current_user, db=db, limit=limit, offset=offset)
+    result = await list_scheduled_job_history(job_id=job_id, user=current_user, db=db, limit=limit, offset=offset, kind=kind)
     if result is None:
         raise HTTPException(status_code=404, detail="定时任务不存在")
     return result

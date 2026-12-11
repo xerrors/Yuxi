@@ -1,15 +1,18 @@
 """通过当前个人会话管理用户的定时任务。"""
 
 from contextlib import asynccontextmanager
+from types import EllipsisType
 from typing import Literal
 
 from langchain_core.tools import ToolException, tool
 from langgraph.prebuilt.tool_node import ToolRuntime
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.shared.errors import DomainError
+
+_CLEARABLE_SCHEDULE_FIELDS = ("check_script_path", "max_trigger_count", "ends_at")
 
 
 class ScheduleToolInput(BaseModel):
@@ -42,7 +45,11 @@ class TaskQuery(ScheduleToolInput):
 
 @tool(args_schema=TaskQuery)
 async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, limit: int = 20, offset: int = 0) -> dict:
-    """列出当前项目和智能体的任务，包括已暂停、已结束和从未运行的任务。指定 job_id 可查看完整指令。"""
+    """列出当前项目和智能体的计划任务，指定 job_id 时返回完整指令。
+
+    列表包含暂停、结束和从未运行的任务。trigger_count 是累计登记次数，max_trigger_count 是次数上限。
+    配置脚本时，next_run_at_local 是下次检查时间。
+    """
     async with _schedule_caller(runtime) as (db, user, session, _):
         repo = ScheduledAgentRepository(db)
         if job_id is not None:
@@ -58,22 +65,33 @@ async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, 
 
 
 class ScheduleChanges(ScheduleToolInput):
-    """创建需要完整计划，更新仅填写要修改的字段。"""
+    """创建、修改或恢复计划任务的参数。"""
 
-    job_id: str | None = Field(None, min_length=1, max_length=64, description="更新时必填，创建时省略")
+    job_id: str | None = Field(None, min_length=1, max_length=64, description="已有任务的 ID")
     name: str | None = Field(None, max_length=255, description="任务名称")
-    prompt: str | None = Field(None, max_length=32_000, description="每次触发时交给智能体的完整指令")
-    cron_expression: str | None = Field(None, max_length=100, description="周期任务的五段 cron，与 at 互斥")
-    at: str | None = Field(
-        None, max_length=64, description="单次任务的将来时间，使用带偏移的 ISO 8601，如 2027-01-10T09:30:00+08:00，与 cron_expression 互斥"
-    )
-    timezone: str | None = Field(
-        None, max_length=64, description="IANA 时区，如 Asia/Shanghai。周期任务必填，单次计划省略时保留已有 IANA 时区，否则使用 at 的偏移"
-    )
+    prompt: str | None = Field(None, max_length=32_000, description="触发后交给智能体的完整指令")
+
+    cron_expression: str | None = Field(None, max_length=100, description="周期计划的五段 cron")
+    at: str | None = Field(None, max_length=64, description="单次计划的将来时间")
+    timezone: str | None = Field(None, max_length=64, description="IANA 时区，如 Asia/Shanghai")
     target: Literal["new", "new_once", "this_session"] | None = Field(
-        None, description="new 每次新建会话；new_once 首次新建专属会话并沿用；this_session 使用当前会话。创建默认 new，编辑时省略以保留绑定"
+        None,
+        description="new 每次新建。new_once 复用专属会话。this_session 沿用当前会话。",
     )
-    resume: bool = Field(False, description="显式恢复暂停任务时填 true；普通编辑保留启停状态")
+
+    ends_at: str | None = Field(None, max_length=64, description="自动触发的截止时间")
+    check_script_path: str | None = Field(None, max_length=1024, description="个人空间内的 .sh 相对路径")
+    max_trigger_count: int | None = Field(None, ge=1, le=2**31 - 1, strict=True, description="累计登记的执行次数上限")
+    resume: bool = Field(False, description="传 true 恢复暂停的任务")
+
+    @model_serializer(mode="wrap")
+    def serialize_arguments(self, serialize: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """工具参数装配时区分可清空字段的省略和显式 null。"""
+        arguments = serialize(self)
+        for field in _CLEARABLE_SCHEDULE_FIELDS:
+            if field not in self.model_fields_set:
+                arguments.pop(field, None)
+        return arguments
 
 
 @tool(args_schema=ScheduleChanges)
@@ -87,22 +105,43 @@ async def upsert_scheduled_task(
     timezone: str | None = None,
     target: Literal["new", "new_once", "this_session"] | None = None,
     resume: bool = False,
+    check_script_path: str | None | EllipsisType = ...,
+    max_trigger_count: int | None | EllipsisType = ...,
+    ends_at: str | None | EllipsisType = ...,
 ) -> dict:
-    """在当前项目为当前智能体安排单次或周期任务。创建须给出名称、完整指令和执行计划。
+    """为当前项目和智能体创建、修改或恢复计划任务，返回任务 ID 和摘要。
 
-    返回任务 ID 供后续管理；更新按 ID 只改所给字段。
+    创建时填写 name、prompt 和排期，省略 job_id。target 默认是 new，max_trigger_count 默认不限。
+    更新时填写 job_id，只传要改的字段。普通编辑保留启停状态，恢复任务时传 resume=true。
+
+    单次排期填 at，周期排期填 cron_expression 和 timezone。at 与 cron_expression 互斥。
+    at 和 ends_at 使用带 UTC 偏移的 ISO 8601，如 2027-01-10T09:30:00+08:00。
+    单次计划省略 timezone 时，沿用已有 IANA 时区或使用 at 的偏移。
+
+    ends_at、check_script_path、max_trigger_count 在编辑时省略保留原值，传 null 清空。
+    配置脚本后，条件命中才触发，摘要的下次计划时间表示下次检查。
+    登记执行时计一次，执行结果不影响计数。
+    脚本空输出和检查失败不计。
     """
-    from yuxi.modules.agents.services.scheduled_tasks import build_stable_id, create_scheduled_job, update_scheduled_job
+    from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, update_scheduled_job
 
-    changes = {
+    fields = {
         "name": name,
         "prompt": prompt,
         "cron_expression": cron_expression,
         "at": at,
         "timezone": timezone,
         "target": target,
+        "check_script_path": check_script_path,
+        "max_trigger_count": max_trigger_count,
+        "ends_at": ends_at,
     }
-    data = {key: value for key, value in changes.items() if value is not None}
+    data = {}
+    for field, value in fields.items():
+        if value is ... or (value is None and field not in _CLEARABLE_SCHEDULE_FIELDS):
+            continue
+        data[field] = value
+
     async with _schedule_caller(runtime, write=True) as (db, user, session, turn_id):
         if job_id is None:
             if resume:
@@ -132,8 +171,8 @@ async def upsert_scheduled_task(
 
 @tool(args_schema=ScheduleTarget)
 async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
-    """暂停指定任务的后续定时触发，已提交的执行继续运行。"""
-    from yuxi.modules.agents.services.scheduled_tasks import update_scheduled_job
+    """暂停新定时检查和触发，已经登记计次的执行继续投递。"""
+    from yuxi.modules.schedules.service import update_scheduled_job
 
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         job = await update_scheduled_job(db=db, user=user, job_id=job_id, data={"enabled": False}, agent_session=session)
@@ -145,7 +184,7 @@ async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
 @tool(args_schema=ScheduleTarget)
 async def delete_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     """软删除指定任务，停止后续定时触发，保留已经产生的会话与执行记录。"""
-    from yuxi.modules.agents.services.scheduled_tasks import delete_scheduled_job
+    from yuxi.modules.schedules.service import delete_scheduled_job
 
     async with _schedule_caller(runtime, write=True) as (db, user, session, _):
         if not await delete_scheduled_job(db=db, user=user, job_id=job_id, agent_session=session):
@@ -158,13 +197,19 @@ class RecentRuns(ScheduleToolInput):
 
     job_id: str | None = Field(None, min_length=1, max_length=64)
     limit: int = Field(5, ge=1, le=20)
+    kind: Literal["all", "check", "execution"] = Field("all", description="记录类型")
 
 
 @tool(args_schema=RecentRuns)
-async def list_recent_scheduled_runs(runtime: ToolRuntime, job_id: str | None = None, limit: int = 5) -> dict:
-    """查看当前项目和智能体最近的定时或手动运行，返回状态与消息定位信息。"""
+async def list_recent_scheduled_runs(
+    runtime: ToolRuntime, job_id: str | None = None, limit: int = 5, kind: Literal["all", "check", "execution"] = "all"
+) -> dict:
+    """查看当前项目和智能体的近期计划记录。
+
+    kind=execution 查已登记执行，kind=check 查脚本检查，kind=all 查全部记录。
+    """
     async with _schedule_caller(runtime) as (db, user, session, _):
-        return {"runs": await ScheduledAgentRepository(db).recent_run_summaries(user.uid, session, job_id, limit)}
+        return {"runs": await ScheduledAgentRepository(db).recent_run_summaries(user.uid, session, job_id, limit, kind=kind)}
 
 
 def _task_summary(job: dict) -> dict:
@@ -172,11 +217,19 @@ def _task_summary(job: dict) -> dict:
     return {
         "job_id": job["id"],
         "name": job["name"],
+        "check_script_path": job.get("check_script_path"),
+        "max_trigger_count": job.get("max_trigger_count"),
+        "trigger_count": job.get("trigger_count"),
+        "ends_at": job.get("ends_at"),
         "cron_expression": job["cron_expression"],
         "at": job["at"],
         "timezone": job["timezone"],
         "enabled": job["enabled"],
+        "schedule_enabled": job["schedule_enabled"],
         "status": job["status"],
+        "stop_reason": job["stop_reason"],
+        "last_checked_at": job["last_checked_at"],
+        "check_error": job["check_error"],
         "target": job["target"],
         "target_thread_id": job["target_thread_id"],
         "next_run_at": job["next_run_at"] if job["enabled"] else None,

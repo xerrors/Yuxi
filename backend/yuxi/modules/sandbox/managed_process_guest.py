@@ -1,4 +1,4 @@
-"""在 Linux 来宾中运行模型命令的 Shell 进程组，并复核停止与退出。
+"""在 Linux 来宾中运行命令进程组，并复核停止与退出。
 
 此文件不在宿主导入。managed_process.py 整份读入，由容器或 VM 以 python3 -I -c 执行。
 状态写在 /tmp/.yuxi-command-<ref>。stdout 回执仍是 [status, exit_code]。
@@ -66,8 +66,8 @@ def main() -> int:
 
     try:
         if action == "run":
-            timeout, command = args
-            return _run(directory, ref, int(timeout), command)
+            timeout, *argv = args
+            return _run(directory, ref, int(timeout), argv)
         expected = int(args[0]) if args else None
         print(json.dumps(_probe(directory, path, ref, action, expected)))
         return 0
@@ -75,8 +75,8 @@ def main() -> int:
         os.close(directory)
 
 
-def _run(directory: int, ref: str, timeout: int, command: str) -> int:
-    """独占启动许可，等待 Shell 退出或停止，再确认组内没有存活后代。"""
+def _run(directory: int, ref: str, timeout: int, argv: list[str]) -> int:
+    """独占启动许可，等待命令退出或停止，再确认组内没有存活后代。"""
     pid = os.getpid()
     if os.getpgrp() != pid:
         os.setpgid(0, 0)
@@ -90,7 +90,7 @@ def _run(directory: int, ref: str, timeout: int, command: str) -> int:
     env = {key: value for key, value in os.environ.items() if not key.startswith(GUEST_ENV_PREFIX)}
     env.update((key[len(GUEST_ENV_PREFIX) :], value) for key, value in os.environ.items() if key.startswith(GUEST_ENV_PREFIX))
     env[_MARKER_KEY] = ref
-    process = subprocess.Popen(["/bin/bash", "-lc", command], env=env)
+    process = subprocess.Popen(argv, env=env)
     deadline = time.monotonic() + timeout
     reason = "timed_out"
     while (code := process.poll()) is None:
@@ -223,11 +223,16 @@ def _signal_follower(pid: int, leader: _Leader, sig: signal.Signals, *, ref: str
 
 
 def _is_supervisor(leader: _Leader, ref: str) -> bool:
-    """复核启动时间、组号和固定的启动参数尾部。"""
+    """通过启动时间、组号和来宾引导参数确认原进程。"""
     try:
         argv = Path(f"/proc/{leader.pid}/cmdline").read_bytes().split(b"\0")[:-1]
-        # 最后四项始终是 ref、run、timeout 和 command，兼容 -c 和直接运行文件。
-        return _birth(leader.pid) == leader.started and os.getpgid(leader.pid) == leader.pid and argv[-4:-2] == [ref.encode(), b"run"]
+        # python -I -c 源码之后是固定的 ref 和动作，子进程参数数量可变。
+        return (
+            _birth(leader.pid) == leader.started
+            and os.getpgid(leader.pid) == leader.pid
+            and argv[1:3] == [b"-I", b"-c"]
+            and argv[4:6] == [ref.encode(), b"run"]
+        )
     except (FileNotFoundError, ProcessLookupError):
         return False
 

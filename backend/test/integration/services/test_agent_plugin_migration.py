@@ -24,6 +24,25 @@ async def create_legacy_schema(manager):
     await create_knowledge_tables(manager)
     await create_schema_version_table(manager)
     async with manager.async_engine.begin() as conn:
+        await conn.execute(
+            text("""
+                ALTER TABLE scheduled_agent_jobs
+                    DROP CONSTRAINT ck_scheduled_agent_jobs_bound_project,
+                    DROP CONSTRAINT ck_scheduled_agent_jobs_trigger_count,
+                    ALTER COLUMN project_id SET NOT NULL,
+                    DROP COLUMN check_script_path, DROP COLUMN check_script_digest,
+                    DROP COLUMN last_checked_at, DROP COLUMN check_error, DROP COLUMN ends_at,
+                    DROP COLUMN max_trigger_count, DROP COLUMN trigger_count
+            """)
+        )
+        await conn.execute(
+            text("""
+                ALTER TABLE scheduled_agent_runs
+                    DROP CONSTRAINT ck_scheduled_agent_runs_bound_project,
+                    ALTER COLUMN project_id SET NOT NULL,
+                    DROP COLUMN script_event_content
+            """)
+        )
         await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP CONSTRAINT ck_scheduled_agent_jobs_timing"))
         await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP CONSTRAINT ck_scheduled_agent_jobs_target"))
         await conn.execute(text("ALTER TABLE scheduled_agent_jobs DROP COLUMN target, DROP COLUMN run_at"))
@@ -231,6 +250,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             ("workspace_usage", 8),
             ("scheduled_task_targets", 9),
             ("session_commands", 10),
+            ("planned_tasks", 12),
         ):
             result = await asyncio.to_thread(
                 subprocess.run,

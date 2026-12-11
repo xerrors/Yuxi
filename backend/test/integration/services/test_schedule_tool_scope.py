@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.tools import ToolException
+from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -14,27 +15,29 @@ from test.integration.support.postgres_schema import create_isolated_manager, dr
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.scheduled_tasks import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
-from yuxi.modules.agents.services.scheduled_tasks import build_stable_id, create_scheduled_job, run_scheduled_job_now, update_scheduled_job
 from yuxi.modules.extensions.plugins.schedules import tools as schedules
 from yuxi.modules.identity.models import Department, User
+from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
+from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, run_scheduled_job_now, update_scheduled_job
 from yuxi.modules.workspace.models import Project
+from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import ResourceNotFoundError, StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
-async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch):
+async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_path):
     """相同创建调用可重放，失效身份、越界任务及审批提权都不能改写事实。"""
     schema, admin, engine, manager = await create_isolated_manager("schedule_tools")
     manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(schedules, "pg_manager", manager)
+    monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     context = SimpleNamespace(uid="owner", thread_id="thread", run_id="run", worker_id="worker")
-    runtime = SimpleNamespace(context=context, tool_call_id="create")
+    runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tool_call_id="create", store=None)
     create = schedules.upsert_scheduled_task.coroutine
     pause = schedules.pause_scheduled_task.coroutine
     delete = schedules.delete_scheduled_task.coroutine
@@ -102,6 +105,27 @@ async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch):
         assert page == {"tasks": [sibling], "next_offset": 1}
         assert await listing(runtime, limit=1, offset=page["next_offset"]) == {"tasks": [result], "next_offset": None}
         assert (await listing(runtime, job_id))["tasks"] == [{**result, "prompt": fields["prompt"]}]
+
+        invoke_update = schedules.upsert_scheduled_task.ainvoke
+        update_args = {"runtime": runtime, "job_id": job_id}
+        workspace = user_workspace_dir("owner")
+        workspace.mkdir(parents=True)
+        (workspace / "check.sh").write_text("# test\n")
+        deadline = (utc_now() + timedelta(days=2)).replace(microsecond=0)
+        for field, value, stored_value in (
+            ("max_trigger_count", 3, 3),
+            ("ends_at", deadline.isoformat(), deadline),
+            ("check_script_path", "check.sh", "check.sh"),
+        ):
+            await invoke_update({**update_args, field: value})
+            await invoke_update({**update_args, "name": fields["name"]})
+            async with manager.AsyncSession() as db:
+                assert getattr(await db.get(ScheduledAgentJob, job_id), field) == stored_value
+            cleared = await invoke_update({**update_args, field: None})
+            assert cleared[field] is None
+            async with manager.AsyncSession() as db:
+                assert getattr(await db.get(ScheduledAgentJob, job_id), field) is None
+
         await _assert_single_run_uses_trusted_session(manager, context)
         await _assert_lease_expires_while_waiting(manager, job_id, runtime)
         await _assert_competing_manual_request(manager, sibling["job_id"], job_id)

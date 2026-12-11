@@ -21,12 +21,13 @@ from test.e2e.e2e_helpers import (
     wait_for_consumed_input,
     wait_for_terminal_turn,
 )
+from test.e2e.test_container_agent_execution_e2e import decide_approval, wait_for_action
 from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import send_openai_sse_response, serve_replay_handler
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.repositories.scheduled_tasks import ScheduledAgentRepository
 from yuxi.modules.agents.services.memory_history import MemoryHistoryService
+from yuxi.modules.schedules.repository import ScheduledAgentRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
 
@@ -53,7 +54,7 @@ def _send_schedule_response(handler, model, name, args, call_id, reply="结束")
 
 
 async def test_worker_manages_scheduled_task(e2e_client, e2e_headers):
-    """从真实创建回执取得 ID，验证暂停、局部更新、恢复和软删除。"""
+    """批准新计划后取得创建回执，验证暂停、局部更新、恢复和软删除。"""
     client, headers = e2e_client, e2e_headers
     uid = (await client.get("/api/auth/me", headers=headers)).json()["uid"]
     provider = f"schedule-replay-{uuid.uuid4().hex[:8]}"
@@ -112,12 +113,18 @@ async def test_worker_manages_scheduled_task(e2e_client, e2e_headers):
             response = await client.post(
                 "/api/v1/agents/sessions",
                 headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
-                json={"agent_id": slug, "input": "管理年度检查任务", "title": make_test_session_title("schedule-tools")},
+                json={
+                    "agent_id": slug,
+                    "input": "管理年度检查任务",
+                    "title": make_test_session_title("schedule-tools"),
+                    "tool_approval_mode": "default",
+                },
             )
             assert response.status_code == 201, response.text
             thread_id = response.json()["id"]
             consumed = await wait_for_consumed_input(client, headers, response.json()["yuxi"]["receipt"])
             turn_id = consumed["turn_id"]
+            await _approve_schedule_creation(client, headers, consumed, uid=uid, agent_slug=slug)
             turn = await wait_for_terminal_turn(client, headers, thread_id, turn_id, timeout=90)
             assert turn["status"] == "completed", turn
             assert [item["enabled"] for item in receipts[:4]] == [True, False, False, True]
@@ -437,6 +444,7 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
                     name, args = (
                         "upsert_scheduled_task",
                         {
+                            "job_id": None,
                             "name": "预约检查",
                             "prompt": instruction,
                             "at": due.isoformat(),
@@ -459,7 +467,7 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
     threads = {}
     conn = await asyncpg.connect(postgres_dsn())
 
-    async def chat(label, *, project=None):
+    async def chat(label, *, project=None, approve_creation=False):
         """新建独立的真实会话并等它完成本轮工具管理。"""
         response = await client.post(
             "/api/v1/agents/sessions",
@@ -468,6 +476,7 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
                 "agent_id": slug,
                 "input": label,
                 "title": make_test_session_title("once"),
+                "tool_approval_mode": "default",
                 **({"project_id": project} if project else {}),
             },
         )
@@ -477,6 +486,8 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
         threads[thread] = None
         turn = await wait_for_consumed_input(client, headers, session["yuxi"]["receipt"])
         threads[thread] = turn["turn_id"]
+        if approve_creation:
+            await _approve_schedule_creation(client, headers, turn, uid=uid, agent_slug=slug)
         assert (await wait_for_terminal_turn(client, headers, thread, turn["turn_id"]))["status"] == "completed"
         return thread, session["yuxi"]["project_id"]
 
@@ -486,7 +497,7 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
             slug = await create_lifecycle_agent(
                 client, headers, uid, plugins=["scheduled-tasks"], model_spec=f"{provider}:deterministic-chat"
             )
-            a, project = await chat("创建预约")
+            a, project = await chat("创建预约", approve_creation=True)
             b, _ = await chat("查找预约并改名", project=project)
             assert a != b
             created, edited = receipts["created"], receipts["edited"]
@@ -544,3 +555,19 @@ async def test_once_fires_in_creation_thread_after_another_thread_renames_it(e2e
             if slug:
                 await delete_agent(client, headers, slug)
             await client.delete(f"/api/system/model-providers/{provider}", headers=headers)
+
+
+async def _approve_schedule_creation(client, headers, consumed, *, uid, agent_slug):
+    """核对真实审批等待点和未写入的计划，再提交批准事件。"""
+    thread_id, turn_id = consumed["session_id"], consumed["turn_id"]
+    waitpoint = await wait_for_action(client, headers, thread_id, turn_id)
+    assert (waitpoint["kind"], waitpoint["run_id"]) == ("approval", consumed["run_id"])
+    [call] = waitpoint["calls"]
+    assert call["name"] == "upsert_scheduled_task" and call["args"].get("job_id") is None
+    conn = await asyncpg.connect(postgres_dsn())
+    try:
+        count = await conn.fetchval("SELECT count(*) FROM scheduled_agent_jobs WHERE uid=$1 AND agent_slug=$2", uid, agent_slug)
+        assert count == 0, "批准前不应写入计划"
+    finally:
+        await conn.close()
+    await decide_approval(client, headers, thread_id, turn_id, waitpoint, ["approve"])

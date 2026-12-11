@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.modules.sandbox.container.provider import (
     ContainerSandboxProvider,
     SandboxCapacityError,
@@ -19,6 +18,7 @@ from yuxi.modules.sandbox.container.provider import (
 )
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.shared.datetime import utc_now
 
 
@@ -311,6 +311,25 @@ def test_sweep_drains_legacy_container_without_reusing_it(manager, activity):
     assert engine.inspect_container(legacy) is None
 
 
+def test_sweep_uses_one_shot_expiry_across_purpose_changes(manager):
+    """旧用途的一次性容器仍按清扫期限判定占用和回收。"""
+    value, engine, _ = manager
+    labels = {
+        "yuxi.managed": "true",
+        "yuxi.scope": value.scope,
+        "yuxi.uid": "one",
+        "yuxi.purpose": "legacy-one-shot",
+        "yuxi.expires_at": str(time.time() + 120),
+    }
+    previous = engine.create_container(name=value._container_name("previous"), config={"Labels": labels})["Id"]
+
+    assert value.list_containers()["containers"][0]["active"] is True
+    assert value.sweep_containers() == 0
+    labels["yuxi.expires_at"] = str(time.time() - 1)
+    assert value.sweep_containers() == 1
+    assert engine.inspect_container(previous) is None
+
+
 def test_sweep_continues_after_invalid_snapshot_entry(manager, monkeypatch):
     """单条异常对外可见，后续已终结 Run 的容器仍被回收。"""
     value, engine, _ = manager
@@ -421,3 +440,121 @@ def test_skill_link_initialization_failure_removes_container(manager):
         prepare(value, uid="one", key="run-1", workdir="projects/demo")
     assert engine.container is None
     assert engine.removed == ["cid1"]
+
+
+class _IsolatedEngine(FakeEngine):
+    """记录一次性容器的 exec，并回放命令和探针结果。"""
+
+    def __init__(self, probe: tuple[bytes, int], output: tuple[bytes, bool] = (b"command output", False)):
+        super().__init__()
+        self.execs: list[dict] = []
+        self.starts: list[tuple[str, dict]] = []
+        self.probe = probe
+        self.output = output
+
+    def create_exec(self, container_id, **kwargs):
+        self.execs.append({"container_id": container_id, **kwargs})
+        return f"exec-{len(self.execs)}"
+
+    def start_exec(self, exec_id, **kwargs):
+        self.starts.append((exec_id, kwargs))
+        if exec_id == "exec-1":
+            return self.output
+        return self.probe[0], False
+
+    def inspect_exec(self, exec_id, **kwargs):
+        return self.probe[1]
+
+
+def _isolated_command(**overrides) -> dict:
+    """提供有效的固定 argv、限额和归属。"""
+    return {
+        "operation_id": "fixture-operation",
+        "argv": ["/usr/bin/printf", "%s", "raw 'argument'\n"],
+        "timeout": 20,
+        "output_budget": 32768,
+        "before_start": lambda: "one",
+        **overrides,
+    }
+
+
+def test_isolated_command_uses_guest_command_without_mounts(manager):
+    """一次性命令原样传递 argv，无挂载，完成后回收容器。"""
+    value, _, _ = manager
+    engine = _IsolatedEngine((b'["exited", 0]', 0), output=(b"command output", True))
+    value.engine = engine
+    command = _isolated_command()
+
+    with pytest.raises(SandboxConflictError, match="许可已失效"):
+        value.run_isolated_command(**_isolated_command(before_start=lambda: None))
+    assert engine.created == 0 and engine.execs == []
+
+    result = value.run_isolated_command(**command)
+
+    assert result == {"output": "command output", "exit_code": 0, "truncated": True}
+    config = engine.configs[0]
+    assert config["HostConfig"]["Mounts"] == []
+    assert config["HostConfig"]["NetworkMode"] == value.settings.network
+    assert config["Labels"]["yuxi.purpose"] == "isolated-command"
+    run, probe = engine.execs
+    assert run["cmd"][:3] == ["/usr/bin/python3", "-I", "-c"]
+    assert run["cmd"][5:7] == ["run", "20"]
+    assert run["cmd"][7:] == command["argv"]
+    assert run["workdir"] == "/home/user"
+    assert probe["cmd"][4:6] == [run["cmd"][4], "inspect"]
+    assert probe["workdir"] == "/tmp"
+    assert engine.starts[0][1]["output_budget"] == command["output_budget"]
+    assert engine.removed == ["cid1"]
+    assert engine.container is None
+
+
+def test_isolated_command_maps_timeout_and_rejects_a_mismatched_exit(manager):
+    """超时保持失败退出码；supervisor 与探针不一致时不能当成命中。"""
+    value, _, _ = manager
+    command = _isolated_command()
+    timed_out = _IsolatedEngine((b'["timed_out", null]', 0))
+    value.engine = timed_out
+    assert value.run_isolated_command(**command)["exit_code"] == 124
+    assert timed_out.removed == ["cid1"]
+
+    mismatched = _IsolatedEngine((b'["exited", 0]', 5))
+    value.engine = mismatched
+    with pytest.raises(SandboxError, match="可靠退出状态"):
+        value.run_isolated_command(**command)
+    assert mismatched.removed == ["cid1"]
+
+
+def test_isolated_command_stops_before_start_when_the_owner_changes(manager):
+    """容器准备之后、exec 启动之前许可归属改变时，不发送启动请求。"""
+    value, _, _ = manager
+    engine = _IsolatedEngine((b'["exited", 0]', 0))
+    value.engine = engine
+    answers = iter(("one", "two"))
+    with pytest.raises(SandboxConflictError, match="许可已失效"):
+        value.run_isolated_command(**_isolated_command(before_start=lambda: next(answers)))
+    assert engine.starts == []
+    assert len(engine.execs) == 1
+    assert engine.removed == ["cid1"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"operation_id": "../outside"}, "标识非法"),
+        ({"argv": ["true", "contains\0nul"]}, "参数非法"),
+        ({"argv": ["true", "x" * (96 * 1024)]}, "超出大小限制"),
+        ({"timeout": 0}, "timeout"),
+        ({"output_budget": 0}, "输出限额"),
+    ],
+)
+def test_isolated_command_rejects_invalid_inputs_before_creating_container(manager, overrides, message):
+    """无效参数在检查许可或创建容器前拒绝。"""
+    value, engine, _ = manager
+
+    def unexpected_authorization():
+        """参数校验未完成时无需读取授权。"""
+        pytest.fail("checked authorization for an invalid operation")
+
+    with pytest.raises(SandboxValidationError, match=message):
+        value.run_isolated_command(**_isolated_command(before_start=unexpected_authorization, **overrides))
+    assert engine.created == 0

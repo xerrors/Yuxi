@@ -119,7 +119,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 10 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表；正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 12 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -250,7 +250,28 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
   api uv run --no-sync --no-dev python -m yuxi.migrations.session_commands
 ```
 
-迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
+迁移创建对话命令表。回读版本应为 business 10 / knowledge 2。保持 API 与 worker 停写，继续执行[计划任务迁移](#计划任务迁移)。
+
+### 计划任务迁移
+
+保持 API 与 worker 停写。business 10 或 11 / knowledge 2 的库执行以下迁移。它会为 v10 创建计划字段，为缺少脚本正文列的 v11 补齐该列。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.planned_tasks
+```
+
+回读版本应为 business 12 / knowledge 2。迁移保留已有计划的绑定、排期和执行记录。从 v10 升级时，最大执行次数留空，计数从升级后的触发开始。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
+
+#### Container 计划检查权限
+
+计划任务迁移完成后，按[共享内容更新](#共享内容更新与失败重试)重跑 `app-init`，安装或更新计划检查授权函数。内置 PostgreSQL 自动授权 `yuxi_sandbox`。外部 PostgreSQL 的 `SANDBOX_POSTGRES_URL` 与应用连接指向同一数据库和业务 Schema。`app-init` 的应用角色需要该 Schema 的 `CREATE`，以及 `background_jobs` 和 `scheduled_agent_runs` 的 `SELECT`。重跑 `app-init` 时，该角色须拥有已安装的授权函数。数据库管理员在 `app-init` 完成后、启动 Runner 前为 Runner 角色授予 `EXECUTE`。示例使用默认业务 Schema `public` 和示例角色 `yuxi_runner`。
+
+```sql
+GRANT EXECUTE ON FUNCTION public.yuxi_schedule_check_owner(text, text, text) TO yuxi_runner;
+```
+
+Runner 还需具备该 Schema 的 `USAGE`。授权函数核对后台作业租约、脚本摘要和检查记录状态，返回检查归属。Container Runner 在启动和就绪心跳中用自身数据库角色验证函数可执行。
 
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 

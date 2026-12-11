@@ -19,7 +19,7 @@ import pytest
 from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
 from yuxi.modules.sandbox.command_result import CommandOutput
 from yuxi.modules.sandbox.container.client import ContainerSandboxClient, SandboxRunnerClient
-from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, SandboxConflictError
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
@@ -745,3 +745,30 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         assert not directory.exists()
     finally:
         remove_environment(cli, run_id)
+
+
+def test_isolated_command_preserves_argv_and_cleans_up(manager):
+    """真实一次性容器原样接收参数，报告退出码，完成后回收。"""
+    value, _, _ = manager
+    argument = "a 'quoted' $(exit 7) value\nsecond line"
+    program = """import sys
+from pathlib import Path
+assert not Path('/home/user/workspace/projects/demo/a.txt').exists()
+print(sys.argv[1], end='')
+sys.exit(7)
+"""
+    fields = {
+        "operation_id": uuid.uuid4().hex,
+        "argv": ["/usr/bin/python3", "-I", "-c", program, argument],
+        "timeout": 20,
+        "output_budget": 4096,
+    }
+    before = {container["id"] for container in value.list_containers()["containers"]}
+    with pytest.raises(SandboxConflictError, match="许可已失效"):
+        value.run_isolated_command(before_start=lambda: None, **fields)
+    assert value.run_isolated_command(before_start=lambda: "one", **fields) == {
+        "output": argument,
+        "exit_code": 7,
+        "truncated": False,
+    }
+    assert {container["id"] for container in value.list_containers()["containers"]} == before

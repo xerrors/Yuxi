@@ -118,11 +118,17 @@ Token 趋势按 Run 创建时间归入上海时区的十四个小时、日或周
 
 worker 在 PostgreSQL 事务中领取到期的任务，保存一次触发的指令、原因、计划时间、目标模式和 Thread ID。同一事务推进周期任务的下一次时间，或清空单次任务的下次时间，使其自然结束。一次性计划接受带偏移量的绝对时间，周期计划使用五段 cron 和 IANA 时区。页面手动试跑使用独立触发记录和请求 ID。停机错过多个周期时合并一次；已有未结束的同任务执行时沿用防重叠规则并记录跳过。
 
+带 `check_script_path` 的计划在领取事务登记脚本检查作业，提交后由 ARQ 消费。worker 通过本人 Workspace 的有界文件接口读取 `.sh` 并核对摘要。沙盒在准备环境前和进程启动前复核执行许可。Container 使用一次性容器，出网遵循部署网络配置。检查命中后在计划行锁内登记触发并计次。暂停会撤销尚未登记触发的自动检查，即使随后恢复也不会补跑这些检查。保存计划时，脚本路径或内容摘要变化会撤销尚未登记触发的自动和手动检查。已经启动的脚本可能完成，撤销后会丢弃结果。暂停、截止时间和次数上限都保留已登记触发的派发。手动运行沿用检查与次数限制，可在暂停或自动排期结束时显式发起。
+
+计划模块在领取和结算时判断适用的截止时间和次数上限。检查领取后遇到截止时间或次数上限，已领取的脚本可以执行，结果在结算时作废。
+
+检查脚本每次独立判断条件。退出码为 0 且 stdout 有正文时登记触发。空白输出跳过，非零退出或超出输出上限记为失败。旧 `YUXI_CHECK_RESULT_V1` 输出会提示迁移。迁移时将命中结果直接写到 stdout，条件未命中时保持空输出。
+
 每次实际投递使用触发 ID 幂等接收一条后台 Input，来源为 `scheduled_agent`。模型读到服务端写明的触发原因、计划时间和已保存指令。既有会话按 FIFO 接收 `follow_up`。恢复时先核对接收回执，已接收的 Input 始终关联原触发。复用专属会话或绑定当前会话时，人工待答、审批和暂停会推迟接收，恢复后按原触发重试。指定的当前会话归档、归属改变或权限失效时，历史保留失败原因。Redis/ARQ 在持久接收后负责派发。
 
-定义和会话绑定由 Agent 域管理。每次新建和首次新建后复用沿用任务自身的执行位置；指定当前会话时，后端从工具调用者解析本人、项目、智能体与活动根会话。页面按用户归属查询，Agent 工具进一步限定当前项目和智能体。
+计划域管理定义和执行位置，Agent 域负责会话与输入接收。指定当前会话时，后端从工具调用者解析本人、项目、智能体与活动根会话。页面按用户归属查询，Agent 工具进一步限定当前项目和智能体。
 
-任务详情按每页十条查看全部运行历史，包含失败原因、跳过及排队状态，有对应会话时可跳转。`GET /api/scheduled-tasks/{job_id}/runs` 是产品内部接口，按当前用户归属查询，支持 `limit`（1–100，默认 10）与非负 `offset`，返回 `items/total/limit/offset`；未知、其他用户及已软删除任务均返回 404。排序使用计划触发时间和 ID 倒序；新记录可能使相邻 offset 页移动，刷新从第一页重读，不承诺跨请求快照。历史读取不改变调度或执行状态。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/scheduled_tasks.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
+计划定义的 `schedule_enabled` 保存用户开关，`status`、`stop_reason` 和下次时间反映当前可调度状态。截止时间内没有剩余排期时，计划显示已结束。任务详情可分别查看检查和已登记执行。`GET /api/scheduled-tasks/{job_id}/runs` 按用户归属查询，支持 `kind=all|check|execution`、`limit`（1–100，默认 10）和非负 `offset`。页面与工具在分页前使用同一阶段筛选。命中并登记的记录归入执行视图。历史缺少阶段信息的记录保留在全部视图中。未知、其他用户及已软删除任务均返回 404。新记录可能使相邻 offset 页移动，刷新从第一页重读。实现与验证见 [repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/schedules/repository.py) 和[HTTP 分页回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_scheduled_agent_history.py)。
 
 ## 恢复和失败
 

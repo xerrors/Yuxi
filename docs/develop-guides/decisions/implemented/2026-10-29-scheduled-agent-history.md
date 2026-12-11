@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：backend/yuxi/modules/agents/repositories/scheduled_tasks.py
+Owner：backend/yuxi/modules/schedules/repository.py
 
 ## 问题
 
@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/repositories/scheduled_tasks.py
 
 产品 HTTP 入口按任务读取执行历史，service 复用现有执行投影，repository 在当前用户拥有的任务范围内按 scheduled_for、ID 倒序分页。使用现有 limit/offset 习惯并返回总数；未知任务与其他用户任务都返回 404，参数限量。记录保留提交失败、跳过、队列及当前顶层执行状态；会话不存在时不生成可点击入口。
 
-任务详情独立加载历史，使用固定页大小、上一页/下一页和总数；切换任务、刷新、立即执行后重载，并拒绝迟到响应覆盖新选择。加载、空和错误状态可识别，错误可重试。定义列表现只读任务配置。后续变更及智能体可读取的摘要范围见[定时任务插件决策](./2026-11-28-schedule-tools.md)。
+任务详情独立加载历史，使用固定页大小、上一页/下一页和总数；切换任务、刷新、立即执行后重载，并拒绝迟到响应覆盖新选择。加载、空和错误状态可识别，错误可重试。列表读取任务配置和自动检查的暂停状态。后续变更及智能体可读取的摘要范围见[定时任务插件决策](./2026-11-28-schedule-tools.md)。
 
 ## 替代方案
 

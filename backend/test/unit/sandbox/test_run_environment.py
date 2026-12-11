@@ -1,15 +1,19 @@
 """独立操作的环境变量与资源边界。"""
 
+import asyncio
 import json
 import struct
 from contextlib import contextmanager
+from threading import Event
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from yuxi.modules.sandbox.cube.adapter import Environment, connect_events
+from yuxi.modules.sandbox.cube.adapter import CubeAdapter, Environment, connect_events
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.managed_process import CommandIdentity, ProcessProbeResult
+from yuxi.shared.errors import StateConflictError
 
 
 @pytest.fixture
@@ -28,6 +32,7 @@ def provider(monkeypatch):
 
     repository = SimpleNamespace(
         user_lock=user_lock,
+        connect=lambda: None,
         environment=lambda *args: {"generation": 1},
         add_command=lambda *args: None,
         finish_command=lambda *args: None,
@@ -129,3 +134,100 @@ def test_stale_managed_command_cannot_reach_a_new_cube_generation():
     identity = CommandIdentity("a" * 32, "one", "thread")
     ref = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": "b" * 32, "pgid": 4242}
     assert value.probe_managed(identity, ref, "cancelled") == ProcessProbeResult("unknown")
+
+
+@pytest.mark.parametrize("revoke_at", [None, "before_prepare", "after_connect"])
+async def test_isolated_cube_command_only_starts_with_current_authorization(provider, monkeypatch, revoke_at):
+    """回读 envd 启动参数，环境准备前与建连后均可拒绝命令。"""
+    allowed = revoke_at != "before_prepare"
+    launches = []
+    argv = ["/usr/bin/python3", "-I", "-c", "print('out', end='')", "a 'quoted' $value"]
+
+    def prepare(*args):
+        """初始授权无效时不得分配或唤醒 VM。"""
+        assert allowed
+        return Environment("fixture", "", "")
+
+    def authorize() -> None:
+        """模拟业务调用方复核本次命令的执行许可。"""
+        if not allowed:
+            raise StateConflictError("命令许可已撤销")
+
+    def start(request):
+        """回放 envd 的真实输出帧和退出协议。"""
+        assert request.url.path == "/process.Process/Start"
+        launches.append(json.loads(request.content[5:]))
+        bodies = (b'{"event":{"data":{"stdout":"b3V0"}}}', b'{"event":{"end":{"exitCode":7}}}')
+        frames = b"".join(struct.pack(">BI", 0, len(body)) + body for body in bodies)
+        return httpx.Response(200, stream=httpx.ByteStream(frames))
+
+    def connect(_environment):
+        """模拟连接完成时的租约状态，并使用真实适配器拼装启动请求。"""
+        nonlocal allowed
+        allowed = revoke_at != "after_connect"
+        return SimpleNamespace(
+            close=lambda: None,
+            get_host=lambda _port: "envd.test",
+            _build_data_client=lambda: httpx.Client(transport=httpx.MockTransport(start)),
+        )
+
+    adapter = object.__new__(CubeAdapter)
+    monkeypatch.setattr(provider, "_ensure", prepare)
+    monkeypatch.setattr(adapter, "connect", connect)
+    monkeypatch.setattr(adapter, "cancel_internal_command", provider.adapter.cancel_internal_command)
+    provider.adapter = adapter
+    operation = provider.run_isolated_command(uid="fixture", argv=argv, timeout=10, output_budget=2, before_start=authorize)
+
+    if revoke_at:
+        with pytest.raises(StateConflictError, match="命令许可已撤销"):
+            await operation
+        assert not launches
+        return
+
+    assert await operation == ("ou", 7, True)
+    (launch,) = launches
+    assert launch["stdin"] is False
+    assert launch["process"]["args"][2:] == ["wrap", *argv]
+    assert launch["process"]["cwd"] == "/tmp"
+    assert set(launch["process"]["envs"]) == {"YUXI_EXECUTION_ID"}
+
+
+async def test_isolated_cube_cancellation_during_authorization_waits_for_cleanup(provider, monkeypatch, tmp_path):
+    """取消发生在启动授权查询期间时，阻止迟到的启动并结清持久句柄。"""
+    loop = asyncio.get_running_loop()
+    authorizing_start = asyncio.Event()
+    resume_authorization = Event()
+    connected = Event()
+    published = tmp_path / "started"
+    pending = set()
+
+    def authorize() -> None:
+        """只在发送来宾启动之前模拟慢查询。"""
+        if connected.is_set():
+            loop.call_soon_threadsafe(authorizing_start.set)
+            assert resume_authorization.wait(5)
+
+    def stream(*args, before_start, **kwargs):
+        """来宾启动请求留下可回读的标记。"""
+        connected.set()
+        before_start()
+        published.touch()
+        yield {"end": {"exitCode": 0}}
+
+    monkeypatch.setattr(provider.adapter, "stream_internal_command", stream)
+    monkeypatch.setattr(provider.repository, "add_command", lambda conn, row: pending.add(row["id"]))
+    monkeypatch.setattr(provider.repository, "finish_command", lambda uid, command_id: pending.remove(command_id))
+    operation = asyncio.create_task(
+        provider.run_isolated_command(uid="fixture", argv=["/bin/true"], timeout=10, output_budget=256, before_start=authorize)
+    )
+    try:
+        await asyncio.wait_for(authorizing_start.wait(), 5)
+        operation.cancel()
+        await asyncio.sleep(0)
+        assert pending and not operation.done()
+    finally:
+        resume_authorization.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    assert not published.exists() and not pending

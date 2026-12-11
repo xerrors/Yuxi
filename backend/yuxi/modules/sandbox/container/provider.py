@@ -14,7 +14,8 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
@@ -51,6 +52,8 @@ MAX_TIMEOUT_SECONDS = 3600
 RESERVED_ENV_KEYS = frozenset({"YUXI_EXECUTION_ID", "YUXI_RUN_ID", "YUXI_UID"})
 CONTAINER_NAME_PREFIX = "yuxi-sandbox-"
 _INIT_PERSONAL_SKILLS = f"mkdir -p /home/user/.agents && ln -sT {PERSONAL_SKILLS_PATH} /home/user/.agents/skills"
+_ISOLATED_COMMAND_ENV = ["HOME=/home/user", "TMPDIR=/tmp", "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]
+_ISOLATED_ARGV_MAX_BYTES = 96 * 1024
 
 _SKILL_EXEC_WRAPPER = """import os,signal,subprocess,sys,time
 from pathlib import Path
@@ -107,6 +110,15 @@ class SandboxCapacityError(SandboxError):
     status_code = 429
 
 
+def _isolated_command_exit(result: ProcessProbeResult) -> int:
+    """转换已确认的来宾终态，超时使用退出码 124。"""
+    if result.status == "exited" and type(result.exit_code) is int:
+        return result.exit_code
+    if result.status == "timed_out":
+        return 124
+    raise SandboxError("一次性命令未取得可靠退出状态")
+
+
 class ContainerSandboxProvider:
     """只由 runner 进程装配，是容器生命周期的唯一 Owner。"""
 
@@ -123,6 +135,7 @@ class ContainerSandboxProvider:
         self._exec_lock = threading.Lock()
         self._lock_guard = threading.Lock()
         self._environment_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._isolated_command_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._capacity_lock = threading.Lock()
         self._active_execs: set[tuple[str, str]] = set()
         self.local_data_root = self._local_root(settings.data_mount)
@@ -232,31 +245,19 @@ print(json.dumps({
 }))
 """
         command = shlex.join(["/usr/bin/python3", "-I", "-c", code, json.dumps(digests)])
-        config = self._runtime_config([], network="none")
-        config["Labels"] = {
-            "yuxi.managed": "true",
-            "yuxi.scope": self.scope,
-            "yuxi.uid": workspace_uid_dirname(uid),
-            "yuxi.purpose": "env-verify",
-            "yuxi.expires_at": str(time.time() + 120),
-        }
-        with self._capacity_lock:
-            if self._running_count() >= self.settings.max_containers:
-                raise SandboxCapacityError("容器并发已达到部署上限")
-            container_id = self.engine.create_container(name=self._container_name(f"env-verify-{ref}"), config=config)["Id"]
-            try:
-                self.engine.start_container(container_id)
-            except Exception:
-                self.engine.remove_container(container_id)
-                raise
-
-        try:
+        with self._unmounted_container(
+            name=f"env-verify-{ref}",
+            uid=uid,
+            purpose="env-verify",
+            network="none",
+            lifetime=120,
+        ) as (container_id, user):
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=guest_run_command(ref, command=command, timeout=30),
+                cmd=guest_run_command(ref, argv=["/bin/bash", "-lc", command], timeout=30),
                 env=[f"{GUEST_ENV_PREFIX}{entry}" for entry in env],
                 workdir="/home/user",
-                user=config["User"],
+                user=user,
             )
             output, truncated = self.engine.start_exec(exec_id, read_timeout=35, output_budget=32_768, deadline=time.monotonic() + 35)
             if self.engine.inspect_exec(exec_id) != 0 or truncated:
@@ -272,8 +273,60 @@ print(json.dumps({
             ):
                 raise SandboxError("环境变量验证结果无效")
             return matches
-        finally:
-            self.engine.remove_container(container_id)
+
+    def run_isolated_command(
+        self,
+        *,
+        operation_id: str,
+        argv: list[str],
+        timeout: int,
+        output_budget: int,
+        before_start: Callable[[], str | None],
+    ) -> dict:
+        """在无挂载的一次性容器运行 argv，准备前和启动前核对许可归属。"""
+        self._validate_isolated_command(operation_id, argv, timeout, output_budget)
+        with self._named_lock(self._isolated_command_locks, operation_id):
+            owner = before_start()
+            if not isinstance(owner, str) or not owner.strip():
+                raise SandboxConflictError("一次性命令的启动许可已失效")
+            uid = self._validate_uid(owner)
+            ref = uuid.uuid4().hex
+            # 清扫期限覆盖来宾超时与启动、探针所需时间。
+            with self._unmounted_container(
+                name=f"isolated-{ref}",
+                uid=uid,
+                purpose="isolated-command",
+                network=self.settings.network,
+                lifetime=max(120, timeout + 100),
+            ) as (container_id, user):
+                exec_id = self.engine.create_exec(
+                    container_id,
+                    cmd=guest_run_command(ref, argv=argv, timeout=timeout),
+                    env=_ISOLATED_COMMAND_ENV,
+                    workdir="/home/user",
+                    user=user,
+                )
+                if before_start() != owner:
+                    raise SandboxConflictError("一次性命令的启动许可已失效")
+                output, truncated = self.engine.start_exec(
+                    exec_id,
+                    read_timeout=timeout + 5,
+                    output_budget=output_budget,
+                    deadline=time.monotonic() + timeout + 5,
+                )
+                supervisor_exit = self.engine.inspect_exec(exec_id)
+                try:
+                    probed = self._read_command_probe(container_id, ref, "inspect", label="一次性命令")
+                except (EngineError, SandboxError):
+                    raise
+                except RuntimeError as exc:
+                    raise SandboxError("一次性命令未取得可靠退出状态") from exc
+                result = confirm_command_exit(probed, supervisor_exit)
+                return {
+                    "output": output.decode("utf-8", errors="replace"),
+                    "exit_code": _isolated_command_exit(result),
+                    "truncated": truncated,
+                }
 
     def prepare_managed(self, request: CommandRequest, ref: str) -> dict:
         """在环境锁内确认挂载并分配 exec 句柄，不启动来宾进程。"""
@@ -291,7 +344,7 @@ print(json.dumps({
             container_id = self._ensure_environment(identity.uid, identity.environment_key, workdir, name)
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=guest_run_command(ref, command=request.command, timeout=request.timeout),
+                cmd=guest_run_command(ref, argv=request.argv, timeout=request.timeout),
                 env=[f"{GUEST_ENV_PREFIX}{entry}" for entry in env],
                 workdir=cwd,
                 user=f"{self.settings.run_uid}:{self.settings.run_gid}",
@@ -336,20 +389,10 @@ print(json.dumps({
         info = self._managed_container(identity, resource)
         if info is None or not self._container_running(info):
             return ProcessProbeResult("unknown")
-        exec_id = self.engine.create_exec(
-            resource["container_id"],
-            cmd=guest_probe_command(resource["ref"], mode),
-            env=[],
-            workdir="/tmp",
-            user=f"{self.settings.run_uid}:{self.settings.run_gid}",
-        )
-        # 仅控制探针输出协议回执，原 exec 的 inspect 断开时仍能核实进程组。
-        output, truncated = self.engine.start_exec(exec_id, read_timeout=5, output_budget=128, deadline=time.monotonic() + 5)
-        if truncated:
-            raise SandboxError("容器内命令状态超出探针限制")
-        result = parse_command_probe(output)
+        result = self._read_command_probe(resource["container_id"], resource["ref"], mode, label="容器内命令")
         if mode == "purge" or result.status == "running":
             return result
+        # 原 exec 记录已清除时，来宾探针仍能核实进程组。
         try:
             original = self.engine.exec_status(resource["exec_id"])
         except EngineError as exc:
@@ -378,6 +421,20 @@ print(json.dumps({
         """终态提交后释放原容器的来宾回执，容器由空闲巡检回收。"""
         if resource is not None:
             self.probe_managed(identity, resource, "purge")
+
+    def _read_command_probe(self, container_id: str, ref: str, mode: str, *, label: str) -> ProcessProbeResult:
+        """以固定的时间和输出预算读取来宾探针回执。"""
+        exec_id = self.engine.create_exec(
+            container_id,
+            cmd=guest_probe_command(ref, mode),
+            env=[],
+            workdir="/tmp",
+            user=f"{self.settings.run_uid}:{self.settings.run_gid}",
+        )
+        output, truncated = self.engine.start_exec(exec_id, read_timeout=5, output_budget=128, deadline=time.monotonic() + 5)
+        if truncated:
+            raise SandboxError(f"{label}状态超出探针限制")
+        return parse_command_probe(output)
 
     def _managed_container(self, identity: CommandIdentity, resource: dict) -> dict | None:
         """只接受同一会话环境的原 Docker 容器。"""
@@ -411,7 +468,7 @@ print(json.dumps({
             container_id = info["Id"]
             last_active = None
             idle_deadline = None
-            if labels.get("yuxi.purpose") in {"skill-fetch", "env-verify"}:
+            if self._is_one_shot(labels):
                 active = state == "running"
             else:
                 active, last_active = self._container_activity(container_id, labels)
@@ -543,7 +600,7 @@ print(json.dumps({
 
         now = time.time()
         purpose = labels.get("yuxi.purpose")
-        if purpose in {"skill-fetch", "env-verify"}:
+        if self._is_one_shot(labels):
             if self._label_timestamp(labels, "yuxi.expires_at") > now:
                 return False
         elif purpose == "session":
@@ -574,6 +631,11 @@ print(json.dumps({
             return active, observed
         created = self._label_timestamp(labels, "yuxi.created_at")
         return active, datetime.fromtimestamp(created, tz=UTC) if created > 0 else None
+
+    @staticmethod
+    def _is_one_shot(labels: dict) -> bool:
+        """用清扫期限识别一次性容器，包含升级前登记的容器。"""
+        return labels.get("yuxi.purpose") != "session" and "yuxi.expires_at" in labels
 
     @staticmethod
     def _label_timestamp(labels: dict, key: str) -> float:
@@ -664,6 +726,32 @@ print(json.dumps({
         config["Labels"] = labels
         return config
 
+    @contextmanager
+    def _unmounted_container(self, *, name: str, uid: str, purpose: str, network: str, lifetime: int) -> Iterator[tuple[str, str]]:
+        """在容量锁内分配无挂载容器，启动失败或操作退出后回收。"""
+        config = self._runtime_config([], network=network)
+        with self._capacity_lock:
+            if self._running_count() >= self.settings.max_containers:
+                raise SandboxCapacityError("容器并发已达到部署上限")
+            config["Labels"] = {
+                "yuxi.managed": "true",
+                "yuxi.scope": self.scope,
+                "yuxi.uid": workspace_uid_dirname(uid),
+                "yuxi.purpose": purpose,
+                "yuxi.expires_at": str(time.time() + lifetime),
+            }
+            container_id = self.engine.create_container(name=self._container_name(name), config=config)["Id"]
+            try:
+                self.engine.start_container(container_id)
+            except Exception:
+                self.engine.remove_container(container_id)
+                raise
+
+        try:
+            yield container_id, config["User"]
+        finally:
+            self.engine.remove_container(container_id)
+
     def _runtime_config(self, mounts: list[dict], *, network: str) -> dict:
         """复用沙盒资源限制和固定用户，挂载由调用者选择。"""
         return {
@@ -693,6 +781,24 @@ print(json.dumps({
                 "IpcMode": "private",
             },
         }
+
+    @staticmethod
+    def _validate_isolated_command(operation_id: str, argv: list[str], timeout: int, output_budget: int) -> None:
+        """校验一次性命令的标识、来宾参数和执行限额。"""
+        if not isinstance(operation_id, str) or COMMAND_ID_PATTERN.fullmatch(operation_id) is None:
+            raise SandboxValidationError("一次性命令标识非法")
+        if not isinstance(argv, list) or not argv or not argv[0] or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
+            raise SandboxValidationError("一次性命令参数非法")
+        try:
+            argv_bytes = sum(len(arg.encode()) + 1 for arg in argv)
+        except UnicodeEncodeError:
+            raise SandboxValidationError("一次性命令参数非法") from None
+        if argv_bytes > _ISOLATED_ARGV_MAX_BYTES:
+            raise SandboxValidationError("一次性命令参数超出大小限制")
+        if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+            raise SandboxValidationError(f"timeout 必须在 1 到 {MAX_TIMEOUT_SECONDS} 之间")
+        if type(output_budget) is not int or output_budget <= 0:
+            raise SandboxValidationError("输出限额必须为正整数")
 
     @staticmethod
     def _validate_command(command_id: str, command: str, timeout_seconds: int) -> None:
@@ -796,11 +902,15 @@ print(json.dumps({
 
     def _environment_lock(self, name: str) -> threading.Lock:
         """同一环境的创建与回收串行，空闲锁由弱引用自动释放。"""
+        return self._named_lock(self._environment_locks, name)
+
+    def _named_lock(self, locks: WeakValueDictionary[str, threading.Lock], name: str) -> threading.Lock:
+        """按名称复用互斥锁，不再引用时由弱引用释放。"""
         with self._lock_guard:
-            lock = self._environment_locks.get(name)
+            lock = locks.get(name)
             if lock is None:
                 lock = threading.Lock()
-                self._environment_locks[name] = lock
+                locks[name] = lock
             return lock
 
     def _trusted_env(self, envs: dict[str, str], *, command_id: str, uid: str) -> list[str]:

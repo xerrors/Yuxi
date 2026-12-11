@@ -301,6 +301,8 @@ class CubeAdapter:
         envs: dict[str, str] | None = None,
         timeout: float = 180,
         stdin_data: bytes | None = None,
+        *,
+        before_start: Callable[[], None] | None = None,
     ) -> Iterator[dict]:
         """为 sandbox_commands 创建独立进程组。child 原样交给来宾 wrap。"""
         payload = {
@@ -313,7 +315,7 @@ class CubeAdapter:
             "stdin": stdin_data is not None,
         }
         with closing(self.connect(environment)) as sandbox:
-            yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data)
+            yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data, before_start=before_start)
 
     def cancel_internal_command(
         self, environment: Environment, pgid: int | None, execution_id: str, *, terminal_confirmed: bool = False

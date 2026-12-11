@@ -55,6 +55,13 @@ JOB_DEFINITIONS = {
     definition.job_type: definition
     for definition in (
         JobDefinition(
+            "scheduled_script_check",
+            "yuxi.modules.schedules.script_checks",
+            "run_script_check_job",
+            success_function="finish_schedule_script",
+            failure_function="fail_schedule_script",
+        ),
+        JobDefinition(
             "knowledge_ingest",
             "yuxi.modules.knowledge.services.background_jobs",
             "run_knowledge_ingest",

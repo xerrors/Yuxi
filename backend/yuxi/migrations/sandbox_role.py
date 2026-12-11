@@ -6,17 +6,23 @@ import psycopg
 from psycopg import sql
 
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
+from yuxi.modules.schedules.script_check_authorization import SCHEDULE_CHECK_OWNER_FUNCTION, scheduled_check_owner_query
 
 
 async def ensure_sandbox_role(backend: str) -> None:
-    """外部数据库由部署方授权，内置库只授权 Runner 需要的命令与资源操作。"""
+    """安装 Runner 授权入口。内置库自动授权，外部库由部署方管理角色。"""
     password = os.getenv("SANDBOX_POSTGRES_PASSWORD")
-    if not password or os.getenv("SANDBOX_POSTGRES_URL"):
+    builtin_role = bool(password) and not os.getenv("SANDBOX_POSTGRES_URL")
+    if not builtin_role and backend != "container":
         return
     async with await psycopg.AsyncConnection.connect(postgres_conninfo(os.environ["POSTGRES_URL"])) as conn:
+        if not builtin_role:
+            await sync_schedule_check_authorization(conn, runner_role=None, enabled=True)
+            return
         role = await conn.execute("SELECT 1 FROM pg_roles WHERE rolname='yuxi_sandbox'")
         if not await role.fetchone():
             await conn.execute(sql.SQL("CREATE ROLE yuxi_sandbox LOGIN PASSWORD {}").format(sql.Literal(password)))
+        await sync_schedule_check_authorization(conn, runner_role="yuxi_sandbox", enabled=backend == "container")
         # 切回 Container 后撤回 Cube 专用的资源权限。
         if backend != "cube":
             await conn.execute("REVOKE ALL ON user_sandboxes, sandbox_commands FROM yuxi_sandbox")
@@ -28,3 +34,21 @@ async def ensure_sandbox_role(backend: str) -> None:
         if backend == "cube":
             await conn.execute("GRANT SELECT, INSERT, UPDATE ON user_sandboxes TO yuxi_sandbox")
             await conn.execute("GRANT SELECT, DELETE ON sandbox_commands TO yuxi_sandbox")
+
+
+async def sync_schedule_check_authorization(conn: psycopg.AsyncConnection, *, runner_role: str | None, enabled: bool) -> None:
+    """限定 Runner 只能复核检查归属，函数使用安装时的业务 Schema。"""
+    (schema,) = await (await conn.execute("SELECT current_schema()")).fetchone()
+    function = sql.SQL("{}(text, text, text)").format(sql.Identifier(schema, SCHEDULE_CHECK_OWNER_FUNCTION))
+    body = sql.Literal(scheduled_check_owner_query(schema=schema).as_string(conn))
+    await conn.execute(
+        sql.SQL(
+            "CREATE OR REPLACE FUNCTION {} RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO pg_catalog, pg_temp AS {}"
+        ).format(function, body)
+    )
+    await conn.execute(sql.SQL("REVOKE ALL ON FUNCTION {} FROM PUBLIC").format(function))
+    if runner_role is not None:
+        if enabled:
+            await conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(function, sql.Identifier(runner_role)))
+        else:
+            await conn.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM {}").format(function, sql.Identifier(runner_role)))

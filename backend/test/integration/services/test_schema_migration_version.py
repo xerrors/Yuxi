@@ -205,7 +205,6 @@ async def test_session_command_upgrade_from_business_nine() -> None:
         async with engine.connect() as conn:
             applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
         await upgrade_session_commands(manager)
-        await require_current_schema(manager)
         assert await get_schema_versions(manager) == {"business": 10, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
 
         async with engine.connect() as conn:

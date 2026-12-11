@@ -97,3 +97,18 @@ def test_always_trust_mode_does_not_build_approval_middleware():
 def test_unknown_tool_approval_mode_is_rejected():
     with pytest.raises(ValueError, match="不支持的 tool_approval_mode"):
         normalize_tool_approval_mode("unknown")
+
+
+@pytest.mark.parametrize(
+    ("args", "requires_approval"),
+    [
+        ({"cron_expression": "0 9 * * *"}, True),
+        ({"job_id": None, "check_script_path": "check.sh"}, True),
+        ({"job_id": "existing", "check_script_path": "check.sh"}, False),
+        ({"job_id": "existing", "resume": True}, False),
+    ],
+)
+def test_default_mode_requires_approval_for_creating_scheduled_tasks(args, requires_approval):
+    """计划审批以创建为边界，与脚本配置无关。"""
+    predicate = create_tool_approval_middleware("default").interrupt_on["upsert_scheduled_task"]["when"]
+    assert predicate(SimpleNamespace(tool_call={"args": args})) is requires_approval

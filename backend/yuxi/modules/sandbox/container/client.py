@@ -28,16 +28,16 @@ class SandboxRunnerClient:
 
     def fetch_skills(self, *, uid: str, request_id: str, args: list[str]) -> dict:
         """专用 CLI 获取请求不创建业务 Run，也不接受任意 shell 命令。"""
-        return self._json("POST", f"/v1/skill-fetches/{request_id}", timeout=390, payload={"uid": uid, "args": args})
+        return self.request_json("POST", f"/v1/skill-fetches/{request_id}", timeout=390, payload={"uid": uid, "args": args})
 
     def verify_env(self, uid: str, expected: dict[str, str]) -> dict[str, bool]:
         """只发送期望摘要，读取固定探针的匹配结果。"""
         digests = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in expected.items()}
-        return self._json("POST", "/v1/environment-verifications", timeout=90, payload={"uid": uid, "digests": digests})
+        return self.request_json("POST", "/v1/environment-verifications", timeout=90, payload={"uid": uid, "digests": digests})
 
     def list(self) -> list[dict]:
         """列出 runner 标记为受管的全部容器。"""
-        payload = self._json("GET", "/v1/containers", timeout=15)
+        payload = self.request_json("GET", "/v1/containers", timeout=15)
         containers = payload.get("containers") if isinstance(payload, dict) else None
         if not isinstance(containers, list) or any(
             not isinstance(item, dict) or not isinstance(item.get("active"), bool) for item in containers
@@ -47,7 +47,7 @@ class SandboxRunnerClient:
 
     def workspace_mount_owners(self) -> set[str]:
         """读取持有挂载的用户目录名，不查询命令占用。"""
-        payload = self._json("GET", "/v1/workspace-mount-owners", timeout=15)
+        payload = self.request_json("GET", "/v1/workspace-mount-owners", timeout=15)
         owners = payload.get("owners")
         if not isinstance(owners, list) or any(not isinstance(owner, str) or not owner for owner in owners):
             raise UpstreamError("容器执行服务返回了无效的工作区挂载归属")
@@ -55,14 +55,14 @@ class SandboxRunnerClient:
 
     def stats(self) -> dict[str, int]:
         """读取受管容器计数。"""
-        payload = self._json("GET", "/v1/stats", timeout=15)
+        payload = self.request_json("GET", "/v1/stats", timeout=15)
         active = payload.get("active_containers")
         total = payload.get("total_containers")
         if not isinstance(active, int) or not isinstance(total, int) or active < 0 or total < active:
             raise UpstreamError("容器执行服务返回了无效的统计结果")
         return {"active_vms": active, "total_vms": total}
 
-    def _json(
+    def request_json(
         self,
         method: str,
         path: str,
@@ -70,7 +70,9 @@ class SandboxRunnerClient:
         timeout: int,
         payload: dict | None = None,
     ) -> dict:
-        """只接受 JSON 对象，避免把协议错误当成执行成功。"""
+        """向同一 Runner 的内部路由发送请求并读取 JSON 对象。"""
+        if not path.startswith("/v1/"):
+            raise ValueError("Runner 请求必须使用内部路由")
         response = self._request(
             method,
             path,
@@ -163,7 +165,7 @@ class ContainerSandboxClient:
             safe_uid = workspace_uid_dirname(uid)
             for item in self.client.list():
                 labels = item.get("labels", {})
-                if labels.get("yuxi.uid") == safe_uid and labels.get("yuxi.purpose") not in {"skill-fetch", "env-verify"}:
+                if labels.get("yuxi.uid") == safe_uid and "yuxi.expires_at" not in labels:
                     containers.append(item)
             if any(item.get("state") != "running" for item in containers):
                 error = "存在已停止的容器，下一次执行会创建新的会话环境"
