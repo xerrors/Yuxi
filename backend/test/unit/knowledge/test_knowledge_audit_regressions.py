@@ -41,6 +41,69 @@ async def test_parsed_csv_qa_keeps_only_data_rows_and_source_lines(tmp_path):
     assert records[0]["start_line"] == records[0]["end_line"]
 
 
+async def test_office_chart_without_bitmap_keeps_text_and_following_image(tmp_path):
+    """图表没有位图：保留图表数据，去掉它的占位，后续真实图片仍对应自己的位置。"""
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, Reference
+    from PIL import Image
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide.shapes.title.text = "Quarterly sales"
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Q1", "Q2", "Q3"]
+    chart_data.add_series("Sales", (8.2, 3.2, 1.4))
+    slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(2), Inches(4), Inches(3), chart_data)
+    picture = BytesIO()
+    Image.new("RGB", (4, 4), "red").save(picture, format="PNG")
+    picture.seek(0)
+    slide.shapes.add_picture(picture, Inches(6), Inches(2))
+    presentation.save(tmp_path / "chart.pptx")
+
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in [("Quarter", "Sales"), ("Q1", 8.2), ("Q2", 3.2), ("Q3", 1.4)]:
+        sheet.append(row)
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=4), titles_from_data=True)
+    chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=4))
+    sheet.add_chart(chart, "D2")
+    workbook.save(tmp_path / "chart.xlsx")
+
+    pptx_markdown = (await parse(tmp_path / "chart.pptx", tmp_path / "pptx")).markdown_path.read_text(encoding="utf-8")
+    assert "<!-- image -->" not in pptx_markdown
+    assert pptx_markdown.count("![image](") == 1
+    assert "| Q1 |     8.2 |" in pptx_markdown
+    assert pptx_markdown.index("| Q3 |     1.4 |") < pptx_markdown.index("![image](images/figure-002.png)")
+
+    xlsx_markdown = (await parse(tmp_path / "chart.xlsx", tmp_path / "xlsx")).markdown_path.read_text(encoding="utf-8")
+    assert "<!-- image -->" not in xlsx_markdown
+    assert "![image](" not in xlsx_markdown
+    assert "| Q1 |     8.2 |" in xlsx_markdown
+
+
+async def test_office_picture_without_image_or_chart_data_still_fails(tmp_path, monkeypatch):
+    """图表豁免只针对带图表数据的 picture，真实缺图仍拒绝整个结果。"""
+    from docling_core.types.doc import DoclingDocument
+
+    from yuxi.infrastructure.document_parsing import parser as parser_module
+
+    document = DoclingDocument(name="slides")
+    document.add_picture()
+    monkeypatch.setattr(parser_module, "_convert_office_document", lambda _path: document)
+    source = tmp_path / "slides.pptx"
+    source.write_bytes(b"pptx")
+
+    with pytest.raises(ValueError, match="Office 图片缺少图像数据: 0"):
+        await parse(source, tmp_path / "parsed")
+
+
 @pytest.mark.parametrize(
     "method,kwargs",
     [
