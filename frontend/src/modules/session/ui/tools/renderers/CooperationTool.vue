@@ -10,8 +10,8 @@
   <div v-else class="cooperation-event">
     <div class="cooperation-event-row">
       <component :is="eventIcon" :size="15" class="event-icon" aria-hidden="true" />
-      <span class="event-action">{{ action }}</span>
-      <span class="event-targets">
+      <span class="event-action">{{ waitingForDispatchedTasks ? '等待本轮派发的任务' : action }}</span>
+      <span v-if="targets.length" class="event-targets">
         <template v-for="(target, index) in targets" :key="target.sessionId || index">
           <component
             :is="target.sessionId && cooperationView ? 'button' : 'span'"
@@ -26,10 +26,10 @@
         </template>
       </span>
       <span v-if="status === 'error'" class="event-state">操作失败</span>
-      <span v-else-if="status === 'waiting'" class="event-state">等待中</span>
-      <span v-else-if="status === 'running'" class="event-state">进行中</span>
+      <span v-else-if="status === 'waiting' && !waitingForDispatchedTasks" class="event-state">等待中</span>
+      <span v-else-if="status === 'running' && !waitingForDispatchedTasks" class="event-state">进行中</span>
       <span v-else-if="status === 'incomplete'" class="event-state">已中断</span>
-      <span v-else-if="timedOut" class="event-state">等待超时</span>
+      <span v-else-if="waitReasonLabel" class="event-state">{{ waitReasonLabel }}</span>
     </div>
   </div>
 </template>
@@ -40,7 +40,11 @@ import { CirclePlus, Clock, Workflow, Send, Square, CircleAlert } from '@lucide/
 import BaseToolCall from '../BaseToolCall.vue'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { getToolCallId, getToolCallStatus, parseToolCallArgs, parseToolCallResult } from '@/modules/session/model/toolCallProjection'
-import { COOPERATION_ACTIONS, getCooperationToolTargets } from '@/modules/session/model/cooperationToolView'
+import {
+  COOPERATION_ACTIONS,
+  getCooperationToolTargets,
+  getCooperationWaitReason
+} from '@/modules/session/model/cooperationToolView'
 
 const props = defineProps({
   toolCall: { type: Object, required: true },
@@ -64,10 +68,23 @@ const listScope = computed(() => {
   const scope = result?.scope || parseToolCallArgs(props.toolCall).scope || (listSessions.value ? 'all' : 'project')
   return scope === 'all' ? '历史' : '本项目'
 })
-const timedOut = computed(() => calls.value.some((call) => parseToolCallResult(call)?.wait_timed_out))
+const waitReasonLabels = {
+  inputs_finished: '任务已结束',
+  results_ready: '结果已就绪',
+  nothing_to_wait_for: '本轮暂无待办任务',
+  user_message: '收到用户补充',
+  session_message: '收到协作消息',
+  timeout: '等待超时'
+}
+const waitReasonLabel = computed(() => {
+  const reason = getCooperationWaitReason(props.toolCall)
+  return reason === 'nothing_to_wait_for' && parseToolCallArgs(props.toolCall).target
+    ? '目标空闲'
+    : waitReasonLabels[reason]
+})
 const eventIcon = computed(() => {
   if (status.value === 'error') return CircleAlert
-  if (toolId.value.startsWith('wait_')) return Clock
+  if (toolId.value === 'wait' || toolId.value.startsWith('wait_')) return Clock
   if (toolId.value === 'create_session') return CirclePlus
   if (toolId.value === 'cancel_turn') return Square
   if (['send_message', 'submit_input'].includes(toolId.value)) return Send
@@ -77,8 +94,11 @@ const targets = computed(() => {
   const context = props.cooperationView || { sessions: [], tasks: new Map() }
   const items = calls.value.flatMap((call) => getCooperationToolTargets(call, context))
   const unique = items.filter((target, index) => !target.sessionId || items.findIndex((item) => item.sessionId === target.sessionId) === index)
-  return unique.length ? unique : [{ name: '' }]
+  return unique.length || toolId.value === 'wait' ? unique : [{ name: '' }]
 })
+const waitingForDispatchedTasks = computed(() =>
+  toolId.value === 'wait' && !targets.value.length && ['waiting', 'running'].includes(status.value)
+)
 </script>
 
 <style scoped lang="less">

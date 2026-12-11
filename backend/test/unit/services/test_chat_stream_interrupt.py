@@ -61,20 +61,20 @@ def test_approval_projection_keeps_approval_protocol():
 
 def _cooperation_interrupt(interrupt_id: str, **wait) -> SimpleNamespace:
     """构造带恢复 ID 的协作等待中断。"""
-    return SimpleNamespace(id=interrupt_id, value={"kind": "cooperation", **wait})
+    return SimpleNamespace(id=interrupt_id, value={"kind": "cooperation", "after_cursor": 0, **wait})
 
 
 def test_parallel_cooperation_waits_keep_every_interrupt_id():
     """并行等待聚合为一次恢复，每个等待保留自身中断 ID 与目标。"""
-    first = _cooperation_interrupt("i-1", target_inputs=["in-1"], deadline="2026-10-24T00:00:00+00:00")
-    second = _cooperation_interrupt("i-2", target_sessions=["s-1"], after_cursor=3, deadline="2026-10-24T00:01:00+00:00")
+    first = _cooperation_interrupt("i-1", reported_result_keys=["turn:finished"], deadline="2026-10-24T00:00:00+00:00")
+    second = _cooperation_interrupt("i-2", target_turn_id="turn-2", after_cursor=3, deadline="2026-10-24T00:01:00+00:00")
     result = build_pending_interrupt_payload([first, second], "thread-1")
     assert result == {
         "status": "cooperation_waiting",
         "thread_id": "thread-1",
         "waits": [
-            {"interrupt_id": "i-1", "target_inputs": ["in-1"], "deadline": "2026-10-24T00:00:00+00:00"},
-            {"interrupt_id": "i-2", "target_sessions": ["s-1"], "after_cursor": 3, "deadline": "2026-10-24T00:01:00+00:00"},
+            {"interrupt_id": "i-1", "reported_result_keys": ["turn:finished"], "after_cursor": 0, "deadline": "2026-10-24T00:00:00+00:00"},
+            {"interrupt_id": "i-2", "target_turn_id": "turn-2", "after_cursor": 3, "deadline": "2026-10-24T00:01:00+00:00"},
         ],
     }
     waitpoint = svc._waitpoint_from_interrupt(result, "run-1")
@@ -91,7 +91,7 @@ def test_parallel_cooperation_waits_keep_every_interrupt_id():
 )
 def test_mixed_parallel_waits_fail_instead_of_dropping_interrupts(second_payload):
     """混合等待类型没有统一恢复入口，显式失败而不是静默保存其中一个。"""
-    wait = _cooperation_interrupt("i-1", target_inputs=["in-1"], deadline="2026-10-24T00:00:00+00:00")
+    wait = _cooperation_interrupt("i-1", reported_result_keys=[], deadline="2026-10-24T00:00:00+00:00")
     with pytest.raises(ValueError, match="只有全部为协作等待才能聚合恢复"):
         build_pending_interrupt_payload([wait, SimpleNamespace(value=second_payload)], "thread-1")
 
@@ -113,14 +113,21 @@ def test_cooperation_wait_without_interrupt_id_fails():
     """缺少中断 ID 的等待无法按 ID 恢复，不能进入持久等待点。"""
     with pytest.raises(ValueError, match="中断 ID"):
         build_pending_interrupt_payload(
-            [SimpleNamespace(value={"kind": "cooperation", "target_inputs": ["in-1"], "deadline": "soon"})], "thread-1"
+            [SimpleNamespace(value={"kind": "cooperation", "reported_result_keys": [], "deadline": "soon"})], "thread-1"
         )
+
+
+def test_cooperation_wait_requires_a_recorded_target_or_dispatch_scope():
+    """缺少等待范围的 checkpoint 不能发布为可恢复的等待点。"""
+    wait = _cooperation_interrupt("i-1", deadline="2026-10-24T00:00:00+00:00")
+    with pytest.raises(ValueError, match="target_turn_id"):
+        svc.build_pending_interrupt_payload([wait], "thread-1")
 
 
 def test_extract_interrupts_collects_all_pending_waits():
     """并行任务的多个中断全部提取，不依赖返回顺序。"""
-    first = _cooperation_interrupt("i-1", target_inputs=["in-1"], deadline="soon")
-    second = _cooperation_interrupt("i-2", target_sessions=["s-1"], after_cursor=0, deadline="soon")
+    first = _cooperation_interrupt("i-1", target_turn_id="turn-1", deadline="soon")
+    second = _cooperation_interrupt("i-2", target_turn_id="turn-2", deadline="soon")
     state = SimpleNamespace(tasks=[SimpleNamespace(interrupts=[first], result=None), SimpleNamespace(interrupts=[second], result=None)])
     assert svc._extract_interrupts(state) == [first, second]
     assert svc._extract_interrupts(SimpleNamespace(tasks=[], values={})) == []
@@ -128,8 +135,8 @@ def test_extract_interrupts_collects_all_pending_waits():
 
 def test_extract_interrupts_ignores_completed_task_but_keeps_reinterrupted_task():
     """业务结果才证明工具已完成；恢复后再次中断的空结果仍需保留。"""
-    completed = _cooperation_interrupt("completed", target_inputs=["old"], deadline="soon")
-    pending = _cooperation_interrupt("pending", target_inputs=["next"], deadline="soon")
+    completed = _cooperation_interrupt("completed", target_turn_id="old", deadline="soon")
+    pending = _cooperation_interrupt("pending", target_turn_id="next", deadline="soon")
     state = SimpleNamespace(
         tasks=[
             SimpleNamespace(interrupts=[completed], result={"messages": ["completed tool result"]}),

@@ -114,7 +114,7 @@
                   :disabled="
                     promotingInputIds.has(input.input_id) || cancellingInputIds.has(input.input_id)
                   "
-                  :title="isStreaming ? '转为引导，将沿用当前任务的模型和审批配置' : '转为引导'"
+                  :title="cooperationWaiting ? '转为引导，发送给当前任务' : isStreaming ? '转为引导，将沿用当前任务的模型和审批配置' : '转为引导'"
                   aria-label="转为引导"
                   @click="handlePromoteQueuedInput(input.input_id)"
                 >
@@ -187,6 +187,7 @@
               :is-loading="shouldShowStopButton"
               :disabled="creatingDraft || !agentExecutionAvailable || currentToolApprovalVisible"
               :send-button-disabled="isSendButtonDisabled"
+              :send-label="cooperationWaiting ? '发送给当前任务' : ''"
               :mention="mentionConfig"
               :thread-id="currentChatId"
               :show-extra="showStartScreen"
@@ -219,14 +220,14 @@
               </template>
               <template #actions-right-extra>
                 <button
-                  v-if="canSubmitSteer"
+                  v-if="canSubmitAlternative"
                   type="button"
                   class="direct-steer-button"
-                  title="当前步骤结束后优先执行这条消息"
-                  @click="handleDirectSteer"
+                  :title="cooperationWaiting ? '当前任务结束后处理这条消息' : '当前步骤结束后优先执行这条消息'"
+                  @click="handleAlternativeSend"
                 >
                   <CornerDownRight :size="14" aria-hidden="true" />
-                  引导
+                  {{ cooperationWaiting ? '排队' : '引导' }}
                 </button>
                 <slot name="context-usage" />
                 <div class="input-model-selector">
@@ -655,8 +656,9 @@ const queuePausedMessage = '后续队列已暂停。发送新消息将优先处�
 const hasDraftContent = computed(() =>
   Boolean(String(userInput.value || '').trim() || agentInputAreaRef.value?.hasImages)
 )
+const cooperationWaiting = computed(() => currentThreadState.value?.cooperationWaiting === true)
 const shouldStopInsteadOfSend = (hasDraft) =>
-  (isStreaming.value || currentThreadState.value?.cooperationWaiting) &&
+  (isStreaming.value || cooperationWaiting.value) &&
   (!agentExecutionAvailable.value || !hasDraft)
 const shouldShowStopButton = computed(() => shouldStopInsteadOfSend(hasDraftContent.value))
 const inputActionBlocked = computed(
@@ -677,14 +679,12 @@ const stopBlocked = computed(
     !currentThreadState.value?.currentTurnId ||
     Boolean(currentThreadState.value?.cancellationPending)
 )
-const canSubmitSteer = computed(
+const canSubmitAlternative = computed(
   () =>
     !inputSubmissionBlocked.value &&
-    isStreaming.value &&
     Boolean(currentThreadState.value?.activeRunId) &&
-    !currentThreadState.value?.cooperationWaiting &&
-    currentThreadState.value?.activeRunSteerable === true &&
-    hasDraftContent.value
+    hasDraftContent.value &&
+    (cooperationWaiting.value || (isStreaming.value && currentThreadState.value?.activeRunSteerable === true))
 )
 const canCancelQueuedInput = (input) => input?.status !== 'sending'
 const canPromoteQueuedInput = (input) =>
@@ -693,8 +693,8 @@ const canPromoteQueuedInput = (input) =>
   input.kind === 'follow_up' &&
   input.attachment_status !== 'preparing' &&
   !isWaitingForUserAction.value &&
-  !currentThreadState.value?.cooperationWaiting &&
-  (!currentThreadState.value?.activeRunId || currentThreadState.value?.activeRunSteerable === true)
+  !currentThreadState.value?.cancellationPending &&
+  (cooperationWaiting.value || !currentThreadState.value?.activeRunId || currentThreadState.value?.activeRunSteerable === true)
 const isProcessing = computed(
   () =>
     isStreaming.value ||
@@ -711,7 +711,7 @@ const isReplyLoading = computed(() => {
 const replyLoadingText = computed(() => {
   const threadState = currentThreadState.value
   if (threadState?.cancellationPending) return '正在停止，等待任务清理完成...'
-  if (threadState?.cooperationWaiting) return '等待协作任务完成...'
+  if (threadState?.cooperationWaiting) return '等待协作结果...'
   if (threadState?.contextCompressing) return '正在压缩上下文...'
   if (!isStreaming.value && hasQueuedInputs.value && !primaryQueuedInput.value)
     return `排队中（${queuedInputCount.value} 条）...`
@@ -919,8 +919,8 @@ async function initializeThreadInput({ threadId }) {
 
 const handlePromoteQueuedInput = async (inputId) => {
   const threadId = currentChatId.value
-  const state = peekThreadState(threadId)
-  if (!state || promotingInputIds.has(inputId)) return
+  const input = visibleQueuedInputs.value.find((item) => item.input_id === inputId)
+  if (!canPromoteQueuedInput(input) || promotingInputIds.has(inputId) || cancellingInputIds.has(inputId)) return
   promotingInputIds.add(inputId)
   try {
     if (await promoteInput(threadId, inputId, handleExecutionError)) message.success('已转为引导')
@@ -1093,9 +1093,9 @@ const handleSendMessage = async ({
   return sessionInput.send(threadId, draft, { retry })
 }
 
-const handleDirectSteer = async () => {
-  if (!canSubmitSteer.value) return
-  agentInputAreaRef.value?.submit('steer')
+const handleAlternativeSend = () => {
+  if (!canSubmitAlternative.value) return
+  agentInputAreaRef.value?.submit(cooperationWaiting.value ? 'follow_up' : 'steer')
 }
 
 const handleContextCompression = async () => {
@@ -1142,7 +1142,10 @@ const handleSendOrStop = async (payload) => {
     }
     return
   }
-  await handleSendMessage(payload)
+  await handleSendMessage({
+    ...payload,
+    mode: payload?.mode ?? (cooperationWaiting.value ? 'steer' : 'follow_up')
+  })
 }
 
 defineExpose({

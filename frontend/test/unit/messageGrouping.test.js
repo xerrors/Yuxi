@@ -271,7 +271,7 @@ test('协作恢复的实时消息没有 Run 快照时，仍与等待工具连续
     run: { id: 'before', turn_id: 'turn-1', status: 'interrupted' },
     messages: [{
       id: 'wait', type: 'ai', run_id: 'before', turn_id: 'turn-1',
-      tool_calls: [{ id: 'wait-call', name: 'wait_inputs', status: 'waiting', args: {} }]
+      tool_calls: [{ id: 'wait-call', name: 'wait', status: 'waiting', args: {} }]
     }]
   }
   const live = {

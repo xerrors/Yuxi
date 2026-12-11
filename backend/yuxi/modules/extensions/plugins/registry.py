@@ -9,13 +9,14 @@ from yuxi.bootstrap.capabilities import knowledge_enabled
 from yuxi.modules.extensions.mcp.config import BuiltinMCP
 from yuxi.modules.extensions.plugins.abridge.plugin import AbridgePlugin
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
+from yuxi.modules.extensions.plugins.cooperation.plugin import SessionCooperationPlugin
 from yuxi.modules.extensions.plugins.knowledge.plugin import KnowledgePlugin
 from yuxi.modules.extensions.plugins.schedules.plugin import ScheduledTasksPlugin
 
 # 历史 Skill 依赖离线迁移产生的声明；新插件在 REGISTERED_PLUGINS 登记。
 MIGRATED_PLUGIN_DIRECTORY = Path(__file__).parent / "deployed"
 
-REGISTERED_PLUGINS = (KnowledgePlugin, AbridgePlugin, ScheduledTasksPlugin)
+REGISTERED_PLUGINS = (KnowledgePlugin, AbridgePlugin, ScheduledTasksPlugin, SessionCooperationPlugin)
 
 
 def get_plugin_skill_directories() -> tuple[Path, ...]:
@@ -128,7 +129,6 @@ def get_plugin(plugin_id: str) -> type[YuxiPlugin]:
 def _platform_tool_names() -> set[str]:
     """汇总平台保留工具名，包含当前会话未开启的可选能力。"""
     from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
-    from yuxi.modules.agents.runtime.middlewares.cooperation import CooperationMiddleware
     from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
     from yuxi.modules.agents.runtime.middlewares.memory import YuxiMemoryMiddleware
     from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware
@@ -136,7 +136,6 @@ def _platform_tool_names() -> set[str]:
     middlewares = (
         create_agent_filesystem_middleware(backend=None),
         CommandMiddleware(),
-        CooperationMiddleware(),
         YuxiMemoryMiddleware(""),
         PluginLoaderMiddleware(),
     )

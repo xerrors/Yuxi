@@ -12,6 +12,8 @@ OUTPUT = "DETERMINISTIC_AGENT_E2E_OK"
 def capacity_calls(messages, results):
     """重放满槽、兄弟通信和精确取消；工具结果决定下一步。"""
     users = " ".join(str(m["content"]) for m in messages if m["role"] == "user")
+    if "COOP_CAPACITY_FOLLOWUP" in users:
+        return []
     gate = re.search(r'CAP_GATE:(/[^\s"\\]+)', users).group(1)
     if "COOP_CAPACITY_CHILD:" in users:
         if "capacity-delay" not in results:
@@ -49,18 +51,16 @@ def capacity_calls(messages, results):
             )
             for i in range(5)
         ]
-    if "capacity-wait" not in results:
-        return [
-            (
-                "capacity-wait",
-                "wait_sessions",
-                {
-                    "targets": [json.loads(results[f"capacity-create-{i}"])["session_id"] for i in range(5)],
-                    "after_cursor": 0,
-                    "timeout_seconds": 60,
-                },
-            )
-        ]
+    expected = {json.loads(results[f"capacity-create-{index}"])["input_id"] for index in range(5)}
+    completed = set()
+    waits = [json.loads(result) for call_id, result in results.items() if call_id.startswith("capacity-wait-")]
+    for wait in waits:
+        assert wait["reason"] == "results_ready", wait
+        newly_completed = {item["input_id"] for item in wait["results"] if item["terminal"]}
+        assert newly_completed and newly_completed <= expected - completed, wait
+        completed.update(newly_completed)
+    if completed != expected:
+        return [(f"capacity-wait-{len(waits)}", "wait", {"timeout_seconds": 60})]
     return []
 
 
@@ -88,8 +88,8 @@ def user_scope_calls(messages, results):
         return [("user-create", "create_session", {"name": "independent", "description": "USER_SCOPE_CHILD", "mode": "root"})]
     target = json.loads(results["user-create"])
     if "user-wait" not in results:
-        return [("user-wait", "wait_inputs", {"input_ids": [target["input_id"]], "timeout_seconds": 60})]
-    assert json.loads(results["user-wait"])["results"][0]["output"] == OUTPUT
+        return [("user-wait", "wait", {"timeout_seconds": 60})]
+    _require_wait_result(results["user-wait"], target["input_id"], OUTPUT)
     if "user-submit" not in results:
         return [
             ("user-message", "send_message", {"target": target["session_id"], "content": "CROSS_TREE_MESSAGE"}),
@@ -97,14 +97,42 @@ def user_scope_calls(messages, results):
             ("user-list", "list_sessions", {"scope": "all"}),
         ]
     if "user-followup-wait" not in results:
-        followup = json.loads(results["user-submit"])
-        return [("user-followup-wait", "wait_inputs", {"input_ids": [followup["input_id"]], "timeout_seconds": 60})]
-    if "user-updates" not in results:
-        return [("user-updates", "wait_sessions", {"targets": [target["session_id"]], "timeout_seconds": 60})]
+        return [("user-followup-wait", "wait", {"timeout_seconds": 60})]
+    followup = json.loads(results["user-submit"])
+    _require_wait_result(results["user-followup-wait"], followup["input_id"], OUTPUT)
     if "user-exact" not in results:
         return [("user-exact", "get_result", {"input_id": target["input_id"]})]
     assert json.loads(results["user-exact"])["output"] == OUTPUT
     assert target["session_id"] in {member["session_id"] for member in json.loads(results["user-list"])["sessions"]}
+    return []
+
+
+def message_wake_calls(messages, results):
+    """让成员停在提问处，验证两次提前返回后模型收到的消息和工具结果。"""
+    users = [str(item["content"]) for item in messages if item["role"] == "user"]
+    if any("WAKE_CHILD_TASK" in content for content in users):
+        if "wake-ready" not in results:
+            return [("wake-ready", "ask_user_question", {"questions": [{"question_id": "send", "question": "发送协作消息？"}]})]
+        if "wake-note" not in results:
+            return [("wake-note", "send_message", {"target": "/root", "content": "WAKE_MEMBER_NOTE"})]
+        return [("wake-hold", "ask_user_question", {"questions": [{"question_id": "finish", "question": "结束任务？"}]})]
+
+    if "wake-create" not in results:
+        return [("wake-create", "create_session", {"name": "research", "description": "WAKE_CHILD_TASK"})]
+    input_id = json.loads(results["wake-create"])["input_id"]
+    for call_id, reason, marker in [
+        ("wait-for-user", "user_message", "WAKE_USER_CORRECTION"),
+        ("wait-for-session", "session_message", " / message] WAKE_MEMBER_NOTE"),
+    ]:
+        if call_id not in results:
+            return [(call_id, "wait", {"timeout_seconds": 120})]
+        reply = json.loads(results[call_id])
+        assert reply["reason"] == reason, reply
+        (item,) = reply["results"]
+        assert item["input_id"] == input_id and not item["terminal"], item
+        assert sum(marker in content for content in users) == 1 and marker not in results[call_id]
+        tool_pos = next(i for i, m in enumerate(messages) if m.get("tool_call_id") == call_id)
+        assert any(m["role"] == "user" and marker in str(m["content"]) for m in messages[tool_pos + 1 :])
     return []
 
 
@@ -119,8 +147,8 @@ def depth_calls(messages, results):
         return []
     created = json.loads(results["depth-create"])
     if "depth-wait" not in results:
-        return [("depth-wait", "wait_inputs", {"input_ids": [created["input_id"]], "timeout_seconds": 60})]
-    assert all(item["terminal"] for item in json.loads(results["depth-wait"])["results"])
+        return [("depth-wait", "wait", {"timeout_seconds": 60})]
+    _require_wait_result(results["depth-wait"], created["input_id"], OUTPUT)
     return []
 
 
@@ -153,19 +181,33 @@ def parallel_wait_completion(messages, results):
             for index in range(2)
         ], OUTPUT
     created = [json.loads(results[f"parallel-create-{index}"]) for index in range(2)]
-    if "parallel-wait-0" not in results and "parallel-wait-1" not in results:
-        return [
-            (f"parallel-wait-{index}", "wait_inputs", {"input_ids": [created[index]["input_id"]], "timeout_seconds": 180})
-            for index in range(2)
-        ], OUTPUT
-    for index in range(2):
-        wait = json.loads(results[f"parallel-wait-{index}"])
-        assert wait["wait_timed_out"] is False, "并行等待不能以超时冒充任务完成"
-        assert len(wait["results"]) == 1
-        result = wait["results"][0]
-        assert result["input_id"] == created[index]["input_id"] and result["terminal"], "等待结果不属于指定 Input"
-        assert result["output"] == f"PARALLEL_CHILD_RESULT_{index}", "等待结果被另一个并行中断覆盖"
+    if "WAIT_MODE:targeted" in users:
+        if "parallel-wait-0" not in results and "parallel-wait-1" not in results:
+            return [
+                (f"parallel-wait-{index}", "wait", {"target": item["session_id"], "timeout_seconds": 180})
+                for index, item in enumerate(created)
+            ], OUTPUT
+        for index, item in enumerate(created):
+            _require_wait_result(results[f"parallel-wait-{index}"], item["input_id"], f"PARALLEL_CHILD_RESULT_{index}")
+    else:
+        for index, item in enumerate(created):
+            call_id = f"parallel-wait-{index}"
+            if call_id not in results:
+                return [(call_id, "wait", {"timeout_seconds": 180})], OUTPUT
+            _require_wait_result(results[call_id], item["input_id"], f"PARALLEL_CHILD_RESULT_{index}")
+    if "parallel-wait-empty" not in results:
+        return [("parallel-wait-empty", "wait", {})], OUTPUT
+    empty = json.loads(results["parallel-wait-empty"])
+    assert empty == {"reason": "nothing_to_wait_for", "results": []}, empty
     return [], OUTPUT
+
+
+def _require_wait_result(raw_result, input_id, output):
+    """每次等待只返回本次新增的精确终态结果。"""
+    wait = json.loads(raw_result)
+    assert wait["reason"] == "results_ready", wait
+    completed = [item for item in wait["results"] if item["terminal"]]
+    assert len(completed) == 1 and completed[0]["input_id"] == input_id and completed[0]["output"] == output, wait
 
 
 def _wait_for_gate_command(results, call_id, *, wait_seconds, output):
@@ -211,35 +253,45 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
             and str(messages[0]["content"]).startswith("COOPERATION_SUMMARY_FIXTURE\n")
         )
         tools = {item["function"]["name"] for item in request.get("tools", [])}
+        cooperation_tools = {
+            "create_session",
+            "send_message",
+            "submit_input",
+            "cancel_turn",
+            "wait",
+            "get_result",
+            "list_sessions",
+            "list_agents",
+        }
+        passive_mail_probe = not summary and any(
+            item["role"] == "user" and "SELECTED_AGENT_MAIL_PROBE" in str(item["content"]) for item in messages
+        )
+        passive_member = not summary and (passive_mail_probe or (child and "SELECTED_AGENT_CHILD" in serialized))
+        results = {m.get("tool_call_id"): m.get("content") for m in messages if m["role"] == "tool"}
+        needs_activation = (
+            not summary
+            and not passive_member
+            and not (cooperation_tools & tools)
+            and "load_plugin" in tools
+            and "session-cooperation" in serialized
+            and "activate-cooperation" not in results
+        )
+
         error = None
         if self.headers.get("authorization") != "Bearer ci-replay-key":
             error = "authorization"
         elif request["model"] != "deterministic-chat" or (not summary and request.get("stream") is not True):
             error = "model contract"
-        elif not summary and (
-            not {
-                "create_session",
-                "send_message",
-                "submit_input",
-                "cancel_turn",
-                "wait_sessions",
-                "wait_inputs",
-                "get_result",
-                "list_sessions",
-                "list_agents",
-            }
-            <= tools
-        ):
-            error = "uniform tools missing"
+        elif {"wait_inputs", "wait_sessions"} & tools:
+            error = "removed cooperation wait tool is still available"
         elif not summary and child and "PRIVATE_ROOT_HISTORY" in serialized:
             error = "parent context inherited"
-        elif (
-            not summary
-            and child
-            and "SELECTED_AGENT_CHILD" in serialized
-            and ("COOP_TARGET_CONFIG" not in serialized or "COOP_PARENT_CONFIG" in serialized)
-        ):
+        elif passive_member and ("COOP_TARGET_CONFIG" not in serialized or "COOP_PARENT_CONFIG" in serialized):
             error = "selected agent configuration missing"
+        elif passive_member and cooperation_tools & tools:
+            error = "passive member received cooperation tools"
+        elif not (summary or passive_member or needs_activation) and not cooperation_tools <= tools:
+            error = "uniform tools missing"
         if error:
             body = json.dumps({"error": error}).encode()
             self.send_response(422)
@@ -250,11 +302,33 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
         if summary:
             self.write_summary_completion()
             return
-        results = {m.get("tool_call_id"): m.get("content") for m in messages if m["role"] == "tool"}
+        if needs_activation:
+            if "SELECT_AGENT:" in serialized:
+                if "preactivate-create" not in results:
+                    self.write_completion(
+                        [("preactivate-create", "create_session", {"name": "unexpected", "description": "must be rejected"})]
+                    )
+                    return
+                if "无权使用该工具" not in str(results["preactivate-create"]):
+                    raise AssertionError("unloaded plugin was not rejected by tool authorization")
+            self.write_completion([("activate-cooperation", "load_plugin", {"plugin_id": "session-cooperation"})])
+            return
+        if passive_mail_probe:
+            if not any(item["role"] == "user" and " / message] PASSIVE_MEMBER_NOTE" in str(item["content"]) for item in messages):
+                raise AssertionError("passive member did not receive the saved message")
+            self.write_completion([], content="PASSIVE_MEMBER_MAIL_OK")
+            return
+        if passive_member and "passive-create" not in results:
+            self.write_completion([("passive-create", "create_session", {"name": "unexpected", "description": "must be rejected"})])
+            return
+        if passive_member and "无权使用该工具" not in str(results["passive-create"]):
+            raise AssertionError("passive member was not rejected by tool authorization")
         calls = []
         completion = OUTPUT
         if "USER_SCOPE_" in serialized:
             calls = user_scope_calls(messages, results)
+        elif "WAKE_PARENT_TASK" in serialized or "WAKE_CHILD_TASK" in serialized:
+            calls = message_wake_calls(messages, results)
         elif "COOP_PARALLEL_WAIT_" in serialized:
             calls, completion = parallel_wait_completion(messages, results)
         elif "COOP_DEPTH:" in serialized:
@@ -314,19 +388,19 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
                     )
                 )
         elif "wait-worker" not in results:
-            created = json.loads(results["create-worker"])
             calls = [
                 (
                     "wait-worker",
-                    "wait_inputs",
-                    {"input_ids": [created["input_id"]], "timeout_seconds": 60},
+                    "wait",
+                    {"timeout_seconds": 60},
                 )
             ]
+        elif "SELECT_AGENT" in serialized and "target-note" not in results:
+            target = json.loads(results["create-worker"])["session_id"]
+            calls = [("target-note", "send_message", {"target": target, "content": "PASSIVE_MEMBER_NOTE"})]
         elif "exact-result" not in results:
             created = json.loads(results["create-worker"])
-            wait = json.loads(results["wait-worker"])
-            if not all(item["terminal"] for item in wait["results"]):
-                raise AssertionError("task wait resumed before its submitted input finished")
+            _require_wait_result(results["wait-worker"], created["input_id"], OUTPUT)
             calls = [("exact-result", "get_result", {"input_id": created["input_id"]})]
         elif json.loads(results["exact-result"])["output"] != OUTPUT:
             raise AssertionError("exact child result was not returned")

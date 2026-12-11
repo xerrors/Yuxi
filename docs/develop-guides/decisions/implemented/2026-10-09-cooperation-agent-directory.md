@@ -12,7 +12,7 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 
 ## 决策
 
-Agent 发现与配置选择补充[统一 Session 协作模型](./2026-10-03-session-cooperation.md)，其会话身份、输入队列、共享环境与等待机制继续沿用。
+Agent 发现与配置选择补充[统一 Session 协作模型](./2026-10-03-session-cooperation.md)，其会话身份、输入队列、共享环境与等待机制继续沿用。`list_agents` 的装配由[会话协作插件决定](./2026-12-11-session-cooperation-plugin.md)接替。
 
 ### 实现方案
 

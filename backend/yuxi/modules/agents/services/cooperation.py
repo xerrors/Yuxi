@@ -6,14 +6,15 @@ import asyncio
 import copy
 import re
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import build_chat_input_message
+from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime, DispatchedTasksWait, TargetTurnWait
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
@@ -32,7 +33,7 @@ from yuxi.modules.agents.services.input_config import resolve_agent_context_snap
 from yuxi.modules.agents.services.inputs import accept_locked
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
 from yuxi.modules.agents.services.run_creation import create_resume_run
-from yuxi.modules.agents.services.run_lifecycle import settle_waiting_cancel
+from yuxi.modules.agents.services.run_lifecycle import lock_ready_steer, settle_waiting_cancel
 from yuxi.modules.agents.services.scheduler import deliver, dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.services.turns import cancel_turn
@@ -45,10 +46,10 @@ from yuxi.shared.errors import InvalidOperationError, ResourceNotFoundError, Sta
 
 
 class SessionCooperationService:
-    """工具调用复用会话输入主链路，授权以持久 Run 为准。"""
+    """以持久 Run 为授权依据，处理会话协作的派发、收发与等待。"""
 
     def __init__(self, db, *, run_id: str, uid: str, worker_id: str, config_snapshot: dict | None = None):
-        """绑定工具调用的来源身份。"""
+        """绑定当前 Worker 持有的 Run 身份。"""
         self.db = db
         self.run_id = run_id
         self.uid = uid
@@ -156,7 +157,21 @@ class SessionCooperationService:
             content=content,
             run_id=run.id,
         )
-        return {"status": "received", "message_id": event.id, "session_id": member.thread_id}
+        response = {"status": "received", "message_id": event.id, "session_id": member.thread_id}
+        active_turn = await AgentTurnRepository(self.db).get_active_for_thread(
+            thread_id=member.thread_id, uid=member.uid, app_id=member.app_id
+        )
+        if active_turn is not None and active_turn.waiting_for_cooperation:
+            turn_id = active_turn.id
+            # 投递事务持有来源 Run 和事件锁，提交后才能尝试领取目标等待点。
+            await self.db.commit()
+            await try_recover_cooperation_wait(turn_id)
+        return response
+
+    async def read_incoming_events(self, *, after: int) -> list[CooperationEvent]:
+        """确认 Run 租约和整树停止状态，再读取发给当前会话的事件。"""
+        _, caller = await self.caller()
+        return await self.repo.mailbox(caller, after=after)
 
     async def list_sessions(self, *, scope: Literal["project", "all"] = "project", offset: int = 0) -> dict:
         """默认返回当前项目目录，历史会话按十条分页。"""
@@ -197,24 +212,36 @@ class SessionCooperationService:
         if bool(input_id) == bool(turn_id):
             raise ValueError("必须且只能提供 input_id 或 turn_id")
         _, caller = await self.caller()
-        results = await read_task_results(self.db, caller, input_ids=[input_id] if input_id else None, turn_id=turn_id)
-        return results[0]
+        row = await self.repo.task_row(caller, input_id=input_id, turn_id=turn_id)
+        return _task_result(row)
 
-    async def wait_inputs(self, *, input_ids: list[str], timeout_seconds: int) -> dict:
-        """等待一组已提交输入全部结束，排队时也有稳定等待身份。"""
-        if not input_ids or len(input_ids) > 100 or not 1 <= timeout_seconds <= 1800:
-            raise ValueError("等待需要 1-100 个 input_id，时间必须为 1-1800 秒")
-        _, caller = await self.caller()
-        results = await read_task_results(self.db, caller, input_ids=input_ids)
-        if any(result["session_id"] == caller.thread_id for result in results):
-            raise ValueError("不能等待当前 Session 自身的输入")
-        if all(result["terminal"] for result in results):
-            return {"results": results, "wait_timed_out": False}
-        return {
-            "kind": "cooperation",
-            "target_inputs": list(dict.fromkeys(input_ids)),
-            "deadline": format_utc_datetime(utc_now() + timedelta(seconds=timeout_seconds)),
-        }
+    async def wait(self, *, target: str | None, reported_result_keys: list[str], after_cursor: int, timeout_seconds: int) -> dict:
+        """等待本轮派发的新结果，或固定目标 Session 当前的活动 Turn。"""
+        if not 1 <= timeout_seconds <= 1800:
+            raise ValueError("等待时间必须为 1-1800 秒")
+        run, caller = await self.caller()
+        deadline = format_utc_datetime(utc_now() + timedelta(seconds=timeout_seconds))
+        entry: TargetTurnWait | DispatchedTasksWait
+        if target is None:
+            entry = DispatchedTasksWait(reported_result_keys=reported_result_keys, after_cursor=after_cursor, deadline=deadline)
+        else:
+            member = await self.require_target(caller, target)
+            if member.thread_id == caller.thread_id:
+                raise ValueError("不能等待当前 Session 自身")
+            turn = await AgentTurnRepository(self.db).get_active_for_thread(
+                thread_id=member.thread_id,
+                uid=member.uid,
+                app_id=member.app_id,
+            )
+            if turn is None:
+                return {"reason": "nothing_to_wait_for", "results": [], "session_id": member.thread_id}
+            entry = TargetTurnWait(target_turn_id=turn.id, after_cursor=after_cursor, deadline=deadline)
+
+        message_reason = None
+        if await self.repo.first_unread_message_id(caller, after=after_cursor) is not None:
+            message_reason = "session_message"
+        response = await _wait_response(self.db, caller, source_turn_id=run.turn_id, entry=entry, message_reason=message_reason)
+        return response if response is not None else {"kind": "cooperation", **entry}
 
     async def cancel_turn(self, *, target: str, turn_id: str, call_id: str) -> dict:
         """取消精确目标 Turn，控制权限覆盖当前用户和 APP 的会话。"""
@@ -244,27 +271,6 @@ class SessionCooperationService:
             notify_parent=False,
         )
 
-    async def wait_updates(self, *, targets: list[str], after_cursor: int, timeout_seconds: int) -> dict:
-        """校验等待目标并返回已到达的更新或持久等待描述。"""
-        if after_cursor < 0 or not 1 <= timeout_seconds <= 1800:
-            raise ValueError("cursor 不能为负数，等待时间必须为 1-1800 秒")
-        _, caller = await self.caller()
-        if not targets:
-            raise ValueError("等待目标不能为空")
-        members = [await self.require_target(caller, target) for target in targets]
-        if any(member.thread_id == caller.thread_id for member in members):
-            raise ValueError("不能等待当前 Session 自身的状态更新")
-        ids = [member.thread_id for member in members]
-        result = await read_updates(self.db, caller, targets=ids, after=after_cursor)
-        if result["updates"]:
-            return result
-        return {
-            "kind": "cooperation",
-            "target_sessions": ids,
-            "after_cursor": after_cursor,
-            "deadline": format_utc_datetime(utc_now() + timedelta(seconds=timeout_seconds)),
-        }
-
     async def caller(self) -> tuple[AgentRun, Session]:
         """按来源 Run 校验执行身份，不能用模型传入的 UID 扩大授权。"""
         run = await AgentRunRepository(self.db).get_run_for_user(self.run_id, self.uid)
@@ -292,8 +298,6 @@ class SessionCooperationService:
             or turn.status != "running"
         ):
             raise ValueError("协作调用者的执行归属已失效")
-        from yuxi.modules.agents.models.cooperation import CooperationRuntime
-
         tree_runtime = await self.db.get(CooperationRuntime, caller.tree_root_thread_id, populate_existing=True)
         if tree_runtime is not None and tree_runtime.stopped:
             # 停止意图先于逐成员取消提交；抢先进入模型边界的成员也按取消收敛。
@@ -320,8 +324,6 @@ class SessionCooperationService:
         target = await SessionRepository(self.db).lock_session_by_thread_id(target.thread_id)
 
         # 接收与整树停止在同一 Session 行锁上串行化；入口检查后才提交的停止意图在此拒绝迟到的提交。
-        from yuxi.modules.agents.models.cooperation import CooperationRuntime
-
         runtime = await self.db.get(CooperationRuntime, target.tree_root_thread_id, populate_existing=True)
         if runtime is not None and runtime.stopped:
             raise StateConflictError("协作树已停止，不能提交新工作")
@@ -434,59 +436,6 @@ async def get_cooperation_summary(*, db, scope: ActorScope, thread_id: str) -> d
     return await tree_snapshot(db, caller)
 
 
-async def read_task_results(db, caller: Session, *, input_ids: list[str] | None = None, turn_id: str | None = None) -> list[dict]:
-    """从 Input 到精确 Turn/Run 回读任务结果及可观察终态。"""
-    rows = await CooperationRepository(db).task_rows(caller, input_ids=input_ids, turn_id=turn_id)
-    if not rows or (input_ids is not None and {row.input_id for row in rows} != set(input_ids)):
-        raise ValueError("任务不存在或不属于当前用户与 APP 授权范围")
-    results = []
-    for row in rows:
-        if row.message_id is not None and (
-            row.message_turn_id != row.turn_id or row.message_run_id != row.run_id or row.message_session_record_id != row.session_record_id
-        ):
-            raise ValueError("协作结果消息的 Turn/Run 归属不一致")
-        status = row.turn_status if row.turn_id else row.input_status
-        results.append(
-            {
-                "session_id": row.session_id,
-                "input_id": row.input_id,
-                "input_status": row.input_status,
-                "turn_id": row.turn_id,
-                "status": status,
-                "terminal": status in {"completed", "failed", "cancelled"},
-                "current_run_id": row.current_run_id,
-                "result_run_id": row.result_run_id,
-                "output": row.output,
-                "error": {"type": row.error_type, "message": row.error_message} if row.error_type else None,
-            }
-        )
-    if input_ids is not None:
-        by_input = {result["input_id"]: result for result in results}
-        return [by_input[input_id] for input_id in dict.fromkeys(input_ids)]
-    return results
-
-
-async def read_updates(db, caller: Session, *, targets: list[str], after: int) -> dict:
-    """等待可观察目标自身状态及发送给调用者的消息。"""
-    events = await CooperationRepository(db).updates(caller, targets=targets, after=after)
-    return {
-        "updates": [
-            {
-                "event_id": event.id,
-                "sender_session_id": event.sender_thread_id,
-                "kind": event.kind,
-                "content": event.content,
-                "turn_id": event.turn_id,
-                "run_id": event.source_run_id,
-                **event.payload,
-            }
-            for event in events
-        ],
-        "cursor": events[-1].id if events else after,
-        "wait_timed_out": False,
-    }
-
-
 async def recover_cooperation_waits() -> None:
     """分页恢复等待；单项失败不阻止后续记录，失败仍使本轮健康失效。"""
     after = ""
@@ -511,7 +460,7 @@ async def recover_cooperation_waits() -> None:
             break
         for turn_id in ids:
             try:
-                await _recover_cooperation_wait(turn_id)
+                await recover_cooperation_wait(turn_id)
             except Exception:
                 failures += 1
                 logger.exception("Cooperation recovery failed: turn_id={}", turn_id)
@@ -520,7 +469,15 @@ async def recover_cooperation_waits() -> None:
         raise RuntimeError(f"协作等待恢复失败：{failures} 条")
 
 
-async def _recover_cooperation_wait(turn_id: str) -> None:
+async def try_recover_cooperation_wait(turn_id: str) -> None:
+    """提交后尽力唤醒指定 Turn。失败由恢复扫描补偿。"""
+    try:
+        await recover_cooperation_wait(turn_id)
+    except Exception:
+        logger.exception("Cooperation wakeup failed: turn_id={}", turn_id)
+
+
+async def recover_cooperation_wait(turn_id: str) -> None:
     """在独立事务内领取等待点，提交后投递恢复 Run。"""
     async with pg_manager.get_async_session_context() as db:
         turn = await db.get(AgentTurn, turn_id)
@@ -536,30 +493,30 @@ async def _recover_cooperation_wait(turn_id: str) -> None:
             app_id=member.app_id,
             for_update=True,
         )
-        if turn is None:
+        if turn is None or not turn.waiting_for_cooperation:
             return
-        wait = turn.waitpoint or {}
-        if turn.status != "waiting" or wait.get("kind") != "cooperation":
-            return
-        # 按 ID 恢复已就绪或超时项；未就绪项继续留在 checkpoint，不能推迟其他项的截止时间。
-        response = {}
-        for entry in wait["waits"]:
-            if "target_inputs" in entry:
-                value = {
-                    "results": await read_task_results(db, member, input_ids=entry["target_inputs"]),
-                    "wait_timed_out": False,
-                }
-                ready = all(item["terminal"] for item in value["results"])
-            else:
-                value = await read_updates(db, member, targets=entry["target_sessions"], after=entry["after_cursor"])
-                ready = bool(value["updates"])
-            if not ready:
-                from datetime import datetime
 
-                if utc_now() < datetime.fromisoformat(entry["deadline"]):
-                    continue
-                value["wait_timed_out"] = True
-            response[entry["interrupt_id"]] = value
+        # 停止意图先于逐成员取消提交，恢复在同一树锁下检查意图与等待点。
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": cooperation_lock_key(member.tree_root_thread_id)}
+        )
+        tree_runtime = await db.get(CooperationRuntime, member.tree_root_thread_id, populate_existing=True)
+        if tree_runtime is not None and tree_runtime.stopped:
+            return
+        waits = turn.waitpoint["waits"]
+        input_batch = await lock_ready_steer(db, agent_session=member, turn=turn)
+        message_reason = "user_message" if input_batch else None
+        if message_reason is None:
+            after_cursor = min(entry["after_cursor"] for entry in waits)
+            if await CooperationRepository(db).first_unread_message_id(member, after=after_cursor) is not None:
+                message_reason = "session_message"
+
+        # 消息结束本轮所有等待工具，让模型立即看见正文。任务完结和超时仍按各等待项结算。
+        response = {}
+        for entry in waits:
+            value = await _wait_response(db, member, source_turn_id=turn.id, entry=entry, message_reason=message_reason)
+            if value is not None:
+                response[entry["interrupt_id"]] = value
         if not response or not await session_workdir_is_available(agent_session=member, db=db):
             return
         previous = await db.get(AgentRun, turn.current_run_id)
@@ -568,22 +525,69 @@ async def _recover_cooperation_wait(turn_id: str) -> None:
             agent_session=member,
             turn=turn,
             previous=previous,
-            api_key_id=previous.api_key_id,
+            api_key_id=input_batch[0].api_key_id if input_batch else previous.api_key_id,
             response=response,
             metadata={"resume": response},
+            input_batch=input_batch,
         )
         run_id = run.id
 
     await deliver(run_id)
 
 
+async def _wait_response(
+    db, caller: Session, *, source_turn_id: str, entry: TargetTurnWait | DispatchedTasksWait, message_reason: str | None
+) -> dict | None:
+    """读取本次等待的精确结果，只在出现结束条件时返回工具结果。"""
+    repo = CooperationRepository(db)
+    if "target_turn_id" in entry:
+        row = await repo.task_row(caller, turn_id=entry["target_turn_id"])
+        results = [_task_result(row)]
+    else:
+        rows = await repo.dispatched_task_rows(caller, source_turn_id=source_turn_id, reported_result_keys=entry["reported_result_keys"])
+        results = [_task_result(row) for row in rows]
+
+    if message_reason is not None:
+        reason = message_reason
+    elif not results:
+        reason = "nothing_to_wait_for"
+    elif any(item["terminal"] for item in results):
+        reason = "results_ready"
+    elif utc_now() >= datetime.fromisoformat(entry["deadline"]):
+        reason = "timeout"
+    else:
+        return None
+    return {"reason": reason, "results": results}
+
+
+def _task_result(row) -> dict:
+    """读取任务状态，并核对结果正文所属的会话、Turn 和 Run。"""
+    if row is None:
+        raise ValueError("任务不存在或不属于当前用户与 APP 授权范围")
+    if row.message_id is not None and (
+        row.message_turn_id != row.turn_id or row.message_run_id != row.run_id or row.message_session_record_id != row.session_record_id
+    ):
+        raise ValueError("协作结果消息的 Turn/Run 归属不一致")
+    status = row.turn_status if row.turn_id else row.input_status
+    return {
+        "session_id": row.session_id,
+        "input_id": row.input_id,
+        "input_status": row.input_status,
+        "turn_id": row.turn_id,
+        "status": status,
+        "terminal": status in {"completed", "failed", "cancelled"},
+        "current_run_id": row.current_run_id,
+        "result_run_id": row.result_run_id,
+        "output": row.output,
+        "error": {"type": row.error_type, "message": row.error_message} if row.error_type else None,
+    }
+
+
 async def control_tree(*, db, scope: ActorScope, thread_id: str, idempotency_key: str, stopped: bool) -> dict:
     """持久接受用户的整树停止或继续意图，重试不改变新一轮状态。"""
 
-    from sqlalchemy import text
     from sqlalchemy.dialects.postgresql import insert
 
-    from yuxi.modules.agents.models.cooperation import CooperationRuntime
     from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
     from yuxi.modules.agents.services.threads import control_accepted
 
@@ -651,11 +655,6 @@ async def control_tree(*, db, scope: ActorScope, thread_id: str, idempotency_key
 
 async def resume_tree_for_user_input(*, db, agent_session: Session) -> bool:
     """整树结束后仅恢复用户目标会话，保留其他成员的旧待办暂停。"""
-    from sqlalchemy import text
-
-    from yuxi.modules.agents.models.cooperation import CooperationRuntime
-    from yuxi.modules.agents.runtime_locks import cooperation_lock_key
-
     await db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": cooperation_lock_key(agent_session.tree_root_thread_id)},
@@ -670,8 +669,6 @@ async def resume_tree_for_user_input(*, db, agent_session: Session) -> bool:
 
 async def reconcile_stopped_trees(*, tree_root_thread_id: str | None = None) -> None:
     """补做已持久停止意图，禁止父轮次结束默认影响后代。"""
-    from yuxi.modules.agents.models.cooperation import CooperationRuntime
-
     async with pg_manager.get_async_session_context() as db:
         members = list(
             (

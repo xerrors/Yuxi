@@ -81,7 +81,7 @@ async def lock_run_lifecycle(
     if turn is None or (require_current and turn.current_run_id != run_id):
         raise ValueError("AgentRun 不是当前 Turn 的执行段")
     if allow_steer:
-        steer_batch = await _lock_ready_steer(db, agent_session=agent_session, turn=turn)
+        steer_batch = await lock_ready_steer(db, agent_session=agent_session, turn=turn)
     else:
         await AgentInputRepository(db).get_pending_steer(thread_id=candidate.thread_id, uid=candidate.uid, app_id=candidate.app_id)
         steer_batch = []
@@ -284,9 +284,9 @@ async def reconcile_cancelling_turns() -> None:
         raise RuntimeError(f"cancelling Turn recovery failed for {failures} records")
 
 
-async def _lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: AgentTurn) -> list[AgentInput]:
+async def lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: AgentTurn) -> list[AgentInput]:
     """在 Thread/Turn 锁之后锁定 steer 队头并选择连续就绪批次，再取得 Run 锁。"""
-    if turn.status != "running" or agent_session.queue_paused:
+    if (turn.status != "running" and not turn.waiting_for_cooperation) or agent_session.queue_paused:
         return []
     input_repo = AgentInputRepository(db)
     pending = await input_repo.get_pending_steer(

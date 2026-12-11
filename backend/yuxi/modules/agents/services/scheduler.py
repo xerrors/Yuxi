@@ -25,19 +25,54 @@ from yuxi.modules.workspace.services.quota import workspace_over_quota
 
 async def claim_next_input(*, db: AsyncSession, agent_session: Session) -> str | None:
     """在已锁 Thread 上校验并领取优先队头，返回同事务创建的首段 Run ID。"""
+    run_id, _ = await _claim_input_dispatch(db=db, agent_session=agent_session)
+    return run_id
+
+
+async def dispatch_next_input(*, uid: str, agent_slug: str, thread_id: str) -> bool:
+    """准备附件后领取新轮次，或在提交后检查协作等待能否恢复。"""
+    async with pg_manager.get_async_session_context() as db:
+        agent_session = await SessionRepository(db).lock_session_by_thread_id(thread_id)
+        if agent_session is None or agent_session.uid != uid or agent_session.agent_id != agent_slug:
+            return True
+        from yuxi.modules.agents.services.attachments import prepare_input_attachments
+
+        # 归档只停止执行；已接收文件仍要完成提交，领取门禁由 _claim_input_dispatch 执行。
+        preparing = await AttachmentRepository(db).list_preparing_inputs(thread_id, uid, agent_session.app_id)
+        if preparing:
+            binding = await resolve_session_workdir_binding(agent_session=agent_session, uid=uid, db=db)
+            for input_item in preparing:
+                await prepare_input_attachments(db=db, input_item=input_item, binding=binding)
+        run_id, waiting_turn_id = await _claim_input_dispatch(db=db, agent_session=agent_session)
+
+    if waiting_turn_id is not None:
+        from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
+
+        await try_recover_cooperation_wait(waiting_turn_id)
+    delivered = await deliver(run_id) if run_id is not None else True
+    from yuxi.modules.agents.services.attachments import cleanup_prepared_sources
+
+    async with pg_manager.get_async_session_context() as db:
+        await cleanup_prepared_sources(db=db, thread_id=thread_id)
+    return delivered
+
+
+async def _claim_input_dispatch(*, db: AsyncSession, agent_session: Session) -> tuple[str | None, str | None]:
+    """持有 Thread 锁，返回新 Run 或需要复查的协作等待 Turn。"""
     if agent_session.status != "active" or agent_session.queue_paused:
-        return None
+        return None, None
     if await AgentRunRepository(db).has_thread_cleanup(agent_session.thread_id):
-        return None
+        return None, None
 
     from yuxi.modules.agents.models.cooperation import CooperationRuntime
 
     runtime = await db.get(CooperationRuntime, agent_session.tree_root_thread_id)
     if runtime is not None and runtime.stopped:
-        return None
+        return None, None
     turn_repo = AgentTurnRepository(db)
-    if await turn_repo.lock_active_for_thread(thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id):
-        return None
+    active = await turn_repo.lock_active_for_thread(thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id)
+    if active is not None:
+        return None, active.id if active.waiting_for_cooperation else None
 
     from yuxi.modules.agents.services.attachments import readable_ready_prefix
 
@@ -45,10 +80,10 @@ async def claim_next_input(*, db: AsyncSession, agent_session: Session) -> str |
     batch = await input_repo.ready_batch(thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id)
     # 协作输入属于正在执行的任务；超额时保留用户新任务的队头等待下次派发。
     if not batch or (batch[0].source != "cooperation" and await workspace_over_quota(db, agent_session.uid)):
-        return None
+        return None, None
     batch = await readable_ready_prefix(db=db, batch=batch)
     if not batch or not await session_workdir_is_available(agent_session=agent_session, db=db):
-        return None
+        return None, None
     head = batch[0]
     turn_id = str(uuid.uuid4())
     turn = await turn_repo.create(turn_id=turn_id, thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id)
@@ -56,31 +91,7 @@ async def claim_next_input(*, db: AsyncSession, agent_session: Session) -> str |
     run_id = run.id
     messages = await input_repo.consume(inputs=batch, turn_id=turn_id, run_id=run_id)
     await AgentRunRepository(db).set_input_message(run_id, messages[0].id)
-    return run_id
-
-
-async def dispatch_next_input(*, uid: str, agent_slug: str, thread_id: str) -> bool:
-    """自管事务领取并投递；返回本轮发布是否未失败，没有可执行工作同样为 True。"""
-    async with pg_manager.get_async_session_context() as db:
-        agent_session = await SessionRepository(db).lock_session_by_thread_id(thread_id)
-        if agent_session is None or agent_session.uid != uid or agent_session.agent_id != agent_slug:
-            return True
-        from yuxi.modules.agents.services.attachments import prepare_input_attachments
-
-        # 归档只停止执行；已接收文件仍要完成提交，领取门禁由 claim_next_input 执行。
-        preparing = await AttachmentRepository(db).list_preparing_inputs(thread_id, uid, agent_session.app_id)
-        if preparing:
-            binding = await resolve_session_workdir_binding(agent_session=agent_session, uid=uid, db=db)
-            for input_item in preparing:
-                await prepare_input_attachments(db=db, input_item=input_item, binding=binding)
-        run_id = await claim_next_input(db=db, agent_session=agent_session)
-
-    delivered = await deliver(run_id) if run_id is not None else True
-    from yuxi.modules.agents.services.attachments import cleanup_prepared_sources
-
-    async with pg_manager.get_async_session_context() as db:
-        await cleanup_prepared_sources(db=db, thread_id=thread_id)
-    return delivered
+    return run_id, None
 
 
 async def deliver(run_id: str) -> bool:

@@ -14,9 +14,10 @@ const toResourceItem = (type, { value, label, extra = {} } = {}) => {
 
 export const buildMentionResourceItems = (mention = {}) => {
   const { knowledgeBases = [], mcps = [], plugins = [], skills = [], agents = [] } = mention
+  const canMentionAgents = plugins.some((plugin) => plugin.id === 'session-cooperation')
 
   return {
-    agents: agents
+    agents: (canMentionAgents ? agents : [])
       .map((agent) =>
         toResourceItem('agent', {
           value: agent.agent_id,

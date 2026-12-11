@@ -74,15 +74,16 @@ async def test_real_employee_mcp_through_worker(employee, via_plugin, expected, 
                 [m for m in body["messages"] if m["role"] in {"system", "developer"}]
             ):
                 results = {message["tool_call_id"]: message["content"] for message in tools}
-                if "create-employee" not in results:
+                if "activate-cooperation" not in results:
+                    call_id, name, arguments = "activate-cooperation", "load_plugin", {"plugin_id": "session-cooperation"}
+                elif "create-employee" not in results:
                     call_id, name, arguments = (
                         "create-employee",
                         "create_session",
                         {"name": "employee", "description": "查询 2026-10-12 至 2026-10-13 本人考勤", "agent_id": slug},
                     )
                 elif "wait-employee" not in results:
-                    input_id = json.loads(results["create-employee"])["input_id"]
-                    call_id, name, arguments = "wait-employee", "wait_inputs", {"input_ids": [input_id], "timeout_seconds": 60}
+                    call_id, name, arguments = "wait-employee", "wait", {"timeout_seconds": 60}
                 elif "get-employee" not in results:
                     input_id = json.loads(results["create-employee"])["input_id"]
                     call_id, name, arguments = "get-employee", "get_result", {"input_id": input_id}
@@ -231,6 +232,7 @@ async def test_real_employee_mcp_through_worker(employee, via_plugin, expected, 
                                     "mcps": [],
                                     "skills": [],
                                     "system_prompt": "MCP_ATTENDANCE_PARENT",
+                                    "plugins": ["session-cooperation"],
                                 }
                             },
                         },

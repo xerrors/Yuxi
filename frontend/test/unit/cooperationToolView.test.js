@@ -25,6 +25,31 @@ test('未知任务不猜测会话，相同名称也不作为导航身份', () =>
   assert.deepEqual(getCooperationToolTargets({ name: 'submit_input', args: { target: 'tester' } }, context), [{ sessionId: undefined, name: '' }])
 })
 
+test('wait 默认从返回结果读取成员，指定目标使用会话路径或已解析身份', () => {
+  const context = { treeRootSessionId: 'root', sessions: sessions.map((session) => ({
+    ...session, tree_root_session_id: 'root'
+  })), tasks: new Map() }
+  assert.deepEqual(getCooperationToolTargets({ name: 'wait', args: {} }, context), [])
+  assert.deepEqual(getCooperationToolTargets({ name: 'wait', args: {}, result: { results: [
+    { input_id: 'first', session_id: 'child-1', terminal: true },
+    { input_id: 'second', session_id: 'child-1', terminal: false },
+    { input_id: 'third', session_id: 'child-2', terminal: true }
+  ] } }, context), [{ sessionId: 'child-1', name: 'tester' }, { sessionId: 'child-2', name: 'tester' }])
+  assert.deepEqual(getCooperationToolTargets({ name: 'wait', args: { target: '/root/other/tester' } }, context), [
+    { sessionId: 'child-2', name: 'tester' }
+  ])
+  assert.deepEqual(getCooperationToolTargets({ name: 'wait', args: { target: '/old/path' }, result: {
+    reason: 'nothing_to_wait_for', session_id: 'child-1', results: []
+  } }, context), [{ sessionId: 'child-1', name: 'tester' }])
+})
+
+test('默认与指定会话的等待按各自范围展示', () => {
+  const entries = [{}, { target: '/root/tester' }].map((args, index) => ({
+    type: 'tool', key: String(index), toolCall: { name: 'wait', args, status: 'waiting' }
+  }))
+  assert.deepEqual(groupCooperationEntries(entries).map((group) => group.toolCalls.length), [1, 1])
+})
+
 test('连续同类协作合并，推理、错误和不同动作保持原顺序与全部调用', () => {
   const entry = (id, name = 'create_session', status = 'success') => ({ type: 'tool', key: id, toolCall: { id, name, status } })
   const entries = [entry('a'), entry('b'), entry('c'), { type: 'reasoning', key: 'r', content: 'thinking' },
@@ -46,14 +71,19 @@ test('全用户会话中相同路径只解析当前协作树，稳定 ID 仍可�
   assert.deepEqual(targets, [{ sessionId: 'own-member', name: '当前成员' }, { sessionId: 'foreign-member', name: '同名外树' }])
 })
 
-test('成功与超时等待保持分组边界，各目标保留自己的结局', () => {
-  for (const name of ['wait_inputs', 'wait_sessions']) {
-    const entries = [false, true, true, false].map((waitTimedOut, index) => ({
-      type: 'tool', key: `${index}`, toolCall: { name, status: 'success',
-        tool_call_result: { content: { wait_timed_out: waitTimedOut } } }
-    }))
-    const groups = groupCooperationEntries(entries)
-    assert.deepEqual(groups.map(group => group.toolCalls.length), [1, 2, 1])
-    assert.deepEqual(groups.map(group => group.waitTimedOut), [false, true, false])
-  }
+test('任务结束、消息唤醒与超时按各自结果分组，旧超时记录保留状态', () => {
+  const entries = [
+    { reason: 'inputs_finished' },
+    { reason: 'session_message' },
+    { reason: 'session_message' },
+    { reason: 'user_message' },
+    { reason: 'timeout' },
+    { wait_timed_out: true }
+  ].map((result, index) => ({
+    type: 'tool', key: `${index}`, toolCall: { name: 'wait_inputs', status: 'success',
+      tool_call_result: { content: result } }
+  }))
+  const groups = groupCooperationEntries(entries)
+  assert.deepEqual(groups.map(group => group.toolCalls.length), [1, 2, 1, 2])
+  assert.deepEqual(groups.map(group => group.waitReason), ['inputs_finished', 'session_message', 'user_message', 'timeout'])
 })

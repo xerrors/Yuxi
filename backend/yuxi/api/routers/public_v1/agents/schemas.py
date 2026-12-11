@@ -142,7 +142,7 @@ class MessageOptions(SessionConnectorOptions, InputAttachmentOptions):
 
     mode: Literal["follow_up", "steer"] | None = Field(
         default=None,
-        description="follow_up 按 FIFO 排队；steer 优先接管。省略时运行中选择 steer，空闲选择 follow_up，协作等待时排队。",
+        description="follow_up 按 FIFO 排队，steer 引导当前 Turn。省略时，空闲会话选择 follow_up，运行或等待协作任务的会话选择 steer。",
     )
     model: str | None = Field(default=None, min_length=1, description="本次 follow_up 的模型覆盖，与消息原子接收；steer 禁止覆盖。")
     tool_approval_mode: str | None = None

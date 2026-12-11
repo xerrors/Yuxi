@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 
 顶层创建、跨树操作范围与消息来源导航由[会话来源与用户范围协作](./2026-10-29-session-provenance-and-user-cooperation.md)补充；树级执行名额和整树停止继续保持本记录的边界。
 
-精确任务结果、轻量观察、恢复隔离与多视图运行状态归属由[任务观察决策](./2026-10-07-cooperation-task-observation.md)补充。
+精确任务结果、轻量观察、恢复隔离与多视图运行状态归属由[任务观察决策](./2026-10-07-cooperation-task-observation.md)补充。协作工具与身份提示的装配由[会话协作插件决定](./2026-12-11-session-cooperation-plugin.md)接替。
 
 ### 概念与身份
 

@@ -11,6 +11,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services.input_config import merge_mcp_selections
@@ -67,9 +68,18 @@ async def create_resume_run(
     api_key_id: int | None,
     response: dict,
     metadata: dict,
+    input_batch: list[AgentInput] | None = None,
 ) -> AgentRun:
-    """交互与协作恢复共享同一 Run、Message、Turn 绑定事务。"""
-    run = await create_turn_run(db=db, agent_session=agent_session, turn=turn, source=previous, previous=previous, api_key_id=api_key_id)
+    """绑定恢复指令，并在同一事务消费引导输入。"""
+    run = await create_turn_run(
+        db=db,
+        agent_session=agent_session,
+        turn=turn,
+        source=previous,
+        previous=previous,
+        api_key_id=api_key_id,
+        input_batch=input_batch,
+    )
     message = Message(
         session_record_id=agent_session.id,
         role="user",
@@ -83,4 +93,6 @@ async def create_resume_run(
     db.add(message)
     await db.flush()
     await AgentRunRepository(db).set_input_message(run.id, message.id)
+    if input_batch:
+        await AgentInputRepository(db).consume(inputs=input_batch, turn_id=turn.id, run_id=run.id)
     return run

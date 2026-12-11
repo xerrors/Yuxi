@@ -6,6 +6,7 @@ export const TOOL_NAME_MAP = {
   send_message: '投递协作消息',
   submit_input: '提交工作',
   cancel_turn: '取消轮次',
+  wait: '等待协作结果',
   wait_sessions: '等待协作更新',
   wait_inputs: '等待任务结果',
   list_sessions: '查看会话',

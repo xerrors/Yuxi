@@ -467,15 +467,10 @@ async def accept_locked(
         raise StateConflictError("Thread 已归档")
     turn_repo = AgentTurnRepository(db)
     active_turn = await turn_repo.lock_active_for_thread(thread_id=agent_session.thread_id, uid=scope.uid, app_id=scope.app_id)
-    cooperation_wait = (
-        active_turn is not None and active_turn.status == "waiting" and (active_turn.waitpoint or {}).get("kind") == "cooperation"
-    )
-    if active_turn is not None and (active_turn.status == "cancelling" or (active_turn.status == "waiting" and not cooperation_wait)):
+    if active_turn is not None and active_turn.status in {"waiting", "cancelling"} and not active_turn.waiting_for_cooperation:
         raise InputTemporarilyBlockedError("当前 Turn 正在等待控制输入或取消清理")
 
-    mode = mode or ("follow_up" if cooperation_wait or active_turn is None else "steer")
-    if cooperation_wait and mode == "steer":
-        raise StateConflictError("协作等待中请提交排队输入或取消当前 Turn")
+    mode = mode or ("follow_up" if active_turn is None else "steer")
     input_repo = AgentInputRepository(db)
     if mode == "steer" and (model_spec is not None or tool_approval_mode is not None):
         raise InvalidInputError("Steer 不指定模型或审批配置")

@@ -119,7 +119,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 12 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前开发版本的基线为 business 13 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -173,7 +173,7 @@ SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --wait postgres
 ```
 
-从 business 2 升级时，使用目标版本的 API 镜像、原工作区和 Skill 挂载，按[插件与配置迁移](../agents/skills-management.md#从运行依赖升级)导出、审阅、应用。回读应得到 business 5 / knowledge 2。迁移至 business 5 后，或从已初始化的 `v0.8.1.beta1` 升级时，直接使用目标 API 镜像执行[会话状态迁移](#会话状态迁移)。
+从 business 2 升级时，使用目标版本的 API 镜像、原工作区和 Skill 挂载，按[插件与配置迁移](../agents/skills-management.md#从运行依赖升级)导出、审阅、应用。回读应得到 business 5 / knowledge 2。迁移至 business 5 后，或从已初始化的 `v0.8.1.beta1` 升级时，使用目标 API 镜像执行[会话状态迁移](#会话状态迁移)。business 10 / knowledge 2 的实例使用[会话协作插件迁移](#会话协作插件迁移)。
 
 空库直接运行目标版本的 `app-init`。其他过渡版本或历史库应从匹配的代码和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
 
@@ -243,7 +243,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。Runner 从命令登记读取已授权的 Workdir，并查询 `agent_envs` 的 `uid` 和 `env` 列。Cube Runner 清理失联的来宾操作需要 `sandbox_commands` 的 `SELECT` 和 `DELETE` 权限。内置库在重新执行 `app-init` 时按所选后端更新权限，切换到 Container 时撤销 Cube 专用授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。Runner 使用 Redis 发布就绪心跳。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
 
-升级前停止接收新请求，排空旧版沙盒命令。Cube 部署须确认旧进程已清理并让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。随后停止 API 和 worker 并备份。以下离线迁移将 business 9 / knowledge 2 升级到 business 10 / knowledge 2。已有会话继续保留原工具输出。
+升级前停止接收新请求，排空旧版沙盒命令和[会话协作插件迁移要求的工作](#会话协作插件迁移)。Cube 部署须确认旧进程已清理并让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。随后停止 API 和 worker 并备份。以下离线迁移将 business 9 / knowledge 2 升级到 business 10 / knowledge 2。已有会话继续保留原工具输出。
 
 ```bash
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
@@ -261,11 +261,11 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
   api uv run --no-sync --no-dev python -m yuxi.migrations.planned_tasks
 ```
 
-回读版本应为 business 12 / knowledge 2。迁移保留已有计划的绑定、排期和执行记录。从 v10 升级时，最大执行次数留空，计数从升级后的触发开始。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
+回读版本应为 business 12 / knowledge 2。迁移保留已有计划的绑定、排期和执行记录。从 v10 升级时，最大执行次数留空，计数从升级后的触发开始。保持 API 与 worker 停写，继续执行[会话协作插件迁移](#会话协作插件迁移)。
 
 #### Container 计划检查权限
 
-计划任务迁移完成后，按[共享内容更新](#共享内容更新与失败重试)重跑 `app-init`，安装或更新计划检查授权函数。内置 PostgreSQL 自动授权 `yuxi_sandbox`。外部 PostgreSQL 的 `SANDBOX_POSTGRES_URL` 与应用连接指向同一数据库和业务 Schema。`app-init` 的应用角色需要该 Schema 的 `CREATE`，以及 `background_jobs` 和 `scheduled_agent_runs` 的 `SELECT`。重跑 `app-init` 时，该角色须拥有已安装的授权函数。数据库管理员在 `app-init` 完成后、启动 Runner 前为 Runner 角色授予 `EXECUTE`。示例使用默认业务 Schema `public` 和示例角色 `yuxi_runner`。
+会话协作插件迁移完成后，按[共享内容更新](#共享内容更新与失败重试)重跑 `app-init`，安装或更新计划检查授权函数。内置 PostgreSQL 自动授权 `yuxi_sandbox`。外部 PostgreSQL 的 `SANDBOX_POSTGRES_URL` 与应用连接指向同一数据库和业务 Schema。`app-init` 的应用角色需要该 Schema 的 `CREATE`，以及 `background_jobs` 和 `scheduled_agent_runs` 的 `SELECT`。重跑 `app-init` 时，该角色须拥有已安装的授权函数。数据库管理员在 `app-init` 完成后、启动 Runner 前为 Runner 角色授予 `EXECUTE`。示例使用默认业务 Schema `public` 和示例角色 `yuxi_runner`。
 
 ```sql
 GRANT EXECUTE ON FUNCTION public.yuxi_schedule_check_owner(text, text, text) TO yuxi_runner;
@@ -273,7 +273,18 @@ GRANT EXECUTE ON FUNCTION public.yuxi_schedule_check_owner(text, text, text) TO 
 
 Runner 还需具备该 Schema 的 `USAGE`。授权函数核对后台作业租约、脚本摘要和检查记录状态，返回检查归属。Container Runner 在启动和就绪心跳中用自身数据库角色验证函数可执行。
 
-Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
+### 会话协作插件迁移
+
+business 12 / knowledge 2 的部署需要关闭新工作提交入口、暂停定时触发。使用旧版本处理或取消待消费 Input，完成或取消所有未结束的 Turn（含等待审批、回答和协作的 Turn），确认 Run 已结束且运行时清理已完成。保持 API 与 worker 停机并备份数据库和文件，再用目标 API 镜像执行迁移。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.session_cooperation_plugin
+```
+
+迁移给旧智能体定义和会话配置快照添加 `session-cooperation` 插件选择，保留历史 Input、Run 和 checkpoint。回读版本为 business 13 / knowledge 2。未排空的工作或同名的非内置共享 Skill 会阻止迁移，原数据库版本保留。使用原版本处理后重跑。
+
+重建或拉取新版 `storage-init` 镜像并重新执行服务。Container 部署按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。按[共享内容更新](#共享内容更新与失败重试)执行 `app-init`，启动所选 profile 的 API、worker 和 Runner，Cube 部署使用 `--profile cube`。接流量前核对 Runner 的 `/ready`、API 的 `/api/system/ready`、已有会话和知识访问。
 
 ### 检查 PostgreSQL 会话时区
 

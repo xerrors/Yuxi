@@ -27,7 +27,7 @@
 | 5 | `PluginLoaderMiddleware` | 提供插件目录、统一加载工具和平台激活状态，按需装配 MCP |
 | 6 | 已选择插件的 `PluginMiddleware` 适配器 | 按部署注册顺序执行已激活插件的受限包装行为 |
 | 7 | `YuxiMemoryMiddleware` | Memory 开关开启时，注入用户记忆并提供受限工具 |
-| 8 | `CooperationMiddleware` | 所有持久 Run 提供统一 Session 协作工具 |
+| 8 | 平台会话消息节点 | 持久 Run 检查整树停止，消费会话消息并保存 checkpoint 游标 |
 | 9 | `YuxiSummarizationMiddleware` | 先确定性压缩工具结果，仍达到同一阈值时生成摘要 |
 | 10 | `PatchToolCallsMiddleware` | 修正部分工具调用消息形态 |
 | 11 | `NetworkRetryMiddleware` | 网络错误按预算、其他可重试模型错误按次数重试，耗尽后抛出异常 |
@@ -54,7 +54,7 @@ Skills middleware 按模型请求注入普通 Skill 摘要和预加载正文；�
 
 ## 会话协作
 
-所有 Session 都有创建、提交、消息、取消、查询与持久等待工具。协作消息在模型调用前消费，消费位置随 checkpoint 保存。等待释放 worker 和树内名额，恢复创建同 Turn 的下一 Run。
+「会话协作」插件提供创建、提交、消息、取消、查询与等待工具。运行时在模型调用前消费协作消息，checkpoint 保存消费位置。等待释放 worker 和树内名额，恢复创建同一 Turn 的下一段 Run。
 
 接口、授权、结果与环境边界见[会话协作](./session-cooperation.md)。
 

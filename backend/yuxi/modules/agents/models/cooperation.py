@@ -1,10 +1,35 @@
 """会话协作的持久通知与消息。"""
 
+from typing import TypedDict
+
+from pydantic import TypeAdapter
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 
 from yuxi.infrastructure.postgres.base import JSON_VALUE
 from yuxi.infrastructure.postgres.base import BusinessBase as Base
 from yuxi.shared.datetime import utc_now
+
+
+class CooperationWait(TypedDict):
+    """等待开始时的收件位置与截止时间。"""
+
+    after_cursor: int
+    deadline: str
+
+
+class TargetTurnWait(CooperationWait):
+    """等待目标会话在调用时的活动轮次。"""
+
+    target_turn_id: str
+
+
+class DispatchedTasksWait(CooperationWait):
+    """收取本轮派发且尚未报告的工作。"""
+
+    reported_result_keys: list[str]
+
+
+cooperation_wait_record = TypeAdapter(TargetTurnWait | DispatchedTasksWait)
 
 
 class CooperationEvent(Base):

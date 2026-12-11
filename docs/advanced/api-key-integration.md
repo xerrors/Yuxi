@@ -101,7 +101,7 @@ curl --fail "$BASE_URL/api/v1/agents/sessions" \
 
 响应中的 `id` 标识公开 Session，`yuxi.receipt.input_id` 标识已接收输入；普通消息接收回执的 `turn_id/run_id` 始终为空。用 `GET /api/v1/agents/sessions/{session_id}/inputs/{input_id}` 等待消费并取得实际 Turn/Run，再通过 `/turns/{turn_id}` 读取整轮状态与明确结果。`/queue` 查看待处理输入，`/events` 订阅 Session SSE。断线后带 `Last-Event-ID` 续订，并回读持久快照。
 
-继续对话时向 `POST /api/v1/agents/sessions/{session_id}/events` 提交 `agent.session.input.message`。明确排队使用 `yuxi.mode=follow_up`，修正当前轮使用 `yuxi.mode=steer`。未指定 mode 时，服务在 Thread 锁内选择。运行中 steer，空闲时 follow-up；等待回答、审批或取消清理时拒绝普通消息，协作等待只接收 FIFO 输入。等待问题或审批时，通过 Turn 快照获取等待点，并提交结构化 `yuxi.session.input.resume`。取消当前轮和继续暂停队列是两个独立控制事件。字段和示例见 [Public 协议参考](./agents-public-api.md)。
+继续对话时向 `POST /api/v1/agents/sessions/{session_id}/events` 提交 `agent.session.input.message`。明确排队使用 `yuxi.mode=follow_up`，修正当前轮使用 `yuxi.mode=steer`。未指定 mode 时，服务在 Thread 锁内选择。运行中 steer，空闲时 follow-up；等待回答、审批或取消清理时拒绝普通消息，协作等待时默认为 steer，可用 follow_up 指定排队。等待问题或审批时，通过 Turn 快照获取等待点，并提交结构化 `yuxi.session.input.resume`。取消当前轮和继续暂停队列是两个独立控制事件。字段和示例见 [Public 协议参考](./agents-public-api.md)。
 
 ## 排查
 

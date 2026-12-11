@@ -36,7 +36,12 @@ def test_summary_request_returns_nonstream_completion(replay_url):
         json={
             "model": "deterministic-chat",
             "stream": False,
-            "messages": [{"role": "user", "content": "COOPERATION_SUMMARY_FIXTURE\n<message>history</message>"}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "COOPERATION_SUMMARY_FIXTURE\n<message>SELECTED_AGENT_CHILD COOPERATION_CHILD:/fixture.txt</message>",
+                }
+            ],
         },
     )
     assert response.status_code == 200
@@ -87,8 +92,7 @@ def test_selected_child_replay_rejects_wrong_agent_configuration(replay_url, rol
                     "send_message",
                     "submit_input",
                     "cancel_turn",
-                    "wait_sessions",
-                    "wait_inputs",
+                    "wait",
                     "get_result",
                     "list_sessions",
                     "list_agents",
@@ -159,17 +163,16 @@ def test_parallel_wait_replay_emits_both_wait_calls_in_one_response(replay_url):
                     "send_message",
                     "submit_input",
                     "cancel_turn",
-                    "wait_sessions",
-                    "wait_inputs",
+                    "wait",
                     "get_result",
                     "list_sessions",
                     "list_agents",
                 )
             ],
             "messages": [
-                {"role": "user", "content": "COOP_PARALLEL_WAIT_ROOT WAIT_GATE:/fixture-gate"},
-                {"role": "tool", "tool_call_id": "parallel-create-0", "content": '{"input_id":"input-0"}'},
-                {"role": "tool", "tool_call_id": "parallel-create-1", "content": '{"input_id":"input-1"}'},
+                {"role": "user", "content": "COOP_PARALLEL_WAIT_ROOT WAIT_MODE:targeted WAIT_GATE:/fixture-gate"},
+                {"role": "tool", "tool_call_id": "parallel-create-0", "content": '{"input_id":"input-0","session_id":"session-0"}'},
+                {"role": "tool", "tool_call_id": "parallel-create-1", "content": '{"input_id":"input-1","session_id":"session-1"}'},
             ],
         },
     )
@@ -177,28 +180,29 @@ def test_parallel_wait_replay_emits_both_wait_calls_in_one_response(replay_url):
     chunks = [json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")]
     calls = chunks[0]["choices"][0]["delta"]["tool_calls"]
     assert [(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == [
-        ("parallel-wait-0", "wait_inputs", {"input_ids": ["input-0"], "timeout_seconds": 180}),
-        ("parallel-wait-1", "wait_inputs", {"input_ids": ["input-1"], "timeout_seconds": 180}),
+        ("parallel-wait-0", "wait", {"target": "session-0", "timeout_seconds": 180}),
+        ("parallel-wait-1", "wait", {"target": "session-1", "timeout_seconds": 180}),
     ]
 
 
-@pytest.mark.parametrize("mutation", ["input_id", "output", "terminal", "wait_timed_out"])
+@pytest.mark.parametrize("mutation", ["input_id", "output", "terminal", "reason"])
 def test_parallel_wait_replay_rejects_wrong_or_unfinished_results(mutation):
     """精确结果 oracle 拒绝串任务、未完成和超时结果。"""
-    messages = [{"role": "user", "content": "COOP_PARALLEL_WAIT_ROOT WAIT_GATE:/fixture-gate"}]
+    messages = [{"role": "user", "content": "COOP_PARALLEL_WAIT_ROOT WAIT_MODE:targeted WAIT_GATE:/fixture-gate"}]
     results = {}
     for index in range(2):
         results[f"parallel-create-{index}"] = json.dumps({"input_id": f"input-{index}"})
         results[f"parallel-wait-{index}"] = json.dumps(
             {
                 "results": [{"input_id": f"input-{index}", "output": f"PARALLEL_CHILD_RESULT_{index}", "terminal": True}],
-                "wait_timed_out": False,
+                "reason": "results_ready",
             }
         )
+    results["parallel-wait-empty"] = json.dumps({"reason": "nothing_to_wait_for", "results": []})
     assert parallel_wait_completion(messages, results)[0] == []
     changed = json.loads(results["parallel-wait-1"])
-    if mutation == "wait_timed_out":
-        changed["wait_timed_out"] = True
+    if mutation == "reason":
+        changed["reason"] = "timeout"
     else:
         changed["results"][0][mutation] = {"input_id": "input-0", "output": "PARALLEL_CHILD_RESULT_0", "terminal": False}[mutation]
     results["parallel-wait-1"] = json.dumps(changed)

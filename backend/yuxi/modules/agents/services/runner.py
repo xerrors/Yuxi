@@ -342,9 +342,14 @@ def _run_owner_token(ctx) -> str:
 
 
 async def _publish_committed_terminal(run: AgentRun, *, publish_end: bool = True) -> None:
-    """发布已提交的 Run 终态。"""
-    if publish_end:
-        await publish_run_settlement(run)
+    """发布已提交的 Run 终态，再检查登记等待前已到达的输入。"""
+    if not publish_end:
+        return
+    await publish_run_settlement(run)
+    if run.status == "interrupted" and run.error_type == "cooperation_waiting":
+        from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
+
+        await try_recover_cooperation_wait(run.turn_id)
 
 
 async def _settle_uncommitted_run(
@@ -514,23 +519,23 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                 raise RunAdmissionRejected("invalid_runtime_scope", str(exc))
 
             resume_input = None
-            normalized_input_messages = []
+            chat_messages = input_messages
             if run_type == "resume":
                 resume_input = input_metadata.get("resume")
                 if resume_input is None:
                     raise RunAdmissionRejected("resume_input_not_found", "resume run 缺少 resume 输入")
-            else:
-                try:
-                    normalized_input_messages = [
-                        restore_chat_input_message(
-                            content=message.content,
-                            image_content=message.image_content,
-                            metadata={**message.extra_metadata, "message_id": message.id},
-                        )
-                        for message in input_messages
-                    ]
-                except ValueError as exc:
-                    raise RunAdmissionRejected("invalid_input_message", str(exc))
+                chat_messages = [message for message in input_messages if message.source_input_id]
+            try:
+                normalized_input_messages = [
+                    restore_chat_input_message(
+                        content=message.content,
+                        image_content=message.image_content,
+                        metadata={**message.extra_metadata, "message_id": message.id},
+                    )
+                    for message in chat_messages
+                ]
+            except ValueError as exc:
+                raise RunAdmissionRejected("invalid_input_message", str(exc))
 
             await run_ctx.start()
             if run_type == "chat":

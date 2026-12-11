@@ -47,7 +47,7 @@ const event = (type, fields = {}, id = type) => ({
 })
 
 test('协作暂停保留等待状态，精确关联的恢复结果使原工具完成', () => {
-  const call = { id: 'waiting-call', type: 'function_call', name: 'wait_inputs', arguments: {},
+  const call = { id: 'waiting-call', type: 'function_call', name: 'wait', arguments: {},
     call_id: 'wait-1', status: 'incomplete', turn_id: 'turn',
     yuxi: { run_id: 'run-1', output_index: 1, message_id: 2, waiting_kind: 'cooperation' } }
   assert.equal(itemsToMessages([call])[0].tool_calls[0].status, 'waiting')

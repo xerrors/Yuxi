@@ -5,10 +5,19 @@ export const COOPERATION_ACTIONS = {
   submit_input: '提交工作至',
   send_message: '发送消息至',
   cancel_turn: '停止',
+  wait: '等待',
   wait_sessions: '等待',
   wait_inputs: '等待',
   get_result: '查看结果',
   list_sessions: '查看会话'
+}
+
+/** 新等待结果带恢复原因，旧记录只有超时标记。 */
+export function getCooperationWaitReason(call) {
+  const name = getToolCallId(call)
+  if (!['wait', 'wait_inputs', 'wait_sessions'].includes(name)) return ''
+  const result = parseToolCallResult(call)
+  return result?.reason || (result?.wait_timed_out ? 'timeout' : '')
 }
 
 /** 从明确的工具回执建立任务与会话的对应关系。 */
@@ -33,7 +42,12 @@ export const getCooperationToolTargets = (call, { sessions, tasks, treeRootSessi
   const result = parseToolCallResult(call)
   let targets
   if (id === 'list_sessions') targets = result?.sessions || []
-  else if (id === 'wait_inputs') {
+  else if (id === 'wait') {
+    targets = (result?.results || []).filter((item) => item?.session_id)
+    if (!targets.length && (result?.session_id || args.target)) {
+      targets = [{ session_id: result?.session_id, target: args.target }]
+    }
+  } else if (id === 'wait_inputs') {
     targets = (args.input_ids || []).map((inputId) => ({
       session_id: result?.results?.find((item) => item.input_id === inputId)?.session_id || tasks.get(inputId)
     }))
@@ -68,14 +82,14 @@ export function groupCooperationEntries(entries) {
       continue
     }
     const status = getToolCallStatus(entry.toolCall)
-    const waitTimedOut = Boolean(parseToolCallResult(entry.toolCall)?.wait_timed_out)
+    const waitReason = getCooperationWaitReason(entry.toolCall)
     const previous = grouped.at(-1)
     if (previous?.type === 'cooperation' && previous.name === name && previous.status === status &&
-        previous.waitTimedOut === waitTimedOut &&
-        !['error', 'incomplete'].includes(status) && name !== 'list_sessions') {
+        previous.waitReason === waitReason &&
+        !['error', 'incomplete'].includes(status) && !['list_sessions', 'wait'].includes(name)) {
       previous.toolCalls.push(entry.toolCall)
     } else {
-      grouped.push({ type: 'cooperation', key: entry.key, name, status, waitTimedOut, toolCalls: [entry.toolCall] })
+      grouped.push({ type: 'cooperation', key: entry.key, name, status, waitReason, toolCalls: [entry.toolCall] })
     }
   }
   return grouped

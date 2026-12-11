@@ -328,7 +328,7 @@ async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, 
         raise StateConflictError("Input 已被领取、取消或会话已归档")
     await ensure_session_workdir_available(agent_session=agent_session, uid=scope.uid, db=db)
     active = await AgentTurnRepository(db).lock_active_for_thread(thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
-    if active is not None and active.status in {"waiting", "cancelling"}:
+    if active is not None and active.status in {"waiting", "cancelling"} and not active.waiting_for_cooperation:
         raise StateConflictError("当前任务正在等待或取消清理，不能转为引导")
     if await AttachmentRepository(db).has_unready(input_id):
         raise StateConflictError("附件尚未就绪")

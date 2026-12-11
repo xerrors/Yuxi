@@ -561,16 +561,47 @@ test('协作工具保留动作、会话入口和超时状态，不展示请求�
       ['get_result', {}, { session_id: 'child', status: 'completed', output: '完整任务输出', terminal: true }, /查看结果/],
       ['send_message', { target: 'child', content: '完整请求正文' }, { status: 'received', session_id: 'child' }, /发送消息至/],
       ['wait_inputs', { input_ids: ['input-1'] }, { wait_timed_out: true, results: [{ input_id: 'input-1', session_id: 'child', status: 'running', output: null }] }, /等待超时/],
+      ['wait_inputs', { input_ids: ['input-1'] }, { reason: 'user_message', results: [{ input_id: 'input-1', session_id: 'child', status: 'running', output: null }] }, /收到用户补充/],
+      ['wait_inputs', { input_ids: ['input-1'] }, { reason: 'session_message', results: [{ input_id: 'input-1', session_id: 'child', status: 'running', output: null }] }, /收到协作消息/],
       ['wait_sessions', { targets: ['child'] }, { updates: [{ sender_session_id: 'child', content: '完整更新正文', kind: 'message' }] }, /等待/]
     ]) {
       const html = await render(ToolCallRenderer, { toolCall: { name, args, result }, cooperationView, defaultExpanded: true })
       assert.match(html, expected)
       assert.doesNotMatch(html, /完整|原始结果|调用详情|<details/)
+      if (result.reason?.endsWith('_message')) assert.doesNotMatch(html, /任务已结束/)
       if (cooperationView) {
         assert.match(html, /资料研究员/)
         assert.match(html, /<button/)
       } else assert.doesNotMatch(html, /<button/)
     }
+  }
+})
+
+test('wait 区分本轮任务与指定会话，提前唤醒不冒充任务结束', async () => {
+  const cooperationView = { sessions: [{ session_id: 'child', path: '/root/b', name: 'B',
+    tree_root_session_id: 'root' }], tasks: new Map(), openSession() {}, treeRootSessionId: 'root' }
+  const renderWait = (args, result, status) => render(ToolCallRenderer, {
+    toolCall: { name: 'wait', args, result, status }, cooperationView
+  })
+  assert.match(await renderWait({}, undefined, 'waiting'), /等待本轮派发的任务/)
+  const targeted = await renderWait({ target: '/root/b' }, undefined, 'waiting')
+  assert.match(targeted, /<span[^>]*>B<\/span>/)
+  assert.match(targeted, /等待中/)
+  assert.doesNotMatch(targeted, /本轮派发/)
+  const empty = { reason: 'nothing_to_wait_for', results: [] }
+  assert.match(await renderWait({}, empty), /本轮暂无待办任务/)
+  assert.match(await renderWait({ target: '/root/b' }, { ...empty, session_id: 'child' }), /目标空闲/)
+
+  for (const [reason, label] of [
+    ['results_ready', /结果已就绪/],
+    ['user_message', /收到用户补充/],
+    ['session_message', /收到协作消息/],
+    ['timeout', /等待超时/]
+  ]) {
+    const html = await renderWait({}, { reason, results: [{ session_id: 'child', output: '完整输出' }] })
+    assert.match(html, label)
+    assert.match(html, /<span[^>]*>B<\/span>/)
+    assert.doesNotMatch(html, /等待本轮派发的任务|完整输出/)
   }
 })
 

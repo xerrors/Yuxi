@@ -62,6 +62,7 @@ export const TOOL_ICON_MAP = {
   send_message: Send,
   submit_input: Send,
   cancel_turn: Square,
+  wait: Clock,
   wait_sessions: Clock,
   wait_inputs: Clock,
   get_result: FileCheck,

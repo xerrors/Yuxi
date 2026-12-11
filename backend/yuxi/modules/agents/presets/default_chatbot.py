@@ -7,6 +7,6 @@ PRESET = AgentPreset(
     backend_id="ChatbotAgent",
     context={
         "preload_skills": ["chat-widgets"],
-        "plugins": ["knowledge-base"],
+        "plugins": ["knowledge-base", "session-cooperation"],
     },
 )

@@ -258,13 +258,13 @@
 
     <div class="send-button-container">
       <slot name="actions-right"></slot>
-      <a-tooltip :title="isLoading ? '停止回答' : ''">
+      <a-tooltip :title="isLoading ? '停止回答' : sendLabel">
         <a-button
           @click="handleSendOrStop"
           :disabled="sendButtonDisabled"
           type="link"
           class="send-button"
-          :aria-label="isLoading ? '停止回答' : '发送消息'"
+          :aria-label="isLoading ? '停止回答' : sendLabel || '发送消息'"
         >
           <template #icon>
             <Square v-if="isLoading" :size="14" fill="currentColor" :stroke-width="0" aria-hidden="true" />
@@ -353,6 +353,7 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
+  sendLabel: { type: String, default: '' },
   autoSize: {
     type: Object,
     default: () => ({ minRows: 2, maxRows: 6 })

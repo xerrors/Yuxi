@@ -14,6 +14,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from test.e2e.e2e_helpers import (
     archive_public_thread,
+    create_public_thread,
     delete_agent,
     iter_public_thread_events,
     output_text,
@@ -51,6 +52,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mar
 OUTPUT = "DETERMINISTIC_AGENT_E2E_OK"
 MODEL = "cooperation-replay:deterministic-chat"
 TARGET_MODEL = "cooperation-target-replay:deterministic-chat"
+COOPERATION_PLUGIN = "session-cooperation"
 SUMMARY_PROMPT = "COOPERATION_SUMMARY_FIXTURE\n{messages}"
 
 
@@ -70,6 +72,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         e2e_headers,
         uid,
         model_spec=MODEL,
+        plugins=[COOPERATION_PLUGIN],
         tools=["ask_user_question"] if parallel_question else [],
         system_prompt_suffix="COOP_PARENT_CONFIG",
         summary_prompt=SUMMARY_PROMPT,
@@ -217,6 +220,8 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         assert payload["context_snapshot"]["tool_approval_mode"] == "always_trust"
         assert "model_spec" not in payload and "tool_approval_mode" not in payload
         if select_agent:
+            assert snapshot["plugins"] == []
+            assert not await conn.fetchval("SELECT count(*) FROM sessions WHERE parent_thread_id=$1", child["thread_id"])
             assert "COOP_TARGET_CONFIG" in snapshot["system_prompt"]
             assert "COOP_PARENT_CONFIG" not in snapshot["system_prompt"]
             assert snapshot["tools"] == ["present_artifacts", "ask_user_question"]
@@ -230,6 +235,17 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         child_turn = await e2e_client.get(f"/api/v1/agents/sessions/{child['thread_id']}/turns/{run['turn_id']}", headers=e2e_headers)
         assert child_turn.status_code == 200 and output_text(child_turn.json()["yuxi"]["output"]) == OUTPUT
         assert json.loads(child["config_snapshot"])["system_prompt"].count("用户工作区 agents/AGENTS.md") == 0
+        if select_agent:
+            probe = await e2e_client.post(
+                f"/api/v1/agents/sessions/{child['thread_id']}/events",
+                headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
+                json={"events": [{"type": "agent.session.input.message", "input": [_message("SELECTED_AGENT_MAIL_PROBE")]}]},
+            )
+            assert probe.status_code == 202, probe.text
+            consumed = await wait_for_consumed_input(e2e_client, e2e_headers, probe.json())
+            received = await wait_for_terminal_turn(e2e_client, e2e_headers, child["thread_id"], consumed["turn_id"])
+            assert received["status"] == "completed", received
+            assert output_text(received["yuxi"]["output"]) == "PASSIVE_MEMBER_MAIL_OK"
         provider = get_sandbox_provider()
         backend = WorkspaceFileBackend(uid=uid, workdir_path=root["workdir_path"])
         missing_path = path + ".missing.txt"
@@ -290,8 +306,9 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
 
 @pytest.mark.self_managed_resources
 @pytest.mark.parametrize("cooperation_limit", [("max_cooperation_concurrency", 2)], indirect=True, ids=["2"])
-async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_results(e2e_client, e2e_headers, cooperation_limit):
-    """真实 worker 保存两个并行等待，两个子任务释放 gate 后按 ID 恢复同一 Turn。"""
+@pytest.mark.parametrize("wait_mode", ["targeted", "any"])
+async def test_wait_keeps_exact_results_across_runs(e2e_client, e2e_headers, cooperation_limit, wait_mode):
+    """两个子任务分次结束，目标等待按 ID 恢复，默认等待逐次返回新结果。"""
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
     assert me.status_code == 200, me.text
     uid = me.json()["uid"]
@@ -309,7 +326,7 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
 
     try:
         await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id=provider_id)
-        slug = await _agent(e2e_client, e2e_headers, uid, model_spec=model, summary_prompt=SUMMARY_PROMPT)
+        slug = await _agent(e2e_client, e2e_headers, uid, model_spec=model, plugins=[COOPERATION_PLUGIN], summary_prompt=SUMMARY_PROMPT)
         created = await e2e_client.post(
             "/api/v1/agents/sessions",
             headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
@@ -330,7 +347,7 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
                 "events": [
                     {
                         "type": "agent.session.input.message",
-                        "input": [_message(f"COOP_PARALLEL_WAIT_ROOT PRIVATE_ROOT_HISTORY WAIT_GATE:{gate_path}")],
+                        "input": [_message(f"COOP_PARALLEL_WAIT_ROOT PRIVATE_ROOT_HISTORY WAIT_MODE:{wait_mode} WAIT_GATE:{gate_path}")],
                         "yuxi": {"mode": "follow_up", "tool_approval_mode": "always_trust"},
                     }
                 ]
@@ -344,19 +361,22 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
                 assert waiting["status"] not in {"completed", "failed", "cancelled"}, dict(waiting)
                 if waiting["status"] == "waiting":
                     waitpoint = json.loads(waiting["waitpoint"])
-                    assert waitpoint["kind"] == "cooperation" and len(waitpoint["waits"]) == 2, waitpoint
+                    assert waitpoint["kind"] == "cooperation", waitpoint
+                    assert len(waitpoint["waits"]) == (2 if wait_mode == "targeted" else 1), waitpoint
                     if all(path.with_name(path.name + "-started").exists() for path in gates):
                         break
                 await asyncio.sleep(0.1)
         entries = waitpoint["waits"]
-        assert len({entry["interrupt_id"] for entry in entries}) == 2
         children = await conn.fetch(
             "SELECT s.thread_id,s.cooperation_name,i.id AS input_id,i.turn_id FROM sessions s "
             "JOIN agent_inputs i ON i.thread_id=s.thread_id WHERE s.parent_thread_id=$1 ORDER BY s.cooperation_name",
             root_id,
         )
         assert [child["cooperation_name"] for child in children] == ["parallel0", "parallel1"]
-        assert {tuple(entry["target_inputs"]) for entry in entries} == {(child["input_id"],) for child in children}
+        if wait_mode == "targeted":
+            assert {entry["target_turn_id"] for entry in entries} == {child["turn_id"] for child in children}
+        else:
+            (initial_entry,) = entries
         assert await conn.fetchval("SELECT status FROM agent_runs WHERE id=$1", waiting["current_run_id"]) == "interrupted"
         state = await e2e_client.get(f"/api/v1/agents/sessions/{root_id}/state", headers=e2e_headers)
         assert state.status_code == 200, state.text
@@ -371,16 +391,20 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
         release_gate(gates[0])
         first = await wait_for_terminal_turn(e2e_client, e2e_headers, children[0]["thread_id"], children[0]["turn_id"], timeout=60)
         assert first["status"] == "completed" and output_text(first["yuxi"]["output"]) == "PARALLEL_CHILD_RESULT_0", first
-        second_entry = next(entry for entry in entries if entry["target_inputs"] == [children[1]["input_id"]])
         async with asyncio.timeout(90):
             while True:
                 partial = await conn.fetchrow("SELECT status,current_run_id,waitpoint FROM agent_turns WHERE id=$1", root_turn)
                 assert partial["status"] not in {"completed", "failed", "cancelled"}, dict(partial)
                 if partial["status"] == "waiting" and partial["current_run_id"] != waiting["current_run_id"]:
-                    remaining = json.loads(partial["waitpoint"])["waits"]
-                    assert remaining == [second_entry], remaining
+                    (remaining,) = json.loads(partial["waitpoint"])["waits"]
                     break
                 await asyncio.sleep(0.1)
+        if wait_mode == "targeted":
+            assert remaining == next(entry for entry in entries if entry["target_turn_id"] == children[1]["turn_id"])
+            entries_by_result = [next(entry for entry in entries if entry["target_turn_id"] == child["turn_id"]) for child in children]
+        else:
+            assert remaining["interrupt_id"] != initial_entry["interrupt_id"]
+            entries_by_result = [initial_entry, remaining]
         assert not gates[1].exists()
         release_gate(gates[1])
         final = await wait_for_terminal_turn(e2e_client, e2e_headers, root_id, root_turn, timeout=120)
@@ -401,22 +425,23 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
             metadata = json.loads(await conn.fetchval("SELECT extra_metadata FROM messages WHERE id=$1", run["input_message_id"]))
             assert len(metadata["resume"]) == 1 and not responses.keys() & metadata["resume"].keys()
             responses.update(metadata["resume"])
-        assert set(responses) == {entry["interrupt_id"] for entry in entries}
-        for index, child in enumerate(children):
-            entry = next(entry for entry in entries if entry["target_inputs"] == [child["input_id"]])
+        assert set(responses) == {entry["interrupt_id"] for entry in entries_by_result}
+        for index, (child, entry) in enumerate(zip(children, entries_by_result)):
             resumed = responses[entry["interrupt_id"]]
-            assert resumed["wait_timed_out"] is False
-            assert len(resumed["results"]) == 1
-            result = resumed["results"][0]
-            assert result["input_id"] == child["input_id"] and result["terminal"]
-            assert result["output"] == f"PARALLEL_CHILD_RESULT_{index}"
+            assert resumed["reason"] == "results_ready", resumed
+            completed = [item for item in resumed["results"] if item["terminal"]]
+            assert [(item["input_id"], item["turn_id"], item["output"]) for item in completed] == [
+                (child["input_id"], child["turn_id"], f"PARALLEL_CHILD_RESULT_{index}")
+            ]
+            pending = [item["input_id"] for item in resumed["results"] if not item["terminal"]]
+            assert pending == ([children[1]["input_id"]] if wait_mode == "any" and index == 0 else [])
         async with AsyncPostgresSaver.from_conn_string(postgres_dsn()) as saver:
             checkpoint = await saver.aget_tuple({"configurable": {"thread_id": root_id, "checkpoint_ns": ""}})
             assert not any(channel == "__interrupt__" for _, channel, _ in checkpoint.pending_writes or [])
             completed = {
                 message.tool_call_id for message in checkpoint.checkpoint["channel_values"]["messages"] if isinstance(message, ToolMessage)
             }
-            assert {"parallel-wait-0", "parallel-wait-1"} <= completed
+            assert {"parallel-wait-0", "parallel-wait-1", "parallel-wait-empty"} <= completed
         streamed = []
         async with asyncio.timeout(15), aclosing(iter_public_thread_events(e2e_client, e2e_headers, root_id)) as events:
             async for event in events:
@@ -461,6 +486,111 @@ async def test_parallel_wait_inputs_keep_both_interrupts_and_resume_exact_result
                 path.with_name(path.name + "-started").unlink(missing_ok=True)
 
 
+@pytest.mark.self_managed_resources
+async def test_wait_resumes_for_user_and_session_messages(e2e_client, e2e_headers):
+    """两次消息分别补齐同一 Turn 的等待调用，成员任务始终未结束。"""
+    me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
+    me.raise_for_status()
+    provider_id = f"cooperation-wake-{uuid.uuid4().hex[:8]}"
+    uid = me.json()["uid"]
+    slug = root_id = root_turn = None
+    conn = await asyncpg.connect(postgres_dsn())
+
+    async def send(thread_id, event):
+        """经正式入口发送用户输入或回答。"""
+        response = await e2e_client.post(
+            f"/api/v1/agents/sessions/{thread_id}/events",
+            headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
+            json={"events": [event]},
+        )
+        assert response.status_code == 202, response.text
+        return response.json()
+
+    async def waiting(after_run=None):
+        """读取父轮次等待点，确保测试消息到达时目标仍在等待。"""
+        async with asyncio.timeout(90):
+            while True:
+                turn = await conn.fetchrow("SELECT status,current_run_id,waitpoint FROM agent_turns WHERE id=$1", root_turn)
+                assert turn["status"] not in {"completed", "failed", "cancelled"}, dict(turn)
+                if turn["status"] == "waiting" and turn["current_run_id"] != after_run:
+                    assert json.loads(turn["waitpoint"])["kind"] == "cooperation"
+                    return turn["current_run_id"]
+                await asyncio.sleep(0.1)
+
+    try:
+        await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id=provider_id)
+        slug = await _agent(
+            e2e_client,
+            e2e_headers,
+            uid,
+            model_spec=f"{provider_id}:deterministic-chat",
+            plugins=[COOPERATION_PLUGIN],
+            tools=["ask_user_question"],
+            summary_prompt=SUMMARY_PROMPT,
+        )
+        root_id = await create_public_thread(e2e_client, e2e_headers, slug, tag="cooperation-message-wake")
+        receipt = await send(
+            root_id,
+            {
+                "type": "agent.session.input.message",
+                "input": [_message("WAKE_PARENT_TASK")],
+                "yuxi": {"tool_approval_mode": "always_trust"},
+            },
+        )
+        root_turn = (await wait_for_consumed_input(e2e_client, e2e_headers, receipt))["turn_id"]
+        first = await waiting()
+        correction = await send(root_id, {"type": "agent.session.input.message", "input": [_message("WAKE_USER_CORRECTION")]})
+        await waiting(after_run=first)
+        consumed = await wait_for_consumed_input(e2e_client, e2e_headers, correction)
+        assert consumed["turn_id"] == root_turn
+
+        async with asyncio.timeout(60):
+            while True:
+                child = await conn.fetchrow(
+                    "SELECT t.thread_id,t.id,t.waitpoint FROM agent_turns t JOIN sessions s ON t.thread_id=s.thread_id "
+                    "WHERE s.parent_thread_id=$1 AND t.waitpoint->>'kind'='answer'",
+                    root_id,
+                )
+                if child:
+                    break
+                await asyncio.sleep(0.1)
+        await send(
+            child["thread_id"],
+            {
+                "type": "yuxi.session.input.resume",
+                "turn_id": child["id"],
+                "waitpoint_id": json.loads(child["waitpoint"])["id"],
+                "response": {"type": "answer", "answers": [{"question_id": "send", "answer": "发送"}]},
+            },
+        )
+        final = await wait_for_terminal_turn(e2e_client, e2e_headers, root_id, root_turn, timeout=120)
+        assert final["status"] == "completed" and output_text(final["yuxi"]["output"]) == OUTPUT, final
+        assert await conn.fetchval("SELECT count(*) FROM agent_inputs WHERE thread_id=$1", root_id) == 2
+        assert await conn.fetchval("SELECT count(*) FROM agent_turns WHERE thread_id=$1", root_id) == 1
+    finally:
+        try:
+            if root_id:
+                members = await conn.fetch(
+                    "SELECT s.thread_id,s.project_id,p.workdir_path, "
+                    "(SELECT id FROM agent_turns WHERE thread_id=s.thread_id ORDER BY created_at DESC LIMIT 1) AS turn_id "
+                    "FROM sessions s JOIN projects p ON p.id=s.project_id "
+                    "WHERE s.tree_root_thread_id=$1 ORDER BY s.parent_thread_id NULLS LAST",
+                    root_id,
+                )
+                for member in members:
+                    await archive_public_thread(e2e_client, e2e_headers, member["thread_id"], turn_id=member["turn_id"])
+                ids = {member["thread_id"] for member in members}
+                await validate_test_runs_terminal(ids)
+                projects = {member["project_id"] for member in members}
+                await delete_test_session_resources({(uid, members[0]["workdir_path"]): projects}, ids, projects)
+            if slug:
+                await delete_agent(e2e_client, e2e_headers, slug)
+            removed = await e2e_client.delete(f"/api/system/model-providers/{provider_id}", headers=e2e_headers)
+            assert removed.status_code in {200, 404}, removed.text
+        finally:
+            await conn.close()
+
+
 @pytest.mark.parametrize("stop_tree", [False, True])
 @pytest.mark.parametrize("cooperation_limit", [("max_cooperation_concurrency", 4)], indirect=True, ids=["4"])
 async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_headers, stop_tree, actors, cooperation_limit):
@@ -476,6 +606,7 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
         e2e_headers,
         me.json()["uid"],
         model_spec=MODEL,
+        plugins=[COOPERATION_PLUGIN],
         summary_prompt=SUMMARY_PROMPT,
         summary_tool_result_token_limit=4096,
         bound_skill=True,
@@ -721,7 +852,7 @@ async def test_worker_rejects_third_cooperation_depth_and_commits_only_allowed_m
     """真实 API、worker 与工具执行拒绝第三层，回读会话和输入确认无副作用。"""
     me = (await e2e_client.get("/api/auth/me", headers=e2e_headers)).json()
     await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id="cooperation-replay")
-    slug = await _agent(e2e_client, e2e_headers, me["uid"], model_spec=MODEL, tools=[])
+    slug = await _agent(e2e_client, e2e_headers, me["uid"], model_spec=MODEL, plugins=[COOPERATION_PLUGIN], tools=[])
     thread_id = turn_id = None
     conn = await asyncpg.connect(postgres_dsn())
     try:
@@ -781,7 +912,9 @@ async def test_independent_root_cooperation_uses_real_worker_and_persisted_origi
     e2e_headers = actors["identities"]["admin0"]["headers"]
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
     uid = me.json()["uid"]
-    slug = await _agent(e2e_client, e2e_headers, uid, model_spec=MODEL, summary_tool_result_token_limit=4096, bound_skill=True)
+    slug = await _agent(
+        e2e_client, e2e_headers, uid, model_spec=MODEL, plugins=[COOPERATION_PLUGIN], summary_tool_result_token_limit=4096, bound_skill=True
+    )
     root_id = target_id = turn_id = None
     conn = await asyncpg.connect(postgres_dsn())
     try:

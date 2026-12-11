@@ -1,7 +1,7 @@
 """协作树、消息与执行容量的 PostgreSQL 查询。"""
 
-from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.orm import defer
+from sqlalchemy import and_, func, join, or_, select, text
+from sqlalchemy.orm import aliased, defer
 
 from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
@@ -33,33 +33,6 @@ class CooperationRepository:
                 ),
             )
         )
-
-    async def updates(self, caller: Session, *, targets: list[str], after: int) -> list[CooperationEvent]:
-        """复核等待目标归属后读取可见更新，归档不删除历史更新。"""
-        members = list(
-            await self.db.scalars(
-                select(Session).where(
-                    Session.thread_id.in_(targets),
-                    Session.uid == caller.uid,
-                    Session.app_id == caller.app_id,
-                    Session.status != "deleted",
-                )
-            )
-        )
-        if {member.thread_id for member in members} != set(targets):
-            raise ValueError("目标 Session 不存在或不属于当前用户与 APP 授权范围")
-        query = select(CooperationEvent).where(
-            CooperationEvent.id > after,
-            or_(
-                and_(
-                    CooperationEvent.kind == "turn_status",
-                    CooperationEvent.recipient_thread_id == CooperationEvent.sender_thread_id,
-                ),
-                and_(CooperationEvent.kind != "turn_status", CooperationEvent.recipient_thread_id == caller.thread_id),
-            ),
-            CooperationEvent.sender_thread_id.in_([member.thread_id for member in members]),
-        )
-        return list((await self.db.scalars(query.order_by(CooperationEvent.id).limit(100))).all())
 
     async def has_unfinished_execution(self, caller: Session) -> bool:
         """检查授权整树的执行与清理责任，待消费输入不阻止用户恢复。"""
@@ -153,48 +126,72 @@ class CooperationRepository:
             rows.append((member, turn, run_status, member.thread_id in pending))
         return rows
 
-    async def task_rows(self, caller: Session, *, input_ids: list[str] | None = None, turn_id: str | None = None):
-        """按已提交身份读取授权用户与 APP 的结果，归档成员仍可读取历史。"""
-        query = select(
-            Session.id.label("session_record_id"),
-            Session.thread_id.label("session_id"),
-            AgentInput.id.label("input_id"),
-            AgentInput.status.label("input_status"),
-            AgentTurn.id.label("turn_id"),
-            AgentTurn.status.label("turn_status"),
-            AgentTurn.current_run_id,
-            AgentTurn.result_run_id,
-            AgentRun.id.label("run_id"),
-            AgentRun.error_type,
-            AgentRun.error_message,
-            Message.id.label("message_id"),
-            Message.turn_id.label("message_turn_id"),
-            Message.run_id.label("message_run_id"),
-            Message.session_record_id.label("message_session_record_id"),
-            Message.content.label("output"),
-        ).select_from(Session)
-        if input_ids is not None:
-            query = (
-                query.join(AgentInput, AgentInput.thread_id == Session.thread_id)
-                .outerjoin(AgentTurn, AgentTurn.id == AgentInput.turn_id)
-                .where(AgentInput.id.in_(input_ids))
-            )
+    async def task_row(self, caller: Session, *, input_id: str | None = None, turn_id: str | None = None):
+        """按 Input 或 Turn 读取一项授权结果，归档会话仍可查。"""
+        if input_id:
+            query = self._input_result_query(caller).where(AgentInput.id == input_id)
         else:
-            query = (
-                query.join(AgentTurn, AgentTurn.thread_id == Session.thread_id)
-                .outerjoin(AgentInput, (AgentInput.turn_id == AgentTurn.id) & (AgentInput.kind == "follow_up"))
-                .where(AgentTurn.id == turn_id)
+            turns = join(Session, AgentTurn, AgentTurn.thread_id == Session.thread_id).outerjoin(
+                AgentInput, (AgentInput.turn_id == AgentTurn.id) & (AgentInput.kind == "follow_up")
             )
+            query = self._task_result_query(caller, turns).where(AgentTurn.id == turn_id)
+        return (await self.db.execute(query)).first()
+
+    async def dispatched_task_rows(self, caller: Session, *, source_turn_id: str, reported_result_keys: list[str]):
+        """按派发顺序读取本轮交给其他会话且尚未报告的工作。"""
+        source = aliased(AgentRun)
+        result_key = func.coalesce("turn:" + AgentInput.turn_id, "input:" + AgentInput.id)
         query = (
-            query.outerjoin(AgentRun, AgentRun.id == func.coalesce(AgentTurn.result_run_id, AgentTurn.current_run_id))
-            .outerjoin(Message, (Message.id == AgentRun.output_message_id) & (AgentRun.id == AgentTurn.result_run_id))
+            self._input_result_query(caller)
+            .join(source, source.id == AgentInput.origin_metadata["created_by_run_id"].as_string())
             .where(
-                Session.uid == caller.uid,
-                Session.app_id == caller.app_id,
-                Session.status != "deleted",
+                source.turn_id == source_turn_id,
+                source.session_record_id == caller.id,
+                source.uid == caller.uid,
+                source.app_id == caller.app_id,
+                AgentInput.source == "cooperation",
+                AgentInput.uid == caller.uid,
+                AgentInput.app_id == caller.app_id,
+                Session.thread_id != caller.thread_id,
+                result_key.not_in(reported_result_keys),
             )
+            .order_by(AgentInput.received_seq)
         )
-        return list((await self.db.execute(query)).all())
+        return (await self.db.execute(query)).all()
+
+    def _input_result_query(self, caller: Session):
+        """保留仍在排队、尚无 Turn 的 Input。"""
+        inputs = join(Session, AgentInput, AgentInput.thread_id == Session.thread_id).outerjoin(
+            AgentTurn, AgentTurn.id == AgentInput.turn_id
+        )
+        return self._task_result_query(caller, inputs)
+
+    def _task_result_query(self, caller: Session, tasks):
+        """限定会话可见范围，结果正文只取自 Turn 指定的 Run。"""
+        return (
+            select(
+                Session.id.label("session_record_id"),
+                Session.thread_id.label("session_id"),
+                AgentInput.id.label("input_id"),
+                AgentInput.status.label("input_status"),
+                AgentTurn.id.label("turn_id"),
+                AgentTurn.status.label("turn_status"),
+                AgentTurn.current_run_id,
+                AgentTurn.result_run_id,
+                AgentRun.id.label("run_id"),
+                AgentRun.error_type,
+                AgentRun.error_message,
+                Message.id.label("message_id"),
+                Message.turn_id.label("message_turn_id"),
+                Message.run_id.label("message_run_id"),
+                Message.session_record_id.label("message_session_record_id"),
+                Message.content.label("output"),
+            )
+            .select_from(tasks)
+            .outerjoin(AgentRun, AgentRun.id == func.coalesce(AgentTurn.result_run_id, AgentTurn.current_run_id))
+            .outerjoin(Message, (Message.id == AgentRun.output_message_id) & (AgentRun.id == AgentTurn.result_run_id))
+            .where(Session.uid == caller.uid, Session.app_id == caller.app_id, Session.status != "deleted")
+        )
 
     async def append(
         self,
@@ -273,18 +270,33 @@ class CooperationRepository:
             raise ValueError("协作幂等键的目标 Session 已变化")
         return receipt
 
-    async def mailbox(
-        self, caller: Session, *, after: int = 0, targets: list[str] | None = None, limit: int = 100
-    ) -> list[CooperationEvent]:
-        """读取调用者收件箱，cursor 只推进到实际返回的最后一项。"""
-        query = select(CooperationEvent).where(
+    async def mailbox(self, caller: Session, *, after: int = 0) -> list[CooperationEvent]:
+        """顺序读取收件箱，确保唤醒会话的首条显式消息进入模型上下文。"""
+        page_size = 100
+        query = self._mailbox_query(caller, after=after).order_by(CooperationEvent.id)
+        events = list((await self.db.scalars(query.limit(page_size))).all())
+        if len(events) < page_size or any(event.kind == "message" for event in events):
+            return events
+
+        # 状态通知可能占满首屏。顺序补读到首条消息，避免游标越过中间事件。
+        through = await self.first_unread_message_id(caller, after=events[-1].id)
+        if through is not None:
+            remainder = query.where(CooperationEvent.id > events[-1].id, CooperationEvent.id <= through)
+            events.extend((await self.db.scalars(remainder)).all())
+        return events
+
+    async def first_unread_message_id(self, caller: Session, *, after: int) -> int | None:
+        """找到下一条定向消息。状态广播不触发会话恢复。"""
+        query = self._mailbox_query(caller, after=after).with_only_columns(CooperationEvent.id)
+        return await self.db.scalar(query.where(CooperationEvent.kind == "message").order_by(CooperationEvent.id).limit(1))
+
+    def _mailbox_query(self, caller: Session, *, after: int):
+        """模型消费和唤醒检查使用同一收件人范围。"""
+        return select(CooperationEvent).where(
             CooperationEvent.tree_root_thread_id == caller.tree_root_thread_id,
             CooperationEvent.recipient_thread_id == caller.thread_id,
             CooperationEvent.id > after,
         )
-        if targets:
-            query = query.where(CooperationEvent.sender_thread_id.in_(targets))
-        return list((await self.db.scalars(query.order_by(CooperationEvent.id).limit(limit))).all())
 
     async def claim_execution_slot(self, run: AgentRun) -> bool:
         """在树级锁内检查真实执行租约；取消收尾同样占容量。"""
