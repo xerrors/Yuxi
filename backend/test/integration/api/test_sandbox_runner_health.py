@@ -93,7 +93,7 @@ async def test_schedule_check_route_delegates_to_runner(monkeypatch):
         seen.update(operation_id=operation_id, argv=argv, timeout=timeout, output_budget=output_budget, uid=before_start())
         return {"output": "", "exit_code": 0, "truncated": False}
 
-    monkeypatch.setattr(check_transport, "resolve_runner_authorized_check_uid", resolve_uid)
+    monkeypatch.setattr(runner, "resolve_runner_authorized_check_uid", resolve_uid)
     monkeypatch.setattr(manager, "run_isolated_command", run_isolated_command)
     monkeypatch.setattr(runner.app.state, "provider", manager, raising=False)
     monkeypatch.setattr(runner.app.state, "container_request_executor", None, raising=False)

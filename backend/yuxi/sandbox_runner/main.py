@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
 import secrets
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +28,14 @@ from yuxi.modules.sandbox.container.provider import (
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.environment import validate_sandbox_configuration
 from yuxi.modules.sandbox.provider import SandboxProvider
-from yuxi.modules.schedules.check_transport import require_schedule_check_authorization, schedule_check_router
+from yuxi.modules.schedules.check_transport import (
+    SCHEDULE_CHECK_ROUTE,
+    SCRIPT_MAX_BYTES,
+    SCRIPT_OUTPUT_BYTES,
+    SCRIPT_TIMEOUT_SECONDS,
+    schedule_check_argv,
+)
+from yuxi.modules.schedules.script_check_authorization import resolve_runner_authorized_check_uid
 from yuxi.sandbox_runner.commands import SandboxCommandRunner, sandbox_consumer
 
 logger = logging.getLogger("yuxi.sandbox_runner")
@@ -49,11 +58,21 @@ class EnvironmentVerificationRequest(BaseModel):
     )
 
 
+class ScheduleCheckRequest(BaseModel):
+    """传递已登记的脚本和持有检查租约的 worker。"""
+
+    model_config = ConfigDict(extra="forbid")
+    worker_id: str = Field(alias="owner", min_length=1, max_length=256)
+    script: str
+    scheduled_for: str = Field(min_length=1, max_length=80)
+
+
 def probe_backend_readiness(provider: SandboxProvider) -> None:
     """核对执行后端及 Container 内部入口需要的权限。"""
     provider.health()
     if isinstance(provider, ContainerSandboxProvider):
-        require_schedule_check_authorization()
+        if resolve_runner_authorized_check_uid(None, None, None) is not None:
+            raise RuntimeError("计划检查授权函数返回了无效探测结果")
 
 
 @asynccontextmanager
@@ -125,7 +144,6 @@ def authenticated_container(authorization: str | None = Header(default=None)) ->
 
 
 Container = Annotated[ContainerSandboxProvider, Depends(authenticated_container)]
-app.include_router(schedule_check_router(authenticated_container))
 
 
 @app.get("/healthz")
@@ -158,6 +176,39 @@ def authenticated_health(manager: Container) -> dict:
 async def fetch_skills(request_id: str, body: SkillFetchRequest, manager: Container) -> dict:
     """在独立一次性容器获取包，结束后确认容器清理再返回。"""
     operation = partial(manager.fetch_skills, uid=body.uid, request_id=request_id, args=body.args)
+    return await asyncio.get_running_loop().run_in_executor(app.state.container_request_executor, operation)
+
+
+@app.post(SCHEDULE_CHECK_ROUTE)
+async def run_schedule_check(job_id: str, body: ScheduleCheckRequest, manager: Container) -> dict:
+    """校验内部请求并交给一次性命令入口。"""
+    script_bytes = body.script.encode()
+    if (
+        re.fullmatch(r"[0-9a-f]{32}", job_id) is None
+        or not body.worker_id.strip()
+        or "\0" in body.worker_id
+        or "\0" in body.script
+        or len(script_bytes) > SCRIPT_MAX_BYTES
+        or "\0" in body.scheduled_for
+    ):
+        raise HTTPException(status_code=400, detail="计划检查参数非法")
+    digest = hashlib.sha256(script_bytes).hexdigest()
+
+    def authorize() -> str:
+        """启动前复核当前计划许可。"""
+        uid = resolve_runner_authorized_check_uid(job_id, body.worker_id, digest)
+        if uid is None:
+            raise HTTPException(status_code=409, detail="计划检查作业租约已失效")
+        return uid
+
+    operation = partial(
+        manager.run_isolated_command,
+        operation_id=job_id,
+        argv=schedule_check_argv(script=body.script, scheduled_for=body.scheduled_for),
+        timeout=SCRIPT_TIMEOUT_SECONDS,
+        output_budget=SCRIPT_OUTPUT_BYTES,
+        before_start=authorize,
+    )
     return await asyncio.get_running_loop().run_in_executor(app.state.container_request_executor, operation)
 
 
