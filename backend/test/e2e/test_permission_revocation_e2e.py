@@ -326,7 +326,7 @@ async def test_due_schedule_rechecks_permission_before_creating_thread(actors, r
             await asyncio.sleep(0.1)
         else:
             pytest.fail("真实 worker 未处理失权的到期任务")
-        assert "不可访问" in record["error_message"]
+        assert record["error_message"] == "智能体不存在"
         assert await db.fetchval("SELECT count(*) FROM sessions WHERE thread_id=$1", record["thread_id"]) == 0
         assert not replay["requests"]
     finally:
