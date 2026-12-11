@@ -5,7 +5,6 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import (
-    JSON,
     Boolean,
     CheckConstraint,
     Column,
@@ -79,7 +78,6 @@ class ScheduledAgentJob(Base):
     run_at = Column(DateTime(timezone=True), nullable=True)
     check_script_path = Column(String(1024), nullable=True)
     check_script_digest = Column(String(64), nullable=True)
-    check_cursor = Column(JSON(none_as_null=True), nullable=True)
     last_checked_at = Column(DateTime(timezone=True), nullable=True)
     check_error = Column(Text, nullable=True)
     max_trigger_count = Column(Integer, nullable=True)
@@ -207,7 +205,7 @@ class ScheduledAgentRun(Base):
     agent_slug = Column(String(64), nullable=False)
     session_title = Column(String(255), nullable=False)
     prompt = Column(Text, nullable=False)
-    script_event_content = Column(Text, nullable=True)
+    script_output = Column("script_event_content", Text, nullable=True)
     tool_approval_mode = Column(String(32), nullable=False)
     model_spec = Column(String(512), nullable=True)
     status = Column(String(32), nullable=False, default="dispatching")
@@ -219,7 +217,7 @@ class ScheduledAgentRun(Base):
     @property
     def display_trigger(self) -> str:
         """保留历史展示协议，定时和手动来源本身保持不变。"""
-        return scheduled_display_trigger(self.trigger, self.occurrence_key)
+        return scheduled_display_trigger(self.trigger, self.occurrence_key, script_matched=self.script_output is not None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -245,9 +243,9 @@ def scheduled_occurrence_source(trigger: str) -> str:
     return "scheduled" if trigger == "script" else trigger
 
 
-def scheduled_display_trigger(trigger: str, key: str) -> str:
-    """让历史和输入来源继续识别定时脚本命中。"""
-    return "script" if trigger == "scheduled" and key.startswith("script:") else trigger
+def scheduled_display_trigger(trigger: str, key: str, *, script_matched: bool) -> str:
+    """显示定时脚本命中，兼容旧记录的脚本事件键。"""
+    return "script" if trigger == "scheduled" and (script_matched or key.startswith("script:")) else trigger
 
 
 def scheduled_occurrence_phase(status: str, trigger: str, key: str) -> str:

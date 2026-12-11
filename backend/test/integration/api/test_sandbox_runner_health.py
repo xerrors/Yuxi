@@ -98,38 +98,42 @@ async def test_schedule_check_route_delegates_to_runner(monkeypatch):
     monkeypatch.setattr(runner.app.state, "provider", manager, raising=False)
     monkeypatch.setattr(runner.app.state, "container_request_executor", None, raising=False)
     job_id = "ab" * 16
-    script = "printf '%s' \"$YUXI_CHECK_CURSOR\""
+    script = "printf '%s' \"$YUXI_CHECK_SCHEDULED_FOR\""
     scheduled_for = "2030-01-01T00:00:00Z"
     async with serve_http(runner.app) as client:
-        body = {"owner": "worker", "script": script, "cursor": None, "scheduled_for": scheduled_for}
+        body = {"owner": "worker", "script": script, "scheduled_for": scheduled_for}
         path = f"/v1/schedule-checks/{job_id}"
+        headers = {"Authorization": "Bearer fixture-internal-token"}
         denied = await client.post(path, json=body)
         assert denied.status_code == 401
-        rejected = await client.post(path, json={**body, "argv": ["/bin/true"]}, headers={"Authorization": "Bearer fixture-internal-token"})
+        rejected = await client.post(path, json={**body, "argv": ["/bin/true"]}, headers=headers)
         assert rejected.status_code == 422
+        unsupported = await client.post(path, json={**body, "cursor": None}, headers=headers)
+        assert unsupported.status_code == 422
         assert not seen
         sandbox_client = SandboxRunnerClient(base_url=str(client.base_url), token="fixture-internal-token")
         with pytest.raises(ValueError, match="内部路由"):
             sandbox_client.request_json("POST", "http://other.test/v1/command", timeout=1)
         accepted = await check_transport.request_schedule_check(
-            sandbox_client, check_job_id=job_id, worker_id="worker", script=script, cursor=None, scheduled_for=scheduled_for
+            sandbox_client, check_job_id=job_id, worker_id="worker", script=script, scheduled_for=scheduled_for
         )
     assert accepted == ("", 0, False)
     assert seen["operation_id"] == seen["job_id"] == job_id
     assert seen["worker_id"] == "worker" and seen["uid"] == "fixture"
     assert seen["script_digest"] == hashlib.sha256(script.encode()).hexdigest()
     assert seen["argv"][:3] == ["/usr/bin/python3", "-I", "-c"]
-    assert seen["argv"][-3:] == [script, "null", scheduled_for]
+    assert len(seen["argv"]) == 6 and seen["argv"][-2:] == [script, scheduled_for]
     assert seen["timeout"] == 20 and seen["output_budget"] == 24_576
 
 
 async def test_runner_schedule_check_uses_restricted_postgres_role(monkeypatch):
-    """Runner 不可查询计划数据。活租约只通过定向函数授权原脚本。"""
+    """受限 Runner 依当前检查状态和作业租约授权已登记的脚本。"""
     schema, admin, engine, postgres = await create_isolated_manager("schedule_check_acl")
     role = f"{schema}_runner"
     conninfo = postgres_conninfo(os.environ["POSTGRES_URL"])
     session = async_sessionmaker(engine)
     now = utc_now()
+    lease_deadline = now + timedelta(minutes=5)
     job_id, uid, owner, script = "ab" * 16, "schedule-owner", "worker", "true"
     digest = hashlib.sha256(script.encode()).hexdigest()
 
@@ -181,7 +185,7 @@ async def test_runner_schedule_check_uses_restricted_postgres_role(monkeypatch):
                     status="running",
                     worker_id=owner,
                     started_at=now,
-                    lease_expires_at=now + timedelta(minutes=5),
+                    lease_expires_at=lease_deadline,
                     payload={"uid": uid, "run_id": "occurrence", "path": "check.sh", "digest": digest},
                 )
             )
@@ -216,7 +220,7 @@ async def test_runner_schedule_check_uses_restricted_postgres_role(monkeypatch):
         async with serve_http(runner.app) as client:
             path = f"/v1/schedule-checks/{job_id}"
             headers = {"Authorization": "Bearer fixture-internal-token"}
-            body = {"owner": owner, "script": script, "cursor": None, "scheduled_for": format_utc_datetime(now)}
+            body = {"owner": owner, "script": script, "scheduled_for": format_utc_datetime(now)}
             accepted = await client.post(path, json=body, headers=headers)
             assert accepted.status_code == 200 and accepted.json() == {"output": "", "exit_code": 0, "truncated": False}
             changed = await client.post(path, json={**body, "script": "false"}, headers=headers)
@@ -226,6 +230,20 @@ async def test_runner_schedule_check_uses_restricted_postgres_role(monkeypatch):
                 job.lease_expires_at = now - timedelta(seconds=1)
             refused = await client.post(path, json=body, headers=headers)
             assert refused.status_code == 409 and refused.json() == {"detail": "计划检查作业租约已失效"}
+            async with session.begin() as db:
+                job = await db.get(BackgroundJobRecord, job_id)
+                job.lease_expires_at = lease_deadline
+                plan = await db.get(ScheduledAgentJob, "plan")
+                plan.ends_at = now - timedelta(seconds=1)
+                plan.max_trigger_count = plan.trigger_count = 1
+            checking = await client.post(path, json=body, headers=headers)
+            assert checking.status_code == 200 and checking.json() == accepted.json()
+
+            async with session.begin() as db:
+                occurrence = await db.get(ScheduledAgentRun, "occurrence")
+                occurrence.status = "check_cancelling"
+            revoked = await client.post(path, json=body, headers=headers)
+            assert revoked.status_code == 409 and revoked.json() == {"detail": "计划检查作业租约已失效"}
     finally:
         await drop_isolated_schema(schema, admin, engine)
         async with await psycopg.AsyncConnection.connect(conninfo) as admin_conn:

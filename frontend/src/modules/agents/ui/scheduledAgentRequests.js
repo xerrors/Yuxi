@@ -13,13 +13,16 @@ export function createRetriableRequestIds(createRequestId = newScheduledAgentReq
       requestIds.set(key, requestId)
       return requestId
     },
+    has(key) {
+      return requestIds.has(key)
+    },
     complete(key) {
       requestIds.delete(key)
     }
   }
 }
 
-export function isUnknownSaveResult(error) {
+export function isUnknownRequestResult(error) {
   if (error?.status == null) return true
   const status = Number(error.status)
   return !Number.isInteger(status) || status === 408 || status >= 500

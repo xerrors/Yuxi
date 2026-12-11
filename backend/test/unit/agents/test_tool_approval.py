@@ -99,8 +99,16 @@ def test_unknown_tool_approval_mode_is_rejected():
         normalize_tool_approval_mode("unknown")
 
 
-def test_scheduling_shell_checks_uses_existing_approval_mode():
-    """定时脚本保持 shell 审批，普通定时指令沿用原有行为。"""
+@pytest.mark.parametrize(
+    ("args", "requires_approval"),
+    [
+        ({"cron_expression": "0 9 * * *"}, True),
+        ({"job_id": None, "check_script_path": "check.sh"}, True),
+        ({"job_id": "existing", "check_script_path": "check.sh"}, False),
+        ({"job_id": "existing", "resume": True}, False),
+    ],
+)
+def test_default_mode_requires_approval_for_creating_scheduled_tasks(args, requires_approval):
+    """计划审批以创建为边界，与脚本配置无关。"""
     predicate = create_tool_approval_middleware("default").interrupt_on["upsert_scheduled_task"]["when"]
-    assert predicate(SimpleNamespace(tool_call={"args": {"check_script_path": "check.sh"}})) is True
-    assert predicate(SimpleNamespace(tool_call={"args": {"cron_expression": "0 9 * * *"}})) is False
+    assert predicate(SimpleNamespace(tool_call={"args": args})) is requires_approval

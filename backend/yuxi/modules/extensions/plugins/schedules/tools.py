@@ -121,7 +121,7 @@ async def upsert_scheduled_task(
     ends_at、check_script_path、max_trigger_count 在编辑时省略保留原值，传 null 清空。
     配置脚本后，条件命中才触发，摘要的下次计划时间表示下次检查。
     登记执行时计一次，执行结果不影响计数。
-    脚本空输出、检查失败和重复事件不计。
+    脚本空输出和检查失败不计。
     """
     from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, update_scheduled_job
 

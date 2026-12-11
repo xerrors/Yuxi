@@ -9,7 +9,7 @@ import ScheduledAgentEditor from '@/modules/agents/ui/ScheduledAgentEditor.vue'
 import ScheduledAgentHistory from '@/modules/agents/ui/ScheduledAgentHistory.vue'
 import {
   createRetriableRequestIds,
-  isUnknownSaveResult,
+  isUnknownRequestResult,
   newScheduledAgentRequestId,
   scheduledAgentPatch
 } from '@/modules/agents/ui/scheduledAgentRequests'
@@ -40,6 +40,7 @@ const saved = ref(false)
 const uncertainFields = ref(new Set())
 const taskEditor = ref(null)
 const selectedJobId = ref('')
+const removedJob = ref(null)
 const creatingDraft = ref(false)
 const pendingCreate = ref(null)
 const activeActionId = ref('')
@@ -64,11 +65,14 @@ const ACCEPTED_RUN_NOW_STATUSES = new Set([
 ])
 
 const availableAgents = computed(() => (agentStore.agents || []).filter((agent) => agent.can_run))
-const selectedJob = computed(() => jobs.value.find((job) => job.id === selectedJobId.value) || null)
+const selectedJob = computed(() => jobs.value.find((job) => job.id === selectedJobId.value) || removedJob.value)
 const detailOpen = computed(() => creatingDraft.value || Boolean(selectedJob.value))
 const selectedStatus = computed(() =>
   selectedJob.value ? scheduleStatus(selectedJob.value) : null
 )
+const canPauseSelected = computed(() => selectedStatus.value === 'active' || (
+  selectedStatus.value === 'ended' && selectedJob.value.schedule_enabled && selectedJob.value.pending_automatic_check
+))
 const dirty = computed(() => Boolean(taskEditor.value?.dirty))
 const hasUnsavedChanges = computed(() => dirty.value || uncertainFields.value.size > 0 || Boolean(pendingCreate.value))
 const actionBusy = computed(() => saving.value || Boolean(activeActionId.value))
@@ -110,11 +114,15 @@ async function load({ silent = false, refreshHistory = true } = {}) {
   try {
     const result = await scheduledAgentApi.list()
     if (latestListRead !== read) return
+    if (selectedJob.value && !result.jobs.some((job) => job.id === selectedJobId.value)) {
+      // 服务端移除任务后，保留编辑器的最后一份基线和未保存草稿。
+      if (hasUnsavedChanges.value || saving.value) removedJob.value = selectedJob.value
+      else resetEditor()
+    } else {
+      removedJob.value = null
+    }
     jobs.value = result.jobs
     if (refreshHistory) historyRevision.value += 1
-    if (selectedJobId.value && !jobs.value.some((job) => job.id === selectedJobId.value)) {
-      resetEditor()
-    }
   } catch (error) {
     if (latestListRead === read) listError.value = error.message || '加载计划任务失败'
   } finally {
@@ -142,6 +150,7 @@ function showSavedJob(job) {
 /** 更换编辑对象时清理上一个任务的草稿状态。 */
 function resetEditor(jobId = '', create = false) {
   selectedJobId.value = jobId
+  removedJob.value = null
   creatingDraft.value = create
   pendingCreate.value = null
   uncertainFields.value.clear()
@@ -161,7 +170,7 @@ async function createDraft(payload) {
     void load({ silent: true, refreshHistory: false })
   } catch (error) {
     const expired = error.response?.data?.detail?.code === 'schedule_create_time_elapsed'
-    if (expired || (!resolvingEarlierAttempt && !isUnknownSaveResult(error))) pendingCreate.value = null
+    if (expired || (!resolvingEarlierAttempt && !isUnknownRequestResult(error))) pendingCreate.value = null
     editorError.value = pendingCreate.value
       ? '创建结果待确认，请点击保存重试。'
       : error.message || '创建计划任务失败'
@@ -180,10 +189,10 @@ async function saveChanges(jobId, { payload, baseline }) {
     taskEditor.value?.resetForm(job)
     uncertainFields.value.clear()
     saved.value = true
-    void load({ silent: true, refreshHistory: false })
+    void load({ silent: true })
   } catch (error) {
     if (selectedJobId.value !== jobId) return
-    if (isUnknownSaveResult(error)) {
+    if (isUnknownRequestResult(error)) {
       for (const key of Object.keys(patch)) uncertainFields.value.add(key)
     }
     editorError.value = error.message || '保存计划任务失败'
@@ -192,10 +201,10 @@ async function saveChanges(jobId, { payload, baseline }) {
 
 /** 创建和编辑均以点击保存为提交点。 */
 async function saveEditor() {
-  if (actionBusy.value) return
+  if (actionBusy.value || removedJob.value) return
   const jobId = selectedJobId.value
   const changes = pendingCreate.value ? null : await taskEditor.value?.validatedChanges()
-  if ((!pendingCreate.value && !changes) || actionBusy.value) return
+  if ((!pendingCreate.value && !changes) || actionBusy.value || removedJob.value) return
   if (jobId !== selectedJobId.value || (!jobId && !creatingDraft.value)) return
   saving.value = true
   editorError.value = ''
@@ -250,7 +259,7 @@ async function closeDetail() {
 
 /** 已保存任务的操作直接针对服务端计划。 */
 async function runAction(job, action, fallback) {
-  if (actionBusy.value) return false
+  if (actionBusy.value || removedJob.value) return false
   activeActionId.value = job.id
   try {
     await action()
@@ -264,30 +273,23 @@ async function runAction(job, action, fallback) {
   }
 }
 
+/** 更新已保存配置的单项操作使用同一回执校验。 */
+function updateSavedJob(job, patch, fallback) {
+  return runAction(job, async () => {
+    const savedJob = await scheduledAgentApi.update(job.id, patch)
+    if (savedJob.id !== job.id) throw new Error('更新响应的任务编号不匹配')
+    showSavedJob(savedJob)
+  }, fallback)
+}
+
 function toggle(job) {
-  return runAction(
-    job,
-    async () => {
-      const savedJob = await scheduledAgentApi.update(job.id, { enabled: !job.enabled })
-      if (savedJob.id !== job.id) throw new Error('更新响应的任务编号不匹配')
-      showSavedJob(savedJob)
-    },
-    '更新任务状态失败'
-  )
+  return updateSavedJob(job, { enabled: !canPauseSelected.value }, '更新任务状态失败')
 }
 
 /** 确认服务端当前的脚本版本，不提交其他草稿字段。 */
 function saveCheckScript(job) {
   if (taskEditor.value?.checkScriptPath !== job.check_script_path) return
-  return runAction(
-    job,
-    async () => {
-      const savedJob = await scheduledAgentApi.update(job.id, { check_script_path: job.check_script_path })
-      if (savedJob.id !== job.id) throw new Error('保存响应的任务编号不匹配')
-      showSavedJob(savedJob)
-    },
-    '重新保存脚本失败'
-  )
+  return updateSavedJob(job, { check_script_path: job.check_script_path }, '重新保存脚本失败')
 }
 
 async function runNow(job) {
@@ -316,6 +318,7 @@ async function runNow(job) {
       message.error(run.error_message || `立即运行状态：${run.status || '未知'}`)
     }
   } catch (error) {
+    if (!isUnknownRequestResult(error)) runNowRequests.complete(job.id)
     message.error(error.message || '立即运行失败')
   } finally {
     activeActionId.value = ''
@@ -473,19 +476,19 @@ onBeforeRouteLeave(canDismissEditor)
           >
             <header class="detail-toolbar">
               <div class="detail-status">
-                <span class="task-status" :class="{ inactive: selectedStatus !== 'active' }">
-                  {{ selectedJob ? statusLabels[selectedStatus] : '新任务' }}
+                <span class="task-status" :class="{ inactive: removedJob || selectedStatus !== 'active' }">
+                  {{ removedJob ? '已删除' : selectedJob ? statusLabels[selectedStatus] : '新任务' }}
                 </span>
-                <span v-if="stopReasons[selectedJob?.stop_reason]" class="save-state">
+                <span v-if="!removedJob && stopReasons[selectedJob?.stop_reason]" class="save-state">
                   {{ stopReasons[selectedJob.stop_reason] }}
                 </span>
                 <span v-if="saveLabel" class="save-state" :class="{ saved: saved && !hasUnsavedChanges && !saving, error: editorError }" role="status">{{ saveLabel }}</span>
               </div>
               <div class="detail-actions">
-                <template v-if="selectedJob">
+                <template v-if="selectedJob && !removedJob">
                   <button
                     type="button"
-                    :disabled="actionBusy || selectedJob.stop_reason === 'trigger_limit'"
+                    :disabled="actionBusy || (selectedJob.stop_reason === 'trigger_limit' && !runNowRequests.has(selectedJob.id))"
                     title="使用已保存的任务配置"
                     @click="runNow(selectedJob)"
                   >
@@ -493,14 +496,14 @@ onBeforeRouteLeave(canDismissEditor)
                     立即运行
                   </button>
                   <button
-                    v-if="selectedStatus !== 'ended'"
+                    v-if="selectedStatus !== 'ended' || canPauseSelected"
                     type="button"
                     :disabled="actionBusy"
                     @click="toggle(selectedJob)"
                   >
-                    <Pause v-if="selectedStatus === 'active'" :size="15" aria-hidden="true" />
+                    <Pause v-if="canPauseSelected" :size="15" aria-hidden="true" />
                     <Play v-else :size="15" aria-hidden="true" />
-                    {{ selectedStatus === 'active' ? '暂停' : '恢复' }}
+                    {{ canPauseSelected ? '暂停' : '恢复' }}
                   </button>
                   <button
                     type="button"
@@ -515,7 +518,7 @@ onBeforeRouteLeave(canDismissEditor)
                 <button
                   type="button"
                   class="save-button"
-                  :disabled="actionBusy || (!creatingDraft && !hasUnsavedChanges)"
+                  :disabled="actionBusy || Boolean(removedJob) || (!creatingDraft && !hasUnsavedChanges)"
                   @click="saveEditor"
                 >
                   <Save :size="15" aria-hidden="true" />
@@ -540,7 +543,7 @@ onBeforeRouteLeave(canDismissEditor)
               :job="selectedJob"
               :agents="availableAgents"
               :saving="saving"
-              :action-busy="actionBusy"
+              :action-busy="actionBusy || Boolean(removedJob)"
               :has-unconfirmed-fields="uncertainFields.size > 0"
               :error="creatingDraft ? '' : editorError"
               :inert="saving || Boolean(pendingCreate)"
@@ -548,7 +551,7 @@ onBeforeRouteLeave(canDismissEditor)
             />
 
             <ScheduledAgentHistory
-              v-if="selectedJob"
+              v-if="selectedJob && !removedJob"
               :job-id="selectedJob.id"
               :revision="historyRevision"
               @open-session="openSession"

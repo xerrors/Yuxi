@@ -89,9 +89,14 @@ async def test_history_pages_all_occurrences_and_enforces_owner(monkeypatch):
                 )
                 db.add(record)
                 records.append(record)
+            matched, legacy = records[2:4]
+            matched.status, matched.script_output = "dispatching", "脚本正文"
+            matched.occurrence_key = f"scheduled:{now.isoformat()}"
+            legacy.trigger, legacy.occurrence_key = "scheduled", "script:legacy-history"
             queued = records[4]
             manual_request = "history-wait-cancel"
             queued.trigger, queued.occurrence_key = "manual", f"manual:{manual_request}"
+            queued.script_output = "手动检查正文"
             queued.id = build_stable_id("scheduled-run", f"{owner.uid}:manual:{manual_request}")
             thread = Session(thread_id=queued.thread_id, uid=owner.uid, project_id=project.id, agent_id="chatbot")
             db.add(thread)
@@ -129,8 +134,9 @@ async def test_history_pages_all_occurrences_and_enforces_owner(monkeypatch):
                 definitions = response.json()["jobs"]
                 assert [job["id"] for job in definitions] == ["history-job"]
                 assert "runs" not in definitions[0]
-                assert all("scheduled_agent_runs" not in sql for sql in statements)
+                assert all("script_event_content" not in sql and "agent_inputs" not in sql for sql in statements)
                 definition = definitions[0]
+                assert definition["pending_automatic_check"] is False
                 assert definition["timezone"] == "Legacy/Removed"
                 assert definition["next_run_at"] == now.isoformat().replace("+00:00", "Z")
                 assert definition["next_run_at_local"] is None and definition["status"] == "active"
@@ -159,11 +165,16 @@ async def test_history_pages_all_occurrences_and_enforces_owner(monkeypatch):
             assert (failed["status"], failed["error_message"], failed["session_available"]) == ("failed", "历史错误 1", False)
             assert (await client.get(path, params={"offset": 100}, headers=headers)).json()["items"] == []
             execution_history = (await client.get(path, params={"kind": "execution", "limit": 1}, headers=headers)).json()
-            assert execution_history["total"] == 1
-            assert [(item["id"], item["phase"]) for item in execution_history["items"]] == [(queued.id, "execution")]
+            triggers = {matched.id: ("script", "scheduled"), legacy.id: ("script", "scheduled"), queued.id: ("manual", "manual")}
+            assert execution_history["total"] == len(triggers)
+            assert [item["id"] for item in execution_history["items"]] == [next(item for item in expected if item in triggers)]
+            assert {item["id"]: (item["trigger"], item["source"]) for item in pages if item["phase"] == "execution"} == triggers
             assert (await client.get(path, headers=other_headers)).status_code == 404
             async with sessions() as db:
-                rows, total = await ScheduledAgentRepository(db).list_run_history("history-job", other.uid, limit=10, offset=0)
+                repo = ScheduledAgentRepository(db)
+                summaries = await repo.recent_run_summaries(owner.uid, thread, job.id, 25, kind="execution")
+                assert {item["occurrence_id"]: (item["trigger"], item["source"]) for item in summaries} == triggers
+                rows, total = await repo.list_run_history("history-job", other.uid, limit=10, offset=0)
                 assert rows == [] and total == 0
             assert (await client.get(path.replace("history-job", "missing-job"), headers=headers)).status_code == 404
             assert (await client.get(path)).status_code == 401

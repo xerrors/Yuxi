@@ -39,6 +39,20 @@ class ScheduledAgentRepository:
         stmt = self._visible_jobs(uid, agent_session).order_by(ScheduledAgentJob.created_at.desc(), ScheduledAgentJob.id.desc())
         return list((await self.db.scalars(stmt.limit(limit).offset(offset))).all())
 
+    async def list_jobs_with_check_state(self, uid: str) -> list[tuple[ScheduledAgentJob, bool]]:
+        """读取计划与可暂停的自动检查，使用同一份数据库快照。"""
+        pending = (
+            select(ScheduledAgentRun.id)
+            .where(
+                ScheduledAgentRun.job_id == ScheduledAgentJob.id,
+                ScheduledAgentRun.trigger == "scheduled",
+                ScheduledAgentRun.status == "checking",
+            )
+            .exists()
+        )
+        stmt = self._visible_jobs(uid, None).add_columns(pending).order_by(ScheduledAgentJob.created_at.desc(), ScheduledAgentJob.id.desc())
+        return list((await self.db.execute(stmt)).tuples().all())
+
     async def get_tool_caller(self, *, uid: str, thread_id: str, run_id: str, worker_id: str, lock: bool = False):
         """从持久执行身份读取个人范围；提交前在取得 Run 锁后重新检查。"""
         if lock:
@@ -159,6 +173,7 @@ class ScheduledAgentRepository:
                 occurrence.scheduled_for,
                 occurrence.trigger,
                 occurrence.occurrence_key,
+                occurrence.script_output.is_not(None).label("script_matched"),
                 occurrence.status.label("occurrence_status"),
                 AgentInput.status.label("input_status"),
                 AgentTurn.status.label("turn_status"),
@@ -197,7 +212,7 @@ class ScheduledAgentRepository:
                     "name": row.name,
                     "occurrence_id": row.occurrence_id,
                     "scheduled_for": format_utc_datetime(row.scheduled_for),
-                    "trigger": scheduled_display_trigger(row.trigger, row.occurrence_key),
+                    "trigger": scheduled_display_trigger(row.trigger, row.occurrence_key, script_matched=row.script_matched),
                     "source": scheduled_occurrence_source(row.trigger),
                     "phase": scheduled_occurrence_phase(row.occurrence_status, row.trigger, row.occurrence_key),
                     "status": scheduled_execution_status(row.occurrence_status, row.input_status, row.turn_status, row.run_status),
@@ -324,14 +339,6 @@ class ScheduledAgentRepository:
             .limit(1)
         )
         return run_id is not None
-
-    async def has_occurrence(self, job_id: str, key: str) -> bool:
-        """在计划行锁下核对已登记的外部事件身份。"""
-        return bool(
-            await self.db.scalar(
-                select(ScheduledAgentRun.id).where(ScheduledAgentRun.job_id == job_id, ScheduledAgentRun.occurrence_key == key)
-            )
-        )
 
     async def add_run(self, run: ScheduledAgentRun) -> ScheduledAgentRun:
         """新增执行记录并 flush。"""

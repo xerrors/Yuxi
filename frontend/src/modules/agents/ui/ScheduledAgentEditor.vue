@@ -551,16 +551,16 @@ function changeFrequency(frequency) {
       <p v-if="job?.trigger_count" class="schedule-note">已触发 {{ job.trigger_count }} 次。</p>
       <p v-if="job?.check_error" class="schedule-note schedule-time-error" role="status">
         {{ job.check_error }}
-        <a-button
-          v-if="job.check_script_path && checkScriptPath === job.check_script_path"
-          type="link"
-          size="small"
-          :disabled="actionBusy"
-          @click="emit('save-script')"
-        >
-          重新保存脚本
-        </a-button>
       </p>
+      <a-button
+        v-if="job?.check_script_path && checkScriptPath === job.check_script_path"
+        type="link"
+        size="small"
+        :disabled="actionBusy"
+        @click="emit('save-script')"
+      >
+        重新保存脚本
+      </a-button>
       <p v-if="!showErrors && visibleErrors.time" class="schedule-note schedule-time-error" role="status">
         {{ visibleErrors.time }}
       </p>
