@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import yuxi.modules.schedules.service as service
 from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from yuxi.infrastructure.postgres.schema import BUSINESS_SCHEMA_VERSION
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
@@ -564,7 +565,7 @@ async def test_plan_migration_repairs_early_v11_schema():
             await conn.execute(text("INSERT INTO yuxi_schema_migrations VALUES ('business',11,now()), ('knowledge',2,now())"))
             await conn.execute(text("CREATE TABLE scheduled_agent_runs (id text PRIMARY KEY, status text NOT NULL)"))
             await conn.execute(text("INSERT INTO scheduled_agent_runs VALUES ('existing-run', 'submitted')"))
-        with pytest.raises(RuntimeError, match=r"business=11 \(required 12\)"):
+        with pytest.raises(RuntimeError, match=rf"business=11 \(required {BUSINESS_SCHEMA_VERSION}\)"):
             await require_current_schema(manager)
         await upgrade(manager)
         async with engine.begin() as conn:

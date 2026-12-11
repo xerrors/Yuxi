@@ -241,7 +241,8 @@ async def test_schedule_recovers_input_after_commit_before_dispatch(sessions, mo
         raise asyncio.CancelledError
 
     with monkeypatch.context() as before_claim:
-        before_claim.setattr(scheduler, "claim_next_input", interrupt)
+        # 提交后的派发在同一把 Thread 锁里走 _claim_input_dispatch，中断要落在这条领取路径上。
+        before_claim.setattr(scheduler, "_claim_input_dispatch", interrupt)
         with pytest.raises(asyncio.CancelledError):
             await service.dispatch_scheduled_run(scheduled_run_id=record_id)
 

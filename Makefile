@@ -38,7 +38,8 @@ test:
 	cd backend && UV_PYTHON=$(BACKEND_PYTHON) uv run pytest test/unit -m "not slow" $(PYTEST_ARGS)
 
 audit-dependencies:
-	cd backend && uv audit --locked --no-dev
+	# orjson 3.12.0 的四条公告尚无修复版本；上游一发布修复，--ignore-until-fixed 即失效。
+	cd backend && uv audit --locked --no-dev --ignore-until-fixed PYSEC-2026-4403 --ignore-until-fixed PYSEC-2026-4404 --ignore-until-fixed PYSEC-2026-4405 --ignore-until-fixed PYSEC-2026-4406
 	cd packages/yuxi-cli && npm audit --audit-level=high --omit=dev
 	cd frontend && pnpm audit --audit-level=high --prod
 	cd docs && pnpm audit --audit-level=high --prod
