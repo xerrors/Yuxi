@@ -20,6 +20,8 @@ Agent 侧五个知识查询工具的名称、参数和结果形状与 MCP 保持
 
 启用 Knowledge 时，API 与 worker 在普通安全初始化之前校验显式共享的 `JWT_SECRET_KEY` 和 `YUXI_INSTANCE_ID`。worker 在任何恢复、补发和消费之前初始化已有知识库执行器，并建立真实 Neo4j 会话。后端未就绪使进程启动失败，由现有 Compose 重启策略恢复，pending 任务不被提前领取；worker 关闭释放共享图连接。关闭模式跳过这些 Knowledge 前提。
 
+后台作业的定义声明是否需要 Knowledge。worker 领取和补发共用这项声明，Handler 移动文件也遵循同一部署开关。定义还声明失败钩子是否能收敛版本不匹配的记录，现有评估作业沿用此能力。
+
 Knowledge MCP 模块拥有专属身份签验、SDK Auth、协议服务端与产品读取，通用 identity 提供用户及密钥基础能力；权限由 Knowledge access/service 拥有；通用 MCP 负责标准工具发现和管理员执行策略；bootstrap、worker 与 Compose 拥有启动顺序和启停。本决定部分取代[内置知识库 MCP](./2026-10-15-knowledge-mcp.md)的仅 API Key 与始终挂载条款，并对[资源选择](./2026-09-27-explicit-resource-selection.md)增加知识库在 MCP 执行交集的例外。外部客户端说明与错误指导继续由[模型调用体验](./2026-10-15-knowledge-mcp-client-experience.md)拥有。
 
 ## 替代方案
@@ -42,5 +44,6 @@ MCP 每次调用增加握手、认证和网络往返，先不缓存身份或连�
 - Passed：隔离 Compose 完成开启、关闭、重新开启。关闭时 Milvus、etcd、Neo4j 均未运行，管理与 MCP 接口返回 404，待解析任务保持 pending；重新开启后同一任务成功，原件字节与 MCP 正文一致。
 - Passed：分阶段真实服务探针在三个阶段通过同一普通用户与同一显式选择会话执行 worker，回读 PostgreSQL 中显式选择、空列表和 `all` 三份会话配置、两份知识库授权及四份对象内容。开启和恢复时，三种选择分别通过 HTTP MCP 验证访问范围；关闭时工具失败后继续完成回答，恢复后猜测无权资源仍被拒绝。探针只重放外部模型协议，API、worker、MCP、权限与持久化均使用真实服务。
 - Passed：启动负向案例验证缺少共享密钥或实例标识时不连接数据库、不生成随机身份；Milvus/Neo4j 未就绪时不补发任务；关闭时不连接知识后端；内部状态不影响同名外部 MCP。
+- 真实 PostgreSQL 回归改变 Handler 的模块路径，回读关闭期间的状态与领取次数，重新开启后检查补发仍指向原作业。
 
 具体最终批次、负向案例与未验证范围由[工具边界收敛决策](./2026-10-23-knowledge-mcp-simplification.md)记录。该决定取消原件下载工具，保留现有管理下载接口和数据。

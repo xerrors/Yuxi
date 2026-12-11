@@ -2,13 +2,11 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { authApi } from '@/apis/auth_api'
 import { configureApiAuth } from '@/apis/auth_context'
-import { useAgentStore } from '@/modules/agents'
-import { useProjectsStore } from '@/modules/projects'
-import { useSessionFeedbackStore } from '@/modules/session'
 
 export const useUserStore = defineStore('user', () => {
   // 状态
-  const token = ref(localStorage.getItem('user_token') || '')
+  const token = ref(globalThis.localStorage?.getItem('user_token') || '')
+  const sessionRevision = ref(0)
   const userId = ref(null)
   const username = ref('')
   const uid = ref('')
@@ -31,8 +29,7 @@ export const useUserStore = defineStore('user', () => {
   // 动作
   /** 统一应用认证响应，保持响应式会话与持久 token 同步。 */
   function applySession(data) {
-    useProjectsStore().reset()
-    useSessionFeedbackStore().reset()
+    localStorage.setItem('user_token', data.access_token)
     token.value = data.access_token
     userId.value = data.user_id ?? data.uid ?? null
     username.value = data.username
@@ -42,7 +39,7 @@ export const useUserStore = defineStore('user', () => {
     userRole.value = data.role
     departmentId.value = data.department_id || null
     departmentName.value = data.department_name || ''
-    localStorage.setItem('user_token', data.access_token)
+    sessionRevision.value += 1
   }
 
   async function login(credentials) {
@@ -68,12 +65,7 @@ export const useUserStore = defineStore('user', () => {
     userRole.value = ''
     departmentId.value = null
     departmentName.value = ''
-
-    // 清除 agentStore 状态，确保重新登录时能正确加载数据
-    const agentStore = useAgentStore()
-    agentStore.reset()
-    useProjectsStore().reset()
-    useSessionFeedbackStore().reset()
+    sessionRevision.value += 1
 
     // 另一个标签页可能已经写入替代会话。
     if (localStorage.getItem('user_token') === previousToken) localStorage.removeItem('user_token')
@@ -204,6 +196,7 @@ export const useUserStore = defineStore('user', () => {
   return {
     // 状态
     token,
+    sessionRevision,
     userId,
     username,
     uid,

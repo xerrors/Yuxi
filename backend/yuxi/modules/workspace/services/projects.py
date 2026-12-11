@@ -7,7 +7,7 @@ import uuid
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from yuxi.modules.workspace.errors import ProjectHasPendingAgentWorkError
+from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.paths import allocate_default_user_workdir_path, create_managed_workdir, normalize_workdir_path
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
@@ -160,13 +160,15 @@ async def delete_project_view(*, uid: str, project_id: str, db) -> dict:
     if project is None:
         raise ResourceNotFoundError("Project 不存在")
 
-    try:
-        archived_threads = await repository.delete_project_and_archive_threads(
-            project,
-            deleted_at=utc_now(),
-        )
-    except ProjectHasPendingAgentWorkError as exc:
-        raise StateConflictError("项目内仍有执行或待处理输入，暂不能归档") from exc
+    deleted_at = utc_now()
+    archived_threads = await SessionRepository(db).archive_project_threads_if_idle(
+        project_id=project.id, uid=project.uid, archived_at=deleted_at
+    )
+    if archived_threads is None:
+        raise StateConflictError("项目内仍有执行或待处理输入，暂不能归档")
+    project.status = "deleted"
+    project.deleted_at = deleted_at
+    project.updated_at = deleted_at
     await db.commit()
     return {"message": "项目已删除，其中对话已归档", "archived_threads": archived_threads}
 

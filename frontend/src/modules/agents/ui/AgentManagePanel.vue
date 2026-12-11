@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { Trash2, SquarePen, Bot, ChevronRight, Copy, Plus, RefreshCw } from '@lucide/vue'
+import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 
 import { agentApi } from '@/apis/agent_api'
@@ -22,13 +23,12 @@ const props = defineProps({
   focusAgent: { type: String, default: '' }
 })
 const agentStore = useAgentStore()
+const { agents, isLoadingAgents: agentLoading } = storeToRefs(agentStore)
 const router = useRouter()
-const agentLoading = ref(false)
 const searchQuery = ref('')
 const visibilityFilter = ref('all')
 
 const agentBackendOptions = ref([])
-const managedAgents = ref([])
 const agentPanelRef = ref(null)
 const agentEditModalRef = ref(null)
 const toolbarRef = ref(null)
@@ -44,7 +44,7 @@ const copyAgentId = async (agent) => {
   }
 }
 
-const filteredAgents = computed(() => filterAndSortAgents(managedAgents.value, searchQuery.value))
+const filteredAgents = computed(() => filterAndSortAgents(agents.value, searchQuery.value))
 
 const visibleAgents = computed(() =>
   visibilityFilter.value === 'all'
@@ -53,16 +53,16 @@ const visibleAgents = computed(() =>
 )
 
 const visibilityFilterOptions = computed(() => [
-  { value: 'all', label: '全部', count: managedAgents.value.length },
+  { value: 'all', label: '全部', count: agents.value.length },
   {
     value: 'shared',
     label: '共享',
-    count: managedAgents.value.filter((agent) => agent.visibility === 'shared').length
+    count: agents.value.filter((agent) => agent.visibility === 'shared').length
   },
   {
     value: 'private',
     label: '私有',
-    count: managedAgents.value.filter((agent) => agent.visibility === 'private').length
+    count: agents.value.filter((agent) => agent.visibility === 'private').length
   }
 ])
 
@@ -85,29 +85,11 @@ const loadAgentBackends = async () => {
   }
 }
 
-const loadAgents = async () => {
-  agentLoading.value = true
-  try {
-    const response = await agentApi.getAgents()
-    managedAgents.value = response.agents || []
-  } finally {
-    agentLoading.value = false
-  }
-}
-
 const refreshAgents = async () => {
   try {
-    await loadAgents()
+    await agentStore.fetchAgents({ notify: false })
   } catch (error) {
     message.error(error.message || '加载智能体失败')
-  }
-}
-
-const handleAgentSaved = async () => {
-  try {
-    await refreshAgentLists()
-  } catch (error) {
-    message.error(error.message || '刷新智能体列表失败')
   }
 }
 
@@ -145,10 +127,6 @@ const openAgentChat = (agent) => {
   router.push({ name: 'AgentComp', query: { agent_id: agent.agent_id } })
 }
 
-const refreshAgentLists = async () => {
-  await Promise.all([loadAgents(), agentStore.fetchAgents()])
-}
-
 const deleteAgent = async (agent) => {
   if (isBuiltinAgent(agent)) {
     message.warning('内置智能体不能删除')
@@ -162,8 +140,7 @@ const deleteAgent = async (agent) => {
     cancelText: '取消',
     async onOk() {
       try {
-        await agentApi.deleteAgent(agent.agent_id)
-        await refreshAgentLists()
+        await agentStore.deleteAgent(agent.agent_id)
         message.success('智能体已删除')
       } catch (error) {
         message.error(error.message || '删除智能体失败')
@@ -175,17 +152,13 @@ const deleteAgent = async (agent) => {
 watch(
   () => props.focusAgent,
   (slug) => {
-    if (slug && managedAgents.value.length) void openAgentEditor(slug)
+    if (slug && agents.value.length) void openAgentEditor(slug)
   }
 )
 
 onMounted(async () => {
-  const results = await Promise.allSettled([loadAgentBackends(), loadAgents()])
+  await Promise.all([loadAgentBackends(), refreshAgents()])
   if (props.focusAgent) await openAgentEditor(props.focusAgent)
-  const failedLoad = results.find((result) => result.status === 'rejected')
-  if (failedLoad) {
-    message.error(failedLoad.reason?.message || '加载智能体失败')
-  }
 })
 </script>
 
@@ -337,7 +310,6 @@ onMounted(async () => {
           ref="agentEditModalRef"
           :backend-options="agentBackendOptions"
           inline
-          @saved="handleAgentSaved"
           @detail-closed="restoreListFocus"
         />
       </template>

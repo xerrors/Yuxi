@@ -20,7 +20,7 @@ runtime 和 UserWorkspace 分别拥有路径规则，产物发布与读取消费
 
 Skill 将权限/依赖与带锁读取、内容发布、内置同步、共享用例分开，消除 shared/content 环。生产调用者直接依赖 access 或 builtin/sync；shared 的现有扩展/测试显式导出保留。安装暂存使用 install_draft 命名。个人创建型发布复用现有无覆盖目录原语，空目录竞态也保留并发目标；内置覆盖备份、不可变包数据库引用与投影撤权发布保留各自回滚语义。内置与包 content_hash 使用同一目录算法，包含可执行位；当前内置索引由启动同步刷新，历史包引用不变。
 
-ResolvedSkill 的来源方式、可见范围、真实目录及两张卡片覆盖标记有不同消费者，保留公开字段。包、单文件与根说明修订按各接口比较对象保留。远程安装和草稿已共用 download_remote_skills，双下载管线结论不成立。投影按 uid 锁定完整授权集合及失败撤销补偿保持；依据见[Skills 管理](../../../agents/skills-management.md#运行时文件行为)。get_common_kb_tools 继续服务[正式 Python 工具扩展](../../../agents/tools-system.md#知识库工具)。
+ResolvedSkill 的来源方式、可见范围、真实目录及两张卡片覆盖标记有不同消费者，保留公开字段。包、单文件与根说明修订按各接口比较对象保留。远程安装的暂存流程见 [Skill 草稿契约](./2026-09-29-skill-draft-contract.md)。投影按 uid 锁定完整授权集合及失败撤销补偿保持；依据见[Skills 管理](../../../agents/skills-management.md#运行时文件行为)。get_common_kb_tools 继续服务[正式 Python 工具扩展](../../../agents/tools-system.md#知识库工具)。
 
 ## 替代方案
 

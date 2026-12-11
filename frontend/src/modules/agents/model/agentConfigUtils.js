@@ -6,6 +6,23 @@ export const normalizeAgentConfigurableItems = (items = {}) => Object.fromEntrie
   })
 )
 
+/** 读取已保存的 Context，补齐界面显示所需的默认值。 */
+export function resolveAgentContextConfig(agent, items = normalizeAgentConfigurableItems(agent?.configurable_items)) {
+  const config = agent?.config_json || {}
+  const context = { ...(config.context || config) }
+  for (const [key, item] of Object.entries(items)) {
+    const value = context[key]
+    if (value === undefined || (value === null && !item.supports_all)) {
+      if (item.default !== undefined) context[key] = item.default
+    }
+    if (context[key] != null && context[key] !== '' && (item.type === 'number' || item.type === 'int' || item.type === 'float')) {
+      const numeric = Number(context[key])
+      if (!Number.isNaN(numeric)) context[key] = item.type === 'int' ? Math.trunc(numeric) : numeric
+    }
+  }
+  return context
+}
+
 /** 将智能体后端描述转换为下拉选项，并以 backend_id 作为名称兜底。 */
 export const normalizeAgentBackendOption = (backend) => ({
   can_create: backend.can_create,

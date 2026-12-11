@@ -27,6 +27,7 @@ from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions.resource_permission import ADMIN_ROLES
 
 SKILL_DRAFT_TTL_SECONDS = 60 * 60
+_DRAFT_ITEMS_DIR = "items"
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +52,7 @@ async def create_uploaded_skill_draft(
         raise ValueError("仅支持上传 .zip 或 SKILL.md 文件")
 
     draft_dir = get_skill_drafts_root_dir() / str(uuid.uuid4())
-    items_dir = draft_dir / "items"
+    items_dir = draft_dir / _DRAFT_ITEMS_DIR
     draft_dir.mkdir(parents=True, exist_ok=False)
     items_dir.mkdir(parents=True, exist_ok=True)
 
@@ -97,48 +98,20 @@ async def create_remote_skill_draft(
     operator: User,
 ) -> dict[str, Any]:
     """拉取远程 Skill 并暂存安装草稿。"""
-    from yuxi.modules.extensions.skills.remote import SkillDownloadFailure, download_remote_skills
+    from yuxi.modules.extensions.skills.remote import stage_remote_skills
 
     draft_dir = get_skill_drafts_root_dir() / str(uuid.uuid4())
-    items_dir = draft_dir / "items"
+    items_dir = draft_dir / _DRAFT_ITEMS_DIR
     draft_dir.mkdir(parents=True, exist_ok=False)
-    items_dir.mkdir(parents=True, exist_ok=True)
 
-    downloads = None
     try:
-        downloads = await download_remote_skills(source=source, skills=skills, uid=str(operator.uid))
-        items: list[dict[str, Any]] = []
-        failures: list[dict[str, str]] = []
-        seen_slugs: set[str] = set()
-        for result in downloads.results:
-            slug = result.slug
-            if isinstance(result, SkillDownloadFailure):
-                failures.append({"slug": slug, "error": result.error})
-                continue
-
-            try:
-                item = _stage_skill_draft_item(
-                    source_skill_dir=result.source_dir,
-                    draft_items_dir=items_dir,
-                )
-            except Exception as e:
-                failures.append({"slug": slug, "error": str(e)})
-                continue
-
-            if item["slug"] in seen_slugs:
-                shutil.rmtree(draft_dir / item["source_dir"], ignore_errors=True)
-                failures.append({"slug": slug, "error": f"Skill slug 重复: {item['slug']}"})
-                continue
-            seen_slugs.add(item["slug"])
-            items.append(item)
-
+        items_dir.mkdir()
+        staged, failures = await stage_remote_skills(source=source, skills=skills, uid=str(operator.uid), items_dir=items_dir)
+        items = [_serialize_draft_item(item_dir, metadata) for item_dir, metadata in staged]
         return _write_skill_draft(draft_dir, operator=operator, source_type="remote", source=source, items=items, failures=failures)
-    except Exception:
+    except BaseException:
         shutil.rmtree(draft_dir, ignore_errors=True)
         raise
-    finally:
-        if downloads is not None:
-            await downloads.cleanup()
 
 
 async def discard_skill_install_draft(*, draft_id: str, operator: User) -> None:
@@ -178,7 +151,7 @@ def load_and_select_draft_items(draft_id: str, slugs: list[str] | None, operator
             raise ValueError("安装草稿条目非法")
         if slug in seen_slugs:
             raise ValueError("安装草稿包含重复 Skill slug")
-        if not re.fullmatch(r"items/[0-9a-f]{32}", relative_source):
+        if not re.fullmatch(rf"{_DRAFT_ITEMS_DIR}/[0-9a-f]{{32}}", relative_source):
             raise ValueError("安装草稿路径非法")
         source_dir = draft_dir / relative_source
         if source_dir.is_symlink() or source_dir.parent.is_symlink() or not source_dir.is_dir():
@@ -299,11 +272,15 @@ def _stage_skill_draft_item(
     draft_items_dir: Path,
 ) -> dict[str, Any]:
     """暂存包内容，保留其原始 slug 供目标来源确认安装。"""
-    item_id = uuid.uuid4().hex
-    item_dir = draft_items_dir / item_id
+    item_dir = draft_items_dir / uuid.uuid4().hex
     try:
         parsed = copy_skill_snapshot(source_skill_dir, item_dir)
     except Exception:
         shutil.rmtree(item_dir, ignore_errors=True)
         raise
-    return {"source_dir": f"items/{item_id}", **parsed}
+    return _serialize_draft_item(item_dir, parsed)
+
+
+def _serialize_draft_item(item_dir: Path, metadata: dict[str, Any]) -> dict[str, Any]:
+    """为已校验的包生成草稿内的相对引用。"""
+    return {"source_dir": f"{_DRAFT_ITEMS_DIR}/{item_dir.name}", **metadata}

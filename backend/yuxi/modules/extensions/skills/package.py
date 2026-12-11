@@ -57,12 +57,8 @@ class SkillEditConflict(ValueError):
 
 def parse_skill_dir_metadata(source_skill_dir: Path) -> dict[str, Any]:
     """读取目录中的根文件并提取 Skill 元数据。"""
-    skill_md_path = source_skill_dir / "SKILL.md"
-    if not skill_md_path.is_file():
-        raise ValueError("技能目录缺少根级 SKILL.md")
-
-    content = skill_md_path.read_text(encoding="utf-8")
-    parsed_slug, parsed_name, parsed_desc, meta = parse_skill_markdown(content)
+    content = _read_skill_markdown(source_skill_dir / "SKILL.md")
+    parsed_slug, parsed_name, parsed_desc, _ = parse_skill_markdown(content)
     return {
         "slug": parsed_slug,
         "name": parsed_name,
@@ -110,19 +106,29 @@ def copy_skill_snapshot(
 ) -> dict[str, Any]:
     """复制并解析 Skill staging，可校验来源或重写最终 slug。"""
     copy_skill_tree_no_symlinks(source_dir, target_dir)
-    parsed = parse_skill_dir_metadata(target_dir)
-    if expected_slug and parsed["slug"] != expected_slug:
+    return prepare_skill_snapshot(target_dir, expected_slug=expected_slug, final_slug=final_slug)
+
+
+def prepare_skill_snapshot(
+    target_dir: Path,
+    *,
+    expected_slug: str | None = None,
+    final_slug: str | None = None,
+) -> dict[str, Any]:
+    """校验已暂存的 Skill 包，按需写入稳定标识。"""
+    skill_md = target_dir / "SKILL.md"
+    content = _read_skill_markdown(skill_md)
+    slug, name, description, metadata = parse_skill_markdown(content)
+    if expected_slug and slug != expected_slug:
         raise ValueError("Skill slug 在复制过程中发生变化")
-    if final_slug is None and not is_valid_skill_slug(parsed["name"]):
-        final_slug = parsed["slug"]
-    if final_slug:
-        skill_md = target_dir / "SKILL.md"
-        content = skill_md.read_text(encoding="utf-8")
-        _slug, _name, _description, metadata = parse_skill_markdown(content)
-        if parsed["slug"] != final_slug or (not metadata.get("slug") and not is_valid_skill_slug(parsed["name"])):
-            skill_md.write_text(rewrite_frontmatter_slug(content, final_slug), encoding="utf-8")
-            parsed = parse_skill_dir_metadata(target_dir)
-    return parsed
+    needs_explicit_slug = not metadata.get("slug") and not is_valid_skill_slug(name)
+    if final_slug is None and needs_explicit_slug:
+        final_slug = slug
+    if final_slug and (slug != final_slug or needs_explicit_slug):
+        content = _rewrite_frontmatter_slug(content, metadata, final_slug)
+        slug, name, description, _ = parse_skill_markdown(content)
+        skill_md.write_text(content, encoding="utf-8")
+    return {"slug": slug, "name": name, "description": description}
 
 
 def copy_skill_tree_no_symlinks(source_dir: Path, target_dir: Path) -> None:
@@ -141,10 +147,17 @@ def copy_skill_tree_no_symlinks(source_dir: Path, target_dir: Path) -> None:
         raise
 
 
-def rewrite_frontmatter_slug(content: str, new_slug: str) -> str:
+def _read_skill_markdown(path: Path) -> str:
+    """读取包根目录中的 SKILL.md。"""
+    if not path.is_file():
+        raise ValueError("技能目录缺少根级 SKILL.md")
+    return path.read_text(encoding="utf-8")
+
+
+def _rewrite_frontmatter_slug(content: str, metadata: dict[str, Any], new_slug: str) -> str:
     """在安装快照中写入最终 Skill slug。"""
-    frontmatter_raw, body = split_skill_frontmatter(content)
-    data = load_skill_frontmatter(frontmatter_raw)
+    _, body = split_skill_frontmatter(content)
+    data = dict(metadata)
     had_explicit_slug = bool(str(data.get("slug", "")).strip())
     name = str(data.get("name", "")).strip()
     data["slug"] = new_slug

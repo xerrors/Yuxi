@@ -7,11 +7,11 @@ import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.threads import archive_thread
 from yuxi.modules.identity.models import User
@@ -23,9 +23,9 @@ from yuxi.shared.errors import DomainError, StateConflictError
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
-@pytest.mark.parametrize("pending_kind", ["input", "turn"])
-async def test_project_delete_rejects_pending_work_then_archives_history(pending_kind):
-    """持久输入或活跃 Turn 存在时拒绝级联，清空后保留归档历史。"""
+@pytest.mark.parametrize(("pending_kind", "app_id"), [("input", "external-app"), ("turn", None)])
+async def test_project_delete_rejects_pending_work_then_archives_history(pending_kind, app_id):
+    """APP 输入或个人活跃 Turn 均阻止删除，清空后保留归档历史。"""
     engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     suffix = uuid.uuid4().hex
@@ -48,7 +48,7 @@ async def test_project_delete_rejects_pending_work_then_archives_history(pending
                 )
             )
             await db.flush()
-            db.add(Session(thread_id=thread_id, uid=uid, agent_id="main", project_id=project_id))
+            db.add(Session(thread_id=thread_id, uid=uid, app_id=app_id, agent_id="main", project_id=project_id))
             await db.flush()
             if pending_kind == "input":
                 db.add(
@@ -56,6 +56,7 @@ async def test_project_delete_rejects_pending_work_then_archives_history(pending
                         id=work_id,
                         thread_id=thread_id,
                         uid=uid,
+                        app_id=app_id,
                         agent_slug="main",
                         kind="follow_up",
                         status="pending",

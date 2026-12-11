@@ -18,7 +18,7 @@ OIDC 回调和超管模拟登录还绕过用户 Store，直接写入 `user_token
 
 ### 实现方案
 
-会话入口仍由各 API/页面拥有，但所有成功的会话载荷经过 `useUserStore().applySession(data)`；该动作负责清理项目上下文、更新 Store 状态并写入 `user_token`。超级管理员 API 包装器通过 `assertApiSuperAdminPermission()` 读取 identity 注入的角色上下文，失败即抛出“需要超级管理员权限”，不触发 `fetch`。
+所有成功的会话载荷经过 `useUserStore().applySession(data)`。认证 Store 更新自身状态和 `user_token`，在应用会话或退出后递增会话版本。项目、Agent 目录和会话反馈分别监听版本，同步清空旧状态并作废在途响应。超级管理员 API 包装器通过 `assertApiSuperAdminPermission()` 读取 identity 注入的角色上下文，失败即抛出“需要超级管理员权限”，不触发 `fetch`。
 
 HTTP 客户端用发出请求时的 token 核对 `401` 的归属。身份 Store 在应用 `/me`、资料和头像响应前核对同一个 token，路由守卫在校验返回后以当前会话决定导航。账户菜单退出也保留已经生效的替代会话。只有属于当前会话的 `401` 可以清理状态并提示过期，清理前核对持久 token，保留另一个标签页写入的会话。延迟跳转前再次检查是否已有会话或已经在登录页。
 
@@ -42,7 +42,7 @@ HTTP 客户端用发出请求时的 token 核对 `401` 的归属。身份 Store 
 
 ## 后果
 
-认证成功后的响应式状态、项目缓存清理和持久 token 由 identity Store 的同一个动作拥有，适用于 OIDC、模拟登录和普通登录。普通登录和 OIDC 各自维护返回目标。同一凭据的并发 `401` 只处理一次会话过期。超级管理员 API 在浏览器端拒绝无效请求，后端负责最终授权。模块依赖方向由[认证上下文决定](2026-10-02-frontend-api-auth-context.md)维护。
+认证响应式状态和持久 token 由 identity Store 的同一个动作拥有，适用于 OIDC、模拟登录和普通登录。各业务 Store 拥有自己的会话缓存。普通登录和 OIDC 各自维护返回目标。同一凭据的并发 `401` 只处理一次会话过期。超级管理员 API 在浏览器端拒绝无效请求，后端负责最终授权。模块依赖方向由[认证上下文决定](2026-10-02-frontend-api-auth-context.md)维护。
 
 会话写入边界交付时，`cd frontend && pnpm exec node --test --test-concurrency=1 test/unit/frontendAuthBoundary.test.js test/unit/api_boundary.test.js` 通过 14 项。该阶段的 lint 因缺少 `@typescript-eslint/parser` 未进入检查，完整前端单测、浏览器、构建和后端授权链路均未执行。
 

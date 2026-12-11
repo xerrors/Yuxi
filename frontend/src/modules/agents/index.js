@@ -6,7 +6,8 @@ export {
   getAgentConfigOptionValue,
   getAgentConfigOptions,
   getVisibleAgentResourceSelection,
-  normalizeAgentConfigurableItems
+  normalizeAgentConfigurableItems,
+  resolveAgentContextConfig
 } from './model/agentConfigUtils'
 export { AgentValidator } from './model/agentValidator'
 export { cloneShareConfig, getShareConfigLabel } from './model/shareConfig'

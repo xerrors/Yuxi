@@ -1,18 +1,16 @@
-"""测试执行器中的等待点恢复与中断投影。"""
+"""验证状态中断投影和执行器的等待点绑定。"""
 
 from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.agents.services.execution import (
-    _build_ask_user_question_payload,
-    _build_tool_approval_payload,
-)
 import yuxi.modules.agents.services.execution as svc
+from yuxi.modules.agents.state_projection import build_pending_interrupt_payload
 
 
-def test_build_tool_approval_payload_rejects_mismatched_lists():
-    assert _build_tool_approval_payload({"action_requests": [{}], "review_configs": []}, "thread-1") is None
+def test_approval_projection_rejects_mismatched_lists():
+    with pytest.raises(ValueError, match="缺少标准 questions"):
+        build_pending_interrupt_payload([{"action_requests": [{}], "review_configs": []}], "thread-1")
 
 
 def test_question_projection_preserves_checkpoint_structure_and_ids():
@@ -34,9 +32,7 @@ def test_question_projection_preserves_checkpoint_structure_and_ids():
             "operation": "确认风格",
         },
     ]
-    result = svc.build_pending_interrupt_payload(
-        [SimpleNamespace(value={"questions": questions, "source": "ask_user_question"})], "thread-1"
-    )
+    result = build_pending_interrupt_payload([SimpleNamespace(value={"questions": questions, "source": "ask_user_question"})], "thread-1")
     assert result == {
         "status": "ask_user_question_required",
         "questions": questions,
@@ -50,7 +46,7 @@ def test_question_projection_preserves_checkpoint_structure_and_ids():
 def test_question_projection_rejects_missing_questions_instead_of_inventing_placeholder(payload):
     """无效中断不能伪装为可回答的占位题。"""
     with pytest.raises(ValueError, match="缺少标准 questions"):
-        _build_ask_user_question_payload(payload, "thread-1")
+        build_pending_interrupt_payload([payload], "thread-1")
 
 
 def test_approval_projection_keeps_approval_protocol():
@@ -59,7 +55,7 @@ def test_approval_projection_keeps_approval_protocol():
         "action_requests": [{"name": "execute", "args": {"command": "pwd"}}],
         "review_configs": [{"action_name": "execute", "allowed_decisions": ["approve", "reject"]}],
     }
-    result = svc.build_pending_interrupt_payload([approval], "thread-1")
+    result = build_pending_interrupt_payload([approval], "thread-1")
     assert result == {"status": "human_approval_required", "approval": approval, "thread_id": "thread-1"}
 
 
@@ -72,7 +68,7 @@ def test_parallel_cooperation_waits_keep_every_interrupt_id():
     """并行等待聚合为一次恢复，每个等待保留自身中断 ID 与目标。"""
     first = _cooperation_interrupt("i-1", target_inputs=["in-1"], deadline="2026-10-24T00:00:00+00:00")
     second = _cooperation_interrupt("i-2", target_sessions=["s-1"], after_cursor=3, deadline="2026-10-24T00:01:00+00:00")
-    result = svc.build_pending_interrupt_payload([first, second], "thread-1")
+    result = build_pending_interrupt_payload([first, second], "thread-1")
     assert result == {
         "status": "cooperation_waiting",
         "thread_id": "thread-1",
@@ -97,7 +93,7 @@ def test_mixed_parallel_waits_fail_instead_of_dropping_interrupts(second_payload
     """混合等待类型没有统一恢复入口，显式失败而不是静默保存其中一个。"""
     wait = _cooperation_interrupt("i-1", target_inputs=["in-1"], deadline="2026-10-24T00:00:00+00:00")
     with pytest.raises(ValueError, match="只有全部为协作等待才能聚合恢复"):
-        svc.build_pending_interrupt_payload([wait, SimpleNamespace(value=second_payload)], "thread-1")
+        build_pending_interrupt_payload([wait, SimpleNamespace(value=second_payload)], "thread-1")
 
 
 @pytest.mark.parametrize(
@@ -110,13 +106,13 @@ def test_mixed_parallel_waits_fail_instead_of_dropping_interrupts(second_payload
 def test_multiple_human_interrupts_fail_instead_of_publishing_only_first(payload):
     """多个独立人工等待没有共享恢复协议，不能暴露一个看似可恢复的等待点。"""
     with pytest.raises(ValueError, match="只有全部为协作等待才能聚合恢复"):
-        svc.build_pending_interrupt_payload([SimpleNamespace(value=payload), SimpleNamespace(value=payload)], "thread-1")
+        build_pending_interrupt_payload([SimpleNamespace(value=payload), SimpleNamespace(value=payload)], "thread-1")
 
 
 def test_cooperation_wait_without_interrupt_id_fails():
     """缺少中断 ID 的等待无法按 ID 恢复，不能进入持久等待点。"""
     with pytest.raises(ValueError, match="中断 ID"):
-        svc.build_pending_interrupt_payload(
+        build_pending_interrupt_payload(
             [SimpleNamespace(value={"kind": "cooperation", "target_inputs": ["in-1"], "deadline": "soon"})], "thread-1"
         )
 
