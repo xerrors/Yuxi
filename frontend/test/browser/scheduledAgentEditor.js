@@ -1,12 +1,11 @@
-// 在独立浏览器验证创建重放与同一计划的配置刷新，所有请求使用本地夹具。
+// 在独立浏览器验证显式保存和已持久计划的操作，所有请求使用本地夹具。
 async page => {
   const origin = page.url().split('/').slice(0, 3).join('/')
   const check = (condition, message) => { if (!condition) throw new Error(message) }
   const agent = { agent_id: 'default-chatbot', name: '对话智能体', can_run: true }
   const attempts = []
   const updates = []
-  let unblockPrompt
-  const promptGate = new Promise(resolve => { unblockPrompt = resolve })
+  const runs = []
   let created
   await page.addInitScript(() => {
     if (!['http:', 'https:'].includes(location.protocol)) return
@@ -19,17 +18,21 @@ async page => {
       const payload = request.postDataJSON()
       attempts.push(payload)
       created ??= { ...payload, id: 'replayed-plan', enabled: true, status: 'active' }
-      if (attempts.length === 1) return route.abort('failed')
+      if (attempts.length === 1) return route.fulfill({ status: 503, json: {} })
       return route.fulfill({ json: created })
     }
     if (request.method() === 'PATCH' && pathname === '/api/scheduled-tasks/replayed-plan') {
       const payload = request.postDataJSON()
       updates.push(payload)
-      return (async () => {
-        if (payload.prompt === '已更新的描述') await promptGate
-        created = { ...created, ...payload }
-        return route.fulfill({ json: created })
-      })()
+      created = { ...created, ...payload }
+      if ('enabled' in payload) created.status = payload.enabled ? 'active' : 'paused'
+      if ('check_script_path' in payload) created.check_error = null
+      return route.fulfill({ json: created })
+    }
+    if (request.method() === 'POST' && pathname === '/api/scheduled-tasks/replayed-plan/run-now') {
+      runs.push({ ...request.postDataJSON(), prompt: created.prompt })
+      if (runs.length === 1) return route.fulfill({ status: 503, json: {} })
+      return route.fulfill({ json: { id: 'manual-run', status: 'checking' } })
     }
     if (request.method() !== 'GET') return route.fulfill({ status: 405, json: {} })
     if (pathname.endsWith('/runs') && request.url().includes('kind=execution')) {
@@ -66,14 +69,15 @@ async page => {
     await deadline.fill('2070-10-09T13:20')
     await page.getByText('结束时间须晚于单次执行时间', { exact: true }).waitFor()
     await deadline.fill('2070-10-11T13:20')
-    await page.getByRole('textbox', { name: '任务描述', exact: true }).fill('生成摘要')
+    const prompt = page.getByRole('textbox', { name: '任务描述', exact: true })
+    await prompt.fill('生成摘要')
 
     const save = page.getByRole('button', { name: '保存', exact: true })
     await save.click()
     await page.getByText('创建结果待确认，请点击保存重试。', { exact: true }).waitFor()
     check(attempts[0]?.max_trigger_count === null, '保存时应提交空的执行次数上限')
     check(attempts[0]?.ends_at?.startsWith('2070-10-11T13:20'), '单次计划应保留结束时间')
-    check(await name.evaluate(el => Boolean(el.closest('[inert]'))), '结果不明时表单仍能修改')
+    check(await name.evaluate(el => Boolean(el.closest('[inert]'))), '结果待确认时表单应保留原请求')
     await page.getByRole('button', { name: '刷新计划任务', exact: true }).click()
     const list = page.getByRole('complementary', { name: '计划任务列表' })
     await list.getByText('重试计划', { exact: true }).waitFor()
@@ -94,25 +98,57 @@ async page => {
     await resave.waitFor({ state: 'hidden' })
     await checkScript.fill('agents/tasks/check.sh')
     await resave.waitFor()
-    const promptPatch = page.waitForRequest(request => request.method() === 'PATCH' && request.postDataJSON()?.prompt === '已更新的描述')
-    await page.getByRole('textbox', { name: '任务描述', exact: true }).fill('已更新的描述')
+
+    await prompt.fill('')
+    await page.getByRole('button', { name: '暂停', exact: true }).click()
+    await page.getByText('已暂停', { exact: true }).first().waitFor()
+    check(updates.length === 1 && JSON.stringify(updates[0]) === '{"enabled":false}',
+      '暂停应只修改已保存计划的开启状态')
+    check((await prompt.inputValue()) === '', '暂停不应覆盖非法草稿')
+
+    const runNow = page.getByRole('button', { name: '立即运行', exact: true })
+    await runNow.click()
+    await page.getByText('立即运行使用已保存的任务配置', { exact: true }).first().waitFor()
+    await runNow.click()
+    await page.getByText('已提交脚本检查', { exact: true }).waitFor()
+    check(runs.length === 2 && runs[0].request_id && runs[0].request_id === runs[1].request_id &&
+      runs.every(run => run.prompt === '生成摘要'), '立即运行应使用已保存的配置和原请求编号重试')
+
+    await prompt.fill('已更新的描述')
     await resave.click()
-    await promptPatch
-    await checkScript.fill('agents/tasks/replacement.sh')
-    unblockPrompt()
-    await page.getByText('已自动保存', { exact: true }).waitFor()
+    await resave.waitFor({ state: 'hidden' })
+    check(updates.length === 2 && JSON.stringify(updates[1]) === '{"check_script_path":"agents/tasks/check.sh"}',
+      '重登记检查脚本应只提交已保存路径')
+    check((await prompt.inputValue()) === '已更新的描述', '重登记脚本不应覆盖草稿')
+
+    const close = page.getByRole('button', { name: '关闭任务详情', exact: true })
+    await close.click()
+    await page.getByRole('button', { name: '继续编辑', exact: true }).click()
+    check(updates.length === 2 && (await prompt.inputValue()) === '已更新的描述',
+      '取消离开应保留草稿且不发送保存请求')
+    await save.click()
+    await page.getByText('已保存', { exact: true }).waitFor()
+    check(updates.length === 3 && JSON.stringify(updates[2]) === '{"prompt":"已更新的描述"}',
+      '保存应只提交本次草稿更改的字段')
+
+    await prompt.fill('将丢弃的描述')
+    await close.click()
+    await page.getByRole('button', { name: '放弃并离开', exact: true }).click()
+    await prompt.waitFor({ state: 'hidden' })
+    await list.getByText('重试计划', { exact: true }).click()
+    check(updates.length === 3 && (await prompt.inputValue()) === '已更新的描述', '放弃后应打开已保存的配置')
+
+    await page.setViewportSize({ width: 1024, height: 960 })
+    const actionBounds = await save.boundingBox()
+    check(actionBounds && actionBounds.x + actionBounds.width <= 1024, '1024px 宽度下保存按钮应完整可见')
     created = { ...created, max_trigger_count: null, status: 'ended', stop_reason: 'deadline', enabled: false }
     await page.getByRole('button', { name: '刷新计划任务', exact: true }).click()
     await page.getByText('截止时间内没有可执行的排期', { exact: true }).waitFor()
     await page.waitForFunction(() => document.getElementById('plan-max-trigger-count')?.value === '')
-    check(await checkScript.inputValue() === 'agents/tasks/replacement.sh' &&
-      !updates.some(payload => payload.check_script_path === 'agents/tasks/check.sh'),
-    '等待自动保存时执行的脚本重存应保留新编辑的路径')
     const history = page.getByRole('region', { name: '运行历史记录' })
     await history.getByText('执行', { exact: true }).click()
     await history.getByText('已完成', { exact: true }).waitFor()
   } finally {
-    unblockPrompt()
     await page.goto('about:blank')
     await page.unrouteAll({ behavior: 'wait' })
   }

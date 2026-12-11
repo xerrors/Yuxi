@@ -263,6 +263,16 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 回读版本应为 business 11 / knowledge 2。已有计划的绑定、排期和执行记录保留。原派发失败和取消记录仍可在执行历史中查询。最大执行次数留空，计数从升级后的触发开始。重建或拉取新版 `storage-init` 镜像并重新执行服务，再执行 `app-init`，启动所选 profile 的 API、worker 和 Runner。Cube 部署使用 `--profile cube`。核对 Runner 的 `/ready` 和 API 的 `/api/system/ready` 后再接流量。
 
+#### Container 计划检查权限
+
+已有 business 11 部署按[共享内容更新](#共享内容更新与失败重试)重跑 `app-init`，安装计划检查授权函数。内置 PostgreSQL 自动授权 `yuxi_sandbox`。外部 PostgreSQL 的 `SANDBOX_POSTGRES_URL` 与应用连接指向同一数据库和业务 Schema。`app-init` 的应用角色需要该 Schema 的 `CREATE` 和计划检查相关表的 `SELECT`。重跑 `app-init` 时，该角色须拥有已安装的授权函数。数据库管理员在 `app-init` 完成后、启动 Runner 前为 Runner 角色授予 `EXECUTE`。示例使用默认业务 Schema `public` 和示例角色 `yuxi_runner`。
+
+```sql
+GRANT EXECUTE ON FUNCTION public.yuxi_schedule_check_owner(text, text, text) TO yuxi_runner;
+```
+
+Runner 还需具备该 Schema 的 `USAGE`。授权函数只返回符合当前租约和计划状态的检查归属。计划表和后台任务表继续由应用数据库角色持有。Container Runner 在启动和就绪心跳中用自身数据库角色验证函数可执行。
+
 Container 部署在恢复服务前按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。再执行[共享内容更新](#共享内容更新与失败重试)，检查 readiness、已有会话和知识访问。
 
 ### 检查 PostgreSQL 会话时区

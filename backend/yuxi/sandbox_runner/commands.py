@@ -6,6 +6,7 @@ import asyncio
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -32,8 +33,9 @@ _POLL_SECONDS = 0.5
 
 
 @asynccontextmanager
-async def sandbox_consumer(runner: SandboxCommandRunner):
+async def sandbox_consumer(runner: SandboxCommandRunner, *, readiness_probe: Callable[[], object] | None = None):
     """轮询持久命令；执行槽占满后仍独立续租并检查停止。"""
+    probe = readiness_probe or runner.backend.health
     tasks: dict[str, asyncio.Task[None]] = {}
     control_ready = asyncio.Event()
     control_at = 0.0
@@ -68,7 +70,7 @@ async def sandbox_consumer(runner: SandboxCommandRunner):
         while True:
             started_at = loop.time()
             try:
-                await asyncio.to_thread(runner.backend.health)
+                await asyncio.to_thread(probe)
                 if loop.time() - control_at <= SANDBOX_HEALTH_INTERVAL_SECONDS:
                     async with asyncio.timeout(2):
                         await publish_worker_health(SANDBOX_HEALTH_KEY, identity, SANDBOX_HEALTH_TTL_SECONDS)

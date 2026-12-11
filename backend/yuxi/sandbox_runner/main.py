@@ -13,7 +13,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field
 
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.infrastructure.worker_health import require_sandbox_consumer
@@ -26,6 +26,7 @@ from yuxi.modules.sandbox.container.provider import (
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.environment import validate_sandbox_configuration
 from yuxi.modules.sandbox.provider import SandboxProvider
+from yuxi.modules.schedules.check_transport import require_schedule_check_authorization, schedule_check_router
 from yuxi.sandbox_runner.commands import SandboxCommandRunner, sandbox_consumer
 
 logger = logging.getLogger("yuxi.sandbox_runner")
@@ -38,16 +39,6 @@ class SkillFetchRequest(BaseModel):
     args: list[str] = Field(..., min_length=5, max_length=205)
 
 
-class ScheduleCheckRequest(BaseModel):
-    """计划模块提交的检查输入。脚本文本只在 runner 内交给来宾 supervisor。"""
-
-    model_config = ConfigDict(extra="forbid")
-    owner: str = Field(min_length=1, max_length=256)
-    script: str
-    cursor: JsonValue
-    scheduled_for: str = Field(min_length=1, max_length=80)
-
-
 class EnvironmentVerificationRequest(BaseModel):
     """可信应用提交已保存变量的摘要，探针命令由 runner 固定。"""
 
@@ -58,9 +49,16 @@ class EnvironmentVerificationRequest(BaseModel):
     )
 
 
+def probe_backend_readiness(provider: SandboxProvider) -> None:
+    """核对执行后端及 Container 内部入口需要的权限。"""
+    provider.health()
+    if isinstance(provider, ContainerSandboxProvider):
+        require_schedule_check_authorization()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """按部署装配命令消费者和环境维护，只有 Container 提供独立 Skill 获取与环境验证。"""
+    """按部署装配命令消费者、环境维护和 Container 内部请求池。"""
     provider: SandboxProvider
     backend = validate_sandbox_configuration()
     if backend == "cube":
@@ -72,18 +70,19 @@ async def lifespan(app: FastAPI):
     else:
         provider = ContainerSandboxProvider(ContainerSettings.from_env())
         repository = RunnerCommandRepository()
-    await asyncio.to_thread(provider.health)
+    readiness_probe = partial(probe_backend_readiness, provider)
+    await asyncio.to_thread(readiness_probe)
     max_jobs = get_int_env("SANDBOX_COMMAND_MAX_JOBS", 16)
     runner = SandboxCommandRunner(provider, repository, max_jobs=max_jobs)
     app.state.provider = provider
 
-    async with sandbox_consumer(runner):
-        skill_executor = None
+    async with sandbox_consumer(runner, readiness_probe=readiness_probe):
+        container_executor = None
         if isinstance(provider, ContainerSandboxProvider):
             settings = provider.settings
-            skill_workers = max(8, min(256, settings.max_containers * settings.max_execs))
-            skill_executor = ThreadPoolExecutor(max_workers=skill_workers, thread_name_prefix="sandbox-skill")
-            app.state.skill_executor = skill_executor
+            workers = max(8, min(256, settings.max_containers * settings.max_execs))
+            container_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sandbox-request")
+            app.state.container_request_executor = container_executor
 
         maintenance = asyncio.create_task(_maintain_environments(provider.maintain_environments, provider.maintenance_interval_seconds))
         try:
@@ -91,8 +90,8 @@ async def lifespan(app: FastAPI):
         finally:
             maintenance.cancel()
             await asyncio.gather(maintenance, return_exceptions=True)
-            if skill_executor is not None:
-                skill_executor.shutdown(wait=False, cancel_futures=True)
+            if container_executor is not None:
+                container_executor.shutdown(wait=False, cancel_futures=True)
 
 
 async def _maintain_environments(operation: Callable[[], None], interval: int) -> None:
@@ -126,6 +125,7 @@ def authenticated_container(authorization: str | None = Header(default=None)) ->
 
 
 Container = Annotated[ContainerSandboxProvider, Depends(authenticated_container)]
+app.include_router(schedule_check_router(authenticated_container))
 
 
 @app.get("/healthz")
@@ -158,21 +158,7 @@ def authenticated_health(manager: Container) -> dict:
 async def fetch_skills(request_id: str, body: SkillFetchRequest, manager: Container) -> dict:
     """在独立一次性容器获取包，结束后确认容器清理再返回。"""
     operation = partial(manager.fetch_skills, uid=body.uid, request_id=request_id, args=body.args)
-    return await asyncio.get_running_loop().run_in_executor(app.state.skill_executor, operation)
-
-
-@app.post("/v1/schedule-checks/{job_id}")
-async def check_schedule_script(job_id: str, body: ScheduleCheckRequest, manager: Container) -> dict:
-    """在独立一次性容器执行计划检查，等待清理后再返回有界结果。"""
-    operation = partial(
-        manager.check_schedule_script,
-        job_id=job_id,
-        owner=body.owner,
-        script=body.script,
-        cursor=body.cursor,
-        scheduled_for=body.scheduled_for,
-    )
-    return await asyncio.get_running_loop().run_in_executor(app.state.skill_executor, operation)
+    return await asyncio.get_running_loop().run_in_executor(app.state.container_request_executor, operation)
 
 
 @app.post("/v1/environment-verifications")

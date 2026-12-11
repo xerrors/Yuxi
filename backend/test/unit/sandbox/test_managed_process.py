@@ -29,12 +29,14 @@ def test_guest_start_can_only_be_claimed_once(tmp_path):
     ref = uuid4().hex
     directory = Path(f"/tmp/.yuxi-command-{ref}")
     program = [GUEST_PYTHON, "-I", "-c", GUEST_COMMAND, ref]
-    run = [*program, "run", "5", "printf x >> runs; exit 124"]
+    argument = "x 'quoted' $(echo changed)\nsecond line"
+    writer = "import pathlib, sys; pathlib.Path('runs').open('a').write(sys.argv[1]); sys.exit(124)"
+    run = [*program, "run", "5", GUEST_PYTHON, "-c", writer, argument]
     try:
         assert subprocess.run(run, cwd=tmp_path, timeout=5).returncode == 124
         duplicate = subprocess.run(run, cwd=tmp_path, capture_output=True, timeout=5)
         assert duplicate.returncode != 0
-        assert (tmp_path / "runs").read_text() == "x"
+        assert (tmp_path / "runs").read_text() == argument
         result = subprocess.check_output([*program, "inspect"], timeout=5)
         assert parse_command_probe(result) == ProcessProbeResult("exited", 124)
     finally:
@@ -56,7 +58,7 @@ def test_guest_creates_state_only_for_launch_or_stop(tmp_path):
         subprocess.check_output([*program, "purge"], timeout=5)
         assert (directory / "stop").is_file()
 
-        subprocess.run([*program, "run", "5", "touch started"], cwd=tmp_path, timeout=5, check=True)
+        subprocess.run([*program, "run", "5", "/usr/bin/touch", "started"], cwd=tmp_path, timeout=5, check=True)
         assert not marker.exists()
         result = subprocess.check_output([*program, "purge"], timeout=5)
         assert parse_command_probe(result) == ProcessProbeResult("cancelled")
@@ -71,7 +73,7 @@ def test_force_recovers_live_child_after_supervisor_is_killed(tmp_path):
     leader_path = Path(f"/tmp/.yuxi-command-{ref}")
     ready = tmp_path / "child-pid"
     command = 'printf "%s\n" "$$" > "$CHILD_PID_PATH"; exec sleep 10'
-    program = guest_run_command(ref, command=command, timeout=20)
+    program = guest_run_command(ref, argv=["/bin/bash", "-lc", command], timeout=20)
     program[0] = GUEST_PYTHON
     env = {**os.environ, f"{GUEST_ENV_PREFIX}CHILD_PID_PATH": str(ready)}
     with subprocess.Popen(program, env=env) as supervisor:
@@ -126,7 +128,7 @@ def test_force_stops_live_supervisor_without_prior_stop():
     ref = uuid4().hex
     directory = Path(f"/tmp/.yuxi-command-{ref}")
     program = [GUEST_PYTHON, "-I", "-c", GUEST_COMMAND, ref]
-    with subprocess.Popen([*program, "run", "15", "exec sleep 10"]) as supervisor:
+    with subprocess.Popen([*program, "run", "15", "/usr/bin/sleep", "10"]) as supervisor:
         try:
             deadline = time.monotonic() + 5
             while not (directory / "leader").exists() and time.monotonic() < deadline:

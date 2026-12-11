@@ -32,6 +32,11 @@ class CommandRequest:
     command: str = field(repr=False)
     envs: dict[str, str] = field(repr=False)
 
+    @property
+    def argv(self) -> list[str]:
+        """会话命令保持登录 Shell 的执行语义。"""
+        return ["/bin/bash", "-lc", self.command]
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessProbeResult:
@@ -42,9 +47,9 @@ class ProcessProbeResult:
     cleanup_pending: bool = False
 
 
-def guest_run_command(ref: str, *, command: str, timeout: int) -> list[str]:
-    """构造受隔离的 Python supervisor 启动命令。"""
-    return [*_GUEST_ARGV, ref, "run", str(timeout), command]
+def guest_run_command(ref: str, *, argv: list[str], timeout: int) -> list[str]:
+    """按原参数边界构造来宾进程组的启动请求。"""
+    return [*_GUEST_ARGV, ref, "run", str(timeout), *argv]
 
 
 def guest_probe_command(ref: str, mode: str, pgid: int | None = None) -> list[str]:

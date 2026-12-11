@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -20,6 +20,7 @@ from typing import Literal
 
 import httpx
 
+from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.runtime_settings import get_int_env
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository
 from yuxi.modules.sandbox.context import sandbox_run_owner
@@ -48,7 +49,7 @@ class CubeSandboxProvider:
     """PostgreSQL 拥有用户 VM，进程内只保留无状态客户端。
 
     模型命令走 prepare_managed 到 release_managed，登记在 session_commands。
-    磁盘、环境变量、skills 和计划检查走 _run_internal_operation，登记在 sandbox_commands。
+    磁盘、环境变量、skills 和隔离命令走 _run_internal_operation，登记在 sandbox_commands。
     """
 
     backend = "cube"
@@ -80,7 +81,7 @@ class CubeSandboxProvider:
         environment = self._managed_environment(request.identity, resource)
         if environment is None:
             return None
-        executable, *arguments = guest_run_command(resource["ref"], command=request.command, timeout=request.timeout)
+        executable, *arguments = guest_run_command(resource["ref"], argv=request.argv, timeout=request.timeout)
         exit_code = None
         with closing(
             self.adapter.stream_guest_program(
@@ -471,32 +472,48 @@ print(json.dumps(matches))
             raise ValueError("skills CLI 执行失败，请检查来源或稍后重试")
         return output
 
-    def run_schedule_check(
+    async def run_isolated_command(
         self,
-        uid: str,
-        payload: dict,
-        timeout: int,
-        cancelled: threading.Event,
         *,
+        uid: str,
+        argv: list[str],
+        timeout: int,
         output_budget: int,
         before_start: Callable[[], None],
     ) -> tuple[str, int, bool]:
-        """在用户 VM 执行计划检查启动器。调用方在来宾启动前复核租约。"""
-        from yuxi.modules.schedules.script_execution import SCRIPT_LAUNCHER
+        """在 VM 的临时目录原样执行 argv。调用方负责授权，取消时等待回收。"""
+        cancelled = threading.Event()
 
-        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-        return self._run_internal_operation(
-            uid,
-            ["/usr/bin/python3", "-I", "-c", SCRIPT_LAUNCHER],
-            "/tmp",
-            timeout,
-            cancelled,
-            kind="process",
-            load_user_env=False,
-            stdin_data=encoded,
-            output_budget=output_budget,
-            before_start=before_start,
-        )
+        def require_start() -> None:
+            """调用方在准备 VM 前和发送启动请求前复核同一份授权。"""
+            if not cancelled.is_set():
+                before_start()
+            if cancelled.is_set():
+                raise StateConflictError("命令在启动前已取消")
+
+        def execute() -> tuple[str, int, bool]:
+            """在同一线程调用同步授权和 Cube 传输。"""
+            require_start()
+            return self._run_internal_operation(
+                uid,
+                argv,
+                "/tmp",
+                timeout,
+                cancelled,
+                kind="process",
+                load_user_env=False,
+                output_budget=output_budget,
+                before_start=require_start,
+            )
+
+        execution = asyncio.create_task(asyncio.to_thread(execute))
+        try:
+            return await asyncio.shield(execution)
+        except asyncio.CancelledError:
+            cancelled.set()
+            with suppress(Exception):
+                await await_io(execution)
+            raise
 
     def _run_internal_operation(
         self,
@@ -561,10 +578,8 @@ print(json.dumps(matches))
             envs = AgentEnvRepository.load_for_sync_runtime(uid) if load_user_env else {}
             if cancelled.is_set():
                 raise StateConflictError("命令在启动前已取消")
-            if before_start is not None:
-                before_start()
             for event in self.adapter.stream_internal_command(
-                environment, argv, cwd, command_id, envs, timeout=timeout, stdin_data=stdin_data
+                environment, argv, cwd, command_id, envs, timeout=timeout, stdin_data=stdin_data, before_start=before_start
             ):
                 if "start" in event:
                     pgid = event["start"]["pid"]

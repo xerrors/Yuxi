@@ -28,10 +28,11 @@ const props = defineProps({
   job: { type: Object, default: null },
   agents: { type: Array, default: () => [] },
   saving: { type: Boolean, default: false },
-  hasUnsavedChanges: { type: Boolean, default: false },
+  actionBusy: { type: Boolean, default: false },
+  hasUnconfirmedFields: { type: Boolean, default: false },
   error: { type: String, default: '' }
 })
-const emit = defineEmits(['change', 'save-script'])
+const emit = defineEmits(['save-script'])
 
 const MAX_TRIGGER_COUNT = 2_147_483_647
 const defaultSchedule = {
@@ -115,7 +116,6 @@ const oneTimeError = computed(() => {
   }
   return ''
 })
-let hydrating = false
 const nameInput = ref(null)
 const agentDropdownOpen = ref(false)
 const agentSearch = ref('')
@@ -208,10 +208,10 @@ const visibleErrors = computed(() => {
   return messages
 })
 
-/** 在显式保存时显示缺项并定位第一个待修正字段。 */
-async function validatedPayload() {
+/** 保存时返回快照与基线，或定位第一个待修正字段。 */
+async function validatedChanges() {
   const firstField = Object.keys(errors.value)[0]
-  if (!firstField) return serializeForm()
+  if (!firstField) return { payload: serializeForm(), baseline }
   showErrors.value = true
   await nextTick()
   const target = editor.value?.querySelector(`[data-plan-field="${firstField}"]`)
@@ -219,8 +219,6 @@ async function validatedPayload() {
   control?.focus()
   return null
 }
-
-defineExpose({ validatedPayload, checkScriptPath })
 
 function serializeForm() {
   return {
@@ -241,11 +239,28 @@ function serializeForm() {
 }
 
 let baseline = serializeForm()
+const baselineSnapshot = ref(draftSnapshot())
+const dirty = computed(() => draftSnapshot() !== baselineSnapshot.value)
 
-function changePayload() {
-  const error = Object.values(errors.value)[0]
-  return { error, payload: error ? null : serializeForm(), baseline }
+/** 未通过校验的时间也属于草稿，避免刷新时因序列化结果相同而丢失。 */
+function draftSnapshot() {
+  return JSON.stringify({
+    ...serializeForm(),
+    invalidTime: errors.value.time && (form.frequency === 'once' ? form.atLocal : form.time),
+    invalidEnd: errors.value.deadline && form.endLocal,
+    invalidWeekdays: Boolean(errors.value.weekdays)
+  })
 }
+
+/** 用已持久化的回执更新表单及其比较基线。 */
+function resetForm(job) {
+  Object.assign(form, initialForm(job))
+  baseline = serializeForm()
+  baselineSnapshot.value = draftSnapshot()
+  showErrors.value = false
+}
+
+defineExpose({ validatedChanges, checkScriptPath, dirty, resetForm })
 
 function toggleWeekday(day) {
   const selected = new Set(form.weekdays)
@@ -255,35 +270,18 @@ function toggleWeekday(day) {
 }
 
 watch(agentValues, (values) => {
-  if (!form.agent_slug && values.length) form.agent_slug = values[0]
+  if (props.job || form.agent_slug || !values.length) return
+  if (dirty.value) form.agent_slug = values[0]
+  else resetForm(null)
 })
 
 watch(daysInSelectedMonth, (days) => {
   if (form.dayOfMonth > days) form.dayOfMonth = days
 })
 
-watch(
-  [() => props.job, () => props.hasUnsavedChanges],
-  async ([job, unsaved], [previousJob]) => {
-    const changedTask = job?.id !== previousJob?.id
-    if (!changedTask && unsaved) return
-    hydrating = true
-    if (changedTask) showErrors.value = false
-    Object.assign(form, initialForm(job))
-    baseline = serializeForm()
-    await nextTick()
-    hydrating = false
-    if (changedTask && (previousJob?.id || !job?.id)) focusName()
-  }
-)
-
-watch(
-  form,
-  () => {
-    if (!hydrating) emit('change', changePayload())
-  },
-  { deep: true }
-)
+watch(() => props.job, (job) => {
+  if (!dirty.value && !props.saving && !props.hasUnconfirmedFields) resetForm(job)
+})
 
 /** 切换频率并保留切换前的结构化 Cron。 */
 function changeFrequency(frequency) {
@@ -557,6 +555,7 @@ function changeFrequency(frequency) {
           v-if="job.check_script_path && checkScriptPath === job.check_script_path"
           type="link"
           size="small"
+          :disabled="actionBusy"
           @click="emit('save-script')"
         >
           重新保存脚本

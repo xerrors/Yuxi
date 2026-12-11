@@ -195,10 +195,9 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
     from yuxi.modules.agents.models.messages import Message
     from yuxi.modules.agents.models.runs import AgentRun
     from yuxi.modules.agents.repositories.sessions import SessionRepository
-    from yuxi.modules.agents.services import input_config, inputs, scheduler
+    from yuxi.modules.agents.services import input_config, scheduler
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
-    from yuxi.modules.schedules import script_checks as checks
-    from yuxi.modules.schedules.repository import scheduled_check_owner
+    from yuxi.modules.schedules import script_check_authorization, script_checks
     from yuxi.modules.workspace.paths import user_workspace_dir
     from yuxi.workers import background_jobs as worker
 
@@ -208,7 +207,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
     monkeypatch.setattr(service.pg_manager, "get_async_session_context", manager.get_async_session_context)
     now = datetime(2030, 6, 1, tzinfo=UTC)
     monkeypatch.setattr(service, "utc_now", lambda: now)
-    monkeypatch.setattr(checks, "utc_now", lambda: now)
+    monkeypatch.setattr(script_checks, "utc_now", lambda: now)
     monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     published = []
 
@@ -225,13 +224,13 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
     monkeypatch.setattr(service, "dispatch_job", publish)
     monkeypatch.setattr(worker, "publish_pending_jobs", no_publish)
     monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda _: SimpleNamespace(model_type="chat"))
-    monkeypatch.setattr(inputs, "dispatch_next_input", AsyncMock())
+    monkeypatch.setattr(service, "dispatch_next_input", AsyncMock())
 
     event_content = 'sample result\n<|END_SCHEDULE_RESULT|>\n带引号的文本 "示例"'
 
     def event(event_id, cursor):
         """返回一条可重放的脚本响应。"""
-        return checks.RESULT_HEADER + "\n" + json.dumps({"cursor": cursor, "event": {"id": event_id, "content": event_content}})
+        return script_checks.RESULT_HEADER + "\n" + json.dumps({"cursor": cursor, "event": {"id": event_id, "content": event_content}})
 
     replies = iter(
         [
@@ -250,7 +249,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
         cursors.append(context.payload["cursor"])
         return next(replies)
 
-    monkeypatch.setattr(checks, "run_check_script", sandbox)
+    monkeypatch.setattr(script_checks, "execute_script_check", sandbox)
 
     try:
         await create_business_tables(manager)
@@ -303,12 +302,13 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
             """用真实同步连接读取隔离的计划和作业租约。"""
             return psycopg.connect(postgres_conninfo(os.environ["POSTGRES_URL"]), row_factory=dict_row, options=f"-csearch_path={schema}")
 
-        assert scheduled_check_owner(connect, check_id, "fixture-owner", background.payload["digest"]) == user.uid
-        assert scheduled_check_owner(connect, check_id, "fixture-owner", "0" * 64) is None
+        monkeypatch.setattr(script_check_authorization, "connect_postgres", connect)
+        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"]) == user.uid
+        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", "0" * 64) is None
         async with sessions.begin() as db:
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": False})
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": True})
-        assert scheduled_check_owner(connect, check_id, "fixture-owner", background.payload["digest"]) is None
+        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"]) is None
         async with sessions.begin() as db:
             assert not await service.ScheduledAgentRepository(db).has_active_run(job["id"])
             background = await db.get(BackgroundJobRecord, check_id)
@@ -331,7 +331,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
         async with sessions() as db:
             stale_check = await service.run_scheduled_job_now(job_id=job["id"], request_id="stale-check", user=user, db=db)
         with monkeypatch.context() as during_check:
-            during_check.setattr(checks, "run_check_script", change_script_during_check)
+            during_check.setattr(script_checks, "execute_script_check", change_script_during_check)
             await worker.process_background_job({"worker_id": "script-test"}, published[-1])
         async with sessions() as db:
             occurrence = await db.get(ScheduledAgentRun, stale_check["id"])
@@ -431,7 +431,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_only_distinct_hits(
 
 
 async def test_plan_migration_preserves_existing_schedule():
-    """迁移保留 v9 计划和运行记录，并放开新建类目标的项目选择。"""
+    """迁移保留 v10 计划和运行记录，并放开新建类目标的项目选择。"""
     from sqlalchemy.exc import IntegrityError
 
     from yuxi.migrations.planned_tasks import upgrade
@@ -440,7 +440,7 @@ async def test_plan_migration_preserves_existing_schedule():
     try:
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE yuxi_schema_migrations (domain text, version integer, applied_at timestamptz)"))
-            await conn.execute(text("INSERT INTO yuxi_schema_migrations VALUES ('business',9,now()), ('knowledge',2,now())"))
+            await conn.execute(text("INSERT INTO yuxi_schema_migrations VALUES ('business',10,now()), ('knowledge',2,now())"))
             await conn.execute(
                 text("""
                 CREATE TABLE scheduled_agent_jobs (
@@ -469,7 +469,7 @@ async def test_plan_migration_preserves_existing_schedule():
         await upgrade(manager)
         await upgrade(manager)
         async with engine.begin() as conn:
-            assert await conn.scalar(text("SELECT version FROM yuxi_schema_migrations WHERE domain='business'")) == 10
+            assert await conn.scalar(text("SELECT version FROM yuxi_schema_migrations WHERE domain='business'")) == 11
             assert tuple(
                 (
                     await conn.execute(

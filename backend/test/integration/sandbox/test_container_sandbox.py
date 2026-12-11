@@ -23,7 +23,6 @@ from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, Sa
 from yuxi.modules.sandbox.container.settings import ContainerSettings
 from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
-from yuxi.modules.schedules import repository as schedule_repository
 from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
 
@@ -748,33 +747,28 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         remove_environment(cli, run_id)
 
 
-def test_scheduled_check_uses_no_agent_run_and_cleans_up(manager, monkeypatch):
-    """真实一次性容器执行有归属的脚本，仅返回 stdout 并在结束后回收。"""
+def test_isolated_command_preserves_argv_and_cleans_up(manager):
+    """真实一次性容器原样接收参数，报告退出码，完成后回收。"""
     value, _, _ = manager
-    job_id = uuid.uuid4().hex
+    argument = "a 'quoted' $(exit 7) value\nsecond line"
+    program = """import sys
+from pathlib import Path
+assert not Path('/home/user/workspace/projects/demo/a.txt').exists()
+print(sys.argv[1], end='')
+sys.exit(7)
+"""
     fields = {
-        "job_id": job_id,
-        "cursor": {"key": "baseline"},
-        "scheduled_for": "2030-06-01T00:01:00Z",
-        "script": """test ! -e /home/user/workspace/projects/demo/a.txt || exit 9
-printf 'ignored diagnostic' >&2
-printf '%s' "$YUXI_CHECK_CURSOR"
-""",
+        "operation_id": uuid.uuid4().hex,
+        "argv": ["/usr/bin/python3", "-I", "-c", program, argument],
+        "timeout": 20,
+        "output_budget": 4096,
     }
-    digest = hashlib.sha256(fields["script"].encode()).hexdigest()
-    monkeypatch.setattr(
-        schedule_repository,
-        "scheduled_check_owner",
-        lambda _connect, _job_id, owner, script_digest: "one" if owner == "live" and script_digest == digest else None,
-    )
     before = {container["id"] for container in value.list_containers()["containers"]}
-    with pytest.raises(SandboxConflictError, match="租约已失效"):
-        value.check_schedule_script(owner="stale", **fields)
-    with pytest.raises(SandboxConflictError, match="租约已失效"):
-        value.check_schedule_script(owner="live", **{**fields, "script": "printf test"})
-    assert value.check_schedule_script(owner="live", **fields) == {
-        "output": '{"key": "baseline"}',
-        "exit_code": 0,
+    with pytest.raises(SandboxConflictError, match="许可已失效"):
+        value.run_isolated_command(before_start=lambda: None, **fields)
+    assert value.run_isolated_command(before_start=lambda: "one", **fields) == {
+        "output": argument,
+        "exit_code": 7,
         "truncated": False,
     }
     assert {container["id"] for container in value.list_containers()["containers"]} == before

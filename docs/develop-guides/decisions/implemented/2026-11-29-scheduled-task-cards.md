@@ -14,7 +14,7 @@ Owner：frontend/src/modules/agents/ui/ScheduledAgents.vue
 
 `AgentManageHeader` 组合现有页头、搜索和按钮样式，由定时任务提供搜索状态、刷新和新建操作。智能体列表的搜索与按钮在扩展页头由 `PageShoulder` 提供。定时任务复用卡片与网格组件展示任务名称、状态、指令摘要和计划。选中任务时，同一筛选结果以紧凑列表呈现给详情区。
 
-关闭详情会先完成自动保存，再返回卡片。新建任务单独打开编辑器，创建成功后进入已保存任务详情。
+创建和编辑通过「保存」写入计划。关闭详情或切换任务时，用户可以放弃草稿或继续编辑。暂停和立即运行操作已保存的计划，保留编辑中的草稿。新建任务单独打开编辑器，创建成功后进入已保存任务详情。
 
 ## 替代方案
 
@@ -26,4 +26,4 @@ Owner：frontend/src/modules/agents/ui/ScheduledAgents.vue
 
 ## 验证
 
-`frontend/test/browser/scheduledAgentEditor.js` 使用隔离 API 响应检查页头操作入口、卡片排序与筛选、选中行、宽窄布局、新建及保存。自动保存单测覆盖提交字段和失败重试。
+`frontend/test/browser/scheduledAgentEditor.js` 使用隔离 API 响应检查显式保存、放弃草稿、非法草稿下暂停、使用已保存配置立即运行和请求重试。请求单测覆盖只提交修改字段和立即运行的幂等请求 ID。

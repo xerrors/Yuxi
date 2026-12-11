@@ -57,7 +57,7 @@ JOB_DEFINITIONS = {
         JobDefinition(
             "scheduled_script_check",
             "yuxi.modules.schedules.script_checks",
-            "check_schedule_script",
+            "run_script_check_job",
             success_function="finish_schedule_script",
             failure_function="fail_schedule_script",
         ),

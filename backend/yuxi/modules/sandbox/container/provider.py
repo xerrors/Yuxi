@@ -50,9 +50,9 @@ MAX_ENV_BYTES = 1024 * 1024
 MAX_TIMEOUT_SECONDS = 3600
 RESERVED_ENV_KEYS = frozenset({"YUXI_EXECUTION_ID", "YUXI_RUN_ID", "YUXI_UID"})
 CONTAINER_NAME_PREFIX = "yuxi-sandbox-"
-_ONE_SHOT_PURPOSES = frozenset({"skill-fetch", "env-verify", "scheduled-check"})
 _INIT_PERSONAL_SKILLS = f"mkdir -p /home/user/.agents && ln -sT {PERSONAL_SKILLS_PATH} /home/user/.agents/skills"
-_CHECK_EXEC_ENV = ["HOME=/home/user", "TMPDIR=/tmp", "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]
+_ISOLATED_COMMAND_ENV = ["HOME=/home/user", "TMPDIR=/tmp", "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin"]
+_ISOLATED_ARGV_MAX_BYTES = 96 * 1024
 
 _SKILL_EXEC_WRAPPER = """import os,signal,subprocess,sys,time
 from pathlib import Path
@@ -109,13 +109,13 @@ class SandboxCapacityError(SandboxError):
     status_code = 429
 
 
-def _schedule_check_exit(result: ProcessProbeResult) -> int:
-    """把来宾回执收成检查退出码。超时沿用 124，避免被当成命中。"""
+def _isolated_command_exit(result: ProcessProbeResult) -> int:
+    """转换已确认的来宾终态，超时使用退出码 124。"""
     if result.status == "exited" and type(result.exit_code) is int:
         return result.exit_code
     if result.status == "timed_out":
         return 124
-    raise SandboxError("计划检查未取得可靠退出状态")
+    raise SandboxError("一次性命令未取得可靠退出状态")
 
 
 class ContainerSandboxProvider:
@@ -134,7 +134,7 @@ class ContainerSandboxProvider:
         self._exec_lock = threading.Lock()
         self._lock_guard = threading.Lock()
         self._environment_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
-        self._check_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._isolated_command_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._capacity_lock = threading.Lock()
         self._active_execs: set[tuple[str, str]] = set()
         self.local_data_root = self._local_root(settings.data_mount)
@@ -265,7 +265,7 @@ print(json.dumps({
         try:
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=guest_run_command(ref, command=command, timeout=30),
+                cmd=guest_run_command(ref, argv=["/bin/bash", "-lc", command], timeout=30),
                 env=[f"{GUEST_ENV_PREFIX}{entry}" for entry in env],
                 workdir="/home/user",
                 user=config["User"],
@@ -287,55 +287,36 @@ print(json.dumps({
         finally:
             self.engine.remove_container(container_id)
 
-    def check_schedule_script(self, *, job_id: str, owner: str, script: str, cursor, scheduled_for: str) -> dict:
-        """用一次性容器和来宾命令协议执行计划检查，不挂载用户目录。"""
-        from yuxi.modules.schedules import repository as schedule_repository
-        from yuxi.modules.schedules.script_execution import (
-            SCRIPT_LAUNCHER,
-            SCRIPT_MAX_BYTES,
-            SCRIPT_OUTPUT_BYTES,
-            SCRIPT_TIMEOUT_SECONDS,
-        )
-
-        if not isinstance(job_id, str) or re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
-            raise SandboxValidationError("计划检查参数非法")
-        if not isinstance(owner, str) or not owner or "\0" in owner:
-            raise SandboxValidationError("计划检查参数非法")
-        if not isinstance(script, str) or "\0" in script or len(script.encode()) > SCRIPT_MAX_BYTES:
-            raise SandboxValidationError("计划检查参数非法")
-        if not isinstance(scheduled_for, str) or not scheduled_for or "\0" in scheduled_for:
-            raise SandboxValidationError("计划检查参数非法")
-        try:
-            payload = json.dumps(
-                {"script": script, "cursor": cursor, "scheduled_for": scheduled_for},
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-        except (TypeError, ValueError):
-            raise SandboxValidationError("计划检查参数非法") from None
-        command = shlex.join(["/usr/bin/python3", "-I", "-c", SCRIPT_LAUNCHER, payload])
-        if len(payload.encode()) > 96 * 1024 or len(command.encode()) > 120_000:
-            raise SandboxValidationError("计划检查输入超出大小限制")
-
-        with self._check_lock(job_id):
-            digest = hashlib.sha256(script.encode()).hexdigest()
-            checked = schedule_repository.scheduled_check_owner(self.repository.connect, job_id, owner, digest)
-            if not isinstance(checked, str) or not checked.strip():
-                raise SandboxConflictError("计划检查作业租约已失效")
-            uid = self._validate_uid(checked)
+    def run_isolated_command(
+        self,
+        *,
+        operation_id: str,
+        argv: list[str],
+        timeout: int,
+        output_budget: int,
+        before_start: Callable[[], str | None],
+    ) -> dict:
+        """在无挂载的一次性容器运行 argv，准备前和启动前核对许可归属。"""
+        self._validate_isolated_command(operation_id, argv, timeout, output_budget)
+        with self._named_lock(self._isolated_command_locks, operation_id):
+            owner = before_start()
+            if not isinstance(owner, str) or not owner.strip():
+                raise SandboxConflictError("一次性命令的启动许可已失效")
+            uid = self._validate_uid(owner)
             ref = uuid.uuid4().hex
             config = self._runtime_config([], network=self.settings.network)
             config["Labels"] = {
                 "yuxi.managed": "true",
                 "yuxi.scope": self.scope,
                 "yuxi.uid": workspace_uid_dirname(uid),
-                "yuxi.purpose": "scheduled-check",
-                "yuxi.expires_at": str(time.time() + 120),
+                "yuxi.purpose": "isolated-command",
             }
             with self._capacity_lock:
                 if self._running_count() >= self.settings.max_containers:
                     raise SandboxCapacityError("容器并发已达到部署上限")
-                container_id = self.engine.create_container(name=self._container_name(f"check-{ref}"), config=config)["Id"]
+                # 清扫期限覆盖来宾超时与启动、探针所需时间。
+                config["Labels"]["yuxi.expires_at"] = str(time.time() + max(120, timeout + 100))
+                container_id = self.engine.create_container(name=self._container_name(f"isolated-{ref}"), config=config)["Id"]
                 try:
                     self.engine.start_container(container_id)
                 except Exception:
@@ -345,18 +326,18 @@ print(json.dumps({
             try:
                 exec_id = self.engine.create_exec(
                     container_id,
-                    cmd=guest_run_command(ref, command=command, timeout=SCRIPT_TIMEOUT_SECONDS),
-                    env=_CHECK_EXEC_ENV,
+                    cmd=guest_run_command(ref, argv=argv, timeout=timeout),
+                    env=_ISOLATED_COMMAND_ENV,
                     workdir="/home/user",
                     user=config["User"],
                 )
-                if schedule_repository.scheduled_check_owner(self.repository.connect, job_id, owner, digest) != checked:
-                    raise SandboxConflictError("计划检查作业租约已失效")
+                if before_start() != owner:
+                    raise SandboxConflictError("一次性命令的启动许可已失效")
                 output, truncated = self.engine.start_exec(
                     exec_id,
-                    read_timeout=SCRIPT_TIMEOUT_SECONDS + 5,
-                    output_budget=SCRIPT_OUTPUT_BYTES,
-                    deadline=time.monotonic() + SCRIPT_TIMEOUT_SECONDS + 5,
+                    read_timeout=timeout + 5,
+                    output_budget=output_budget,
+                    deadline=time.monotonic() + timeout + 5,
                 )
                 supervisor_exit = self.engine.inspect_exec(exec_id)
                 probe_id = self.engine.create_exec(
@@ -373,14 +354,14 @@ print(json.dumps({
                     deadline=time.monotonic() + 5,
                 )
                 if probe_truncated:
-                    raise SandboxError("计划检查状态超出探针限制")
+                    raise SandboxError("一次性命令状态超出探针限制")
                 try:
                     probed = confirm_command_exit(parse_command_probe(probe_output), supervisor_exit)
                 except RuntimeError as exc:
-                    raise SandboxError("计划检查未取得可靠退出状态") from exc
+                    raise SandboxError("一次性命令未取得可靠退出状态") from exc
                 return {
                     "output": output.decode("utf-8", errors="replace"),
-                    "exit_code": _schedule_check_exit(probed),
+                    "exit_code": _isolated_command_exit(probed),
                     "truncated": truncated,
                 }
             finally:
@@ -402,7 +383,7 @@ print(json.dumps({
             container_id = self._ensure_environment(identity.uid, identity.environment_key, workdir, name)
             exec_id = self.engine.create_exec(
                 container_id,
-                cmd=guest_run_command(ref, command=request.command, timeout=request.timeout),
+                cmd=guest_run_command(ref, argv=request.argv, timeout=request.timeout),
                 env=[f"{GUEST_ENV_PREFIX}{entry}" for entry in env],
                 workdir=cwd,
                 user=f"{self.settings.run_uid}:{self.settings.run_gid}",
@@ -522,7 +503,7 @@ print(json.dumps({
             container_id = info["Id"]
             last_active = None
             idle_deadline = None
-            if labels.get("yuxi.purpose") in _ONE_SHOT_PURPOSES:
+            if self._is_one_shot(labels):
                 active = state == "running"
             else:
                 active, last_active = self._container_activity(container_id, labels)
@@ -654,7 +635,7 @@ print(json.dumps({
 
         now = time.time()
         purpose = labels.get("yuxi.purpose")
-        if purpose in _ONE_SHOT_PURPOSES:
+        if self._is_one_shot(labels):
             if self._label_timestamp(labels, "yuxi.expires_at") > now:
                 return False
         elif purpose == "session":
@@ -685,6 +666,11 @@ print(json.dumps({
             return active, observed
         created = self._label_timestamp(labels, "yuxi.created_at")
         return active, datetime.fromtimestamp(created, tz=UTC) if created > 0 else None
+
+    @staticmethod
+    def _is_one_shot(labels: dict) -> bool:
+        """用清扫期限识别一次性容器，包含升级前登记的容器。"""
+        return labels.get("yuxi.purpose") != "session" and "yuxi.expires_at" in labels
 
     @staticmethod
     def _label_timestamp(labels: dict, key: str) -> float:
@@ -806,6 +792,24 @@ print(json.dumps({
         }
 
     @staticmethod
+    def _validate_isolated_command(operation_id: str, argv: list[str], timeout: int, output_budget: int) -> None:
+        """校验一次性命令的标识、来宾参数和执行限额。"""
+        if not isinstance(operation_id, str) or COMMAND_ID_PATTERN.fullmatch(operation_id) is None:
+            raise SandboxValidationError("一次性命令标识非法")
+        if not isinstance(argv, list) or not argv or not argv[0] or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
+            raise SandboxValidationError("一次性命令参数非法")
+        try:
+            argv_bytes = sum(len(arg.encode()) + 1 for arg in argv)
+        except UnicodeEncodeError:
+            raise SandboxValidationError("一次性命令参数非法") from None
+        if argv_bytes > _ISOLATED_ARGV_MAX_BYTES:
+            raise SandboxValidationError("一次性命令参数超出大小限制")
+        if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+            raise SandboxValidationError(f"timeout 必须在 1 到 {MAX_TIMEOUT_SECONDS} 之间")
+        if type(output_budget) is not int or output_budget <= 0:
+            raise SandboxValidationError("输出限额必须为正整数")
+
+    @staticmethod
     def _validate_command(command_id: str, command: str, timeout_seconds: int) -> None:
         """校验命令标识、命令体和执行时限。"""
         if not COMMAND_ID_PATTERN.fullmatch(command_id):
@@ -908,10 +912,6 @@ print(json.dumps({
     def _environment_lock(self, name: str) -> threading.Lock:
         """同一环境的创建与回收串行，空闲锁由弱引用自动释放。"""
         return self._named_lock(self._environment_locks, name)
-
-    def _check_lock(self, job_id: str) -> threading.Lock:
-        """同一计划检查不能并行启动两个一次性容器。"""
-        return self._named_lock(self._check_locks, job_id)
 
     def _named_lock(self, locks: WeakValueDictionary[str, threading.Lock], name: str) -> threading.Lock:
         """按名称复用互斥锁，不再引用时由弱引用释放。"""

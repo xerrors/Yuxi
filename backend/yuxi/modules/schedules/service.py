@@ -16,25 +16,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import build_chat_input_message
-from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.definitions import AgentRepository
-from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.runtime.tool_approval import normalize_tool_approval_mode
 from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.input_config import configured_agent_context, resolve_agent_run_model_spec
-from yuxi.modules.agents.services.inputs import InputTemporarilyBlockedError, accept_locked, create_thread
+from yuxi.modules.agents.services.inputs import (
+    InputAcceptance,
+    InputTemporarilyBlockedError,
+    accept_message_in_transaction,
+    create_thread_in_transaction,
+)
 from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.background_jobs.dispatch import BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS, dispatch_job, register_job_in_session
 from yuxi.modules.identity.models import User
+from yuxi.modules.schedules.check_transport import SCRIPT_TIMEOUT_SECONDS
 from yuxi.modules.schedules.models import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
-from yuxi.modules.schedules.script_execution import SCRIPT_TIMEOUT_SECONDS, read_check_script
+from yuxi.modules.schedules.script_checks import read_check_script
 from yuxi.modules.workspace.paths import normalize_workdir_path
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
-from yuxi.modules.workspace.services.bindings import resolve_session_workdir_binding
 from yuxi.shared.datetime import format_utc_datetime, utc_now
 from yuxi.shared.errors import DomainError, InvalidInputError, ResourceNotFoundError, StateConflictError
 from yuxi.shared.hashing import json_intent_hash
@@ -521,64 +523,57 @@ async def run_scheduled_job_now(
 
 
 async def dispatch_scheduled_run(*, scheduled_run_id: str) -> dict | None:
-    """接收和失败结算持有触发记录锁，恢复优先承认已提交的 Input。"""
+    """在同一事务接收 Input 并关联触发记录，提交后通知调度器。"""
     failure_settled = False
     try:
         async with pg_manager.get_async_session_context() as db:
             repo = ScheduledAgentRepository(db)
-            locked = await repo.lock_dispatch(scheduled_run_id)
+            locked = await repo.lock_occurrence(scheduled_run_id)
             if locked is None:
                 return None
             user, job, record = locked
             if record.status != "dispatching":
                 return await _run_summary(repo, record)
-            dispatch_after_commit = False
             input_id = await repo.accepted_input_id(record)
-            if input_id is None:
-                if user.is_deleted or job.deleted_at is not None:
-                    record.status = "dispatch_cancelled"
-                    record.error_message = "任务已删除或用户不存在"
-                    record.retry_after = None
-                    await db.commit()
-                    return record.to_dict()
-                if record.retry_after is not None and record.retry_after > utc_now():
-                    return await _run_summary(repo, record)
-                dispatch_transaction = db.get_transaction()
-                try:
-                    # 回滚接收或关联写入时保留外层触发锁，直到失败退避提交。
-                    async with db.begin_nested():
-                        input_id, dispatch_after_commit = await _submit_occurrence(db, repo, job, record, user)
-                        if dispatch_after_commit:
-                            record.status, record.input_id, record.error_message = "submitted", input_id, None
-                            record.retry_after = None
-                            await db.flush()
-                except InputTemporarilyBlockedError as exc:
-                    record.retry_after = utc_now() + DISPATCH_RETRY_DELAY
-                    record.error_message = exc.message
-                    await db.commit()
-                    return await _run_summary(repo, record)
-                except Exception as exc:
-                    if not dispatch_transaction.is_active:
-                        # create_thread 已结束事务，改用独立事务优先找接收回执。
-                        raise
-                    await db.refresh(record)
-                    retry = _record_dispatch_failure(record, exc)
-                    await db.commit()
-                    if retry:
-                        failure_settled = True
-                        raise
-                    return await _run_summary(repo, record)
-                if not dispatch_after_commit:
-                    # create_thread 已提交首次输入；重新取锁，与创建后崩溃的恢复路径串行。
-                    record = await db.get(ScheduledAgentRun, scheduled_run_id, with_for_update=True, populate_existing=True)
-                    if record is None:
-                        return None
-            if not dispatch_after_commit:
-                record.status, record.input_id, record.error_message = "submitted", input_id, None
+            if input_id is not None:
+                # 旧版可能留下已接收但未关联的输入，先恢复原回执。
+                _mark_submitted(record, input_id)
+                await db.commit()
+                return await _run_summary(repo, record)
+            if user.is_deleted or job.deleted_at is not None:
+                record.status = "dispatch_cancelled"
+                record.error_message = "任务已删除或用户不存在"
                 record.retry_after = None
+                await db.commit()
+                return record.to_dict()
+            if record.retry_after is not None and record.retry_after > utc_now():
+                return await _run_summary(repo, record)
+            try:
+                # 回滚接收或关联写入时保留外层触发锁，直到失败退避提交。
+                async with db.begin_nested():
+                    accepted = await _submit_occurrence(db, repo, job, record, user)
+                    _mark_submitted(record, accepted.receipt.input_id)
+                    await db.flush()
+                    accepted.materialize_workdir()
+            except InputTemporarilyBlockedError as exc:
+                record.retry_after = utc_now() + DISPATCH_RETRY_DELAY
+                record.error_message = exc.message
+                await db.commit()
+                return await _run_summary(repo, record)
+            except Exception as exc:
+                await db.refresh(record)
+                retry = _record_dispatch_failure(record, exc)
+                await db.commit()
+                if retry:
+                    failure_settled = True
+                    raise
+                return await _run_summary(repo, record)
+
             await db.commit()
-            if dispatch_after_commit:
+            try:
                 await dispatch_next_input(uid=user.uid, agent_slug=record.agent_slug, thread_id=record.thread_id)
+            except Exception:
+                logger.exception("通知调度器失败，待处理 Input 由队列恢复：scheduled_run={}", scheduled_run_id)
             return await _run_summary(repo, record)
     except Exception as exc:
         if failure_settled:
@@ -621,8 +616,7 @@ async def _settle_dispatch_failure(scheduled_run_id: str, exc: Exception) -> dic
         if record.status == "dispatching":
             input_id = await repo.accepted_input_id(record)
             if input_id is not None:
-                record.status, record.input_id, record.error_message = "submitted", input_id, None
-                record.retry_after = None
+                _mark_submitted(record, input_id)
                 await db.commit()
             else:
                 retry = _record_dispatch_failure(record, exc)
@@ -630,6 +624,12 @@ async def _settle_dispatch_failure(scheduled_run_id: str, exc: Exception) -> dic
                 if retry:
                     raise exc
         return await _run_summary(repo, record)
+
+
+def _mark_submitted(record: ScheduledAgentRun, input_id: str) -> None:
+    """绑定已接收的输入并清除派发退避。"""
+    record.status, record.input_id, record.error_message = "submitted", input_id, None
+    record.retry_after = None
 
 
 def _record_dispatch_failure(record: ScheduledAgentRun, exc: Exception) -> bool:
@@ -648,12 +648,14 @@ def _record_dispatch_failure(record: ScheduledAgentRun, exc: Exception) -> bool:
     return False
 
 
-async def _submit_occurrence(db, repo, job, record, user) -> tuple[str, bool]:
-    """按快照接收本次输入，返回 Input ID 及提交后是否需要派发。"""
+async def _submit_occurrence(
+    db: AsyncSession, repo: ScheduledAgentRepository, job: ScheduledAgentJob, record: ScheduledAgentRun, user: User
+) -> InputAcceptance:
+    """按触发快照选定会话，在当前事务接收输入事件。"""
     this_session = record.target == "this_session"
     if this_session and (user.user_kind != "human" or not user.department_id):
         raise ResourceNotFoundError("定时任务的个人账号已不可用")
-    agent = await _validate_agent(record.agent_slug, user, db, lock=True)
+    await _validate_agent(record.agent_slug, user, db, lock=True)
     project = await _validate_project(record.project_id, user, db) if record.project_id is not None else None
     scope = ActorScope(uid=user.uid, app_id=None)
     scheduled_for = format_utc_datetime(record.scheduled_for)
@@ -706,37 +708,15 @@ async def _submit_occurrence(db, repo, job, record, user) -> tuple[str, bool]:
         ):
             raise StateConflictError("定时任务绑定的个人根会话已不可用")
         if thread.status == "active":
-            runtime = await db.get(CooperationRuntime, thread.tree_root_thread_id)
-            if thread.queue_paused or (runtime is not None and runtime.stopped):
-                raise InputTemporarilyBlockedError("定时任务等待会话恢复")
-            if record.model_spec is None:
-                args["model_spec"] = await resolve_agent_run_model_spec(
-                    None, configured_agent_context(agent, get_agent_backend(agent.backend_id)).model, db
-                )
-            # 该触发的有效回执已由 dispatch_scheduled_run 恢复；其余同键回执属于其他命令。
-            if await AgentInputReceiptRepository(db).get_for_scope(
-                uid=user.uid, app_id=None, thread_id=thread.thread_id, idempotency_key=record.id
-            ):
-                raise StateConflictError("定时触发的幂等键已用于其他会话命令")
-            binding = await resolve_session_workdir_binding(agent_session=thread, uid=user.uid, db=db, project=project)
-            binding.open_existing()
-            receipt = await accept_locked(
-                agent_session=thread,
-                mode="follow_up",
-                event_type="agent.session.input.message",
-                intent_hash=json_intent_hash([record.id, record.thread_id, message, args["model_spec"], record.tool_approval_mode]),
-                **args,
-            )
-            return receipt.input_id, True
+            return await accept_message_in_transaction(thread_id=thread.thread_id, mode="follow_up", **args)
         # 用户归档后开启新的专属会话；已领取快照不能覆盖后来变更的任务绑定。
         replacement = str(uuid.uuid4())
         if job.target == "new_once" and job.reuse_thread_id == record.thread_id:
             job.reuse_thread_id = replacement
         record.thread_id = replacement
-    accepted = await create_thread(
+    return await create_thread_in_transaction(
         thread_id=record.thread_id, agent_slug=record.agent_slug, project_id=record.project_id, title=record.session_title, **args
     )
-    return accepted["input_id"], False
 
 
 async def _run_summary(repo, record) -> dict:

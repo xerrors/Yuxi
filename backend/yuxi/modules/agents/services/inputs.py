@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Literal
 
 from sqlalchemy import select
@@ -11,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.input_messages import AgentRunInputMessage, serialize_input_message
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.inputs import AgentInputReceipt, queue_resume_payload
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
@@ -26,6 +28,7 @@ from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.attachments import serialize_attachment, stage_input_attachments
 from yuxi.modules.agents.services.cooperation_notifications import notify_user_intervention
 from yuxi.modules.agents.services.input_config import (
+    configured_agent_context,
     merge_mcp_selections,
     resolve_agent_context_snapshot,
     resolve_agent_run_model_spec,
@@ -35,6 +38,7 @@ from yuxi.modules.agents.services.public_items import serialize_public_items
 from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.identity.models import User
+from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
 from yuxi.modules.workspace.services.bindings import ensure_session_workdir_available, resolve_session_workdir_binding
 from yuxi.modules.workspace.services.projects import create_implicit_project, materialize_implicit_project
@@ -44,6 +48,20 @@ from yuxi.shared.hashing import hash_id
 
 class InputTemporarilyBlockedError(StateConflictError):
     """等待或暂停在写入 Input 和回执前阻止接收，调用方可记录重试时间。"""
+
+
+@dataclass(frozen=True, slots=True)
+class InputAcceptance:
+    """接收回执及新接收需要通知的 Agent。幂等重放只返回回执。"""
+
+    receipt: AgentInputReceipt
+    agent_slug: str | None = None
+    implicit_project: Project | None = None
+
+    def materialize_workdir(self) -> None:
+        """持久关联写入成功后、提交事务前建立隐式项目的目录。"""
+        if self.implicit_project is not None:
+            materialize_implicit_project(self.implicit_project)
 
 
 def thread_id_for_creation(scope: ActorScope, idempotency_key: str) -> str:
@@ -72,7 +90,54 @@ async def create_thread(
     external_id: str | None = None,
     origin_metadata: dict | None = None,
 ) -> dict:
-    """在一个事务中创建 Thread，并可同时接收与领取首条输入。"""
+    """创建 Thread，可接收首条消息，提交后通知调度器。"""
+    acceptance = await create_thread_in_transaction(
+        db=db,
+        scope=scope,
+        agent_slug=agent_slug,
+        thread_id=thread_id,
+        idempotency_key=idempotency_key,
+        project_id=project_id,
+        title=title,
+        messages=messages,
+        naming_text=naming_text,
+        attachment_file_ids=attachment_file_ids,
+        mcps=mcps,
+        model_spec=model_spec,
+        tool_approval_mode=tool_approval_mode,
+        source=source,
+        channel=channel,
+        external_id=external_id,
+        origin_metadata=origin_metadata,
+    )
+    if acceptance.agent_slug is not None:
+        acceptance.materialize_workdir()
+        await db.commit()
+        await dispatch_next_input(uid=scope.uid, agent_slug=acceptance.agent_slug, thread_id=thread_id)
+    return _accepted(acceptance.receipt)
+
+
+async def create_thread_in_transaction(
+    *,
+    db: AsyncSession,
+    scope: ActorScope,
+    agent_slug: str,
+    thread_id: str,
+    idempotency_key: str,
+    project_id: str | None = None,
+    title: str | None = None,
+    messages: list[AgentRunInputMessage] | None = None,
+    naming_text: str | None = None,
+    attachment_file_ids: list[str] | None = None,
+    mcps: list[str] | None = None,
+    model_spec: str | None = None,
+    tool_approval_mode: str | None = None,
+    source: str = "public_api",
+    channel: str = "api",
+    external_id: str | None = None,
+    origin_metadata: dict | None = None,
+) -> InputAcceptance:
+    """保存 Thread 和首条输入，目录由调用方在提交前物化。"""
     require_idempotency_key(idempotency_key)
     input_messages = list(messages or [])
     file_ids = list(attachment_file_ids or [])
@@ -98,7 +163,7 @@ async def create_thread(
     existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
     if existing is not None:
         require_receipt_replay(existing, "yuxi.session.create", intent_hash)
-        return _accepted(existing)
+        return InputAcceptance(existing)
 
     user = await db.scalar(select(User).where(User.uid == scope.uid, User.is_deleted == 0))
     if user is None:
@@ -117,7 +182,7 @@ async def create_thread(
         )
         if existing is not None:
             require_receipt_replay(existing, "yuxi.session.create", intent_hash)
-            return _accepted(existing)
+            return InputAcceptance(existing)
         raise StateConflictError("Thread ID 已存在")
     try:
         backend = get_agent_backend(agent_item.backend_id)
@@ -160,7 +225,7 @@ async def create_thread(
         )
         if existing is not None:
             require_receipt_replay(existing, "yuxi.session.create", intent_hash)
-            return _accepted(existing)
+            return InputAcceptance(existing)
         raise StateConflictError("Thread 创建冲突") from exc
     if project_id:
         binding = await resolve_session_workdir_binding(agent_session=agent_session, uid=scope.uid, db=db, project=project)
@@ -193,12 +258,7 @@ async def create_thread(
             event_type="yuxi.session.create",
             intent_hash=intent_hash,
         )
-    if not project_id:
-        # 有初始输入时，提交后调度器即可领取。目录必须先于该入口可见。
-        materialize_implicit_project(project)
-    await db.commit()
-    await dispatch_next_input(uid=scope.uid, agent_slug=agent_session.agent_id, thread_id=agent_session.thread_id)
-    return _accepted(receipt)
+    return InputAcceptance(receipt, agent_session.agent_id, implicit_project=project if not project_id else None)
 
 
 async def accept_message(
@@ -218,7 +278,47 @@ async def accept_message(
     external_id: str | None = None,
     origin_metadata: dict | None = None,
 ) -> dict:
-    """锁定 Thread 后接收消息，提交新事实，再投递已领取的 Run。"""
+    """接收一条消息提交事件，提交事务后通知调度器。"""
+    acceptance = await accept_message_in_transaction(
+        db=db,
+        scope=scope,
+        thread_id=thread_id,
+        idempotency_key=idempotency_key,
+        mode=mode,
+        messages=messages,
+        attachment_file_ids=attachment_file_ids,
+        mcps=mcps,
+        model_spec=model_spec,
+        tool_approval_mode=tool_approval_mode,
+        source=source,
+        channel=channel,
+        external_id=external_id,
+        origin_metadata=origin_metadata,
+    )
+    if acceptance.agent_slug is not None:
+        await db.commit()
+        await dispatch_next_input(uid=scope.uid, agent_slug=acceptance.agent_slug, thread_id=thread_id)
+    return _accepted(acceptance.receipt)
+
+
+async def accept_message_in_transaction(
+    *,
+    db: AsyncSession,
+    scope: ActorScope,
+    thread_id: str,
+    idempotency_key: str,
+    mode: Literal["follow_up", "steer"] | None,
+    messages: list[AgentRunInputMessage],
+    attachment_file_ids: list[str] | None = None,
+    mcps: list[str] | None = None,
+    model_spec: str | None = None,
+    tool_approval_mode: str | None = None,
+    source: str = "public_api",
+    channel: str = "api",
+    external_id: str | None = None,
+    origin_metadata: dict | None = None,
+) -> InputAcceptance:
+    """在调用方事务内锁定 Thread，保存消息输入和幂等回执。"""
     require_idempotency_key(idempotency_key)
     if not messages:
         raise InvalidInputError("输入消息不能为空")
@@ -237,16 +337,29 @@ async def accept_message(
         *([{"mcps": mcps}] if mcps else []),
     )
     receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
-    if existing is not None:
-        require_receipt_replay(existing, "agent.session.input.message", intent_hash)
-        return _accepted(existing)
+    scheduled = source == "scheduled_agent"
+    if not scheduled:
+        existing = await receipt_repo.get_for_scope(
+            uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key
+        )
+        if existing is not None:
+            require_receipt_replay(existing, "agent.session.input.message", intent_hash)
+            return InputAcceptance(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
+    if scheduled:
+        runtime = await db.get(CooperationRuntime, agent_session.tree_root_thread_id)
+        if agent_session.queue_paused or (runtime is not None and runtime.stopped):
+            raise InputTemporarilyBlockedError("定时任务等待会话恢复")
     existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
     if existing is not None:
-        require_receipt_replay(existing, "agent.session.input.message", intent_hash)
-        return _accepted(existing)
+        try:
+            require_receipt_replay(existing, "agent.session.input.message", intent_hash)
+        except StateConflictError as exc:
+            if scheduled:
+                raise StateConflictError("定时触发的幂等键已用于其他会话命令") from exc
+            raise
+        return InputAcceptance(existing)
 
     await ensure_session_workdir_available(agent_session=agent_session, uid=scope.uid, db=db)
     resume_queue = False
@@ -276,9 +389,7 @@ async def accept_message(
     )
     if resume_queue:
         agent_session.queue_paused = False
-    await db.commit()
-    await dispatch_next_input(uid=scope.uid, agent_slug=agent_session.agent_id, thread_id=agent_session.thread_id)
-    return _accepted(receipt)
+    return InputAcceptance(receipt, agent_session.agent_id)
 
 
 async def get_receipt_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: str, idempotency_key: str) -> dict:
@@ -388,6 +499,12 @@ async def accept_locked(
     else:
         if model_spec is not None:
             snapshot["model"] = await resolve_agent_run_model_spec(model_spec, None, db)
+        elif source == "scheduled_agent" and event_type == "agent.session.input.message":
+            try:
+                backend = get_agent_backend(agent_item.backend_id)
+            except AgentBackendNotFoundError as exc:
+                raise ResourceNotFoundError(str(exc)) from exc
+            snapshot["model"] = await resolve_agent_run_model_spec(None, configured_agent_context(agent_item, backend).model, db)
         if tool_approval_mode is not None:
             snapshot["tool_approval_mode"] = resolve_agent_run_tool_approval_mode(tool_approval_mode)
     input_payload = {**(frozen_payload or {}), "context_snapshot": snapshot}
