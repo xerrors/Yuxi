@@ -62,6 +62,7 @@ JOB_DEFINITIONS = {
             "run_script_check_job",
             success_function="finish_schedule_script",
             failure_function="fail_schedule_script",
+            requires_knowledge=False,
         ),
         JobDefinition(
             "knowledge_ingest",
