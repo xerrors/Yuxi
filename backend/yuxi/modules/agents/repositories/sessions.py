@@ -3,8 +3,9 @@
 """
 
 import uuid as uuid_lib
+from datetime import datetime
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
@@ -129,29 +130,61 @@ class SessionRepository:
         )
 
     async def has_unfinished_work(self, *, thread_ids: list[str], uid: str, app_id: str | None) -> bool:
-        """统一判断授权会话范围内的输入、轮次、运行与清理责任。"""
+        """判断单个 APP 作用域内指定会话的未结束工作。"""
+        members = select(Session.thread_id).where(Session.thread_id.in_(thread_ids), Session.uid == uid, Session.app_id == app_id)
+        return await self._has_unfinished_work(
+            members=members,
+            uid=uid,
+            run_scope=and_(AgentRun.thread_id.in_(members), AgentRun.app_id == app_id),
+        )
+
+    async def archive_project_threads_if_idle(self, *, project_id: str, uid: str, archived_at: datetime) -> int | None:
+        """持有 Project 锁后检查并归档各 APP 的会话；忙碌时返回 None。"""
+        result = await self.db.scalars(
+            select(Session.thread_id)
+            .where(Session.uid == uid, Session.project_id == project_id)
+            .order_by(Session.thread_id)
+            .with_for_update(key_share=True)
+        )
+        thread_ids = list(result)
+        if not thread_ids:
+            return 0
+        if await self._has_unfinished_work(
+            members=thread_ids,
+            uid=uid,
+            run_scope=or_(AgentRun.thread_id.in_(thread_ids), AgentRun.runtime_scope_id.in_(thread_ids)),
+        ):
+            return None
+
+        result = await self.db.execute(
+            update(Session)
+            .where(Session.uid == uid, Session.project_id == project_id, Session.status == "active")
+            .values(status="archived", updated_at=archived_at)
+        )
+        return int(result.rowcount or 0)
+
+    async def _has_unfinished_work(self, *, members: Select[tuple[str]] | list[str], uid: str, run_scope: ColumnElement[bool]) -> bool:
+        """按调用者的成员范围查输入、轮次、运行和清理责任。"""
         from yuxi.modules.agents.models.inputs import AgentInput
         from yuxi.modules.agents.models.turns import AgentTurn
         from yuxi.modules.agents.repositories.session_commands import has_session_commands
 
-        member_threads = select(Session.thread_id).where(Session.thread_id.in_(thread_ids), Session.uid == uid, Session.app_id == app_id)
-        pending_input = select(AgentInput.id).where(AgentInput.thread_id.in_(member_threads), AgentInput.status == "pending").exists()
+        pending_input = select(AgentInput.id).where(AgentInput.thread_id.in_(members), AgentInput.status == "pending").exists()
         active_turn = (
             select(AgentTurn.id)
-            .where(AgentTurn.thread_id.in_(member_threads), AgentTurn.status.in_(("running", "waiting", "cancelling")))
+            .where(AgentTurn.thread_id.in_(members), AgentTurn.status.in_(("running", "waiting", "cancelling")))
             .exists()
         )
         active_run = (
             select(AgentRun.id)
             .where(
-                AgentRun.thread_id.in_(member_threads),
+                run_scope,
                 AgentRun.uid == uid,
-                AgentRun.app_id == app_id,
                 or_(AgentRun.status.notin_(AGENT_RUN_TERMINAL_STATUSES), AgentRun.runtime_cleanup_pending.is_(True)),
             )
             .exists()
         )
-        return bool(await self.db.scalar(select(or_(pending_input, active_turn, active_run, has_session_commands(member_threads, uid)))))
+        return bool(await self.db.scalar(select(or_(pending_input, active_turn, active_run, has_session_commands(members, uid)))))
 
     async def mark_thread_viewed(self, thread_id: str, run_id: str) -> bool:
         """更新查看目标并报告是否有持久变化，由用例提交。"""

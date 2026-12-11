@@ -8,10 +8,9 @@ from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 
 from test.integration.api.helpers import create_default_agent_thread, delete_created_threads, get_thread_workdir_path
-from yuxi.modules.agents.runtime.base import json_safe
 from yuxi.modules.agents.runtime.middlewares.tool_media import create_tool_media_middleware
 from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
-from yuxi.modules.agents.tool_results import normalize_tool_result
+from yuxi.modules.agents.tool_results import json_safe, normalize_tool_result
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 

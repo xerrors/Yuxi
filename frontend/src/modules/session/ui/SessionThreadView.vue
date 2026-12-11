@@ -268,7 +268,7 @@ import { storeToRefs } from 'pinia'
 import { agentApi, threadApi } from '@/apis'
 import { resolveApiErrorMessage } from '@/apis/base'
 import { mcpApi } from '@/apis/mcp_api'
-import { AgentValidator, normalizeAgentConfigurableItems, useAgentStore } from '@/modules/agents'
+import { AgentValidator, normalizeAgentConfigurableItems, resolveAgentContextConfig, useAgentStore } from '@/modules/agents'
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
 import { useUserStore } from '@/modules/identity'
 import { AUTO_PROJECT_ID } from '@/modules/projects'
@@ -462,14 +462,12 @@ const currentAgent = computed(() => {
   )
 })
 const agentConfig = computed(() => {
-  if (!currentThread.value) return agentStore.agentConfig
+  if (!currentThread.value) return resolveAgentContextConfig(currentAgent.value, configurableItems.value)
   const config = currentAgent.value?.config_json || {}
   return config.context || config
 })
 const configurableItems = computed(() =>
-  currentThread.value
-    ? normalizeAgentConfigurableItems(currentAgent.value?.configurable_items)
-    : agentStore.configurableItems
+  normalizeAgentConfigurableItems(currentAgent.value?.configurable_items)
 )
 watch(
   [currentChatId, () => props.initialProjectId],

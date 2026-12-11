@@ -33,13 +33,12 @@ from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.managed_process import ProcessProbeResult
 from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
-from yuxi.modules.workspace.errors import ProjectHasPendingAgentWorkError
 from yuxi.modules.workspace.models import Project
-from yuxi.modules.workspace.repositories.projects import ProjectRepository
+from yuxi.modules.workspace.services.projects import delete_project_view
 from yuxi.sandbox_runner import commands as consumer
 from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
-from yuxi.shared.errors import ResourceNotFoundError
+from yuxi.shared.errors import ResourceNotFoundError, StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 COMMAND_ID = "b" * 32
@@ -645,17 +644,18 @@ async def test_project_delete_waits_for_command_cleanup_after_run_ends(sessions,
         turn = await db.get(AgentTurn, run.turn_id)
         turn.status = "failed"
         turn.finished_at = current.finished_at
+        (await db.get(Project, "input-project")).selection_status = "selectable"
 
-    async with sessions.begin() as db:
-        project = await db.get(Project, "input-project")
-        with pytest.raises(ProjectHasPendingAgentWorkError):
-            await ProjectRepository(db).delete_project_and_archive_threads(project, deleted_at=utc_now())
-        assert project.status == "active"
+    async with sessions() as db:
+        with pytest.raises(StateConflictError, match="项目内仍有执行或待处理输入"):
+            await delete_project_view(uid=run.uid, project_id="input-project", db=db)
+    async with sessions() as db:
+        assert (await db.get(Project, "input-project")).status == "active"
 
     assert executor.finish(COMMAND_ID, ProcessProbeResult("unknown"), OutputSnapshot())
-    async with sessions.begin() as db:
-        project = await db.get(Project, "input-project")
-        assert await ProjectRepository(db).delete_project_and_archive_threads(project, deleted_at=utc_now()) == 1
+    async with sessions() as db:
+        result = await delete_project_view(uid=run.uid, project_id="input-project", db=db)
+        assert result["archived_threads"] == 1
     async with sessions() as db:
         assert (await db.get(Project, "input-project")).status == "deleted"
 

@@ -1,11 +1,12 @@
 """权限收敛的真实 HTTP 与持久状态验收。"""
 
 import asyncio
-import asyncpg
 import os
 import uuid
 
+import asyncpg
 import pytest
+
 from test.support.permission_convergence import SHARED, create_agent
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -382,11 +383,13 @@ async def test_each_skill_install_transaction_revalidates_live_managers(actors):
     """首项提交后管理者删除，第二项不能复用已释放锁的旧校验。"""
     import json
     import shutil
+
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-    from yuxi.modules.extensions.skills.shared import confirm_skill_install_draft
+
     from yuxi.infrastructure.runtime_settings import get_skill_data_dir
     from yuxi.modules.extensions.skills.install_draft import get_skill_drafts_root_dir
+    from yuxi.modules.extensions.skills.shared import confirm_skill_install_draft
     from yuxi.modules.identity.models import User
 
     admin, manager = (actors["identities"][key] for key in ("admin0", "admin1"))
@@ -468,6 +471,7 @@ async def test_each_skill_install_transaction_revalidates_live_managers(actors):
         ("delete", "department"),
         ("update", "deleted"),
         ("delete", "deleted"),
+        ("bound_skill", "department"),
         ("transfer", "deleted"),
         ("config", "department"),
     ],
@@ -525,6 +529,8 @@ async def test_agent_write_rechecks_actor_after_waiting_for_resource(actors, ope
             request = client.put(path, headers=actor["headers"], json={"config_json": {"context": {"skills": [skill]}}})
         elif operation == "delete":
             request = client.delete(path, headers=actor["headers"])
+        elif operation == "bound_skill":
+            request = client.post(f"{path}/self-skill", headers=actor["headers"])
         else:
             request = client.put(f"/api/system/resources/agent/{slug}/owner", headers=actor["headers"], json={"owner_uid": actor["uid"]})
         pending = asyncio.create_task(request)
@@ -551,6 +557,10 @@ async def test_agent_write_rechecks_actor_after_waiting_for_resource(actors, ope
             before,
             after,
         )
+        if operation == "bound_skill":
+            missing = await client.post(f"/api/agent/missing-{uuid.uuid4().hex}/self-skill", headers=actor["headers"])
+            assert (missing.status_code, missing.json()) == (response.status_code, response.json())
+            assert await observer.fetchval("SELECT count(*) FROM skills WHERE bound_agent_id=$1", agent["id"]) == 0
     finally:
         if transaction._state.name == "STARTED":
             await transaction.rollback()

@@ -13,9 +13,8 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
-from yuxi.modules.agents.runtime.base import json_safe
 from yuxi.modules.agents.runtime.callbacks.session_model_metrics import SessionModelMetrics
-from yuxi.modules.agents.tool_results import TOOL_FAILURE_MESSAGE, normalize_tool_result, unwrap_tool_result
+from yuxi.modules.agents.tool_results import TOOL_FAILURE_MESSAGE, json_safe, normalize_tool_result, unwrap_tool_result
 
 
 @dataclass(slots=True)

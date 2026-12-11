@@ -1,8 +1,10 @@
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { projectApi } from '@/apis/project_api'
+import { useUserStore } from '@/modules/identity'
 
 export const useProjectsStore = defineStore('projects', () => {
+  const user = useUserStore()
   const projects = ref([])
   const isLoading = ref(false)
   const hasLoaded = ref(false)
@@ -40,6 +42,8 @@ export const useProjectsStore = defineStore('projects', () => {
     projects.value = []
     hasLoaded.value = false
   }
+
+  watch(() => user.sessionRevision, reset, { flush: 'sync' })
 
   const upsertProject = (project) => {
     if (!project?.id) return

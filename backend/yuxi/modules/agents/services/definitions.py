@@ -131,12 +131,9 @@ async def update_agent_definition(db, agent, **kwargs):
 
 async def delete_agent_definition(db, *, agent, user) -> None:
     """沿用活跃执行拒绝规则，提交删除后清理已经定位的专属内容。"""
-    # repository 先持有 Agent/Thread 锁并证明无活跃执行，随后由 FK 删除绑定行。
-    from yuxi.modules.extensions.skills.bound import lock_manageable_agent
-
-    agent, user = await lock_manageable_agent(db, agent.slug, user)
-    item = await SkillRepository(db).get_by_bound_agent_id(agent.id, for_update=True)
-    await AgentRepository(db).delete(agent=agent, user=user)
+    # 按 Agent、操作者、绑定 Skill、Thread 的顺序锁定，删除时由 FK 清除绑定行。
+    async with AgentRepository(db).delete(slug=agent.slug, user=user) as locked_agent:
+        item = await SkillRepository(db).get_by_bound_agent_id(locked_agent.id, for_update=True)
     if item is None:
         await db.commit()
         return

@@ -3,10 +3,12 @@ from __future__ import annotations
 import copy
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Literal
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import ColumnElement, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.definitions import Agent
@@ -252,13 +254,19 @@ class AgentRepository:
 
     async def lock_for_management(self, *, agent_id: int, user: User) -> tuple[Agent, User]:
         """锁定定义与有效操作者，并在持久边界复核管理权限。"""
-        agent = await self.db.scalar(select(Agent).where(Agent.id == agent_id).with_for_update().execution_options(populate_existing=True))
+        agent, operator = await self._lock_management_scope(Agent.id == agent_id, user)
         if agent is None:
             raise ValueError("智能体不存在")
-        user = await UserRepository(self.db).lock_active_human(user.uid) if user is not None else None
-        if user is None or not user_can_manage_agent(user, agent):
+        if operator is None:
             raise PermissionError("无权管理该智能体")
-        return agent, user
+        return agent, operator
+
+    async def lock_for_management_by_slug(self, *, slug: str, user: User) -> tuple[Agent, User]:
+        """按 slug 锁定可管理的定义，缺失与未授权返回相同拒绝。"""
+        agent, operator = await self._lock_management_scope(Agent.slug == slug, user)
+        if agent is None or operator is None:
+            raise PermissionError("智能体不存在或无权管理")
+        return agent, operator
 
     async def update_record(
         self,
@@ -295,16 +303,12 @@ class AgentRepository:
         await self.db.flush()
         return agent
 
-    async def delete(self, *, agent: Agent, user: User) -> None:
-        """锁定 Agent 与已有 Thread，拒绝仍由该 Agent 拥有的工作。"""
-        current = await self.db.scalar(
-            select(Agent).where(Agent.id == agent.id).with_for_update().execution_options(populate_existing=True)
-        )
-        if current is None:
-            raise LookupError("智能体不存在")
-        user = await UserRepository(self.db).lock_active_human(user.uid)
-        if user is None or not user_can_manage_agent(user, current):
-            raise PermissionError("不能删除非自己创建的智能体")
+    @asynccontextmanager
+    async def delete(self, *, slug: str, user: User) -> AsyncIterator[Agent]:
+        """锁定并授权 Agent，允许用例定位绑定，正常退出时检查并删除。"""
+        current, _ = await self.lock_for_management_by_slug(slug=slug, user=user)
+        yield current
+
         if is_builtin_agent(current):
             raise ValueError("内置智能体不能删除")
 
@@ -345,3 +349,13 @@ class AgentRepository:
 
         await self.db.delete(current)
         await self.db.flush()
+
+    async def _lock_management_scope(self, agent_filter: ColumnElement[bool], user: User | None) -> tuple[Agent | None, User | None]:
+        """先锁 Agent，再持有刷新后的有效操作者身份锁。"""
+        agent = await self.db.scalar(select(Agent).where(agent_filter).with_for_update().execution_options(populate_existing=True))
+        if agent is None or user is None:
+            return agent, None
+        operator = await UserRepository(self.db).lock_active_human(user.uid)
+        if operator is None or not user_can_manage_agent(operator, agent):
+            return agent, None
+        return agent, operator

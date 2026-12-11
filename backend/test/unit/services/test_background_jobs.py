@@ -161,6 +161,7 @@ class FakeRepo:
 class FakeDefinition:
     handler: Any
     version: int = 1
+    requires_knowledge: bool = False
 
     def load_handler(self):
         return self.handler

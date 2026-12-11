@@ -22,10 +22,11 @@ from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.runtime.agent_backends import get_agent_backend
-from yuxi.modules.agents.runtime.base import GraphExecutionResult, json_safe
+from yuxi.modules.agents.runtime.base import GraphExecutionResult
 from yuxi.modules.agents.runtime.callbacks.model_request_timing import FirstModelRequestRecorder
 from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.runtime.state import AgentStatePayload
+from yuxi.modules.agents.services import checkpoint_state
 from yuxi.modules.agents.services.attachments import require_attachment_files, serialize_attachment
 from yuxi.modules.agents.services.checkpoint_messages import save_messages_from_langgraph_state, save_partial_message
 from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
@@ -39,6 +40,7 @@ from yuxi.modules.agents.services.tracing import (
     get_trace_info,
     start_turn_observation,
 )
+from yuxi.modules.agents.state_projection import build_pending_interrupt_payload, extract_agent_state
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.services.bindings import resolve_session_workdir_path
 from yuxi.shared.hashing import hash_id
@@ -106,24 +108,6 @@ async def _flush_langfuse_best_effort(*, timeout: float = 2) -> None:
         logger.warning("刷新 Langfuse 超时，后台导出仍会继续")
 
 
-def extract_agent_state(values: dict) -> AgentStatePayload:
-    """从 LangGraph state 中提取 agent 状态"""
-    if not isinstance(values, dict):
-        return {"artifacts": [], "cooperation": {"sessions": []}, "token_usage": None, "warnings": []}
-
-    # 直接获取，信任 state 的数据结构
-    artifacts = values.get("artifacts")
-    token_usage = values.get("token_usage")
-    result: AgentStatePayload = {
-        "warnings": values.get("warnings", []),
-        "artifacts": list(artifacts) if artifacts else [],
-        "cooperation": {"sessions": []},
-        "token_usage": dict(token_usage) if isinstance(token_usage, dict) else None,
-    }
-
-    return result
-
-
 def _agent_state_signature(agent_state: AgentStatePayload | dict | None) -> str:
     if not agent_state:
         return ""
@@ -160,90 +144,6 @@ def _extract_interrupts(state) -> list:
     """从当前 checkpoint 任务收集未完成工具的全部中断。"""
     # 部分恢复后已完成工具仍保留旧 interrupt；只有实际结果才能排除该任务。
     return [item for task in state.tasks if not task.result for item in task.interrupts]
-
-
-def _coerce_interrupt_payload(info: Any) -> dict:
-    """将 LangGraph interrupt 对象转换为 dict 结构。"""
-    if isinstance(info, dict):
-        return info
-
-    payload = getattr(info, "value", None)
-    if isinstance(payload, dict):
-        return payload
-
-    questions = getattr(info, "questions", None)
-    source = getattr(info, "source", None)
-    result: dict[str, Any] = {}
-    if isinstance(questions, list):
-        result["questions"] = questions
-    if isinstance(source, str) and source.strip():
-        result["source"] = source
-    return result
-
-
-def _build_ask_user_question_payload(payload: dict, thread_id: str) -> dict[str, Any]:
-    """将已标准化的 interrupt payload 转换为 ask_user_question_required 载荷。"""
-
-    # checkpoint 中的问题已在工具入口校验；投影不重新生成 ID 或修复参数。
-    questions = payload.get("questions")
-    if not isinstance(questions, list) or not questions:
-        raise ValueError("提问等待点缺少标准 questions 列表")
-
-    source = str(payload.get("source") or payload.get("tool_name") or "interrupt")
-
-    return {
-        "questions": questions,
-        "source": source,
-        "thread_id": thread_id,
-    }
-
-
-def _build_tool_approval_payload(payload: dict, thread_id: str) -> dict[str, Any] | None:
-    """将已标准化的 interrupt payload 转换为 tool_approval_required 载荷。"""
-    action_requests = payload.get("action_requests")
-    review_configs = payload.get("review_configs")
-    if not isinstance(action_requests, list) or not isinstance(review_configs, list):
-        return None
-    if not action_requests or len(action_requests) != len(review_configs):
-        return None
-    return {
-        "approval": {
-            "action_requests": json_safe(action_requests),
-            "review_configs": json_safe(review_configs),
-        },
-        "thread_id": thread_id,
-    }
-
-
-def build_pending_interrupt_payload(interrupts: list, thread_id: str) -> dict[str, Any]:
-    """将 checkpoint 中断列表转换为前端可恢复的统一载荷；多个协作等待聚合为一次恢复。"""
-    coerced_items = [_coerce_interrupt_payload(item) for item in interrupts]
-    if len(coerced_items) > 1 and not all(item.get("kind") == "cooperation" for item in coerced_items):
-        # 并行等待只有全为协作等待才有统一恢复入口；混合或重复的审批/回答显式失败优于静默丢弃。
-        raise ValueError("同一轮并行产生了多个等待点，只有全部为协作等待才能聚合恢复")
-    if coerced_items[0].get("kind") == "cooperation":
-        waits = [_cooperation_wait_entry(info, coerced) for info, coerced in zip(interrupts, coerced_items)]
-        return {"status": "cooperation_waiting", "thread_id": thread_id, "waits": waits}
-    coerced = coerced_items[0]
-    approval_payload = _build_tool_approval_payload(coerced, thread_id)
-    if approval_payload:
-        return {"status": "human_approval_required", **approval_payload}
-
-    question_payload = _build_ask_user_question_payload(coerced, thread_id)
-    return {"status": "ask_user_question_required", **question_payload}
-
-
-def _cooperation_wait_entry(info: Any, coerced: dict) -> dict:
-    """把单个协作等待固定为携带中断 ID 的恢复条目。"""
-    interrupt_id = getattr(info, "id", None)
-    if not isinstance(interrupt_id, str) or not interrupt_id:
-        raise ValueError("协作等待缺少可恢复的中断 ID")
-    target = (
-        {"target_inputs": coerced["target_inputs"]}
-        if "target_inputs" in coerced
-        else {"target_sessions": coerced["target_sessions"], "after_cursor": coerced["after_cursor"]}
-    )
-    return {"interrupt_id": interrupt_id, **target, "deadline": coerced["deadline"]}
 
 
 def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
@@ -476,10 +376,7 @@ async def stream_agent_execution(
             kwargs["on_prepared"] = None
             sequence_offset = last_sequence + 1
         if terminal_status:
-            # 懒导入断开模块环：投影读写归 checkpoint_state，execution 只在终态提交后触发一次持久化。
-            from yuxi.modules.agents.services.checkpoint_state import project_agent_state_after_terminal
-
-            await project_agent_state_after_terminal(
+            await checkpoint_state.project_agent_state_after_terminal(
                 uid=str(agent_session.uid),
                 thread_id=thread_id,
                 run_id=meta["run_id"],

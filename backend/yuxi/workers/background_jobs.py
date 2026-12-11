@@ -20,7 +20,6 @@ from yuxi.workers.background_job_context import BackgroundJobContext
 JOB_LEASE_SECONDS = 30.0
 JOB_HEARTBEAT_SECONDS = 10.0
 BACKGROUND_JOB_MAX_RUNNING = 4
-KNOWLEDGE_JOB_MODULE_PREFIX = "yuxi.modules.knowledge."
 
 
 async def process_background_job(ctx: dict[str, Any], job_id: str) -> None:
@@ -42,7 +41,7 @@ async def process_background_job(ctx: dict[str, Any], job_id: str) -> None:
         await repo.confirm_pending_cancel(job_id, before_cancel=before_cancel)
         return
 
-    if not knowledge_enabled() and definition.module.startswith(KNOWLEDGE_JOB_MODULE_PREFIX):
+    if definition.requires_knowledge and not knowledge_enabled():
         return
 
     process_identity = str(ctx.get("worker_id") or "job-worker")
@@ -153,13 +152,13 @@ async def process_background_job(ctx: dict[str, Any], job_id: str) -> None:
 
 
 def _failure_handler_for(record):
-    """评估作业的未知版本仍按稳定的领域身份收敛失败。"""
+    """按登记的版本兼容规则选择失败收敛钩子。"""
     try:
-        definition = get_job_definition(record.type, int(record.handler_version))
-    except ValueError:
-        if record.type not in {"dataset_generation", "rag_evaluation"}:
-            return None
         definition = get_job_definition(record.type)
+    except ValueError:
+        return None
+    if int(record.handler_version) != definition.version and not definition.allow_failure_hook_on_version_mismatch:
+        return None
     return definition.load_failure_handler()
 
 
@@ -191,21 +190,15 @@ async def publish_pending_jobs(*, limit: int = 200) -> list[str]:
             await repository.confirm_pending_cancel(record.id, before_cancel=before_cancel)
             continue
         try:
-            get_job_definition(record.type)
-        except ValueError as exc:
-            logger.error("Cannot publish unknown durable job: job_id={}, type={}", record.id, record.type)
-            await repository.fail_pending(record.id, error=str(exc))
-            continue
-        try:
             definition = get_job_definition(record.type, handler_version)
         except ValueError as exc:
             error = str(exc)
-            logger.error("Cannot rebuild durable job: job_id={}, type={}", record.id, record.type)
+            logger.error("Cannot publish durable job: job_id={}, type={}, error={}", record.id, record.type, error)
             failure_handler = _failure_handler_for(record)
             before_fail = partial(failure_handler, error=error) if failure_handler is not None else None
             await repository.fail_pending(record.id, error=error, before_fail=before_fail)
             continue
-        if not knowledge_enabled() and definition.module.startswith(KNOWLEDGE_JOB_MODULE_PREFIX):
+        if definition.requires_knowledge and not knowledge_enabled():
             continue
         await publish_job(record.id)
         published.append(record.id)

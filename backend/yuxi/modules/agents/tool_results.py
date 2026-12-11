@@ -24,6 +24,19 @@ class ToolResult:
     error: str | None
 
 
+def json_safe(value: Any) -> Any:
+    """把工具结果或审批参数转换成可序列化的数据。"""
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, dict):
+        return {str(key): json_safe(child) for key, child in value.items()}
+    if isinstance(value, list | tuple):
+        return [json_safe(child) for child in value]
+    if hasattr(value, "model_dump"):
+        return json_safe(value.model_dump())
+    return str(value)
+
+
 def tool_result_text(value: Any) -> str:
     """工具执行审计与 checkpoint 对账共用稳定 JSON 文本规则。"""
     if value is None:

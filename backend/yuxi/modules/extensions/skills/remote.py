@@ -3,19 +3,20 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
-import tempfile
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from yuxi.infrastructure.filesystem import await_io
-from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.options import remote_skill_source_policy
-from yuxi.modules.extensions.skills.package import is_valid_skill_slug
-from yuxi.modules.extensions.skills.sandbox_download import download_sandbox_directory
+from yuxi.modules.extensions.skills.package import is_valid_skill_slug, prepare_skill_snapshot
 from yuxi.modules.sandbox.environment import get_sandbox_provider
+from yuxi.modules.workspace.errors import FileTransferLimitError
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.paths import ensure_user_workspace
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH, workspace_scope_from_runtime_path
@@ -25,35 +26,11 @@ CONTROL_SEQUENCE_RE = re.compile(r"\x1B\][^\x07]*(?:\x07|\x1B\\)|\x1B[\(\)][A-Za
 GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
 GITHUB_HOST = "github.com"
 INVALID_SOURCE_MESSAGE = "source 仅支持远程 Skill 来源白名单中的 HTTPS 地址"
-
-
-@dataclass(frozen=True, slots=True)
-class DownloadedSkill:
-    """已下载的目录；包格式由草稿或安装边界校验。"""
-
-    slug: str
-    source_dir: Path
-
-
-@dataclass(frozen=True, slots=True)
-class SkillDownloadFailure:
-    """一个请求条目的获取失败原因。"""
-
-    slug: str
-    error: str
-
-
-@dataclass(slots=True)
-class RemoteSkillDownloads:
-    """一次远程批量获取的临时目录与逐项结果。"""
-
-    temp_home: str | None
-    results: list[DownloadedSkill | SkillDownloadFailure]
-
-    async def cleanup(self) -> None:
-        """释放本批获取持有的宿主临时目录。"""
-        if self.temp_home:
-            await await_io(asyncio.to_thread(shutil.rmtree, self.temp_home, ignore_errors=True))
+_MISSING_SKILL_MESSAGE = "skills CLI 未生成预期的技能目录"
+_MAX_REMOTE_SKILL_FILES = 1000
+_MAX_REMOTE_SKILL_BYTES = 100 * 1024 * 1024
+_MAX_REMOTE_SKILL_ENTRIES = 2000
+_MAX_REMOTE_SKILL_DEPTH = 64
 
 
 async def list_remote_skills(source: str, *, uid: str) -> list[dict[str, str]]:
@@ -61,11 +38,8 @@ async def list_remote_skills(source: str, *, uid: str) -> list[dict[str, str]]:
     policy = await remote_skill_source_policy.get()
     normalized_source = _normalize_source(source, policy["allowed_hosts"])
 
-    sandbox = _RemoteSkillRequest.create(uid)
-    try:
+    async with _RemoteSkillRequest.open(uid) as sandbox:
         output = await sandbox.run(["npx", "-y", "skills", "add", normalized_source, "--list"])
-    finally:
-        await sandbox.cleanup()
 
     skills = _parse_available_skills(output)
     if not skills:
@@ -73,68 +47,59 @@ async def list_remote_skills(source: str, *, uid: str) -> list[dict[str, str]]:
     return skills
 
 
-async def download_remote_skills(
+async def stage_remote_skills(
     *,
     source: str,
     skills: list[str],
     uid: str,
-) -> RemoteSkillDownloads:
-    """批量从远程仓库拉取 skill 目录，但不写数据库。"""
+    items_dir: Path,
+) -> tuple[list[tuple[Path, dict[str, Any]]], list[dict[str, str]]]:
+    """暂存到调用方提供的目录，按请求顺序返回包目录、元数据和失败。"""
     policy = await remote_skill_source_policy.get()
     normalized_source = _normalize_source(source, policy["allowed_hosts"])
     if not skills:
         raise ValueError("skills 列表不能为空")
 
-    results: dict[int, DownloadedSkill | SkillDownloadFailure] = {}
-    requests: list[tuple[int, str]] = []
+    failures: dict[int, dict[str, str]] = {}
+    requests: dict[str, list[int]] = {}
     for index, skill in enumerate(skills):
         try:
-            requests.append((index, _normalize_skill_name(skill)))
+            name = _normalize_skill_name(skill)
         except ValueError as exc:
-            results[index] = SkillDownloadFailure(slug=skill, error=str(exc))
+            failures[index] = {"slug": skill, "error": str(exc)}
+        else:
+            requests.setdefault(name, []).append(index)
 
     if not requests:
-        return RemoteSkillDownloads(temp_home=None, results=list(results.values()))
+        return [], list(failures.values())
 
-    sandbox = _RemoteSkillRequest.create(uid)
-    temp_home: str | None = None
-    try:
-        try:
-            temp_home = tempfile.mkdtemp(prefix=".remote-skills-")
-            cli_failed = False
-            # 每个 runner 请求最多接受 205 个参数，固定参数占用 8 个位置。
-            for batch in batched(requests, 98):
-                skill_args = [argument for _index, name in batch for argument in ("--skill", name)]
-                try:
-                    await sandbox.run(["npx", "-y", "skills", "add", normalized_source, *skill_args, "-g", "-y", "--copy"])
-                except ValueError:
-                    # 某个包未匹配时 CLI 会失败，其他已经获取的目录仍可使用。
-                    cli_failed = True
+    items: list[tuple[Path, dict[str, Any]]] = []
+    seen_slugs: set[str] = set()
+    async with _RemoteSkillRequest.open(uid) as sandbox:
+        cli_failed = False
+        # 每个 runner 请求最多接受 205 个参数，固定参数占用 8 个位置。
+        for batch in batched(requests, 98):
+            skill_args = [argument for name in batch for argument in ("--skill", name)]
+            try:
+                await sandbox.run(["npx", "-y", "skills", "add", normalized_source, *skill_args, "-g", "-y", "--copy"])
+            except ValueError:
+                # 某个包未匹配时 CLI 会失败，其他已经获取的目录仍可使用。
+                cli_failed = True
 
-            downloaded_dirs: dict[str, Path | None] = {}
-            for original_index, name in requests:
-                installed_dir = Path(temp_home) / name
-                if name not in downloaded_dirs:
-                    try:
-                        await sandbox.download_skill(name, installed_dir)
-                        downloaded_dirs[name] = installed_dir
-                    except ValueError:
-                        downloaded_dirs[name] = None
-                installed_dir = downloaded_dirs[name]
-                if installed_dir is None:
-                    error_msg = "CLI 安装失败" if cli_failed else "skills CLI 未生成预期的技能目录"
-                    results[original_index] = SkillDownloadFailure(slug=name, error=error_msg)
-                    continue
-                results[original_index] = DownloadedSkill(slug=name, source_dir=installed_dir)
+        for name, indices in requests.items():
+            item_dir = items_dir / uuid.uuid4().hex
+            try:
+                item = await sandbox.stage_skill(name, item_dir, seen_slugs=seen_slugs, cli_failed=cli_failed)
+            except ValueError as exc:
+                for index in indices:
+                    failures[index] = {"slug": name, "error": str(exc)}
+                continue
 
-        finally:
-            await sandbox.cleanup()
-    except BaseException:
-        if temp_home:
-            await await_io(asyncio.to_thread(shutil.rmtree, temp_home, ignore_errors=True))
-        raise
-
-    return RemoteSkillDownloads(temp_home=temp_home, results=[results[index] for index in range(len(skills))])
+            seen_slugs.add(item["slug"])
+            items.append((item_dir, item))
+            for index in indices[1:]:
+                failures[index] = {"slug": name, "error": f"Skill slug 重复: {item['slug']}"}
+    return items, [failures[index] for index in sorted(failures)]
 
 
 async def search_remote_skills(query: str, *, uid: str) -> list[dict[str, str]]:
@@ -145,11 +110,8 @@ async def search_remote_skills(query: str, *, uid: str) -> list[dict[str, str]]:
     if any(ch in query_val for ch in ("\n", "\r", "\x00")):
         raise ValueError("搜索关键字包含非法字符")
 
-    sandbox = _RemoteSkillRequest.create(uid)
-    try:
+    async with _RemoteSkillRequest.open(uid) as sandbox:
         output = await sandbox.run(["npx", "-y", "skills", "find", query_val])
-    finally:
-        await sandbox.cleanup()
 
     return _parse_search_skills(output)
 
@@ -162,10 +124,11 @@ class _RemoteSkillRequest:
     home: str
 
     @classmethod
-    def create(cls, uid: str) -> _RemoteSkillRequest:
-        """为操作者创建本次请求的独占目录。"""
+    @asynccontextmanager
+    async def open(cls, uid: str) -> AsyncIterator[_RemoteSkillRequest]:
+        """持有本次 CLI 请求的独占目录，等待本次操作结束后回收。"""
         request_id = f"remote-skill-{uuid.uuid4().hex}"
-        home = f"{WORKSPACE_PATH}/.remote-skills/{request_id}"
+        request_dir = f"/.remote-skills/{request_id}"
         ensure_user_workspace(uid)
         workspace = Workspace(uid)
         try:
@@ -173,30 +136,79 @@ class _RemoteSkillRequest:
         except FileExistsError:
             pass
         workspace.create_authorized_directory("/.remote-skills", request_id, root="/")
-        workspace.create_authorized_directory(f"/.remote-skills/{request_id}", "workspace", root="/")
-        return cls(uid=uid, home=home)
+        try:
+            workspace.create_authorized_directory(request_dir, "workspace", root="/")
+            yield cls(uid=uid, home=f"{WORKSPACE_PATH}{request_dir}")
+        finally:
+            await await_io(asyncio.to_thread(workspace.delete_authorized_path, request_dir, root="/"))
 
     async def run(self, args: list[str]) -> str:
         """执行 Skills CLI，并返回原始命令输出。"""
         return await get_sandbox_provider().fetch_skills(self.uid, self.home, args)
 
-    async def download_skill(self, name: str, target_dir: Path) -> None:
-        """将 Sandbox 内的一个 Skill 下载到宿主临时目录。"""
-        remote_dir = f"{self.home}/.agents/skills/{name}"
-        await await_io(
-            asyncio.to_thread(
-                download_sandbox_directory,
-                WorkspaceFileBackend(uid=self.uid),
-                remote_dir,
-                target_dir,
-                empty_message="skills CLI 未生成预期的技能目录",
-            )
-        )
+    async def stage_skill(self, name: str, target_dir: Path, *, seen_slugs: set[str], cli_failed: bool) -> dict[str, Any]:
+        """将一个包复制到草稿并校验，拒绝后回收该条目的目录。"""
+        source_dir = workspace_scope_from_runtime_path(f"{self.home}/.agents/skills/{name}")
+        try:
+            await await_io(asyncio.to_thread(_copy_skill_from_workspace, Workspace(self.uid), source_dir, target_dir))
+        except ValueError as exc:
+            raise ValueError("CLI 安装失败" if cli_failed else _MISSING_SKILL_MESSAGE) from exc
 
-    async def cleanup(self) -> None:
-        """只移除本请求的临时文件，不暂停或销毁用户环境。"""
-        workspace = Workspace(self.uid)
-        await await_io(asyncio.to_thread(workspace.delete_authorized_path, workspace_scope_from_runtime_path(self.home), root="/"))
+        try:
+            metadata = prepare_skill_snapshot(target_dir)
+            if metadata["slug"] in seen_slugs:
+                raise ValueError(f"Skill slug 重复: {metadata['slug']}")
+        except Exception as exc:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise ValueError(str(exc)) from exc
+        return metadata
+
+
+def _copy_skill_from_workspace(workspace: Workspace, source_dir: str, target_dir: Path) -> None:
+    """分块复制请求目录中的普通文件，失败时只清理本次新建的目标。"""
+    target_dir.mkdir(parents=True, exist_ok=False)
+    pending = [(source_dir, target_dir, 0)]
+    entries_seen = files_copied = bytes_copied = 0
+    try:
+        while pending:
+            directory, target, depth = pending.pop()
+            if depth > _MAX_REMOTE_SKILL_DEPTH:
+                raise ValueError(f"Skill 目录嵌套层级超过限制（最多 {_MAX_REMOTE_SKILL_DEPTH} 层）")
+            try:
+                entries = workspace.list_authorized_directory(directory, root=source_dir)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"无法读取 Workspace 目录: {directory}") from exc
+            entries_seen += len(entries)
+            if entries_seen > _MAX_REMOTE_SKILL_ENTRIES:
+                raise ValueError(f"Skill 目录条目数超过限制（最多 {_MAX_REMOTE_SKILL_ENTRIES} 个条目）")
+
+            for entry in entries:
+                name = entry["name"]
+                source_path = f"{directory}/{name}"
+                target_path = target / name
+                if entry["is_dir"]:
+                    pending.append((source_path, target_path, depth + 1))
+                    continue
+                if files_copied >= _MAX_REMOTE_SKILL_FILES:
+                    raise ValueError(f"Skill 目录文件数超过限制（最多 {_MAX_REMOTE_SKILL_FILES} 个文件）")
+
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.touch(exist_ok=False)
+                try:
+                    bytes_copied += workspace.download_authorized_file_to_path(
+                        source_path, str(target_path), _MAX_REMOTE_SKILL_BYTES - bytes_copied
+                    )
+                except FileTransferLimitError as exc:
+                    raise ValueError("Skill 目录总大小超过限制（最多 100 MiB）") from exc
+                except (FileNotFoundError, PermissionError, IsADirectoryError, ValueError) as exc:
+                    raise ValueError(f"无法复制 Workspace 文件: {source_path}") from exc
+                files_copied += 1
+
+        if not files_copied:
+            raise ValueError(_MISSING_SKILL_MESSAGE)
+    except BaseException:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
 
 
 def _normalize_source(source: str, allowed_hosts: list[str]) -> str:

@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { agentApi, knowledgeBaseApi, toolApi } from '@/apis'
+import { useUserStore } from '@/modules/identity'
 import { handleChatError } from '@/shared/lib/errorHandler'
 import { normalizeAgentConfigurableItems } from '@/modules/agents/model/agentConfigUtils'
 
@@ -24,14 +25,10 @@ function getPreferredAgentId(agents, persistedId) {
   return chatAgents.find((agent) => agent.is_default)?.agent_id || chatAgents[0]?.agent_id || null
 }
 
-function extractContext(agent) {
-  const configJson = agent?.config_json || {}
-  return { ...(configJson.context || configJson || {}) }
-}
-
 export const useAgentStore = defineStore(
   'agent',
   () => {
+    const user = useUserStore()
     const agents = ref([])
     const selectedAgentId = ref(null)
 
@@ -39,13 +36,10 @@ export const useAgentStore = defineStore(
     // 完整工具元数据（含 builtin / knowledge 等全部分类的 display_name），用于工具名称展示映射
     const toolMetadata = ref([])
 
-    const agentConfig = ref({})
-    const originalAgentConfig = ref({})
     const agentDetails = ref({})
 
     const isLoadingAgents = ref(false)
     const isLoadingConfig = ref(false)
-    const isLoadingAgentDetail = ref(false)
     const error = ref(null)
     const isInitialized = ref(false)
     let generation = 0
@@ -57,21 +51,11 @@ export const useAgentStore = defineStore(
         : null
     })
 
-    const agentsList = computed(() => agents.value)
-
     const configurableItems = computed(() =>
       normalizeAgentConfigurableItems(selectedAgent.value?.configurable_items)
     )
 
     const availableTools = computed(() => configurableItems.value.tools?.options || [])
-    const changedAgentConfig = computed(() =>
-      Object.fromEntries(
-        Object.entries(agentConfig.value).filter(
-          ([key, value]) => JSON.stringify(value) !== JSON.stringify(originalAgentConfig.value[key])
-        )
-      )
-    )
-    const hasConfigChanges = computed(() => Object.keys(changedAgentConfig.value).length > 0)
 
     /** 加载消息来源展示所需的知识库名称。 */
     async function fetchAccessibleKnowledgeBases() {
@@ -115,15 +99,19 @@ export const useAgentStore = defineStore(
 
     /** 加载目录并准备当前智能体的详情。 */
     async function initializeDirectory(currentGeneration) {
+      // 历史消息也需要这些名称，目录或默认详情加载失败时仍可独立获取。
+      void fetchAccessibleKnowledgeBases()
+      void fetchToolMetadata()
       try {
-        await Promise.all([fetchAgents(), fetchAccessibleKnowledgeBases(), fetchToolMetadata()])
+        await fetchAgents()
 
         if (currentGeneration !== generation) return
         const targetAgentId = getPreferredAgentId(agents.value, selectedAgentId.value)
         if (targetAgentId) {
           await selectAgent(targetAgentId)
         }
-        if (currentGeneration === generation) isInitialized.value = true
+        if (currentGeneration !== generation) return
+        isInitialized.value = true
       } catch (err) {
         if (currentGeneration !== generation) return
         console.error('Failed to initialize agent store:', err)
@@ -132,7 +120,7 @@ export const useAgentStore = defineStore(
       }
     }
 
-    async function fetchAgents() {
+    async function fetchAgents({ notify = true } = {}) {
       const currentGeneration = generation
       isLoadingAgents.value = true
       error.value = null
@@ -143,7 +131,7 @@ export const useAgentStore = defineStore(
       } catch (err) {
         if (currentGeneration !== generation) return
         console.error('Failed to fetch agents:', err)
-        handleChatError(err, 'fetch')
+        if (notify) handleChatError(err, 'fetch')
         error.value = err.message
         throw err
       } finally {
@@ -151,32 +139,11 @@ export const useAgentStore = defineStore(
       }
     }
 
-    function applyConfigDefaults(loadedConfig, configItems) {
-      Object.entries(configItems).forEach(([key, item]) => {
-        if (loadedConfig[key] === undefined || (loadedConfig[key] === null && !item.supports_all)) {
-          if (item.default !== undefined) loadedConfig[key] = item.default
-        }
-        if (
-          loadedConfig[key] !== undefined &&
-          loadedConfig[key] !== null &&
-          loadedConfig[key] !== '' &&
-          (item?.type === 'number' || item?.type === 'int' || item?.type === 'float')
-        ) {
-          const numericValue = Number(loadedConfig[key])
-          if (!Number.isNaN(numericValue)) {
-            loadedConfig[key] = item.type === 'int' ? Math.trunc(numericValue) : numericValue
-          }
-        }
-      })
-      return loadedConfig
-    }
-
     async function fetchAgentDetail(agentId, forceRefresh = false, { notify = true } = {}) {
       const currentGeneration = generation
       if (!agentId) return null
       if (!forceRefresh && agentDetails.value[agentId]) return agentDetails.value[agentId]
 
-      isLoadingAgentDetail.value = true
       error.value = null
       try {
         const response = await agentApi.getAgentDetail(agentId)
@@ -190,8 +157,6 @@ export const useAgentStore = defineStore(
         if (notify) handleChatError(err, 'fetch')
         error.value = err.message
         throw err
-      } finally {
-        if (currentGeneration === generation) isLoadingAgentDetail.value = false
       }
     }
 
@@ -200,85 +165,50 @@ export const useAgentStore = defineStore(
       if (!agentId) return
       isLoadingConfig.value = true
       try {
-        const detail = agentDetails.value[agentId] || (await fetchAgentDetail(agentId))
+        if (!agentDetails.value[agentId]) await fetchAgentDetail(agentId)
         if (currentGeneration !== generation) return
-        const loadedConfig = applyConfigDefaults(
-          extractContext(detail),
-          normalizeAgentConfigurableItems(detail?.configurable_items)
-        )
         selectedAgentId.value = agentId
-        agentConfig.value = loadedConfig
-        originalAgentConfig.value = { ...loadedConfig }
       } finally {
         if (currentGeneration === generation) isLoadingConfig.value = false
       }
     }
 
-    async function saveAgentConfig() {
-      const targetAgentId = selectedAgentId.value
-      if (!targetAgentId) return
-      try {
-        await updateAgentProfile(targetAgentId, {
-          config_json: { context: changedAgentConfig.value }
-        })
-      } catch (err) {
-        console.error('Failed to save agent config:', err)
-        handleChatError(err, 'save')
-        error.value = err.message
-        throw err
-      }
+    /** 用服务端保存的定义更新详情和目录顺序。 */
+    function cacheSavedAgent(agent) {
+      if (!agent?.agent_id) return
+      agentDetails.value[agent.agent_id] = agent
+      agents.value = sortAgents([
+        agent,
+        ...agents.value.filter((item) => item.agent_id !== agent.agent_id)
+      ])
     }
 
     async function createAgent(payload, skillFile = null) {
-      const response = await agentApi.createAgent(payload, skillFile)
-      const created = response.agent
-      if (created?.agent_id) {
-        agentDetails.value[created.agent_id] = created
-        agents.value = sortAgents([
-          created,
-          ...agents.value.filter((item) => item.agent_id !== created.agent_id)
-        ])
-        await selectAgent(created.agent_id)
-      }
-      return created
+      const currentGeneration = generation
+      const { agent } = await agentApi.createAgent(payload, skillFile)
+      if (currentGeneration === generation) cacheSavedAgent(agent)
+      return agent
     }
 
     async function updateAgentProfile(agentId, payload) {
-      const response = await agentApi.updateAgent(agentId, payload)
-      const updated = response.agent
-      agentDetails.value[updated.agent_id] = updated
-      const index = agents.value.findIndex((item) => item.agent_id === updated.agent_id)
-      if (index >= 0) agents.value.splice(index, 1, updated)
-      if (selectedAgentId.value === updated.agent_id) {
-        const loadedConfig = applyConfigDefaults(
-          extractContext(updated),
-          normalizeAgentConfigurableItems(updated?.configurable_items)
-        )
-        agentConfig.value = loadedConfig
-        originalAgentConfig.value = { ...loadedConfig }
-      }
-      return updated
+      const currentGeneration = generation
+      const { agent } = await agentApi.updateAgent(agentId, payload)
+      if (currentGeneration === generation) cacheSavedAgent(agent)
+      return agent
     }
 
     async function deleteAgent(agentId) {
+      const currentGeneration = generation
       await agentApi.deleteAgent(agentId)
+      if (currentGeneration !== generation) return
       agents.value = agents.value.filter((item) => item.agent_id !== agentId)
       delete agentDetails.value[agentId]
       if (selectedAgentId.value === agentId) {
         selectedAgentId.value = null
-        agentConfig.value = {}
-        originalAgentConfig.value = {}
         const nextAgentId = getPreferredAgentId(agents.value)
-        if (nextAgentId) await selectAgent(nextAgentId)
+        // 详情加载自行提示错误，删除已提交。
+        if (nextAgentId) await selectAgent(nextAgentId).catch(() => {})
       }
-    }
-
-    function resetAgentConfig() {
-      agentConfig.value = { ...originalAgentConfig.value }
-    }
-
-    function updateAgentConfig(updates) {
-      Object.assign(agentConfig.value, updates)
     }
 
     function reset() {
@@ -289,45 +219,35 @@ export const useAgentStore = defineStore(
       selectedAgentId.value = null
       availableKnowledgeBases.value = []
       toolMetadata.value = []
-      agentConfig.value = {}
-      originalAgentConfig.value = {}
       agentDetails.value = {}
       isLoadingAgents.value = false
       isLoadingConfig.value = false
-      isLoadingAgentDetail.value = false
       error.value = null
       isInitialized.value = false
     }
+
+    watch(() => user.sessionRevision, reset, { flush: 'sync' })
 
     return {
       agents,
       selectedAgentId,
       availableKnowledgeBases,
       toolMetadata,
-      agentConfig,
-      originalAgentConfig,
       agentDetails,
       isLoadingAgents,
       isLoadingConfig,
-      isLoadingAgentDetail,
       error,
       isInitialized,
       selectedAgent,
-      agentsList,
       configurableItems,
       availableTools,
-      hasConfigChanges,
-      changedAgentConfig,
       initialize,
       fetchAgents,
       fetchAgentDetail,
       selectAgent,
-      saveAgentConfig,
       createAgent,
       updateAgentProfile,
       deleteAgent,
-      resetAgentConfig,
-      updateAgentConfig,
       reset
     }
   },

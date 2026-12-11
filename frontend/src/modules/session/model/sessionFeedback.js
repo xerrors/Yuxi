@@ -1,9 +1,11 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { agentApi } from '@/apis'
+import { useUserStore } from '@/modules/identity'
 
 /** 评价只按服务端已提交状态展示；读取不能覆盖较新的用户操作。 */
 export const useSessionFeedbackStore = defineStore('sessionFeedback', () => {
+  const user = useUserStore()
   const entries = reactive({})
   const reads = new Map()
   let generation = 0
@@ -15,10 +17,11 @@ export const useSessionFeedbackStore = defineStore('sessionFeedback', () => {
   }
 
   async function load(threadId, runIds, force = false) {
+    const current = generation
     if (reads.has(threadId)) await reads.get(threadId)
+    if (current !== generation) return
     const ids = [...new Set(runIds)].filter((id) => id && (force || !getEntry(threadId, id).loaded))
     if (!ids.length) return
-    const current = generation
     const request = (async () => {
       for (let offset = 0; offset < ids.length; offset += 100) {
         if (current !== generation) return
@@ -95,6 +98,8 @@ export const useSessionFeedbackStore = defineStore('sessionFeedback', () => {
     for (const key of Object.keys(entries)) delete entries[key]
     reads.clear()
   }
+
+  watch(() => user.sessionRevision, reset, { flush: 'sync' })
 
   return { getEntry, load, rate, saveReason, reset }
 })

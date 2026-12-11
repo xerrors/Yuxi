@@ -13,7 +13,7 @@ from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services.cooperation import tree_snapshot
-from yuxi.modules.agents.services.execution import build_pending_interrupt_payload, extract_agent_state
+from yuxi.modules.agents.state_projection import build_pending_interrupt_payload, extract_agent_state
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import ResourceNotFoundError
 

@@ -16,8 +16,8 @@ const renderer = createRenderer({
 let currentServer
 
 /** 在真实组件和 Store 中隔离接口及路由边界。 */
-async function setupForm(detail, isAdmin = true) {
-  const writes = [], errors = [], navigations = []
+async function setupForm(detail, isAdmin = true, props = {}) {
+  const writes = [], errors = [], successes = [], navigations = [], events = []
   const previousStorage = globalThis.localStorage
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   const pinia = createPinia()
@@ -53,13 +53,13 @@ async function setupForm(detail, isAdmin = true) {
   user.uid = 'admin'
   user.departmentId = 1
   const oldMessage = { error: message.error, warning: message.warning, success: message.success, info: message.info }
-  Object.assign(message, { error: (value) => errors.push(value), warning: (value) => errors.push(value), success() {}, info: (value) => errors.push(value) })
+  Object.assign(message, { error: (value) => errors.push(value), warning: (value) => errors.push(value), success: (value) => successes.push(value), info: (value) => errors.push(value) })
   const record = { leaveGuards: new Set() }
   const router = { push: async (route) => { navigations.push(route) } }
   const { default: component } = await server.ssrLoadModule('/src/modules/agents/ui/AgentEditModal.vue')
   let form
   const app = renderer.createApp({ setup() {
-    form = component.setup({ backendOptions: [] }, { expose() {}, emit() {} })
+    form = component.setup({ backendOptions: [], ...props }, { expose() {}, emit: (name, ...args) => events.push([name, ...args]) })
     return () => null
   } })
   app.use(pinia)
@@ -77,7 +77,7 @@ async function setupForm(detail, isAdmin = true) {
     if (previousStorage === undefined) delete globalThis.localStorage
     else globalThis.localStorage = previousStorage
   })
-  return { form, store, writes, errors, navigations, routeGuards: [...record.leaveGuards], deps: { agentApi, skillApi } }
+  return { form, store, user, writes, errors, successes, navigations, events, routeGuards: [...record.leaveGuards], deps: { agentApi, skillApi } }
 }
 
 async function setupBoundPanel(form) {
@@ -106,7 +106,7 @@ test('管理员打开坏配置不写入，明确保存以 slug 修复共享范�
   assert.equal(form.showAgentModal.value, true)
   assert.equal(form.shareConfigNeedsRepair.value, true)
   assert.deepEqual(writes, [])
-  assert.equal(store.selectedAgentId, 'fixture-agent')
+  assert.equal(store.selectedAgentId, null)
   assert.deepEqual(form.agentShareConfig.value, { version: 2, read_scope: null, manage_scope: null })
   await form.saveAgent()
   assert.deepEqual(errors, [])
@@ -193,9 +193,10 @@ test('已有共享定义只编辑共享范围，普通用户创建始终不发�
 })
 
 test('编辑专属 Skill 保留未保存 Agent 配置，忙碌时不跳转，保存后才离开', async () => {
-  const { form, store, navigations, errors } = await setupForm({
+  const { form, navigations, errors } = await setupForm({
     id: 237, agent_id: 'guide-agent', name: '资料整理助手', backend_id: 'ChatbotAgent',
-    visibility: 'private', can_manage: true, can_share: false, can_run: true
+    visibility: 'private', can_manage: true, can_share: false, can_run: true,
+    config_json: { context: { system_prompt: '已保存' } }
   })
   await form.openEdit({ agent_id: 'guide-agent' })
   const route = { name: 'ExtensionSkillDetail', params: { slug: 'self-guide' } }
@@ -206,10 +207,10 @@ test('编辑专属 Skill 保留未保存 Agent 配置，忙碌时不跳转，保
   assert.deepEqual(navigations, [])
   assert.match(errors.pop(), /请先保存智能体配置/)
   form.agentForm.name = '资料整理助手'
-  store.updateAgentConfig({ system_prompt: '未保存' })
+  form.runtimeConfig.value = { system_prompt: '未保存' }
   await form.navigateToSkill(route)
   assert.deepEqual(navigations, [])
-  store.resetAgentConfig()
+  form.runtimeConfig.value = { system_prompt: '已保存' }
   form.saving.value = true
   await form.navigateToSkill(route)
   assert.deepEqual(navigations, [])
@@ -221,6 +222,54 @@ test('编辑专属 Skill 保留未保存 Agent 配置，忙碌时不跳转，保
   await form.navigateToSkill(route)
   assert.deepEqual(navigations, [route])
   assert.equal(form.showAgentModal.value, false)
+})
+
+test('编辑另一个智能体保留对话选择，保存仅提交编辑差异并采用服务端回执', async (t) => {
+  const chatAgent = { agent_id: 'chat-agent', can_run: true, config_json: { context: { model: 'chat-model' } } }
+  const editedAgent = {
+    agent_id: 'edited-agent', name: '编辑对象', visibility: 'private', can_manage: true, can_run: true,
+    config_json: { context: { model: 'old-model', skills: ['original'], preload_skills: null, knowledges: [] } },
+    configurable_items: {
+      preload_skills: { kind: 'skills', default: null, x_oap_ui_config: { default: [] } }
+    }
+  }
+  const { form, store, writes, deps } = await setupForm(editedAgent, true, { inline: true })
+  store.agentDetails[chatAgent.agent_id] = chatAgent
+  await store.selectAgent(chatAgent.agent_id)
+  await form.openEdit(editedAgent.agent_id)
+  assert.equal(store.selectedAgentId, chatAgent.agent_id, '打开编辑器不改变新对话选择')
+  assert.deepEqual(form.runtimeConfig.value.preload_skills, [])
+  form.runtimeConfig.value = { model: 'discarded-model' }
+  assert.equal(store.agentDetails[editedAgent.agent_id].config_json.context.model, 'old-model')
+  t.mock.method(Modal, 'confirm', ({ onOk }) => onOk())
+  assert.equal(await form.closeAgentModal(), true)
+  assert.equal(store.selectedAgentId, chatAgent.agent_id)
+  await form.openEdit(editedAgent.agent_id)
+  assert.equal(form.runtimeConfig.value.model, 'old-model')
+
+  form.runtimeConfig.value = { model: 'new-model' }
+  const update = deps.agentApi.updateAgent
+  deps.agentApi.updateAgent = async (slug, payload) => {
+    const { agent } = await update(slug, payload)
+    return { agent: { ...agent, config_json: { context: {
+      ...editedAgent.config_json.context, ...payload.config_json.context, skills: ['original', 'concurrent']
+    } } } }
+  }
+  await form.saveAgent()
+  assert.equal(writes[0].slug, editedAgent.agent_id)
+  assert.deepEqual(writes[0].payload.config_json.context, { model: 'new-model' })
+  assert.deepEqual(form.runtimeConfig.value.skills, ['original', 'concurrent'])
+  assert.equal(form.hasAnyUnsavedChanges.value, false)
+  assert.equal(store.selectedAgentId, chatAgent.agent_id)
+  assert.equal(store.selectedAgent.config_json.context.model, 'chat-model')
+
+  form.runtimeConfig.value = { skills: [], knowledges: null }
+  deps.agentApi.updateAgent = async () => { throw new Error('save rejected') }
+  await form.saveAgent()
+  assert.deepEqual(form.runtimeConfig.value.skills, [])
+  assert.equal(form.runtimeConfig.value.knowledges, null)
+  assert.deepEqual(store.agentDetails[editedAgent.agent_id].config_json.context.skills, ['original', 'concurrent'])
+  assert.equal(form.hasAnyUnsavedChanges.value, true)
 })
 
 test('创建提交完整 Context 与专属 ZIP，422 保留草稿而不发送资源定义', async () => {
@@ -247,6 +296,35 @@ test('创建提交完整 Context 与专属 ZIP，422 保留草稿而不发送资
   assert.equal(writes[0].file.name, 'guide.zip')
   assert.deepEqual(writes[0].payload.config_json.context, context)
   assert.equal('mcp_servers' in writes[0].payload, false)
+})
+
+test('替换身份后，迟到的创建回执不能触发打开新对话', async () => {
+  const { form, store, user, events, successes, deps } = await setupForm({})
+  user.applySession({ access_token: 'fixture-token', uid: 'first-user', role: 'user' })
+  const create = deps.agentApi.createAgent
+  const { promise, resolve } = Promise.withResolvers()
+  deps.agentApi.createAgent = () => promise
+  form.openCreate()
+  form.agentForm.slug = 'first-user-agent'
+  const pending = form.saveAgent()
+  assert.equal(form.saving.value, true)
+
+  user.applySession({ access_token: 'fixture-token', uid: 'second-user', role: 'user' })
+  assert.equal(form.showAgentModal.value, false, '隐去上一身份的编辑器')
+  assert.equal(form.saving.value, true)
+  resolve({ agent: { agent_id: 'first-user-agent', can_run: true } })
+  await pending
+  assert.deepEqual(events, [], '旧回执无法启动新对话')
+  assert.deepEqual(successes, [])
+  assert.equal(store.agentDetails['first-user-agent'], undefined)
+  assert.equal(form.saving.value, false)
+
+  deps.agentApi.createAgent = create
+  form.openCreate()
+  form.agentForm.slug = 'second-user-agent'
+  await form.saveAgent()
+  assert.equal(events[0][0], 'created')
+  assert.equal(events[0][1].agent_id, 'second-user-agent')
 })
 
 test('等待时不重复创建，未知结果禁止在同一草稿直接重试，明确校验失败可修正', async () => {
@@ -492,7 +570,7 @@ test('专属 Skill 写入期间不能提交 Agent、上传头像或离开弹窗'
   assert.equal(form.editingAgentId.value, 'bound-parent')
   assert.deepEqual(writes, [])
   assert.deepEqual(navigations, [])
-  assert.equal(store.selectedAgentId, 'bound-parent')
+  assert.equal(store.selectedAgentId, null)
   rejectUpload(new Error('替换失败'))
   await pending
   assert.equal(form.boundSkillSaving.value, false)
@@ -512,4 +590,24 @@ test('创建请求与独立资源忙碌时路由不能离开，结束后恢复',
     form[state].value = false
     assert.equal(routeGuards[0](), true, state)
   }
+})
+
+test('退出登录不等待共享 Skill 解析，返回的草稿不会重开弹窗', async () => {
+  const { form, user, deps, routeGuards } = await setupForm({})
+  user.applySession({ access_token: 'fixture-token', uid: 'admin', role: 'superadmin' })
+  const { promise, resolve } = Promise.withResolvers()
+  deps.skillApi.prepareSkillUpload = () => promise
+  const loginRoute = { name: 'login' }
+
+  form.openCreate()
+  const pending = form.beforeSharedSkillUpload({ name: 'guide.zip', size: 100 })
+  assert.equal(form.sharedSkillPreparing.value, true)
+  assert.equal(routeGuards[0](loginRoute), false)
+  user.logout()
+  assert.equal(routeGuards[0](loginRoute), true)
+  assert.equal(form.showAgentModal.value, false)
+  resolve({ data: { draft_id: 'guide' } })
+  await pending
+  assert.equal(form.sharedSkillOpen.value, false)
+  assert.equal(form.sharedSkillFlow.value, null)
 })

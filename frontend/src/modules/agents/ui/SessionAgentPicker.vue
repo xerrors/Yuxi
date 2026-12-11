@@ -81,7 +81,7 @@
     v-if="AgentEditModal"
     ref="agentEditModalRef"
     :backend-options="agentBackendOptions"
-    @saved="handleAgentSaved"
+    @created="handleAgentCreated"
   />
 </template>
 
@@ -173,15 +173,11 @@ const handleAgentSwitch = async (agentId, hasActiveThread, isCreatingThread) => 
   }
 }
 
-const handleAgentSaved = async ({ mode } = {}) => {
-  if (mode === 'create') {
-    await props.startNewSession()
-  }
-
-  await agentStore.fetchAgents()
-  if (selectedAgentId.value) {
-    await agentStore.fetchAgentDetail(selectedAgentId.value, true)
-  }
+/** 对话页新建可运行的智能体后，用它开始新对话。 */
+const handleAgentCreated = async (agent) => {
+  if (!agent?.can_run) return
+  await agentStore.selectAgent(agent.agent_id)
+  await props.startNewSession()
 }
 
 const openCreateAgent = async () => {

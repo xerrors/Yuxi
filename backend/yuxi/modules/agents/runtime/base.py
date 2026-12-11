@@ -13,19 +13,6 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.context import DEFAULT_MAX_EXECUTION_STEPS, BaseContext, resolve_agent_resource_options
 
 
-def json_safe(value: Any) -> Any:
-    """把工具事件值转换成可序列化的数据。"""
-    if value is None or isinstance(value, str | int | float | bool):
-        return value
-    if isinstance(value, dict):
-        return {str(key): json_safe(child) for key, child in value.items()}
-    if isinstance(value, list | tuple):
-        return [json_safe(child) for child in value]
-    if hasattr(value, "model_dump"):
-        return json_safe(value.model_dump())
-    return str(value)
-
-
 @dataclass(frozen=True, slots=True)
 class GraphExecutionResult:
     """携带同一图已经提交的 checkpoint，不进入公开事件流。"""

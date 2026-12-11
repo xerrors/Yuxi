@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from typing import TYPE_CHECKING
 
@@ -23,6 +23,8 @@ class JobDefinition:
     success_function: str | None = None
     failure_function: str | None = None
     version: int = 1
+    requires_knowledge: bool = field(kw_only=True)
+    allow_failure_hook_on_version_mismatch: bool = False
 
     def load_handler(self) -> JobHandler:
         return self._load(self.function, "handler")
@@ -60,6 +62,7 @@ JOB_DEFINITIONS = {
             "run_script_check_job",
             success_function="finish_schedule_script",
             failure_function="fail_schedule_script",
+            requires_knowledge=False,
         ),
         JobDefinition(
             "knowledge_ingest",
@@ -67,18 +70,21 @@ JOB_DEFINITIONS = {
             "run_knowledge_ingest",
             version=2,
             failure_function="fail_knowledge_file_job",
+            requires_knowledge=True,
         ),
         JobDefinition(
             "knowledge_parse",
             "yuxi.modules.knowledge.services.background_jobs",
             "run_knowledge_parse",
             failure_function="fail_knowledge_file_job",
+            requires_knowledge=True,
         ),
         JobDefinition(
             "knowledge_index",
             "yuxi.modules.knowledge.services.background_jobs",
             "run_knowledge_index",
             failure_function="fail_knowledge_file_job",
+            requires_knowledge=True,
         ),
         JobDefinition(
             "knowledge_document_reset",
@@ -86,11 +92,13 @@ JOB_DEFINITIONS = {
             "run_document_reset",
             success_function="finish_document_reset",
             failure_function="fail_document_reset",
+            requires_knowledge=True,
         ),
         JobDefinition(
             "knowledge_graph_index",
             "yuxi.modules.knowledge.services.background_jobs",
             "run_knowledge_graph",
+            requires_knowledge=True,
         ),
         JobDefinition(
             "dataset_generation",
@@ -98,6 +106,8 @@ JOB_DEFINITIONS = {
             "run_dataset_generation_job",
             success_function="finish_dataset_generation_job",
             failure_function="fail_dataset_generation_job",
+            requires_knowledge=True,
+            allow_failure_hook_on_version_mismatch=True,
         ),
         JobDefinition(
             "rag_evaluation",
@@ -105,6 +115,8 @@ JOB_DEFINITIONS = {
             "run_rag_evaluation_job",
             success_function="finish_rag_evaluation_job",
             failure_function="fail_rag_evaluation_job",
+            requires_knowledge=True,
+            allow_failure_hook_on_version_mismatch=True,
         ),
     )
 }
