@@ -16,7 +16,7 @@ from sqlalchemy.pool import NullPool
 import yuxi.modules.schedules.service as service
 from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
-from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
@@ -448,33 +448,24 @@ async def test_scheduled_retry_leaves_a_batch_slot_and_follows_existing_fifo(ses
 
 
 @pytest.mark.asyncio
-async def test_scheduled_input_does_not_report_user_intervention(sessions):
-    """同一接收边界区分后台输入和真实用户提交。"""
+async def test_user_input_resumes_paused_member_queue(sessions):
+    """用户提交恢复目标成员的暂停队列。"""
     async with sessions() as db:
         root = await db.scalar(select(Session).where(Session.thread_id == "input-thread"))
         child = await _add_schedule_test_child(db, root)
-        child.queue_paused = False
+        child.queue_paused = True
         await db.commit()
-        for source in ("scheduled_agent", "public_api"):
-            await accept_message(
-                db=db,
-                scope=SCOPE,
-                thread_id=child.thread_id,
-                idempotency_key=f"test-origin-{source}",
-                mode="follow_up",
-                source=source,
-                messages=[build_chat_input_message(source)],
-            )
-            events = (await db.scalars(select(CooperationEvent).where(CooperationEvent.kind == "user_intervention"))).all()
-            if source == "scheduled_agent":
-                assert events == []
-                child.queue_paused = True
-                await db.commit()
-            else:
-                [event] = events
-                assert child.queue_paused is False
-                assert event.sender_thread_id == child.thread_id and event.recipient_thread_id == root.thread_id
-                assert event.payload == {"action": "follow_up"}
+        await accept_message(
+            db=db,
+            scope=SCOPE,
+            thread_id=child.thread_id,
+            idempotency_key="user-follow-up",
+            mode="follow_up",
+            source="public_api",
+            messages=[build_chat_input_message("继续")],
+        )
+        await db.refresh(child)
+        assert child.queue_paused is False
 
 
 async def _seed_bound_occurrence(db, *, trigger, scheduled_for, target="this_session", job_id="existing-session-job"):
@@ -550,8 +541,7 @@ async def _add_schedule_test_child(db, root):
         project_id=root.project_id,
         tree_root_thread_id=root.thread_id,
         parent_thread_id=root.thread_id,
-        cooperation_path="/root/member",
-        cooperation_name="member",
+        title="member",
         config_snapshot=root.config_snapshot,
         queue_paused=True,
     )

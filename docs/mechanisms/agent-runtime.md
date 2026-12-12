@@ -21,7 +21,7 @@ worker 在取得 lease 并校验输入后，从 Input 冻结的可配置 Context
 
 执行流要求明确的 Thread、Turn 和 Run 身份，并检查 Thread 及其 Project 属于当前用户、APP 和 Agent 作用域。缺失身份、归属不一致或资源已归档时显式失败。接入用例创建 Thread 并保存 Input，调度消费事务创建用户 Message。客户端通过 Input 与公开 Items 读取已保存的输入。
 
-运行入口读取用户工作区的 `agents/AGENTS.md` 和 `agents/USER.md`，把非空内容追加到系统提示词；文件不存在或不可读不会阻断运行，每个文件最多读取 64 KiB。`prepare_agent_runtime_context` 按当前用户权限解析工具、知识库、MCP、普通 Skills 和显式选择插件的配套内容。准备结果仅属于该 Context 对象，独立执行入口对新 Context 显式准备；`get_graph(context)` 创建模型、工具和中间件。LangGraph state 保存消息、待办、产物、插件激活、协作消息消费位置和用量，checkpoint 只使用 PostgreSQL。
+运行入口读取用户工作区的 `agents/AGENTS.md` 和 `agents/USER.md`，把非空内容追加到系统提示词；文件不存在或不可读不会阻断运行，每个文件最多读取 64 KiB。`prepare_agent_runtime_context` 按当前用户权限解析工具、知识库、MCP、普通 Skills 和显式选择插件的配套内容。准备结果仅属于该 Context 对象，独立执行入口对新 Context 显式准备；`get_graph(context)` 创建模型、工具和中间件。LangGraph state 保存消息、待办、产物、插件激活、本轮已报告的协作结果标识和用量，checkpoint 只使用 PostgreSQL。
 
 API/worker 不信任浏览器内存中的完整配置。请求可以提供受限的单次覆盖值，例如模型或工具审批模式；配置快照也不能替代实时授权。
 
@@ -96,9 +96,9 @@ manifest v3 的配置摘要来自准备后的可配置字段，包含模型覆�
 
 当前 Project 的 `workdir_path` 决定 Agent 的默认工作目录。同树会话共享 Project Workdir，各自拥有消息历史、Thread checkpoint、Run lease 与 heartbeat。Sandbox Runner 独立持有已提交命令的清理责任。Container 在同一会话跨 Run 复用临时环境，Cube 则在同一用户的多个会话间复用持久 VM。两种环境按实际活动回收，详见[沙盒生命周期](./sandbox.md#生命周期与并发)。
 
-用户配置 `enable_memory=true` 时，Memory middleware 提供受限的记忆工具并读取 `agents/MEMORY.md`；文件不存在或内容为空时仍可写入第一条记忆。未保存配置的用户默认启用 Memory，已保存的关闭选择继续生效。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。Memory 读取和更新有独立的用户、Run、worker 和文件大小校验。
+长期记忆默认关闭，用户已保存的开关选择继续生效。启用 `enable_memory` 后，Memory 中间件读取 `agents/MEMORY.md` 并提供 `remember_memory`。文件不存在或内容为空时仍可写入第一条记忆。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。Memory 读取和更新有独立的用户、Run、worker 和文件大小校验。
 
-聊天输入框输入 `@` 后，“对话”分组按标题搜索当前用户的活跃 Web 对话，空查询显示最近对话。选择后显示标题，消息保存稳定的线程 ID 与标题快照；同名或改名不改变引用身份。Agent 在 Memory 已启用时直接把该 ID 传给现有 `read_thread_messages` 工具，按需读取真实历史，不根据标题猜测内容。历史读取沿用当前用户授权与消息预算；关闭 Memory、对话已归档或不可见时不能读取。引用不创建协作任务，也不修改目标对话。
+聊天输入框输入 `@` 后，“对话”分组按标题搜索当前用户的活跃 Web 对话，空查询显示最近对话。选择后显示标题，消息保存稳定的线程 ID 与标题快照；同名或改名不改变引用身份。Agent 可将该 ID 传给平台工具 `read_thread_messages` 读取消息。历史搜索和读取独立于长期记忆开关和协作插件。详见[会话历史工具](../agents/tools-system.md#会话历史工具)。
 
 Viewer、正式附件和 artifact API 通过持久化 Workspace/Workdir 读取文件，不连接 Agent execution runtime。附件表拥有文件信息、用户/APP、Input 与最终 Message 归属、准备状态和存储位置。上传建立隔离的 draft；接收事务通过附件行锁绑定 Input；统一准备函数写入 Workdir 并提交 ready 后清理临时来源。恢复循环调用同一准备与调度流程，回执读取或重放只读事实。Message 通过归属关系读取附件，不复制记录；取消排队保留正式文件。OCR 预解析与图片辅助处理只在产品 JWT 私有入口开放，Agent 的 OCR 工具继续按需读取 Workdir。图片与文件提交契约见[公开 API](../advanced/agents-public-api.md#图片与文件附件)。沙盒虚拟路径、Viewer scope、对象 URL 和宿主机路径在各自边界中转换，不能互相替代。
 
@@ -159,7 +159,7 @@ worker 读取 Input 的完整配置快照，为当前 Run 重新准备工作区�
 
 智能体删除或当前用户失去执行权限后，已有 Session 和消息保留，历史读取仍按用户与 APP 归属授权。页面独立加载历史和智能体详情，在原输入区显示“智能体当前不可用”，隐藏输入与审批入口，关闭消息交互、继续队列和压缩动作，标题保持原样。403/404 或详情 `can_run=false` 表示当前不可用；网络及服务错误显示独立的加载失败与重试。打开或重新激活会话时复核智能体详情，后端发送、恢复与压缩仍校验当前执行权限。状态由 [SessionWorkspace](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/SessionWorkspace.vue) 派生，不写入 Session。
 
-调试面板通过 `/api/v1/agents/sessions/{thread_id}/audits` 读取所属 Thread 的持久 Message 和 Run，仅允许没有 API Key、没有 APP 作用域的超级管理员使用。消息包含用户、系统、模型和工具记录；工具结果唯一保存在 `extra_metadata.output`，工具 Message 的 `content` 固定为空，接口文本和 Memory 由同一工具结果转换器派生。Repository 按 Run 创建时间、Run ID、操作 sequence、Message ID 返回最新 500 条的正序窗口，并用 `truncated` 标明截断。Run 内用户输入排在操作前，其他无 sequence 消息排在操作后并按 Message ID 排列；无 Run 消息使用自身创建时间。面板直接使用数据库响应，不合并普通历史或 SSE 正文，读取失败保留上次快照并提示重试。顺序与展示取舍见[调试数据库投影决策](../develop-guides/decisions/implemented/2026-10-10-debug-database-projection.md)。
+调试面板通过 `/api/v1/agents/sessions/{thread_id}/audits` 读取所属 Thread 的持久 Message 和 Run，仅允许没有 API Key、没有 APP 作用域的超级管理员使用。消息包含用户、系统、模型和工具记录；工具结果唯一保存在 `extra_metadata.output`，工具 Message 的 `content` 固定为空，接口文本和历史工具详情由同一工具结果转换器派生。Repository 按 Run 创建时间、Run ID、操作 sequence、Message ID 返回最新 500 条的正序窗口，并用 `truncated` 标明截断。Run 内用户输入排在操作前，其他无 sequence 消息排在操作后并按 Message ID 排列；无 Run 消息使用自身创建时间。面板直接使用数据库响应，不合并普通历史或 SSE 正文，读取失败保留上次快照并提示重试。顺序与展示取舍见[调试数据库投影决策](../develop-guides/decisions/implemented/2026-10-10-debug-database-projection.md)。
 
 History 读取不改变已读标记。页面加载后以 `POST /api/v1/agents/sessions/{thread_id}/viewed` 显式标记已查看；未知、跨 APP 或跨用户的 Thread 返回 404。多个查询遵循数据库事务隔离，运行中变化通过 Thread SSE 与持久快照重读收敛。
 

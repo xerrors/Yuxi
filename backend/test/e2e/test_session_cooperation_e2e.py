@@ -73,7 +73,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         uid,
         model_spec=MODEL,
         plugins=[COOPERATION_PLUGIN],
-        tools=["ask_user_question"] if parallel_question else [],
+        tools=["ask_user_question"] if parallel_question or cancel_wait else [],
         system_prompt_suffix="COOP_PARENT_CONFIG",
         summary_prompt=SUMMARY_PROMPT,
     )
@@ -116,6 +116,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         runtime_probe = f"/tmp/{probe_name}" if sandbox_backend == "cube" else f"/home/user/workspace/{workdir}/{probe_name}"
         question_marker = " PARALLEL_QUESTION" if parallel_question else ""
         selection_marker = f" SELECT_AGENT:{target_slug}" if select_agent else ""
+        hold_marker = " COOP_HOLD_CHILD_WAIT" if cancel_wait else ""
         accepted = await e2e_client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
@@ -126,7 +127,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
                         "input": [
                             _message(
                                 f"{OUTPUT} PRIVATE_ROOT_HISTORY COOPERATION_ROOT:{path} "
-                                f"COOP_RUNTIME:{runtime_probe}{question_marker}{selection_marker}"
+                                f"COOP_RUNTIME:{runtime_probe}{question_marker}{selection_marker}{hold_marker}"
                             )
                         ],
                         "yuxi": {"mode": "follow_up", "tool_approval_mode": "always_trust"},
@@ -210,7 +211,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         child = await conn.fetchrow("SELECT * FROM sessions WHERE parent_thread_id=$1", thread_id)
         assert child and child["status"] == "active"
         assert child["tree_root_thread_id"] == thread_id and child["project_id"] == root["project_id"]
-        run = await conn.fetchrow("SELECT * FROM agent_runs WHERE thread_id=$1 ORDER BY created_at DESC LIMIT 1", child["thread_id"])
+        run = await conn.fetchrow("SELECT * FROM agent_runs WHERE thread_id=$1 ORDER BY execution_seq LIMIT 1", child["thread_id"])
         assert run["run_type"] == "chat" and run["runtime_scope_id"] == thread_id and run["status"] == "completed"
         snapshot = json.loads(child["config_snapshot"])
         payload = json.loads(run["input_payload"])
@@ -230,22 +231,30 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         state = await e2e_client.get(f"/api/v1/agents/sessions/{thread_id}/state", headers=e2e_headers)
         assert state.status_code == 200, state.text
         member = next(s for s in state.json()["agent_state"]["cooperation"]["sessions"] if s["session_id"] == child["thread_id"])
-        assert "output" not in member and member["result_run_id"] == run["id"]
+        assert "output" not in member
+        if not select_agent:
+            assert member["result_run_id"] == run["id"]
         assert (user_workspace_dir(uid) / root["workdir_path"] / "cooperation.txt").read_text() == "cooperation verified"
         child_turn = await e2e_client.get(f"/api/v1/agents/sessions/{child['thread_id']}/turns/{run['turn_id']}", headers=e2e_headers)
         assert child_turn.status_code == 200 and output_text(child_turn.json()["yuxi"]["output"]) == OUTPUT
         assert json.loads(child["config_snapshot"])["system_prompt"].count("用户工作区 agents/AGENTS.md") == 0
         if select_agent:
-            probe = await e2e_client.post(
-                f"/api/v1/agents/sessions/{child['thread_id']}/events",
-                headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
-                json={"events": [{"type": "agent.session.input.message", "input": [_message("SELECTED_AGENT_MAIL_PROBE")]}]},
-            )
-            assert probe.status_code == 202, probe.text
-            consumed = await wait_for_consumed_input(e2e_client, e2e_headers, probe.json())
-            received = await wait_for_terminal_turn(e2e_client, e2e_headers, child["thread_id"], consumed["turn_id"])
+            async with asyncio.timeout(30):
+                while True:
+                    delivery = await conn.fetchrow(
+                        "SELECT i.kind, i.turn_id, m.extra_metadata->>'cooperation_sender_thread_id' AS sender "
+                        "FROM agent_inputs i JOIN messages m ON m.source_input_id=i.id "
+                        "WHERE i.thread_id=$1 AND m.content='PASSIVE_MEMBER_TASK'",
+                        child["thread_id"],
+                    )
+                    if delivery:
+                        break
+                    await asyncio.sleep(0.1)
+            assert delivery["kind"] == "steer" and delivery["sender"] == thread_id
+            assert delivery["turn_id"] != run["turn_id"]
+            received = await wait_for_terminal_turn(e2e_client, e2e_headers, child["thread_id"], delivery["turn_id"])
             assert received["status"] == "completed", received
-            assert output_text(received["yuxi"]["output"]) == "PASSIVE_MEMBER_MAIL_OK"
+            assert output_text(received["yuxi"]["output"]) == "PASSIVE_MEMBER_INPUT_OK"
         provider = get_sandbox_provider()
         backend = WorkspaceFileBackend(uid=uid, workdir_path=root["workdir_path"])
         missing_path = path + ".missing.txt"
@@ -368,11 +377,11 @@ async def test_wait_keeps_exact_results_across_runs(e2e_client, e2e_headers, coo
                 await asyncio.sleep(0.1)
         entries = waitpoint["waits"]
         children = await conn.fetch(
-            "SELECT s.thread_id,s.cooperation_name,i.id AS input_id,i.turn_id FROM sessions s "
-            "JOIN agent_inputs i ON i.thread_id=s.thread_id WHERE s.parent_thread_id=$1 ORDER BY s.cooperation_name",
+            "SELECT s.thread_id,s.title,i.id AS input_id,i.turn_id FROM sessions s "
+            "JOIN agent_inputs i ON i.thread_id=s.thread_id WHERE s.parent_thread_id=$1 ORDER BY s.title",
             root_id,
         )
-        assert [child["cooperation_name"] for child in children] == ["parallel0", "parallel1"]
+        assert [child["title"] for child in children] == ["parallel0", "parallel1"]
         if wait_mode == "targeted":
             assert {entry["target_turn_id"] for entry in entries} == {child["turn_id"] for child in children}
         else:
@@ -464,7 +473,7 @@ async def test_wait_keeps_exact_results_across_runs(e2e_client, e2e_headers, coo
                 members = await conn.fetch(
                     "SELECT s.thread_id,(SELECT t.id FROM agent_turns t WHERE t.thread_id=s.thread_id "
                     "ORDER BY t.created_at DESC LIMIT 1) AS turn_id "
-                    "FROM sessions s WHERE s.tree_root_thread_id=$1 ORDER BY length(s.cooperation_path) DESC",
+                    "FROM sessions s WHERE s.tree_root_thread_id=$1 ORDER BY s.id DESC",
                     root_id,
                 )
                 for member in members:
@@ -517,6 +526,30 @@ async def test_wait_resumes_for_user_and_session_messages(e2e_client, e2e_header
                     return turn["current_run_id"]
                 await asyncio.sleep(0.1)
 
+    async def answer_member_question(question_id):
+        """在成员提出对应问题后恢复该成员的原轮次。"""
+        async with asyncio.timeout(60):
+            while True:
+                child = await conn.fetchrow(
+                    "SELECT t.thread_id,t.id,t.waitpoint FROM agent_turns t JOIN sessions s ON t.thread_id=s.thread_id "
+                    "WHERE s.parent_thread_id=$1 AND t.waitpoint->'questions'->0->>'question_id'=$2",
+                    root_id,
+                    question_id,
+                )
+                if child:
+                    break
+                await asyncio.sleep(0.1)
+        await send(
+            child["thread_id"],
+            {
+                "type": "yuxi.session.input.resume",
+                "turn_id": child["id"],
+                "waitpoint_id": json.loads(child["waitpoint"])["id"],
+                "response": {"type": "answer", "answers": [{"question_id": question_id, "answer": "发送"}]},
+            },
+        )
+        return child["thread_id"]
+
     try:
         await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id=provider_id)
         slug = await _agent(
@@ -540,33 +573,40 @@ async def test_wait_resumes_for_user_and_session_messages(e2e_client, e2e_header
         root_turn = (await wait_for_consumed_input(e2e_client, e2e_headers, receipt))["turn_id"]
         first = await waiting()
         correction = await send(root_id, {"type": "agent.session.input.message", "input": [_message("WAKE_USER_CORRECTION")]})
-        await waiting(after_run=first)
+        second = await waiting(after_run=first)
         consumed = await wait_for_consumed_input(e2e_client, e2e_headers, correction)
         assert consumed["turn_id"] == root_turn
 
+        member_id = await answer_member_question("queue")
         async with asyncio.timeout(60):
             while True:
-                child = await conn.fetchrow(
-                    "SELECT t.thread_id,t.id,t.waitpoint FROM agent_turns t JOIN sessions s ON t.thread_id=s.thread_id "
-                    "WHERE s.parent_thread_id=$1 AND t.waitpoint->>'kind'='answer'",
+                queued = await conn.fetchrow(
+                    "SELECT id,kind,status,turn_id FROM agent_inputs WHERE thread_id=$1 "
+                    "AND messages->0->'content'->0->>'text'='WAKE_MEMBER_FOLLOWUP'",
                     root_id,
                 )
-                if child:
+                if queued:
                     break
                 await asyncio.sleep(0.1)
-        await send(
-            child["thread_id"],
-            {
-                "type": "yuxi.session.input.resume",
-                "turn_id": child["id"],
-                "waitpoint_id": json.loads(child["waitpoint"])["id"],
-                "response": {"type": "answer", "answers": [{"question_id": "send", "answer": "发送"}]},
-            },
-        )
+        assert (queued["kind"], queued["status"], queued["turn_id"]) == ("follow_up", "pending", None)
+        assert await waiting() == second
+        await answer_member_question("steer")
         final = await wait_for_terminal_turn(e2e_client, e2e_headers, root_id, root_turn, timeout=120)
         assert final["status"] == "completed" and output_text(final["yuxi"]["output"]) == OUTPUT, final
-        assert await conn.fetchval("SELECT count(*) FROM agent_inputs WHERE thread_id=$1", root_id) == 2
-        assert await conn.fetchval("SELECT count(*) FROM agent_turns WHERE thread_id=$1", root_id) == 1
+        delivery = await conn.fetchrow(
+            "SELECT i.kind, i.status, i.turn_id, r.resume_from_run_id, m.extra_metadata->>'cooperation_sender_thread_id' AS sender "
+            "FROM agent_inputs i JOIN messages m ON m.source_input_id=i.id "
+            "JOIN agent_runs r ON r.id=i.consumed_run_id WHERE i.thread_id=$1 AND m.content='WAKE_MEMBER_NOTE'",
+            root_id,
+        )
+        assert delivery and (delivery["kind"], delivery["status"], delivery["turn_id"]) == ("steer", "consumed", root_turn)
+        assert delivery["sender"] == member_id and delivery["resume_from_run_id"] == second
+        async with asyncio.timeout(30):
+            while (followup_turn := await conn.fetchval("SELECT turn_id FROM agent_inputs WHERE id=$1", queued["id"])) is None:
+                await asyncio.sleep(0.1)
+        assert followup_turn != root_turn
+        later_turn = await wait_for_terminal_turn(e2e_client, e2e_headers, root_id, followup_turn)
+        assert later_turn["status"] == "completed" and output_text(later_turn["yuxi"]["output"]) == "WAKE_FOLLOWUP_OK"
     finally:
         try:
             if root_id:
@@ -671,7 +711,7 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
                 await asyncio.sleep(0.05)
         await _assert_thread_activity(e2e_client, e2e_headers, root_id, "in_progress")
         members = await conn.fetch(
-            "SELECT thread_id,cooperation_path FROM sessions WHERE tree_root_thread_id=$1 ORDER BY cooperation_path",
+            "SELECT thread_id,title FROM sessions WHERE tree_root_thread_id=$1 ORDER BY id",
             root_id,
         )
         assert len(members) == 6
@@ -740,18 +780,26 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
             assert resumed["turn_id"] != root_turn
             assert await conn.fetchval("SELECT status FROM agent_turns WHERE id=$1", root_turn) == "cancelled"
         else:
-            victim = next(m for m in members if m["cooperation_path"] == "/root/worker4")
-            recipient = next(m for m in members if m["cooperation_path"] == "/root/worker1")
+            victim = next(m for m in members if m["title"] == "worker4")
+            recipient = next(m for m in members if m["title"] == "worker1")
             assert next(t for t in turns if t["thread_id"] == victim["thread_id"])["status"] == "cancelled"
-            assert (
-                await conn.fetchval(
-                    "SELECT count(*) FROM session_cooperation_events WHERE recipient_thread_id=$1 "
-                    "AND kind='message' AND content='SIBLING_INFORMATION'",
-                    recipient["thread_id"],
-                )
-                == 1
-            )
-            assert await conn.fetchval("SELECT count(*) FROM agent_inputs WHERE thread_id=$1", recipient["thread_id"]) == 2
+            async with asyncio.timeout(30):
+                while True:
+                    deliveries = await conn.fetch(
+                        "SELECT i.kind, i.turn_id, m.content FROM agent_inputs i JOIN messages m ON m.source_input_id=i.id "
+                        "WHERE i.thread_id=$1 AND m.content IN ('SIBLING_INFORMATION', 'COOP_CAPACITY_FOLLOWUP')",
+                        recipient["thread_id"],
+                    )
+                    if len(deliveries) == 2:
+                        break
+                    await asyncio.sleep(0.1)
+            assert {delivery["content"]: delivery["kind"] for delivery in deliveries} == {
+                "SIBLING_INFORMATION": "steer",
+                "COOP_CAPACITY_FOLLOWUP": "follow_up",
+            }
+            for recipient_turn in {delivery["turn_id"] for delivery in deliveries}:
+                result = await wait_for_terminal_turn(e2e_client, e2e_headers, recipient["thread_id"], recipient_turn)
+                assert result["status"] == "completed", result
             assert all(t["status"] == "completed" for t in turns if t["thread_id"] != victim["thread_id"])
     finally:
         body_error = sys.exception()
@@ -878,8 +926,8 @@ async def test_worker_rejects_third_cooperation_depth_and_commits_only_allowed_m
                 await asyncio.sleep(0.5)
         assert turn["status"] == "completed", turn
         assert output_text(turn["yuxi"]["output"]) == OUTPUT
-        rows = await conn.fetch("SELECT thread_id, cooperation_path FROM sessions WHERE tree_root_thread_id=$1", thread_id)
-        assert {row["cooperation_path"] for row in rows} == {"/root", "/root/depth-1", "/root/depth-1/depth-2"}
+        rows = await conn.fetch("SELECT thread_id, parent_thread_id FROM sessions WHERE tree_root_thread_id=$1 ORDER BY id", thread_id)
+        assert [row["parent_thread_id"] for row in rows] == [None, thread_id, rows[1]["thread_id"]]
         count = await conn.fetchval("SELECT count(*) FROM agent_inputs WHERE thread_id=ANY($1::text[])", [row["thread_id"] for row in rows])
         assert count == 3
         statuses = await conn.fetch("SELECT status FROM agent_turns WHERE thread_id=ANY($1::text[])", [row["thread_id"] for row in rows])
@@ -907,7 +955,7 @@ async def test_worker_rejects_third_cooperation_depth_and_commits_only_allowed_m
 @pytest.mark.self_managed_resources
 @pytest.mark.parametrize("different_project", [False, True])
 async def test_independent_root_cooperation_uses_real_worker_and_persisted_origins(e2e_client, e2e_headers, different_project, actors):
-    """通过模型工具创建独立根，再跨树投递与等待，来源从 HTTP 和数据库回读。"""
+    """跨树投递后读取原轮及最近答复，从 HTTP 和数据库核对结果归属。"""
     await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id="cooperation-replay")
     e2e_headers = actors["identities"]["admin0"]["headers"]
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
@@ -972,14 +1020,18 @@ async def test_independent_root_cooperation_uses_real_worker_and_persisted_origi
             target_path = await conn.fetchval("SELECT workdir_path FROM projects WHERE id=$1", target["project_id"])
             assert (user_workspace_dir(uid) / target_path / "cooperation-target-only.txt").read_text() == "TARGET_PROJECT_VERIFIED"
             assert not (user_workspace_dir(uid) / source_path / "cooperation-target-only.txt").exists()
-        inputs = await conn.fetch("SELECT id, origin_metadata FROM agent_inputs WHERE thread_id=$1 ORDER BY received_seq", target_id)
-        assert len(inputs) == 2
-        assert (
-            await conn.fetchval(
-                "SELECT count(*) FROM session_cooperation_events WHERE recipient_thread_id=$1 AND content='CROSS_TREE_MESSAGE'", target_id
-            )
-            == 1
+        inputs = await conn.fetch(
+            "SELECT i.id, i.kind, i.turn_id, m.content, m.extra_metadata->>'cooperation_sender_thread_id' AS sender "
+            "FROM agent_inputs i JOIN messages m ON m.source_input_id=i.id WHERE i.thread_id=$1 ORDER BY i.received_seq",
+            target_id,
         )
+        initial = "USER_SCOPE_CHILD USER_SCOPE_WRITE" if different_project else "USER_SCOPE_CHILD"
+        assert [(item["kind"], item["content"], item["sender"]) for item in inputs] == [
+            ("follow_up", initial, root_id),
+            ("steer", "CROSS_TREE_MESSAGE", root_id),
+            ("follow_up", "USER_SCOPE_CHILD FOLLOWUP", root_id),
+        ]
+        assert len({item["turn_id"] for item in inputs}) == 3
         origins = await e2e_client.get(
             f"/api/agent/threads/{target_id}/input-origins", headers=e2e_headers, params=[("input_ids", item["id"]) for item in inputs]
         )
@@ -989,9 +1041,13 @@ async def test_independent_root_cooperation_uses_real_worker_and_persisted_origi
         assert all(origin["target"]["session_id"] == root_id for origin in origin_items.values())
         items = await e2e_client.get(f"/api/v1/agents/sessions/{target_id}/items", headers=e2e_headers)
         assert items.status_code == 200, items.text
-        texts = [part["text"] for item in items.json()["data"] if item.get("role") == "user" for part in item["content"]]
-        assert texts == ["USER_SCOPE_CHILD FOLLOWUP", "USER_SCOPE_CHILD USER_SCOPE_WRITE" if different_project else "USER_SCOPE_CHILD"]
+        messages = items.json()["data"]
+        texts = [part["text"] for item in messages if item.get("role") == "user" for part in item["content"]]
+        assert texts == ["USER_SCOPE_CHILD FOLLOWUP", "CROSS_TREE_MESSAGE", initial]
         assert all("PRIVATE_ROOT_HISTORY" not in text for text in texts)
+        replies = {item["turn_id"]: output_text([item]) for item in messages if item.get("phase") == "final_answer"}
+        assert replies[inputs[0]["turn_id"]] == OUTPUT
+        assert replies[inputs[-1]["turn_id"]] == "CROSS_TREE_FOLLOWUP_OK"
     finally:
         try:
             # 先停止派发方，避免清理查询之后继续创建独立根。

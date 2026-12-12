@@ -12,7 +12,7 @@ from yuxi.api.dependencies.auth import get_db, get_required_user
 from yuxi.api.routers.agents.mentions import mention_router
 from yuxi.modules.agents.repositories.messages import MessageRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
-from yuxi.modules.agents.services.memory import read_thread_messages
+from yuxi.modules.agents.services.thread_history import ThreadHistoryService
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.security import AuthUtils
 
@@ -80,10 +80,12 @@ async def test_session_mentions_only_search_titles_and_keep_user_app_scope(sessi
         assert (await client.get("/api/mention/sessions", params={"query": "不存在"})).json() == []
         assert (await client.get("/api/mention/sessions", params={"query": "x" * 257})).status_code == 422
 
-    history = await read_thread_messages(uid=SCOPE.uid, thread_id="title-a")
-    assert history["messages"][0]["content"] == query + " 私密正文"
-    with pytest.raises(ValueError, match="不存在或不可见"):
-        await read_thread_messages(uid=SCOPE.uid, thread_id="other-user")
+    async with sessions() as db:
+        history = ThreadHistoryService(db)
+        result = await history.read_messages(uid=SCOPE.uid, thread_id="title-a")
+        assert result["messages"][0]["content"] == query + " 私密正文"
+        with pytest.raises(ValueError, match="不存在或不可见"):
+            await history.read_messages(uid=SCOPE.uid, thread_id="other-user")
 
 
 async def test_session_title_search_limits_recent_results(sessions):

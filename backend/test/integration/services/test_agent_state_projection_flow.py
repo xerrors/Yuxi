@@ -12,6 +12,7 @@ import pytest
 from agent_run_test_helpers import cleanup_agent_run_threads, create_agent_run
 from fastapi import FastAPI
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Interrupt
 from sqlalchemy import delete, select, text, update
 
 import yuxi.modules.agents.services.checkpoint_state as svc
@@ -19,8 +20,11 @@ from test.integration.support.module_audit import serve_http
 from yuxi.api.routers.public_v1.agents.capabilities import router as capabilities_router
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.sessions import SessionRepository
+from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.identity.models import Department, User
 from yuxi.modules.identity.security import AuthUtils
 
@@ -154,6 +158,31 @@ async def test_stale_projection_falls_back_to_checkpoint_and_preserves_session_m
             "values": {"warnings": [], "artifacts": [], "token_usage": {"total": 11}},
         }
     assert stored_updated_at == updated_at
+
+
+async def test_state_view_ignores_legacy_interrupt_from_failed_turn(postgres_sessions, state_http_thread):
+    """旧执行失败后，残留的协作等待不能阻止读取会话状态。"""
+    thread = state_http_thread
+    graph, config = await _start_checkpoint(thread, VALUES)
+    snapshot = await graph.aget_state(config)
+    legacy = Interrupt(id="legacy-wait", value={"kind": "cooperation", "target_inputs": ["input"], "deadline": "2026-12-11T00:00:00Z"})
+    saver = get_langgraph_checkpointer(pg_manager)
+    await saver.aput_writes(snapshot.config, [("__interrupt__", [legacy])], "legacy-tool-task")
+    async with postgres_sessions.begin() as db:
+        run = await db.get(AgentRun, thread.run_id)
+        run.status = "failed"
+        run.finished_at = datetime.now(UTC)
+        turn = await db.get(AgentTurn, run.turn_id)
+        await AgentTurnRepository(db).set_terminal(turn, status="failed")
+
+    response = await thread.client.get(thread.url, headers=thread.headers)
+    assert response.status_code == 200, response.text
+    view = response.json()
+    assert view["agent_state"]["warnings"] == VALUES["warnings"]
+    assert "interrupt" not in view
+    projection = await _stored(postgres_sessions, thread.thread_id)
+    assert projection["values"] == VALUES
+    assert "interrupt" not in projection
 
 
 async def test_compression_projection_survives_late_backfill(postgres_sessions, state_http_thread, monkeypatch):

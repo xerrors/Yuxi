@@ -17,59 +17,77 @@ export function getCooperationWaitReason(call) {
   const name = getToolCallId(call)
   if (!['wait', 'wait_inputs', 'wait_sessions'].includes(name)) return ''
   const result = parseToolCallResult(call)
-  return result?.reason || (result?.wait_timed_out ? 'timeout' : '')
+  if (name === 'wait') return result?.reason || ''
+  return result?.wait_timed_out ? 'timeout' : ''
 }
 
-/** 从明确的工具回执建立任务与会话的对应关系。 */
-export const collectCooperationTasks = (messages) => {
+/** 旧协作工具的历史回执使用 session_id。 */
+export function cooperationThreadId(item) {
+  return item?.thread_id || item?.session_id
+}
+
+/** 当前成员优先，目录回执补充跨树会话的标题和轮次，旧任务沿用派发回执的 ID。 */
+export const collectCooperationContext = (messages, members) => {
+  const sessions = [...members]
+  const created = []
   const tasks = new Map()
   for (const message of messages) {
     for (const call of message.tool_calls || []) {
-      if (!(getToolCallId(call) in COOPERATION_ACTIONS)) continue
+      const id = getToolCallId(call)
+      if (!(id in COOPERATION_ACTIONS)) continue
       const result = parseToolCallResult(call)
+      if (id === 'list_sessions') {
+        sessions.push(...(result?.sessions || []))
+        continue
+      }
+      if (id === 'create_session' && cooperationThreadId(result)) created.push(result)
       for (const item of [result, ...(result?.results || [])]) {
-        if (item?.input_id && item.session_id) tasks.set(item.input_id, item.session_id)
+        const threadId = cooperationThreadId(item)
+        if (item?.input_id && threadId) tasks.set(item.input_id, threadId)
       }
     }
   }
-  return tasks
+  return { sessions: sessions.concat(created), tasks }
 }
 
-/** 使用精确会话 ID、路径或任务回执生成协作入口，不按名称猜测归属。 */
-export const getCooperationToolTargets = (call, { sessions, tasks, treeRootSessionId }) => {
+/** 历史 target 可能是路径。只有明确的会话 ID 才能打开会话。 */
+export const getCooperationToolTargets = (call, { sessions, tasks }) => {
   const id = getToolCallId(call)
   const args = parseToolCallArgs(call)
   const result = parseToolCallResult(call)
+  const threadId = cooperationThreadId(result) || args.thread_id
   let targets
-  if (id === 'list_sessions') targets = result?.sessions || []
-  else if (id === 'wait') {
-    targets = (result?.results || []).filter((item) => item?.session_id)
-    if (!targets.length && (result?.session_id || args.target)) {
-      targets = [{ session_id: result?.session_id, target: args.target }]
+  if (id === 'wait') {
+    targets = (result?.results || []).filter(cooperationThreadId)
+    if (!targets.length && (threadId || args.target)) {
+      targets = [{ thread_id: threadId, target: args.target }]
     }
   } else if (id === 'wait_inputs') {
     targets = (args.input_ids || []).map((inputId) => ({
-      session_id: result?.results?.find((item) => item.input_id === inputId)?.session_id || tasks.get(inputId)
+      thread_id: result?.results?.find((item) => item.input_id === inputId)?.session_id || tasks.get(inputId)
     }))
   } else if (id === 'get_result') {
-    targets = [{ session_id: result?.session_id || tasks.get(args.input_id) ||
-      sessions.find((member) => args.turn_id && member.turn_id === args.turn_id)?.session_id }]
+    const member = sessions.find((item) => args.turn_id && item.turn_id === args.turn_id)
+    targets = [{ thread_id: threadId || tasks.get(args.input_id) || cooperationThreadId(member) }]
   } else if (id === 'wait_sessions') targets = (args.targets || []).map((target) => ({ target }))
-  else targets = [{ session_id: result?.session_id || result?.thread_id, target: args.target, name: result?.name || args.name,
-    path: result?.path }]
+  else targets = [{
+    thread_id: threadId, target: args.target, title: result?.title || args.title || result?.name || args.name,
+    path: result?.path
+  }]
 
   return targets.map((target) => {
-    const session = sessions.find((member) =>
-      (target.session_id && member.session_id === target.session_id) ||
-      (target.target && (member.session_id === target.target ||
-        (member.path === target.target && (!treeRootSessionId || member.tree_root_session_id === treeRootSessionId))))
-    )
+    const explicitId = cooperationThreadId(target)
+    const candidate = explicitId || target.target
+    const label = target.title || target.name || target.path || ''
+    if (typeof candidate !== 'string' || !candidate) return { sessionId: undefined, name: label }
+    if (candidate.startsWith('/')) return { sessionId: undefined, name: candidate }
+    const session = sessions.find((member) => cooperationThreadId(member) === candidate)
+    const knownId = explicitId || session || /^[0-9a-f-]{36}$/i.test(candidate)
     return {
-      sessionId: target.session_id || session?.session_id || (/^[0-9a-f-]{36}$/i.test(target.target || '') ? target.target : undefined),
-      name: session?.title || session?.name || target.title || target.name || (target.path || (target.target?.startsWith('/') ? target.target : ''))?.split('/').pop() || ''
+      sessionId: knownId ? candidate : undefined,
+      name: session?.title || session?.name || label
     }
-  }).filter((target, index, list) => !target.sessionId ||
-    list.findIndex((item) => item.sessionId === target.sessionId) === index)
+  })
 }
 
 /** 只合并相邻、同动作同状态的协作调用，正文、推理与错误始终保留边界。 */

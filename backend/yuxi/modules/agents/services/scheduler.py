@@ -14,6 +14,7 @@ from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
@@ -64,10 +65,7 @@ async def _claim_input_dispatch(*, db: AsyncSession, agent_session: Session) -> 
     if await AgentRunRepository(db).has_thread_cleanup(agent_session.thread_id):
         return None, None
 
-    from yuxi.modules.agents.models.cooperation import CooperationRuntime
-
-    runtime = await db.get(CooperationRuntime, agent_session.tree_root_thread_id)
-    if runtime is not None and runtime.stopped:
+    if await CooperationRepository(db).is_tree_stopped(agent_session.tree_root_thread_id):
         return None, None
     turn_repo = AgentTurnRepository(db)
     active = await turn_repo.lock_active_for_thread(thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id)
@@ -78,9 +76,10 @@ async def _claim_input_dispatch(*, db: AsyncSession, agent_session: Session) -> 
 
     input_repo = AgentInputRepository(db)
     batch = await input_repo.ready_batch(thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id)
-    # 协作输入属于正在执行的任务；超额时保留用户新任务的队头等待下次派发。
-    if not batch or (batch[0].source != "cooperation" and await workspace_over_quota(db, agent_session.uid)):
-        return None, None
+    # 协作任务可继续，达到软配额后仍要在第一条用户新任务前停住。
+    first_user_input = next((index for index, item in enumerate(batch) if item.source != "cooperation"), None)
+    if first_user_input is not None and await workspace_over_quota(db, agent_session.uid):
+        batch = batch[:first_user_input]
     batch = await readable_ready_prefix(db=db, batch=batch)
     if not batch or not await session_workdir_is_available(agent_session=agent_session, db=db):
         return None, None

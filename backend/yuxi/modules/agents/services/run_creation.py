@@ -96,3 +96,8 @@ async def create_resume_run(
     if input_batch:
         await AgentInputRepository(db).consume(inputs=input_batch, turn_id=turn.id, run_id=run.id)
     return run
+
+
+def steer_api_key_id(previous: AgentRun, input_batch: list[AgentInput]) -> int | None:
+    """用户引导沿用用户输入的执行身份，协作引导保留目标轮的执行权限。"""
+    return next((item.api_key_id for item in input_batch if item.source != "cooperation"), previous.api_key_id)

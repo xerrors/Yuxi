@@ -90,10 +90,9 @@ def test_selected_child_replay_rejects_wrong_agent_configuration(replay_url, rol
                 for name in (
                     "create_session",
                     "send_message",
-                    "submit_input",
                     "cancel_turn",
                     "wait",
-                    "get_result",
+                    "read_thread_messages",
                     "list_sessions",
                     "list_agents",
                 )
@@ -130,7 +129,7 @@ def test_replay_selects_agent_id_from_directory_result():
         },
     )
     assert calls[0][1] == "create_session"
-    assert calls[0][2]["name"] == "worker"
+    assert calls[0][2]["title"] == "worker"
     assert calls[0][2]["agent_id"] == "target-slug"
     assert "SELECTED_AGENT_CHILD" in calls[0][2]["description"]
 
@@ -161,18 +160,17 @@ def test_parallel_wait_replay_emits_both_wait_calls_in_one_response(replay_url):
                 for name in (
                     "create_session",
                     "send_message",
-                    "submit_input",
                     "cancel_turn",
                     "wait",
-                    "get_result",
+                    "read_thread_messages",
                     "list_sessions",
                     "list_agents",
                 )
             ],
             "messages": [
                 {"role": "user", "content": "COOP_PARALLEL_WAIT_ROOT WAIT_MODE:targeted WAIT_GATE:/fixture-gate"},
-                {"role": "tool", "tool_call_id": "parallel-create-0", "content": '{"input_id":"input-0","session_id":"session-0"}'},
-                {"role": "tool", "tool_call_id": "parallel-create-1", "content": '{"input_id":"input-1","session_id":"session-1"}'},
+                {"role": "tool", "tool_call_id": "parallel-create-0", "content": '{"input_id":"input-0","thread_id":"session-0"}'},
+                {"role": "tool", "tool_call_id": "parallel-create-1", "content": '{"input_id":"input-1","thread_id":"session-1"}'},
             ],
         },
     )
@@ -180,8 +178,8 @@ def test_parallel_wait_replay_emits_both_wait_calls_in_one_response(replay_url):
     chunks = [json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")]
     calls = chunks[0]["choices"][0]["delta"]["tool_calls"]
     assert [(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == [
-        ("parallel-wait-0", "wait", {"target": "session-0", "timeout_seconds": 180}),
-        ("parallel-wait-1", "wait", {"target": "session-1", "timeout_seconds": 180}),
+        ("parallel-wait-0", "wait", {"thread_id": "session-0", "timeout_seconds": 180}),
+        ("parallel-wait-1", "wait", {"thread_id": "session-1", "timeout_seconds": 180}),
     ]
 
 

@@ -8,19 +8,19 @@ from typing import Any
 
 from sqlalchemy import delete, select, update
 
-from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime
+from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
+from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
-from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.models.messages import Message
-from yuxi.modules.workspace.models import Project
 from yuxi.modules.identity.models import User
+from yuxi.modules.workspace.models import Project
 from yuxi.shared.datetime import utc_now
-from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 
 
 async def create_agent_run(
@@ -122,7 +122,6 @@ async def cleanup_agent_run_threads(session_factory, thread_ids: list[str]) -> N
         rows = (await db.execute(select(Session.project_id, Session.uid).where(Session.thread_id.in_(thread_ids)))).all()
         session_record_ids = list((await db.scalars(select(Session.id).where(Session.thread_id.in_(thread_ids)))).all())
         input_ids = list((await db.scalars(select(AgentInput.id).where(AgentInput.thread_id.in_(thread_ids)))).all())
-        await db.execute(delete(CooperationEvent).where(CooperationEvent.tree_root_thread_id.in_(thread_ids)))
         await db.execute(delete(CooperationRuntime).where(CooperationRuntime.tree_root_thread_id.in_(thread_ids)))
         await db.execute(update(Session).where(Session.thread_id.in_(thread_ids)).values(created_by_run_id=None))
         await db.execute(delete(AgentInputReceipt).where(AgentInputReceipt.thread_id.in_(thread_ids)))

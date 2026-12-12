@@ -10,15 +10,15 @@
 
 ## 身份与创建
 
-插件为当前 Run 的模型请求补充协作身份，包含会话名称、路径、父子关系及 Input、Turn、Run ID。模型可以调用 `list_sessions` 查询任务进度。子会话的任务来自收到的委派说明。
+插件给模型提供当前会话的 `thread_id`、标题、父会话和根会话 ID、项目 ID 和协作树的执行名额上限。模型可以调用 `list_sessions` 查询任务进度。子会话的任务来自收到的委派说明。
 
 `list_agents` 返回当前执行用户可调用的 Agent 配置，每项只包含 `id`（配置 slug）、`name` 和 `description`。目录复用公开 Agent API 的运行权限。私有配置仅供所有者运行，APP 终端用户只使用凭据所有者有权访问的共享配置。
 
-`create_session(name, description, agent_id=None, mode="child")` 默认创建当前 Session 的直属子会话并提交初始输入，返回 `session_id`、自动生成的树内路径和输入回执。指定 `list_agents` 返回的 `id` 时使用目标 Agent 配置；省略时继承派发方配置。`name` 只填写局部名称，由 1–64 位字母、数字、下划线或连字符组成；同父节点下唯一，创建后固定。父节点由实际调用的 Run 所属 Session 决定，调用者不能指定父节点或完整路径。
+`create_session(title, description, agent_id=None, mode="child")` 创建当前会话的直属子会话，提交首条输入，返回 `title`、`thread_id` 和 `input_id`。`title` 去除首尾空白后为 1–255 个字符，可以用中文、空格和斜杠。标题可以修改，同一父会话下的成员也可以重名。
 
-`mode="root"` 创建独立顶层对话，继承当前项目、配置与审批选择，出现在项目会话列表中。它拥有自己的 `/root`、历史、执行容量和停止状态。创建来源 Run 不构成父子关系。同一工具调用重放不能更换名称、模式或 Agent。
+`mode="root"` 创建独立顶层对话，继承当前项目、配置与审批选择，出现在项目会话列表中。它拥有自己的历史、执行容量和停止状态。创建来源 Run 不构成父子关系。同一工具调用重放时，原始标题、任务说明、模式和 Agent 必须一致。
 
-根会话 `/root` 传入 `name="aaa"`，系统生成 `/root/aaa`；只有 `/root/aaa` 传入 `name="bbb"`，才会生成 `/root/aaa/bbb`。根传入 `name="aaa/bbb"` 或 `name="/root/aaa/bbb"` 会被拒绝。路径只用于在当前树内寻址已有成员；跨树必须使用稳定 `session_id`，避免不同对话的 `/root` 混淆。
+例如，创建两个标题为「调研 A/B」的子会话，系统会返回两个不同的 `thread_id`。给其中一个发消息、等它完成任务或查看历史，都使用它的 ID。改名不影响 ID。斜杠只是标题的一部分。
 
 省略 `agent_id` 时，新会话继承派发方实际模型和配置；指定时冻结目标 Agent 的配置，包括提示词、插件、Skills、工具、MCP 和知识库。新会话拥有自己的插件加载记录。模型按目标配置及系统默认值解析。审批模式始终沿用派发方当前运行选择。后端在创建前重新校验当前执行用户的目标 Agent 运行权限；目录结果不替代即时授权，同一工具调用重放不得更换 Agent。执行期间继续复查账号、Agent 与依赖权限。
 
@@ -31,29 +31,33 @@
 | 工具 | 行为 |
 | --- | --- |
 | `create_session` | 创建关联会话并提交首个输入，立即返回身份与回执 |
-| `submit_input` | 按 FIFO 提交新工作；等待用户回答或审批时返回拒绝 |
-| `send_message` | 持久投递信息，运行中在模型边界读取，空闲时留待下次运行 |
+| `send_message` | 默认 `steer`，引导当前轮或唤醒协作等待；`mode="follow_up"` 按 FIFO 派发独立任务。两种模式都可开启空闲会话 |
 | `list_sessions` | 默认读取本项目会话；`scope="all"` 按更新时间倒序读取同用户、同 APP 的历史，每页最多 10 条，`offset` 从 0 开始翻页 |
 | `list_agents` | 列出当前用户可调用的 Agent 配置，用返回的 ID 选择新会话配置 |
-| `get_result` | 用 `input_id` 或 `turn_id` 精确读取任务状态、最终输出和错误；两个参数只能选择一个 |
-| `wait` | `wait()` 收取本轮派发的任务结果。`wait(target=...)` 等待指定会话当前这一轮结束。支持 `timeout_seconds`，范围 1–1800 秒，默认 300 秒 |
-| `cancel_turn` | 按 Session 与 Turn 身份取消指定轮次，保留历史和已有文件 |
+| `wait` | `wait()` 收取本轮派发的任务结果。`wait(thread_id=...)` 等待指定会话当前这一轮结束。支持 `timeout_seconds`，范围 1–1800 秒，默认 300 秒 |
+| `cancel_turn` | 用 `cancel_turn(thread_id, turn_id)` 取消指定轮次，保留历史和已有文件 |
 
-`list_sessions()` 返回当前项目完整目录；`list_sessions(scope="all", offset=10)` 返回历史目录的第二页，历史目录包含本项目。`offset` 必须非负，仅在历史查询生效。回执标注查询范围，每项只提供会话标识、标题、路径、所属根和项目、当前 Turn 标识与状态、等待类型，不包含结果正文或内部 Run、队列字段。跨树操作使用返回的稳定 `session_id`。
+`list_sessions()` 返回当前项目完整目录；`list_sessions(scope="all", offset=10)` 返回历史目录的第二页，历史目录包含本项目。`offset` 必须非负，仅在历史查询生效。回执标注查询范围，每项只提供`thread_id`、标题、`parent_thread_id`、`root_thread_id`、项目 ID、当前 Turn 标识与状态、等待类型，不包含结果正文或内部 Run、队列字段。跨树操作也使用返回的 `thread_id`。
 
 系统设置中的“最大协作深度”默认为 1。根会话为第 0 层，设为 0 可关闭新增子会话。创建直属子会话超过限制时返回明确的工具拒绝，Session 与 Input 均不创建；已提交创建的幂等重放保留原结果。限制在后端持久创建入口执行，协作提示词不拥有该约束。
 
-**等待本轮派发的工作。** 调用 `wait()`。A、B 两份任务中，只要一份结束，就能拿到它的结果和另一份的当前状态。再调一次会等剩余任务。下次等待会略过已报告的终态，排队期间取消的任务也有结果。本轮没有派发任务，或所有结果都已报告时，调用直接返回。
+`send_message(thread_id, content, mode="steer")` 接收目标会话 ID，把正文保存为有发送来源的 Input。目标运行中时，`steer` 在安全边界接续当前轮；空闲时按正常调度开启新一轮。`mode="follow_up"` 排队派发独立任务。目标等待人工回答或审批时，消息会被拒绝。
 
-**等待另一个会话。** 调用 `wait(target=session_id)`，也可以传本树内的会话路径。目标须属于当前用户、当前 APP，可以是用户直接开启的对话。工具记住调用时目标正在进行的 Turn。目标结束这一轮后，即使已经开始下一轮，返回的仍是原来那一轮的结果。目标空闲时直接返回。
+发送成功后返回 `thread_id` 和 `input_id`。回执表示平台已接收输入。查询当前进度或取消任务时，用 `list_sessions` 查看轮次状态和 `turn_id`。
 
-两种调用都返回 `reason` 和 `results`。结果就绪是 `results_ready`，没有工作可等是 `nothing_to_wait_for`。用户向等待方补充要求、会话向等待方发送定向消息、等待超时，分别返回 `user_message`、`session_message`、`timeout`，并附上任务现状。正文在原工具结果之后送达。发给目标会话的消息由目标处理。普通进度通知和用户显式排队的后续任务不会打断等待。
+**等待本轮派发的工作。** 调用 `wait()`，收取本轮通过 `create_session` 或 `send_message(mode="follow_up")` 派发的任务。A、B 两份任务中，只要一份结束，就能拿到它的结果和另一份的当前状态。再调一次会等剩余任务。下次等待会略过已报告的终态，排队期间取消的任务也有结果。本轮没有派发任务，或所有结果都已报告时，调用直接返回。
 
-`create_session` 和 `submit_input` 的回执保留 `input_id`。需要查询某一次提交时，用 `get_result(input_id=...)`，也可以用 `get_result(turn_id=...)` 查指定轮次。
+**等待另一个会话。** 调用 `wait(thread_id=...)`。目标须属于当前用户、当前 APP，可以是用户直接开启的对话。工具记住调用时目标正在进行的 Turn。目标结束这一轮后，即使已经开始下一轮，返回的仍是原来那一轮的结果。目标空闲时直接返回。
 
-模型可用协作工具向同用户、同 APP 的会话投递信息、追加输入、读取精确结果、等待任务结果或其他会话的当前轮次、取消指定 Turn。后端复核持久 Run 的租约及用户和 APP 授权。会话路径仍只在本树内解析。完成、失败、取消和等待用户产生持久更新。协作文本作为模型参考，不替代用户授权或审批。
+两种调用都返回 `reason` 和 `results`。结果就绪是 `results_ready`，没有工作可等是 `nothing_to_wait_for`。用户引导、会话引导、等待超时，分别提前返回 `user_message`、`session_message`、`timeout`，并附上任务现状。引导正文随同一轮对话送达。`follow_up` 继续排队。
 
-用户在状态面板选择会话即可进入其普通消息页，直接输入、steer、回答问题或审批。直接干预成员会话会通知父会话。父轮次结束或失败保留后代工作；“停止全部”停止整树的 Run 和队列消费。已提交的沙盒命令由 Runner 继续处理，“继续整树队列”重新消费待处理输入，已取消轮次保留终态。停止只暂停有待办的成员队列。全树停止和清理完成后，用户发送新消息优先恢复目标会话，其他成员旧待办保持暂停。
+`wait` 回执中每项结果包含 `thread_id`、`input_id`、`turn_id`、`status`、`terminal`、`output` 和 `error`。任务结束后可直接使用答复或错误信息。回看历史可使用平台提供的[会话历史工具](./tools-system.md#会话历史工具)。`read_thread_messages(thread_id=...)` 默认读取最近一条对话消息。
+
+查询某次提交时，传 `read_thread_messages(thread_id=..., input_id=...)`。`create_session` 和 `send_message` 的回执包含这个 ID。也可用 `turn_id` 指定一轮。查询保留原任务的 `task_status` 和答复，后续轮次不会覆盖。还在排队或没有答复的任务会返回状态，消息列表可以为空。
+
+后端复核协作工具调用的 Run 租约、用户和 APP 授权。审批和回答仍由对应会话的用户操作完成。`wait` 和结果查询读取 Turn 或 Input 状态。子会话结算后，平台尝试恢复正在等该任务的 `wait`，周期扫描处理超时和补投。父会话可以通过 `list_sessions` 查看进度。子会话需要告知进展时，可用 `send_message` 主动联系父会话。
+
+用户在状态面板选择会话即可进入其普通消息页，直接输入、steer、回答问题或审批。这些操作和成员状态变化不向父会话插入消息。父轮次结束或失败保留后代工作；“停止全部”停止整树的 Run 和队列消费。已提交的沙盒命令由 Runner 继续处理，“继续整树队列”重新消费待处理输入，已取消轮次保留终态。停止只暂停有待办的成员队列。全树停止和清理完成后，用户发送新消息优先恢复目标会话，其他成员旧待办保持暂停。
 
 主会话是侧边导航中的协作入口。整树仍有执行、人工或协作等待、待处理输入或运行时清理时，归档主会话会被拒绝；全部结束后才可归档。归档不取消工作，也不删除成员历史或已有文件。
 
@@ -61,15 +65,15 @@
 
 ## 执行、等待与环境
 
-根与所有后代共用执行名额，由系统设置中的“协作树并发执行上限”控制，并在 PostgreSQL 树锁内原子领取。排队、等待用户以及等待协作任务完成时释放名额。协作等待保存等待范围、收件箱游标和截止时间，释放当前 worker，恢复时在同一 Turn 创建下一 Run 并重新领取名额。默认值和调整方式见[Agent 并发容量](../advanced/agent-concurrency-capacity.md)。
+根与所有后代共用执行名额，由系统设置中的“协作树并发执行上限”控制，并在 PostgreSQL 树锁内原子领取。排队、等待用户以及等待协作任务完成时释放名额。协作等待保存等待范围和截止时间，释放当前 worker，恢复时在同一 Turn 创建下一 Run 并重新领取名额。默认值和调整方式见[Agent 并发容量](../advanced/agent-concurrency-capacity.md)。
 
-协作等待期间，主会话保持进行中，显示“等待协作结果”并保留停止入口。工具条目显示正在等本轮派发的任务，或正在等哪个会话。返回后，条目显示结果就绪、没有工作可等、收到消息或超时。等待审批或用户回答仍由对应界面处理。
+协作等待期间，主会话保持进行中，显示“等待协作结果”并保留停止入口。工具条目显示正在等本轮派发的任务，或正在等哪个会话。返回后，卡片显示就绪结果的答复或失败原因，也会标明暂无待办、收到消息或超时。等待审批或用户回答由对应界面处理。
 
 侧边栏将当前 Turn 的活动状态与新回复的未读标记分开。运行和排队统一显示转动指示，不显示文字；等待协作、等待批准和等待回答分别显示标签。完成、取消和失败不常驻活动标签，失败原因在对话内展示。审批和回答使用醒目的提示，协作等待使用中性提示。查看会话不会清除仍在等待的活动状态。折叠项目沿用相同展示方式。
 
-协作输入的消息上方显示可点击的创建来源。来源根会话打开主页面，来源成员在所属根页面的侧栏打开。定时任务和 API 事件显示实际来源类型，没有会话来源时不生成会话链接。连续同类协作调用合并为紧凑事件行，各操作目标可独立点击。会话查询只显示“查看了本项目会话”或“查看了历史会话”及本次返回条数，不展开名单。含会话列表但未标注范围的旧回执按历史查询展示。完整成员列表仍在协作状态面板查看。
+协作输入的消息上方显示可点击的创建来源。来源根会话打开主页面，来源成员在所属根页面的侧栏打开。定时任务和 API 事件显示实际来源类型，没有会话来源时不生成会话链接。连续同类协作调用合并为紧凑事件行，有会话 ID 的目标可以点击。旧记录只有路径时，卡片显示路径文字。会话查询只显示“查看了本项目会话”或“查看了历史会话”及本次返回条数，不展开名单。完整成员列表仍在协作状态面板查看。
 
-消息、回执和终态事实先提交，再投递执行。同一 Turn 内跨 Run 重放的工具调用复用回执，新 Turn 的相同 tool call ID 可提交新工作；消息本身不创建 Turn，不自动唤醒空闲会话。事件发布顺序按同用户和 APP 串行分配，跨树等待不会越过尚未提交的事件。最终输出来自目标 Turn 的 `result_run_id` 所指向 Run，运行失败与 worker 失联都有持久终态通知。
+消息、回执和终态事实先提交，再投递执行。同一 Turn 内跨 Run 重放的工具调用复用回执，新 Turn 的相同 tool call ID 可提交新工作。最终输出来自目标 Turn 的 `result_run_id` 所指向 Run，运行失败与 worker 失联都会结算 Turn。
 
 等待恢复按记录隔离失败，坏记录保留错误日志并继续处理其他等待。worker 各恢复阶段独立处理错误；失败阶段不阻断后续派发，完整恢复成功后才续报健康。用户环境维护使用独立循环与用户生命周期锁。休眠或重建期间新执行暂缓领取，协作消息仍可提交。
 
@@ -77,6 +81,6 @@ Cube 的已安装软件和 Home 配置在同一用户的会话间共享。Contai
 
 ## 源码定位与验证
 
-[协作服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/cooperation.py)拥有创建、输入、通知与等待恢复，[协作 repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/cooperation.py)拥有树范围与并发领取，[leases](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/leases.py)拥有执行续租与空闲释放。持久结构由 Session、CooperationEvent 和 CooperationRuntime 的 Schema 约束。
+[协作服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/cooperation.py)拥有创建、输入与等待恢复，[协作 repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/cooperation.py)拥有树范围与并发领取，[leases](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/leases.py)拥有执行续租与空闲释放。Session 记录树关系，Input 保存消息，Turn 保存等待点和结果归属，CooperationRuntime 记录整树停止意图。
 
-真实 PostgreSQL 测试覆盖幂等、递归并发、跨用户和 APP 拒绝、跨树事件提交顺序、等待恢复及取消竞态；[确定性 E2E](https://github.com/xerrors/Yuxi/blob/main/backend/test/e2e/test_session_cooperation_e2e.py)回读公开 Turn、会话树与共享目录文件。取舍见[统一 Session 决策](../develop-guides/decisions/implemented/2026-10-03-session-cooperation.md)与[人工待办入口决策](../develop-guides/decisions/implemented/2026-10-10-cooperation-attention.md)。
+真实 PostgreSQL 测试覆盖幂等、递归并发、跨用户和 APP 拒绝、等待恢复及取消竞态；[确定性 E2E](https://github.com/xerrors/Yuxi/blob/main/backend/test/e2e/test_session_cooperation_e2e.py)回读公开 Turn、会话树与共享目录文件。取舍见[协作插件决定](../develop-guides/decisions/implemented/2026-12-11-session-cooperation-plugin.md)与[人工待办入口决定](../develop-guides/decisions/implemented/2026-10-10-cooperation-attention.md)。

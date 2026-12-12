@@ -278,7 +278,11 @@ async def stream_agent_execution(
                 await asyncio.to_thread(require_attachment_files, str(current_user.uid), attachment_paths)
             for message, message_id in zip(input_messages, message_ids):
                 visible = [serialize_attachment(item, thread_id=thread_id) for item in attachments[message_id]]
-                user_message = _with_attachment_context(message.require_langchain_message(), visible)
+                user_message = message.require_langchain_message()
+                sender = message.extra_metadata.get("cooperation_sender_thread_id")
+                if sender and message.extra_metadata.get("input_source", {}).get("source") == "cooperation":
+                    user_message = user_message.model_copy(update={"content": f"[Session {sender} / message] {message.content}"})
+                user_message = _with_attachment_context(user_message, visible)
                 if is_resume:
                     user_message = user_message.model_copy(update={"id": f"user-input:{message_id}"})
                 user_messages.append(user_message)

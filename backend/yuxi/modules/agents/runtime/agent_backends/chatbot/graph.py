@@ -1,7 +1,6 @@
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
 from langchain.agents.middleware import before_model
-from langchain_core.messages import HumanMessage
 
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -58,9 +57,8 @@ async def _build_middlewares(context, file_backend, *, cleanup_model=None):
     memory_middleware = None if cleanup_model else await create_memory_middleware(context)
     if memory_middleware:
         middlewares.append(memory_middleware)
-    # 取消清理图也要注册持久 Run 的模型前节点，才能读取已有 checkpoint。
     if context.run_id and getattr(context, "uid", None):
-        middlewares.append(_receive_session_messages)
+        middlewares.append(_check_running_session)
     middlewares.extend(
         [
             create_summary_middleware_from_context(context, backend=file_backend, model=cleanup_model or None),
@@ -137,27 +135,11 @@ class ChatbotAgent(BaseAgent):
         )
 
 
-# LangGraph 将中间件名写入模型前节点，保留旧名称以恢复已有 checkpoint。
-@before_model(name="CooperationMiddleware")
-async def _receive_session_messages(state, runtime):
-    """检查持久 Run 能否继续，并将收到的会话消息写入图状态。"""
-    from yuxi.modules.agents.services.cooperation import SessionCooperationService
+@before_model
+async def _check_running_session(state, runtime):
+    """每次请求模型前复查执行租约和整树停止意图。"""
+    from yuxi.modules.agents.services.turns import require_running_session
 
     context = runtime.context
     async with pg_manager.get_async_session_context() as db:
-        service = SessionCooperationService(db, run_id=context.run_id, uid=context.uid, worker_id=context.worker_id)
-        events = await service.read_incoming_events(after=state.get("cooperation_cursor", 0))
-        if not events:
-            return None
-
-        return {
-            "cooperation_cursor": events[-1].id,
-            "messages": [
-                HumanMessage(
-                    id=f"cooperation:{event.id}",
-                    content=f"[Session {event.sender_thread_id} / {event.kind}] {event.content or event.payload}",
-                    additional_kwargs={"cooperation_event_id": event.id},
-                )
-                for event in events
-            ],
-        }
+        await require_running_session(db, run_id=context.run_id, uid=context.uid, worker_id=context.worker_id)

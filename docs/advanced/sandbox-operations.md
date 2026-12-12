@@ -2,7 +2,7 @@
 
 本页供部署管理员准备和维护显式选择的 Cube 用户 VM（`SANDBOX_BACKEND=cube`）。默认部署使用 [Container 沙盒](container-sandbox.md)；它提供单租户轻量执行环境，不替代 Cube 的强隔离。Yuxi 固定使用 CubeSandbox v0.7.3，应用服务使用 Compose，执行节点需要专用 Linux/KVM。Yuxi 与 Cube 的 Workspace/Skills 挂载必须指向同一份文件。运行时只装配当前 `SANDBOX_BACKEND`，节点或实例故障会明确失败。
 
-将 `SANDBOX_BACKEND` 设为 `cube`，使用 `docker compose --profile cube up -d` 启动应用和 `sandbox-runner`。生产部署同样把 `--profile container` 换成 `--profile cube`。Runner 不挂载 Docker socket。它通过 Cube SDK 执行模型命令，按 VM 代次和命令句柄核对停止目标。文件工具、环境检查与 Skill 获取保留原入口。数据库与密钥准备见[对话命令迁移](deployment.md#对话命令迁移)。
+将 `SANDBOX_BACKEND` 设为 `cube`，使用 `docker compose --profile cube up -d` 启动应用和 `sandbox-runner`。生产部署同样把 `--profile container` 换成 `--profile cube`。Runner 不挂载 Docker socket。它通过 Cube SDK 执行模型命令，按 VM 代次和命令句柄核对停止目标。文件工具、环境检查与 Skill 获取保留原入口。数据库与密钥准备见[沙盒数据库与密钥](deployment.md#沙盒数据库与密钥)。
 
 从使用独立服务名 `sandbox-runner-cube` 的版本升级时，先等活动命令结束，在旧版本目录执行 `docker compose --profile cube rm -sf sandbox-runner-cube`。再切换版本启动，确保只有新 Runner 接手命令。
 

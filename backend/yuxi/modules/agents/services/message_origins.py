@@ -11,7 +11,7 @@ def navigation_target(member) -> dict:
         "session_id": member.thread_id,
         "tree_root_session_id": member.tree_root_thread_id,
         "parent_session_id": member.parent_thread_id,
-        "name": member.title or member.cooperation_name,
+        "name": member.title or ("协作会话" if member.parent_thread_id else "主会话"),
     }
 
 

@@ -12,7 +12,7 @@ export function getCooperationPendingActions(sessions, currentId) {
     .filter((session) => session.session_id !== currentId && getSessionAttentionLabel(session))
     .map((session) => ({
       sessionId: session.session_id,
-      name: session.name || session.path?.split('/').pop() || '协作会话',
+      name: session.title || session.name || '协作会话',
       label: getSessionAttentionLabel(session),
       action: session.waiting_for === 'approval' ? '查看审批' : '去回答'
     }))

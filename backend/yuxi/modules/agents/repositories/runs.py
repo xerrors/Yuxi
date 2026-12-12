@@ -60,8 +60,10 @@ class AgentRunRepository:
         return await self.db.scalar(query)
 
     async def get_run_for_user(self, run_id: str, uid: str) -> AgentRun | None:
-        result = await self.db.execute(select(AgentRun).where(and_(AgentRun.id == run_id, AgentRun.uid == str(uid))))
-        return result.scalar_one_or_none()
+        """按用户读取 Run 的当前数据库状态，供调用方核对执行租约。"""
+        return await self.db.scalar(
+            select(AgentRun).where(AgentRun.id == run_id, AgentRun.uid == str(uid)).execution_options(populate_existing=True)
+        )
 
     async def list_thread_runs_after_sequence(
         self, *, thread_id: str, uid: str, app_id: str | None, after_sequence: int, limit: int = 100

@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import yuxi.modules.schedules.service as service
 from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
-from yuxi.infrastructure.postgres.schema import BUSINESS_SCHEMA_VERSION
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
@@ -66,8 +65,7 @@ async def test_once_bound_to_original_session_survives_edit_and_concurrent_claim
                 thread_id="child",
                 tree_root_thread_id="a",
                 parent_thread_id="a",
-                cooperation_name="child",
-                cooperation_path="/root/child",
+                title="child",
                 uid=user.uid,
                 agent_id="agent",
                 project_id="project",
@@ -480,100 +478,5 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
             history = result["items"]
             assert any(row["id"] == queued_check.id and row["status"] == "cancelled" for row in history)
             assert all(row["phase"] == "check" for row in history)
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
-
-
-async def test_plan_migration_preserves_existing_schedule():
-    """迁移保留 v10 计划和运行记录，并放开新建类目标的项目选择。"""
-    from sqlalchemy.exc import IntegrityError
-
-    from yuxi.migrations.planned_tasks import upgrade
-
-    schema, admin, engine, manager = await create_isolated_manager("plan_migration")
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE yuxi_schema_migrations (domain text, version integer, applied_at timestamptz)"))
-            await conn.execute(text("INSERT INTO yuxi_schema_migrations VALUES ('business',10,now()), ('knowledge',2,now())"))
-            await conn.execute(
-                text("""
-                CREATE TABLE scheduled_agent_jobs (
-                    id text PRIMARY KEY, cron_expression text, run_at timestamptz, next_run_at timestamptz, enabled boolean DEFAULT true,
-                    target text NOT NULL DEFAULT 'new', project_id text NOT NULL DEFAULT 'stored-project',
-                    CONSTRAINT ck_scheduled_agent_jobs_timing CHECK (
-                        (cron_expression IS NOT NULL AND run_at IS NULL AND next_run_at IS NOT NULL) OR
-                        (cron_expression IS NULL AND run_at IS NOT NULL AND (next_run_at IS NULL OR next_run_at = run_at))
-                    )
-                )
-            """)
-            )
-            await conn.execute(
-                text("INSERT INTO scheduled_agent_jobs (id,cron_expression,next_run_at) VALUES ('old','0 7 * * *','2030-06-01T07:00:00Z')")
-            )
-            await conn.execute(
-                text("""
-                CREATE TABLE scheduled_agent_runs (
-                    id text, job_id text REFERENCES scheduled_agent_jobs(id),
-                    target text NOT NULL DEFAULT 'new', project_id text NOT NULL DEFAULT 'stored-project',
-                    status text NOT NULL DEFAULT 'failed'
-                )
-                """)
-            )
-            await conn.execute(text("INSERT INTO scheduled_agent_runs (id, job_id) VALUES ('run','old')"))
-        await upgrade(manager)
-        await upgrade(manager)
-        async with engine.begin() as conn:
-            assert await conn.scalar(text("SELECT version FROM yuxi_schema_migrations WHERE domain='business'")) == 12
-            assert not await conn.scalar(
-                text("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = current_schema() AND table_name = 'scheduled_agent_jobs' AND column_name = 'check_cursor'
-                    )
-                """)
-            )
-            assert tuple(
-                (
-                    await conn.execute(
-                        text("""
-                SELECT cron_expression, check_script_path, scheduled_agent_runs.id, scheduled_agent_runs.status,
-                       scheduled_agent_jobs.project_id, scheduled_agent_runs.project_id, script_event_content
-                FROM scheduled_agent_jobs JOIN scheduled_agent_runs ON job_id = scheduled_agent_jobs.id
-            """)
-                    )
-                ).one()
-            ) == ("0 7 * * *", None, "run", "dispatch_failed", "stored-project", "stored-project", None)
-            for table in ("scheduled_agent_jobs", "scheduled_agent_runs"):
-                with pytest.raises(IntegrityError, match="bound_project"):
-                    async with conn.begin_nested():
-                        await conn.execute(text(f"UPDATE {table} SET target='this_session', project_id=NULL"))
-                await conn.execute(text(f"UPDATE {table} SET project_id=NULL"))
-                assert await conn.scalar(text(f"SELECT project_id IS NULL FROM {table}")) is True
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
-
-
-async def test_plan_migration_repairs_early_v11_schema():
-    """早期 v11 数据库可补齐脚本结果列，重跑迁移保留结果。"""
-    from yuxi.infrastructure.postgres.schema import require_current_schema
-    from yuxi.migrations.planned_tasks import upgrade
-
-    schema, admin, engine, manager = await create_isolated_manager("plan_migration_early_v11")
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE yuxi_schema_migrations (domain text, version integer, applied_at timestamptz)"))
-            await conn.execute(text("INSERT INTO yuxi_schema_migrations VALUES ('business',11,now()), ('knowledge',2,now())"))
-            await conn.execute(text("CREATE TABLE scheduled_agent_runs (id text PRIMARY KEY, status text NOT NULL)"))
-            await conn.execute(text("INSERT INTO scheduled_agent_runs VALUES ('existing-run', 'submitted')"))
-        with pytest.raises(RuntimeError, match=rf"business=11 \(required {BUSINESS_SCHEMA_VERSION}\)"):
-            await require_current_schema(manager)
-        await upgrade(manager)
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE scheduled_agent_runs SET script_event_content = 'check result'"))
-        await upgrade(manager)
-        async with engine.connect() as conn:
-            assert await conn.scalar(text("SELECT version FROM yuxi_schema_migrations WHERE domain='business'")) == 12
-            row = (await conn.execute(text("SELECT id, status, script_event_content FROM scheduled_agent_runs"))).one()
-            assert tuple(row) == ("existing-run", "submitted", "check result")
     finally:
         await drop_isolated_schema(schema, admin, engine)

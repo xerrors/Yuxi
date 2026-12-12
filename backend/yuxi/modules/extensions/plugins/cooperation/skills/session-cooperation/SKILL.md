@@ -1,14 +1,13 @@
 ---
 name: session-cooperation
-description: 创建协作会话、派发独立任务、交换消息和读取任务结果。
+description: 创建协作会话、派发任务、交换消息和汇总结果。
 ---
 
 # 会话协作
 
-- 多个任务可以独立完成时，使用 `create_session` 创建协作成员。子会话拥有独立历史；任务描述要写明目标、必要资料和交付要求。同一项目的会话共享 Workdir，跨项目任务使用目标自己的目录。
-- `create_session` 的 `name` 填单段名称。默认创建直属成员，`mode="root"` 创建独立顶层对话。省略 `agent_id` 时继承当前配置与实际模型。使用 `list_agents` 选择其他配置，用户的 `@agent:<id>` 提及可以提供候选 ID，实际调用以授权结果为准。审批模式沿用当前 Run 的选择。
-- 使用稳定的 `session_id` 寻址同用户、同 APP 的会话。路径用于本协作树内寻址。`list_sessions` 默认列出本项目会话，`scope="all"` 查询历史。
-- `submit_input` 按 FIFO 派发新任务并返回 `input_id`。`send_message` 投递消息，消息本身不会启动新任务。
-- 用 `wait()` 收取本轮直接派发的工作。只要有新结果就返回，`results` 也列出还在进行的任务。处理完结果后可以继续等。没有工作可等时直接返回。
-- 用 `wait(target=session_id)` 等指定会话当前这一轮结束，也可以用本树内的会话路径。目标空闲时直接返回。两种等待都让出执行名额。用户补充、定向发给你的消息和超时可以提前结束等待，先看 `reason`，再处理消息和任务结果。`get_result` 可以查询指定提交或轮次。
-- `cancel_turn` 停止指定轮次。父轮次结束后，成员继续各自的任务。成员应完成收到的任务，确需独立分工时再创建子会话。
+- 用 `create_session` 拆分独立任务。用可读的任务标题填写 `title`。成员不会继承父会话历史，任务说明要包含目标、资料和交付要求。同一项目共享工作目录，分工时避免同时修改同一文件。
+- 用户提及 `@agent:<id>` 时，用 `list_agents` 确认可用配置。会话用 `thread_id` 寻址，可从派发回执、消息来源或 `list_sessions` 取得。联系父会话使用身份中的 `parent_thread_id`。
+- 补充当前任务用 `send_message`。要单独收取结果，选 `mode="follow_up"`。需要对方知道进展时主动发消息。
+- 用 `wait()` 汇总本轮创建和派发的任务。先看 `reason`，再用 `results` 中的答复或错误。还有任务未完成时可继续等。只关心指定会话当前轮次时用 `wait(thread_id=...)`。
+- 回看某项工作用 `read_thread_messages(thread_id=..., input_id=...)`，也可用 `turn_id` 定位。
+- 父会话结束后，成员仍会继续工作。需要停止某轮时用 `cancel_turn`。

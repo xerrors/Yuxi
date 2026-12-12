@@ -109,25 +109,21 @@ class SessionRepository:
 
     async def lock_session_by_thread_id(self, thread_id: str) -> Session | None:
         """锁定线程根记录，串行化同一对话的调度决策。"""
-        # 身份键不变；允许树通知的外键键共享锁，避免 Session → 树锁反向等待。
+        # 身份键不变，允许引用本会话的外键检查并发执行。
         result = await self.db.execute(
             select(Session).where(Session.thread_id == thread_id).with_for_update(key_share=True).execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
-    async def lock_tree_sessions(self, *, tree_root_thread_id: str, uid: str, app_id: str | None) -> list[Session]:
-        """按固定次序锁定同一授权树，归档不能越过成员正在接收的输入。"""
-        return list(
-            (
-                await self.db.scalars(
-                    select(Session)
-                    .where(Session.tree_root_thread_id == tree_root_thread_id, Session.uid == uid, Session.app_id == app_id)
-                    .order_by(Session.thread_id)
-                    .with_for_update(key_share=True)
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
+    async def lock_tree_sessions(
+        self, *, tree_root_thread_id: str, uid: str, app_id: str | None, active_only: bool = False
+    ) -> list[Session]:
+        """按固定次序锁定授权树成员，整树控制只操作活跃会话，归档检查覆盖全树。"""
+        query = select(Session).where(Session.tree_root_thread_id == tree_root_thread_id, Session.uid == uid, Session.app_id == app_id)
+        if active_only:
+            query = query.where(Session.status == "active")
+        query = query.order_by(Session.thread_id).with_for_update(key_share=True).execution_options(populate_existing=True)
+        return list((await self.db.scalars(query)).all())
 
     async def has_unfinished_work(self, *, thread_ids: list[str], uid: str, app_id: str | None) -> bool:
         """判断单个 APP 作用域内指定会话的未结束工作。"""

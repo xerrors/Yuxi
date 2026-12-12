@@ -31,6 +31,23 @@
       <span v-else-if="status === 'incomplete'" class="event-state">已中断</span>
       <span v-else-if="waitReasonLabel" class="event-state">{{ waitReasonLabel }}</span>
     </div>
+    <ul v-if="waitResults.length" class="wait-results" aria-label="等待结果">
+      <li v-for="result in waitResults" :key="result.key" class="wait-result">
+        <div v-if="showResultTargets || result.status !== 'completed'" class="wait-result-heading">
+          <span v-if="showResultTargets">{{ result.name }}</span>
+          <span :class="{ 'wait-result-failed': result.status === 'failed' }">{{ result.label }}</span>
+        </div>
+        <details v-if="result.preview" class="wait-result-details" :open="defaultExpanded || undefined">
+          <summary>
+            <span class="wait-result-preview">{{ result.preview }}…</span>
+            <span class="wait-result-expand">展开结果</span>
+            <span class="wait-result-collapse">收起结果</span>
+          </summary>
+          <p class="wait-result-body">{{ result.body }}</p>
+        </details>
+        <p v-else-if="result.body" class="wait-result-body">{{ result.body }}</p>
+      </li>
+    </ul>
   </div>
 </template>
 
@@ -42,6 +59,7 @@ import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { getToolCallId, getToolCallStatus, parseToolCallArgs, parseToolCallResult } from '@/modules/session/model/toolCallProjection'
 import {
   COOPERATION_ACTIONS,
+  cooperationThreadId,
   getCooperationToolTargets,
   getCooperationWaitReason
 } from '@/modules/session/model/cooperationToolView'
@@ -64,12 +82,11 @@ const listSessions = computed(() => {
 })
 const listScope = computed(() => {
   const result = parseToolCallResult(props.toolCall)
-  // 旧回执没有范围字段，其契约是查询全部历史会话。
-  const scope = result?.scope || parseToolCallArgs(props.toolCall).scope || (listSessions.value ? 'all' : 'project')
+  const scope = result?.scope || parseToolCallArgs(props.toolCall).scope
+  if (!scope && listSessions.value) return ''
   return scope === 'all' ? '历史' : '本项目'
 })
 const waitReasonLabels = {
-  inputs_finished: '任务已结束',
   results_ready: '结果已就绪',
   nothing_to_wait_for: '本轮暂无待办任务',
   user_message: '收到用户补充',
@@ -78,7 +95,8 @@ const waitReasonLabels = {
 }
 const waitReasonLabel = computed(() => {
   const reason = getCooperationWaitReason(props.toolCall)
-  return reason === 'nothing_to_wait_for' && parseToolCallArgs(props.toolCall).target
+  const args = parseToolCallArgs(props.toolCall)
+  return reason === 'nothing_to_wait_for' && (args.thread_id || args.target)
     ? '目标空闲'
     : waitReasonLabels[reason]
 })
@@ -99,6 +117,35 @@ const targets = computed(() => {
 const waitingForDispatchedTasks = computed(() =>
   toolId.value === 'wait' && !targets.value.length && ['waiting', 'running'].includes(status.value)
 )
+
+const terminalLabels = { completed: '已完成', failed: '任务失败', cancelled: '已取消' }
+const waitResults = computed(() => {
+  if (toolId.value !== 'wait' || status.value !== 'completed') return []
+  const items = parseToolCallResult(props.toolCall)?.results
+  if (!Array.isArray(items)) return []
+
+  const shown = new Set()
+  return items.flatMap((item, index) => {
+    if (item?.terminal !== true || !Object.hasOwn(terminalLabels, item.status)) return []
+    // 同一轮次可能对应多条派发输入，正文只展示一次。
+    const key = item.turn_id ? `turn:${item.turn_id}` : `input:${item.input_id || index}`
+    if (shown.has(key)) return []
+    shown.add(key)
+
+    const value = item.status === 'completed' ? item.output : item.error?.message
+    const body = typeof value === 'string' && value.trim() ? value : (item.status === 'completed' ? '无正文' : '')
+    const excerpt = body.trimStart().split('\n', 4).join('\n').slice(0, 280).trimEnd()
+    return [{
+      key,
+      name: targets.value.find((target) => target.sessionId === cooperationThreadId(item))?.name || '会话',
+      status: item.status,
+      label: terminalLabels[item.status],
+      body,
+      preview: excerpt.length < body.trim().length ? excerpt : ''
+    }]
+  })
+})
+const showResultTargets = computed(() => targets.value.length > 1 || waitResults.value.length > 1)
 </script>
 
 <style scoped lang="less">
@@ -119,4 +166,39 @@ button.event-target {
   font: inherit; color: inherit; line-height: inherit; border: 0; padding: 0; background: transparent; cursor: pointer; text-align: left;
   &:focus-visible { outline: 2px solid var(--main-300); outline-offset: 2px; border-radius: 3px; }
 }
+.wait-results {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 2px 0 4px 7px;
+  padding: 3px 0 3px 15px;
+  border-inline-start: 1px solid var(--gray-200);
+}
+.wait-result { min-width: 0; }
+.wait-result-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+.wait-result-failed { color: var(--color-error-700); }
+.wait-result-body, .wait-result-preview {
+  margin: 0;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wait-result-details summary {
+  cursor: pointer;
+  list-style: none;
+  &:focus-visible { outline: 2px solid var(--main-300); outline-offset: 2px; }
+  &::-webkit-details-marker { display: none; }
+}
+.wait-result-preview { display: block; }
+.wait-result-expand, .wait-result-collapse { color: var(--main-600); }
+.wait-result-collapse, .wait-result-details[open] .wait-result-preview,
+.wait-result-details[open] .wait-result-expand { display: none; }
+.wait-result-details[open] .wait-result-collapse { display: inline; }
 </style>

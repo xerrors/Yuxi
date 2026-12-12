@@ -21,9 +21,8 @@ from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.attachments import readable_ready_prefix
 from yuxi.modules.agents.services.checkpoint_retention import purge_thread_checkpoint_history
-from yuxi.modules.agents.services.cooperation_notifications import notify_turn_state
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
-from yuxi.modules.agents.services.run_creation import create_turn_run
+from yuxi.modules.agents.services.run_creation import create_turn_run, steer_api_key_id
 from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.services.tracing import finish_turn_observation_if_terminal
@@ -158,7 +157,6 @@ async def settle_checkpoint(
             raise ValueError("等待终态的 Run 所有权已失效")
         await turn_repo.set_waiting(turn, run_id=run.id, waitpoint=waitpoint)
 
-        await notify_turn_state(db, run)
         return RunSettlement(status="interrupted", changed=True)
 
     if status == "completed" and turn.status == "running":
@@ -167,7 +165,6 @@ async def settle_checkpoint(
             raise ValueError("完成终态的 Run 所有权已失效")
         await turn_repo.set_terminal(turn, status="completed", result_run_id=run.id)
 
-        await notify_turn_state(db, run)
         return RunSettlement(status="completed", changed=True)
 
     if status in {"failed", "cancelled"}:
@@ -184,7 +181,6 @@ async def settle_checkpoint(
         await pause_pending_queue(db, agent_session)
         await turn_repo.set_terminal(turn, status=status)
 
-        await notify_turn_state(db, run)
         return RunSettlement(status=status, changed=True)
 
     raise ValueError(f"Turn 状态 {turn.status} 不能接受 Run 终态 {status}")
@@ -199,20 +195,35 @@ async def reconcile_expired_run(db: AsyncSession, *, run_id: str, now: datetime 
     if locked.turn.current_run_id == run.id:
         await pause_pending_queue(db, locked.agent_session)
         await AgentTurnRepository(db).set_terminal(locked.turn, status="failed")
-        await notify_turn_state(db, run)
     return run
 
 
 async def finish_run_lifecycle(run: AgentRun) -> None:
-    """按已提交状态清除取消信号、派发下一输入并结束 Turn observation。"""
+    """按已提交状态结束 Run 的清理和调度责任。"""
     if run.status == "cancelled":
         await clear_cancel_signal(run.id)
-    if run.status in {"completed", "failed", "cancelled"} and not run.runtime_cleanup_pending:
-        await dispatch_next_input(uid=run.uid, agent_slug=run.agent_slug, thread_id=run.thread_id)
+    if run.status in {"completed", "failed", "cancelled"}:
+        await try_wake_turn_result_waiters(run.turn_id)
+        if not run.runtime_cleanup_pending:
+            await dispatch_next_input(uid=run.uid, agent_slug=run.agent_slug, thread_id=run.thread_id)
     if run.status in TERMINAL_RUN_STATUSES:
         await finish_turn_observation_if_terminal(run.turn_id)
         # 终态后裁剪线程历史；失败只告警——checkpoint 不是业务事实，残留由每日清扫与脚本兜底。
         await purge_thread_checkpoint_history(run.thread_id)
+
+
+async def try_wake_turn_result_waiters(turn_id: str) -> None:
+    """轮次终态提交后复查相关等待，失败由周期扫描补偿。"""
+    from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
+
+    try:
+        async with pg_manager.get_async_session_context() as db:
+            waiting_turn_ids = await AgentTurnRepository(db).turn_result_waiters(turn_id)
+    except Exception:
+        logger.exception("Failed to find cooperation waiters: turn_id={}", turn_id)
+        return
+    for waiting_turn_id in waiting_turn_ids:
+        await try_recover_cooperation_wait(waiting_turn_id)
 
 
 async def complete_run_runtime_cleanup(run: AgentRun) -> AgentRun:
@@ -224,9 +235,9 @@ async def complete_run_runtime_cleanup(run: AgentRun) -> AgentRun:
         current.runtime_cleanup_pending = False
         if current.status == "cancelled" and turn.status == "cancelling" and turn.current_run_id == current.id:
             await AgentTurnRepository(db).set_terminal(turn, status="cancelled")
-            await notify_turn_state(db, current)
             settled_turn_id = turn.id
     if settled_turn_id is not None:
+        await try_wake_turn_result_waiters(settled_turn_id)
         await finish_turn_observation_if_terminal(settled_turn_id)
     return current
 
@@ -250,7 +261,7 @@ async def settle_waiting_cancel(*, thread_id: str, turn_id: str, uid: str, app_i
         run.runtime_cleanup_pending = False
         await _clear_waitpoint_checkpoint(run)
         await turns.set_terminal(turn, status="cancelled")
-        await notify_turn_state(db, run)
+    await try_wake_turn_result_waiters(turn_id)
     await finish_turn_observation_if_terminal(turn_id)
     return True
 
@@ -310,7 +321,13 @@ async def _consume_steer(*, db: AsyncSession, agent_session: Session, turn: Agen
     input_repo = AgentInputRepository(db)
     pending = batch[0]
     run = await create_turn_run(
-        db=db, agent_session=agent_session, turn=turn, source=pending, previous=previous, api_key_id=pending.api_key_id, input_batch=batch
+        db=db,
+        agent_session=agent_session,
+        turn=turn,
+        source=pending,
+        previous=previous,
+        api_key_id=steer_api_key_id(previous, batch),
+        input_batch=batch,
     )
     run_id = run.id
     messages = await input_repo.consume(inputs=batch, turn_id=turn.id, run_id=run_id)

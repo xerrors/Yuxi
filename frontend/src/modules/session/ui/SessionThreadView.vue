@@ -291,8 +291,7 @@ import { useSessionRuntimeStore } from '../model/sessionRuntime'
 import { useThreadTurnAction } from '../model/useThreadTurnAction'
 import { useAgentMentionConfig } from '../model/useAgentMentionConfig'
 import { useSessionMentionResources } from '../model/useSessionMentionResources'
-import { getToolCallId, parseToolCallResult } from '../model/toolCallProjection'
-import { collectCooperationTasks } from '../model/cooperationToolView'
+import { collectCooperationContext } from '../model/cooperationToolView'
 import { createThreadForContext } from '../model/threadCreation'
 import {
   isRunInterruptedConflict,
@@ -603,25 +602,11 @@ const {
 })
 const shouldSuppressRefsForApproval = () => Boolean(currentThreadState.value?.pendingInterrupt)
 
-const cooperationToolView = computed(() => {
-  const sessions = [
-    ...currentThreadMessages.value.flatMap((message) =>
-      (message.tool_calls || [])
-        .filter((call) => getToolCallId(call) === 'list_sessions')
-        .flatMap((call) => parseToolCallResult(call)?.sessions || [])
-    ),
-    ...props.cooperationMembers
-  ]
-  return {
-    sessions,
-    treeRootSessionId:
-      sessions.find((member) => member.session_id === currentChatId.value)?.tree_root_session_id ||
-      currentChatId.value,
-    tasks: collectCooperationTasks(currentThreadMessages.value),
-    openSession: (target) => emit('open-session', target),
-    openTree: () => emit('open-tree')
-  }
-})
+const cooperationToolView = computed(() => ({
+  ...collectCooperationContext(currentThreadMessages.value, props.cooperationMembers),
+  openSession: (target) => emit('open-session', target),
+  openTree: () => emit('open-tree')
+}))
 
 const isStreaming = computed(() => {
   const threadState = currentThreadState.value

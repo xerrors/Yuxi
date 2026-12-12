@@ -26,7 +26,7 @@ from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import send_openai_sse_response, serve_replay_handler
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.services.memory_history import MemoryHistoryService
+from yuxi.modules.agents.services.thread_history import ThreadHistoryService
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
@@ -208,13 +208,13 @@ async def test_each_execution_location_preserves_occurrence_results(e2e_client, 
                 update = await client.patch(path, headers=headers, json={"target": "new_once"})
                 assert update.json()["target"] == "new_once"
             if index == 4:
-                # 归档会撤回记忆读取权限，先核对同一会话的两个独立结果锚点。
+                # 归档会撤回普通历史读取权限，先核对同一会话的两个独立结果锚点。
                 async with AsyncSession(engine) as db:
                     session = await db.scalar(select(Session).where(Session.thread_id == threads[-1]))
                     recent = await ScheduledAgentRepository(db).recent_run_summaries(uid, session, job_id, 2)
                     assert {row["message_id"] for row in recent} == {anchor[2] for anchor in anchors.values() if anchor[0] == threads[-1]}
                     for row in recent:
-                        reply = await MemoryHistoryService(db).read_memory_messages(
+                        reply = await ThreadHistoryService(db).read_messages(
                             uid=uid, thread_id=row["thread_id"], message_id=row["message_id"], limit=1
                         )
                         [message] = reply["messages"]

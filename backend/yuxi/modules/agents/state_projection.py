@@ -59,17 +59,7 @@ def _coerce_interrupt_payload(info: Any) -> dict:
         return info
 
     payload = getattr(info, "value", None)
-    if isinstance(payload, dict):
-        return payload
-
-    questions = getattr(info, "questions", None)
-    source = getattr(info, "source", None)
-    result: dict[str, Any] = {}
-    if isinstance(questions, list):
-        result["questions"] = questions
-    if isinstance(source, str) and source.strip():
-        result["source"] = source
-    return result
+    return payload if isinstance(payload, dict) else {}
 
 
 def _build_tool_approval_payload(payload: dict) -> dict[str, Any] | None:

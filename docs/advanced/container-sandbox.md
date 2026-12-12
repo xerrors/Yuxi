@@ -6,7 +6,7 @@
 
 普通 Docker/Podman 与宿主共享内核，**不是**多租户强隔离。Container 模式只适合单租户部署、可信代码或本地开发；不可信用户代码应继续使用 Cube 的 Linux/KVM 隔离。本模式不引入 gVisor、Kata 或 Firecracker，也不承诺与 Cube 相同的隔离等级。
 
-只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Runner 使用独立数据库账号读取已登记的 Run 命令、复核执行归属并写入结果。容器查询和专用 Skill 获取使用内网 HTTP 和 Bearer token。配置见[部署指南](deployment.md#对话命令迁移)。
+只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Runner 使用独立数据库账号读取已登记的 Run 命令、复核执行归属并写入结果。容器查询和专用 Skill 获取使用内网 HTTP 和 Bearer token。配置见[沙盒数据库与密钥](deployment.md#沙盒数据库与密钥)。
 
 ## 配置
 
@@ -51,7 +51,7 @@ Workspace 用量扫描通过认证接口 `GET /v1/workspace-mount-owners` 读取
 
 部署 scope 由 Docker 宿主数据根派生。不同数据槽位可共享 Docker daemon，同一数据根使用一个 Runner。空闲会话仅保留临时容器，执行名额与每条命令的时限仍按配置独立约束。
 
-升级时进入维护窗口，停止接收新沙盒命令，在旧部署中排空命令及清理责任。再重启 API、Worker 和 Runner。Runner 独立清扫尚未回收的旧 Run 容器，并保留仍有命令或清理责任的实例。完整停机和数据库步骤见[部署指南](deployment.md#对话命令迁移)。
+升级时进入维护窗口，停止接收新沙盒命令，在旧部署中排空命令及清理责任。再重启 API、Worker 和 Runner。Runner 独立清扫尚未回收的旧 Run 容器，并保留仍有命令或清理责任的实例。完整停机和数据库步骤见[部署指南](deployment.md#_3-数据库与文件目录)。
 
 ## 远程 Skill 获取
 

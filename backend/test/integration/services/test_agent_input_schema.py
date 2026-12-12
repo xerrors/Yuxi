@@ -9,11 +9,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test.integration.services.agent_input_fixtures import (
     create_input_schema as _create_schema,
+)
+from test.integration.services.agent_input_fixtures import (
     drop_input_schema as _drop_schema,
 )
+from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
-from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
@@ -318,8 +320,7 @@ async def test_parent_and_child_usage_stays_in_its_own_turn() -> None:
                 agent_id="helper",
                 tree_root_thread_id=parent_session.thread_id,
                 parent_thread_id=parent_session.thread_id,
-                cooperation_name="helper",
-                cooperation_path="/root/helper",
+                title="helper",
                 status="active",
             )
             db.add(child_session)

@@ -62,7 +62,7 @@
             :style="{ paddingInlineStart: `${12 + Math.min(item.depth, 4) * 12}px` }"
             :aria-label="`打开会话 ${item.name}`"
             :aria-current="item.session.session_id === currentId ? 'true' : undefined"
-            :title="item.session.path"
+            :title="item.name"
             @click="$emit('open', item.session.session_id)"
           >
             <FallbackAvatar
@@ -138,19 +138,22 @@ const sessionStateKey = (session) => {
   }
   return states[session.turn_status] ? session.turn_status : 'idle'
 }
-const sessionRows = computed(() =>
-  props.sessions.map((session) => {
-    const depth = Math.max(0, (session.path || '').split('/').filter(Boolean).length - 1)
+const sessionRows = computed(() => {
+  // 接口按父节点在前的顺序返回成员，标题可重名或包含斜杠。
+  const depths = new Map()
+  return props.sessions.map((session) => {
+    const depth = session.parent_session_id ? (depths.get(session.parent_session_id) ?? 0) + 1 : 0
+    depths.set(session.session_id, depth)
     const stateKey = sessionStateKey(session)
     return {
       session,
       depth,
-      name: depth ? session.name || session.path.split('/').pop() : '主会话',
+      name: depth ? session.title || session.name || '协作会话' : '主会话',
       stateKey,
       state: states[stateKey]
     }
   })
-)
+})
 const pausedQueueCount = computed(
   () => props.sessions.filter((session) => session.has_pending_input && session.queue_paused).length
 )

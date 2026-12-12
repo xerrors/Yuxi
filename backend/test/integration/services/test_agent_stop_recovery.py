@@ -338,12 +338,12 @@ async def test_failure_before_model_preparation_finishes_cleanup_without_scan(se
     run = await start_input_run(sessions, running=False)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
-        current.input_payload = {"runtime": "invalid"}
+        current.input_payload = []
         await db.commit()
     await runner.process_agent_run({"job_try": 1}, run.id)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
-        assert current.status == "failed" and current.error_type == "invalid_runtime_payload"
+        assert current.status == "failed" and current.error_type == "invalid_input_payload"
         assert not current.runtime_cleanup_pending and current.worker_id is None
         assert (await db.get(AgentTurn, run.turn_id)).status == "failed"
 

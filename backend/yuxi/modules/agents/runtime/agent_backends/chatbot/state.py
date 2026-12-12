@@ -24,6 +24,5 @@ def merge_reported_cooperation_results(
 class ChatBotState(BaseState):
     """对话执行图与取消清理图共用的 checkpoint 状态。"""
 
-    cooperation_cursor: int
     reported_cooperation_results: NotRequired[Annotated[ReportedCooperationResults, merge_reported_cooperation_results]]
     resume_user_input: NotRequired[tuple[str, list[HumanMessage]] | None]

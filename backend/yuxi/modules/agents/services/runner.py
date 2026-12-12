@@ -492,11 +492,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         try:
             if not isinstance(run.input_payload, dict):
                 raise RunAdmissionRejected("invalid_input_payload", "run input_payload 必须是对象")
-            payload = run.input_payload
-            runtime = payload.get("runtime") or {}
-            if not isinstance(runtime, dict):
-                raise RunAdmissionRejected("invalid_runtime_payload", "run input_payload.runtime 必须是对象")
-
             input_messages = await _load_run_input_messages(run)
             if not input_messages:
                 raise RunAdmissionRejected("input_message_not_found", "运行任务缺少输入消息")

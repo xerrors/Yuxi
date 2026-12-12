@@ -6,12 +6,14 @@ import os
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
-from yuxi.infrastructure.postgres.schema import get_schema_versions, require_current_schema
+from yuxi.infrastructure.postgres.schema import require_current_schema
 from yuxi.migrations.agent_plugins import apply_plugin_migration, export_plugin_migration
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, create_schema_version_table, record_schema_version
 
@@ -60,7 +62,19 @@ async def create_legacy_schema(manager):
         await conn.execute(text("DROP TABLE session_commands"))
         await conn.execute(text("DROP TABLE workspace_usage"))
         await conn.execute(text("DROP TABLE workspace_recent_files"))
-        await conn.execute(text("ALTER TABLE sessions DROP COLUMN agent_state_view"))
+        await conn.execute(
+            text("""
+            ALTER TABLE sessions DROP COLUMN agent_state_view,
+                ADD COLUMN cooperation_name VARCHAR(64) NOT NULL DEFAULT 'root',
+                ADD COLUMN cooperation_path VARCHAR(1024) NOT NULL DEFAULT '/root',
+                ADD CONSTRAINT uq_sessions_tree_path UNIQUE(tree_root_thread_id, cooperation_path),
+                DROP CONSTRAINT ck_sessions_tree_shape,
+                ADD CONSTRAINT ck_sessions_tree_shape CHECK (
+                    (parent_thread_id IS NULL AND tree_root_thread_id=thread_id AND cooperation_path='/root')
+                    OR (parent_thread_id IS NOT NULL AND parent_thread_id<>thread_id)
+                )
+        """)
+        )
         await conn.execute(text("ALTER TABLE mcp_servers DROP COLUMN code_owned"))
         for field in ("tool_dependencies", "mcp_dependencies", "skill_dependencies"):
             await conn.execute(text(f"ALTER TABLE skills ADD COLUMN {field} JSON NOT NULL DEFAULT '[]'"))
@@ -78,10 +92,13 @@ async def assert_legacy_schema(conn):
 
 
 @pytest.mark.parametrize(
-    "versions",
-    [pytest.param({"business": 1, "knowledge": 2}, id="older-business")],
+    "versions,apply_error,apply_message",
+    [
+        pytest.param({"business": 1, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="older-business"),
+        pytest.param({"business": 3, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
+    ],
 )
-async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions):
+async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions, apply_error, apply_message):
     """混合或未发布版本在读取计划和写入前失败，源配置与表结构保持原样。"""
     schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_version_guard")
     try:
@@ -102,11 +119,10 @@ async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, ve
                     {"domain": domain, "version": version},
                 )
         review = tmp_path / "review"
-        error = r"插件迁移仅支持 v0\.8\.0"
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ValueError, match=r"插件迁移仅支持 v0\.8\.0"):
             await export_plugin_migration(manager, review)
         assert not review.exists()
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(apply_error, match=apply_message):
             await apply_plugin_migration(manager, review)
         async with engine.connect() as conn:
             assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == versions
@@ -191,6 +207,34 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
     }
     try:
         await create_legacy_schema(manager)
+        with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
+            await require_current_schema(manager)
+        snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
+        async with engine.begin() as conn:
+            await create_legacy_project(conn, "owner")
+            await conn.execute(
+                text("""
+                    INSERT INTO agents(slug,backend_id,name,pics,config_json,share_config,visibility,is_builtin,is_default,created_by)
+                    VALUES ('agent','ChatbotAgent','旧智能体','[]',CAST(:config AS JSON),'{}','private',false,false,'owner')
+                """),
+                {"config": json.dumps({"context": snapshot})},
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO sessions(thread_id,tree_root_thread_id,uid,agent_id,project_id,is_pinned,config_snapshot)
+                    VALUES ('thread','thread','owner','agent','project',false,CAST(:snapshot AS JSON))
+                """),
+                {"snapshot": json.dumps(snapshot)},
+            )
+            await conn.execute(
+                text("""
+                INSERT INTO sessions(thread_id,tree_root_thread_id,parent_thread_id,uid,agent_id,project_id,is_pinned,
+                                     title,cooperation_name,cooperation_path)
+                VALUES ('child','thread','thread','owner','agent','project',false,'用户改名','old','/root/old'),
+                       ('leaf','thread','child','owner','agent','project',false,NULL,'review','/root/old/review')
+            """)
+            )
+            await create_legacy_schedule(conn)
 
         for action, omit_models in (("export", "1"), ("export", "0"), ("apply", "0")):
             result = await asyncio.to_thread(
@@ -216,10 +260,11 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 }
             async with engine.connect() as conn:
                 assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == {
-                    "business": 5 if action == "apply" else 2,
+                    "business": 3 if action == "apply" else 2,
                     "knowledge": 2,
                 }
-        async with engine.connect() as conn:
+        await require_current_schema(manager)
+        async with engine.begin() as conn:
             assert (
                 await conn.scalar(
                     text(
@@ -240,40 +285,77 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 "SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() "
                 "AND table_name='sessions' AND column_name='agent_state_view'"
             )
-            assert await conn.scalar(projection_type) is None
-
-        with pytest.raises(RuntimeError, match="business=5"):
-            await require_current_schema(manager)
-        for module, version in (
-            ("agent_state_view", 6),
-            ("workspace_recent_files", 7),
-            ("workspace_usage", 8),
-            ("scheduled_task_targets", 9),
-            ("session_commands", 10),
-            ("planned_tasks", 12),
-            ("session_cooperation_plugin", 13),
-        ):
-            result = await asyncio.to_thread(
-                subprocess.run,
-                [sys.executable, "-c", script, f"yuxi.migrations.{module}"],
-                env=isolated_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            assert result.returncode == 0, result.stderr
-            assert await get_schema_versions(manager) == {"business": version, "knowledge": 2}
-        await require_current_schema(manager)
-        async with engine.connect() as conn:
             assert await conn.scalar(projection_type) == "jsonb"
+            assert not await conn.scalar(
+                text("""
+                SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema()
+                    AND table_name='sessions' AND column_name IN ('cooperation_name','cooperation_path')
+            """)
+            )
+            members = await conn.execute(
+                text("""
+                SELECT thread_id, parent_thread_id, tree_root_thread_id, title FROM sessions
+                WHERE parent_thread_id IS NOT NULL ORDER BY thread_id
+            """)
+            )
+            assert members.all() == [("child", "thread", "thread", "用户改名"), ("leaf", "child", "thread", "review")]
             assert await conn.scalar(text("SELECT count(*) FROM session_commands")) == 0
+            assert await conn.scalar(
+                text("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'session_commands'::regclass AND attname = 'workdir_path'")
+            )
+            assert await conn.scalar(text("SELECT config_json FROM agents WHERE slug='agent'")) == {"context": snapshot}
+            assert await conn.scalar(text("SELECT config_snapshot FROM sessions WHERE thread_id='thread'")) == snapshot
+            await assert_migrated_schedule(conn)
+            version_row = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+        await apply_plugin_migration(manager, review)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == version_row
     finally:
         await drop_isolated_schema(schema, admin, engine)
 
 
-@pytest.mark.parametrize("table,status", [("agent_runs", "running"), ("agent_inputs", "pending"), ("agent_turns", "waiting")])
-async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_path, table, status):
-    """待消费输入或可恢复 Turn 即使没有活动执行也不能升级。"""
+async def test_plugin_upgrade_rejects_old_cube_process_before_any_mutation(tmp_path):
+    """导出后出现旧版沙盒进程，apply 仍拒绝迁移并保留该进程的归属。"""
+    schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_legacy_command")
+    try:
+        await create_legacy_schema(manager)
+        review = tmp_path / "review"
+        await export_plugin_migration(manager, review)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("""
+                    INSERT INTO user_sandboxes (uid,generation,traffic_token,envd_token,state,operation_id,last_active_at)
+                    VALUES ('cube-user',1,'','','active','op',now())
+                """)
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO sandbox_commands (id,uid,generation,kind,pgid,phase,deadline)
+                    VALUES ('legacy-exec','cube-user',1,'file',NULL,'starting',now() + interval '1 minute')
+                """)
+            )
+        with pytest.raises(ValueError, match="排空旧版沙盒命令"):
+            await apply_plugin_migration(manager, review)
+        async with engine.connect() as conn:
+            await assert_legacy_schema(conn)
+            assert await conn.scalar(text("SELECT to_regclass('session_commands')")) is None
+            record = await conn.execute(text("SELECT kind,phase,pgid FROM sandbox_commands WHERE id='legacy-exec'"))
+            assert record.one() == ("file", "starting", None)
+    finally:
+        await drop_isolated_schema(schema, admin, engine)
+
+
+@pytest.mark.parametrize(
+    "table,status,cleanup_pending",
+    [
+        ("agent_runs", "running", False),
+        ("agent_inputs", "pending", False),
+        ("agent_turns", "waiting", False),
+        ("agent_runs", "cancelled", True),
+    ],
+)
+async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_path, table, status, cleanup_pending):
+    """存在可恢复执行或未完成清理时，升级保留源状态。"""
     schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_pending")
     try:
         await create_legacy_schema(manager)
@@ -291,8 +373,9 @@ async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_pat
             await conn.execute(
                 text("""INSERT INTO agent_runs(id,execution_seq,thread_id,runtime_scope_id,agent_slug,uid,status,turn_id,source,channel,
                 run_type,origin_metadata,input_payload,manifest,token_usage,runtime_cleanup_pending)
-                VALUES ('run',1,'thread','thread','agent','owner',:status,'turn','chat','web','chat','{}','{}','{}','{}',false)"""),
-                {"status": status if table == "agent_runs" else "interrupted"},
+                VALUES ('run',1,'thread','thread','agent','owner',:status,'turn','chat','web',
+                        'chat','{}','{}','{}','{}',:cleanup_pending)"""),
+                {"status": status if table == "agent_runs" else "interrupted", "cleanup_pending": cleanup_pending},
             )
             await conn.execute(
                 text("""INSERT INTO agent_inputs(id,thread_id,uid,agent_slug,kind,status,messages,attachment_file_ids,
@@ -301,15 +384,19 @@ async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_pat
                 CASE WHEN CAST(:status AS VARCHAR)='cancelled' THEN CURRENT_TIMESTAMP ELSE NULL END)"""),
                 {"status": status if table == "agent_inputs" else "cancelled"},
             )
-        with pytest.raises(ValueError, match="排空"):
+        with pytest.raises(ValueError, match="完成运行时清理" if cleanup_pending else "排空"):
             await export_plugin_migration(manager, tmp_path / "review")
         async with engine.connect() as conn:
             assert await conn.scalar(text(f"SELECT status FROM {table}")) == status
         assert not (tmp_path / "review").exists()
         async with engine.begin() as conn:
             terminal = "cancelled" if table == "agent_inputs" else "completed"
-            cancelled_at = ",cancelled_at=CURRENT_TIMESTAMP" if table == "agent_inputs" else ""
-            await conn.execute(text(f"UPDATE {table} SET status=:status{cancelled_at}"), {"status": terminal})
+            assignments = {
+                "agent_inputs": ",cancelled_at=CURRENT_TIMESTAMP",
+                "agent_runs": ",runtime_cleanup_pending=FALSE",
+                "agent_turns": "",
+            }
+            await conn.execute(text(f"UPDATE {table} SET status=:status{assignments[table]}"), {"status": terminal})
         plan = await export_plugin_migration(manager, tmp_path / "review")
         assert plan["configs"] == [] and plan["skills"] == []
     finally:
@@ -328,3 +415,70 @@ async def create_legacy_project(conn, uid):
         VALUES ('project',:uid,'implicit','work','managed')"""),
         {"uid": uid},
     )
+
+
+async def create_legacy_schedule(conn):
+    """登记成功接收但未结算的任务，以及没有接收回执的失败任务。"""
+    await conn.execute(
+        text("""
+            INSERT INTO scheduled_agent_jobs (
+                id,uid,creation_request_id,creation_intent_hash,project_id,agent_slug,name,prompt,tool_approval_mode,
+                cron_expression,timezone,enabled,next_run_at,created_at,updated_at
+            ) VALUES (
+                'job','owner','request','hash','project','agent','旧计划','开始','default',
+                '0 7 * * *','UTC',true,'2030-06-01T07:00:00Z',now(),now()
+            )
+        """)
+    )
+    await conn.execute(
+        text("""
+            INSERT INTO scheduled_agent_runs (
+                id,job_id,input_id,thread_id,trigger,occurrence_key,scheduled_for,project_id,agent_slug,session_title,prompt,
+                tool_approval_mode,status,error_message,created_at
+            ) VALUES
+                ('receipt-run','job','placeholder-a','thread','scheduled','first',now(),'project','agent','旧计划','开始',
+                 'default','failed','原派发失败',now()),
+                ('failed-run','job','placeholder-b','missing-thread','scheduled','second',now(),'project','agent','旧计划','开始',
+                 'default','failed','原派发失败',now())
+        """)
+    )
+    await conn.execute(
+        text("""
+            INSERT INTO agent_inputs (
+                id,thread_id,uid,agent_slug,kind,status,messages,attachment_file_ids,input_payload,source,channel,
+                external_id,origin_metadata,created_at,cancelled_at
+            ) VALUES (
+                'accepted-input','thread','owner','agent','follow_up','cancelled','[]','[]','{}','scheduled_agent','worker',
+                'receipt-run','{}',now(),now()
+            )
+        """)
+    )
+    await conn.execute(
+        text("""
+            INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,input_id,created_at)
+            VALUES ('receipt','receipt-run','owner','thread','yuxi.session.create','hash','accepted-input',now())
+        """)
+    )
+
+
+async def assert_migrated_schedule(conn):
+    """回读版本 3 的旧计划状态、历史归属和新项目约束。"""
+    job = await conn.execute(
+        text("""
+            SELECT target, project_id, enabled, cron_expression, next_run_at, check_script_path, max_trigger_count, trigger_count
+            FROM scheduled_agent_jobs WHERE id='job'
+        """)
+    )
+    assert job.one() == ("new", "project", True, "0 7 * * *", datetime(2030, 6, 1, 7, tzinfo=UTC), None, None, 0)
+    runs = await conn.execute(
+        text("SELECT id, target, project_id, status, input_id, error_message, script_event_content FROM scheduled_agent_runs ORDER BY id")
+    )
+    assert runs.all() == [
+        ("failed-run", "new", "project", "dispatch_failed", None, "原派发失败", None),
+        ("receipt-run", "new", "project", "submitted", "accepted-input", None, None),
+    ]
+    with pytest.raises(IntegrityError, match="ck_scheduled_agent_jobs_bound_project"):
+        async with conn.begin_nested():
+            await conn.execute(text("UPDATE scheduled_agent_jobs SET target='this_session', reuse_thread_id='thread', project_id=NULL"))
+    await conn.execute(text("UPDATE scheduled_agent_jobs SET project_id=NULL"))
+    assert await conn.scalar(text("SELECT project_id IS NULL FROM scheduled_agent_jobs WHERE id='job'")) is True

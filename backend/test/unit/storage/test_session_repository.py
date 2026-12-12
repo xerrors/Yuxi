@@ -11,7 +11,7 @@ import pytest_asyncio
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from yuxi.modules.agents.services.memory_history import MemoryHistoryService
+from yuxi.modules.agents.services.thread_history import ThreadHistoryService
 from yuxi.modules.agents.repositories.messages import MessageRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository, MAX_SESSION_TITLE_LENGTH
 from yuxi.modules.agents.models.runs import AgentRun
@@ -20,7 +20,7 @@ from yuxi.infrastructure.postgres.base import Base
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.messages import Message
 from yuxi.shared.datetime import utc_now
-from yuxi.modules.agents.services.memory_history import MEMORY_HISTORY_READ_RESPONSE_MAX_BYTES
+from yuxi.modules.agents.services.thread_history import HISTORY_READ_RESPONSE_MAX_BYTES
 from test.support.sqlite import create_utc_sqlite_engine
 
 pytestmark = pytest.mark.unit
@@ -210,7 +210,8 @@ async def test_model_audit_messages_are_hidden_from_history_and_message_count(se
     tool_audit = Message(
         session_record_id=agent_session.id,
         role="tool",
-        content="", extra_metadata={"output": "hidden tool output"},
+        content="",
+        extra_metadata={"output": "hidden tool output"},
         message_type="tool_audit",
         operation_id="tool-1",
         started_at=now,
@@ -577,24 +578,28 @@ async def _session(db, *, thread_id: str, uid: str = "user-1", metadata: dict | 
     return agent_session
 
 
-async def test_memory_search_includes_public_source_and_excludes_hidden_messages(session):
+async def test_thread_history_search_includes_public_source_and_excludes_hidden_messages(session):
     visible = await _session(session, thread_id="visible")
     other = await _session(session, thread_id="other", uid="user-2")
     public = await _session(session, thread_id="public", metadata={"source": "public_api"})
     child = await _session(session, thread_id="child")
+    other_app = await _session(session, thread_id="other-app")
+    other_app.app_id = "app-1"
     session.add_all(
         [
             Message(session_record_id=visible.id, role="user", content="needle visible", message_type="text"),
+            Message(session_record_id=visible.id, role="user", content="needle internal resume", message_type="resume"),
             Message(session_record_id=visible.id, role="tool", content="needle tool", message_type="text"),
             Message(session_record_id=visible.id, role="assistant", content="needle result", message_type="tool_result"),
             Message(session_record_id=other.id, role="user", content="needle other", message_type="text"),
             Message(session_record_id=public.id, role="user", content="needle public", message_type="text"),
             Message(session_record_id=child.id, role="assistant", content="needle child", message_type="text"),
+            Message(session_record_id=other_app.id, role="user", content="needle other app", message_type="text"),
         ]
     )
     await session.commit()
 
-    result = await MemoryHistoryService(session).search_memory_messages(uid="user-1", query="needle")
+    result = await ThreadHistoryService(session).search_messages(uid="user-1", query="needle")
 
     assert {item["thread_id"]: item["content"] for item in result["items"]} == {
         "visible": "needle visible",
@@ -606,20 +611,22 @@ async def test_memory_search_includes_public_source_and_excludes_hidden_messages
     assert all(set(item) == {"thread_id", "title", "message_id", "role", "content"} for item in result["items"])
 
 
-async def test_memory_read_uses_allowlist_and_only_explicit_toolcall_table(session):
+async def test_thread_history_read_limits_the_filtered_dialogue(session):
+    """调用声明、内部恢复记录和失败空占位不占默认的一条对话正文。"""
     agent_session = await _session(session, thread_id="visible")
-    assistant = Message(
-        session_record_id=agent_session.id,
-        role="assistant",
-        content="safe assistant",
-        message_type="text",
-        extra_metadata={"tool_calls": [{"args": {"secret": "METADATA-SECRET"}}]},
-        image_content="IMAGE-SECRET",
-    )
     session.add_all(
         [
             Message(session_record_id=agent_session.id, role="user", content="safe user", message_type="text"),
-            assistant,
+            Message(session_record_id=agent_session.id, role="assistant", content="safe assistant", message_type="text"),
+            Message(
+                session_record_id=agent_session.id,
+                role="assistant",
+                content="TOOL-CALL-CONTENT",
+                message_type="text",
+                extra_metadata={"tool_calls": [{"args": {"secret": "METADATA-SECRET"}}]},
+                image_content="IMAGE-SECRET",
+            ),
+            Message(session_record_id=agent_session.id, role="user", content="RESUME-CONTENT", message_type="resume"),
             Message(session_record_id=agent_session.id, role="tool", content="TOOL-ROLE-SECRET", message_type="text"),
             Message(
                 session_record_id=agent_session.id,
@@ -627,57 +634,30 @@ async def test_memory_read_uses_allowlist_and_only_explicit_toolcall_table(sessi
                 content="TOOL-TYPE-SECRET",
                 message_type="tool_result",
             ),
+            Message(
+                session_record_id=agent_session.id,
+                role="assistant",
+                content="",
+                message_type="text",
+                extra_metadata={"is_error": True},
+            ),
         ]
-    )
-    await session.flush()
-    session.add(
-        Message(
-            session_record_id=assistant.session_record_id,
-            turn_id=assistant.turn_id,
-            run_id=assistant.run_id,
-            role="tool",
-            message_type="tool_audit",
-            operation_id="call-1",
-            content="",
-            execution_status="completed",
-            started_at=assistant.created_at,
-            extra_metadata={"output": "TOOLCALL-OUTPUT", "source_model_message_id": assistant.id, "tool_name": "secret_tool", "input": {"secret": "TOOLCALL-INPUT"}},
-        )
     )
     await session.commit()
 
-    default_result = await MemoryHistoryService(session).read_memory_messages(uid="user-1", thread_id="visible")
-    explicit_result = await MemoryHistoryService(session).read_memory_messages(
-        uid="user-1",
-        thread_id="visible",
-        include_tools=True,
-    )
+    default_result = await ThreadHistoryService(session).read_messages(uid="user-1", thread_id="visible")
+    window = await ThreadHistoryService(session).read_messages(uid="user-1", thread_id="visible", limit=2)
 
     default_json = json.dumps(default_result, ensure_ascii=False)
-    explicit_json = json.dumps(explicit_result, ensure_ascii=False)
-    assert [item["content"] for item in default_result["messages"]] == ["safe user", "safe assistant"]
+    assert [item["content"] for item in default_result["messages"]] == ["safe assistant"]
+    assert [item["content"] for item in window["messages"]] == ["safe user", "safe assistant"]
     assert default_result["tool_calls"] == []
     assert "truncated" not in default_result
     assert all(set(item) == {"message_id", "role", "content"} for item in default_result["messages"])
-    assert "METADATA-SECRET" not in default_json
-    assert "IMAGE-SECRET" not in default_json
-    assert "TOOL-ROLE-SECRET" not in default_json
-    assert "TOOL-TYPE-SECRET" not in default_json
-    assert "METADATA-SECRET" not in explicit_json
-    assert "truncated" not in explicit_result["tool_calls"][0]
-    assert set(explicit_result["tool_calls"][0]) == {
-        "tool_call_id",
-        "name",
-        "input",
-        "output",
-        "status",
-        "error",
-    }
-    assert explicit_result["tool_calls"][0]["input"] == '{"secret":"TOOLCALL-INPUT"}'
-    assert explicit_result["tool_calls"][0]["output"] == "TOOLCALL-OUTPUT"
+    assert not any(marker in default_json for marker in ("-SECRET", "TOOL-CALL-CONTENT", "RESUME-CONTENT"))
 
 
-async def test_memory_read_enforces_utf8_and_final_response_budget(session):
+async def test_thread_history_read_enforces_utf8_and_final_response_budget(session):
     agent_session = await _session(session, thread_id="large")
     session.add_all(
         [
@@ -692,17 +672,73 @@ async def test_memory_read_enforces_utf8_and_final_response_budget(session):
     )
     await session.commit()
 
-    result = await MemoryHistoryService(session).read_memory_messages(uid="user-1", thread_id="large")
+    result = await ThreadHistoryService(session).read_messages(uid="user-1", thread_id="large", limit=20)
     encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    assert len(encoded) <= MEMORY_HISTORY_READ_RESPONSE_MAX_BYTES
+    assert len(encoded) <= HISTORY_READ_RESPONSE_MAX_BYTES
     assert result["truncated"] is True
     assert all(len(item["content"].encode("utf-8")) <= 8 * 1024 for item in result["messages"])
     assert len(b"".join(item["content"].encode("utf-8") for item in result["messages"])) <= 32 * 1024
 
 
-async def test_memory_tools_exclude_unproven_or_active_model_audits(session):
-    """历史与 Memory 两种读取入口都只公开终态 State 已证明的 Model 工具调用。"""
+async def test_thread_history_read_pins_archived_turn_within_its_app(session):
+    """授权后的历史查询可定位归档轮次，同用户的其他 APP 无权读取。"""
+    agent_session = await _session(session, thread_id="archived")
+    agent_session.app_id = "app-1"
+    agent_session.status = "archived"
+    session.add_all(
+        [
+            AgentTurn(id=turn_id, thread_id="archived", uid="user-1", app_id="app-1", status="cancelled")
+            for turn_id in ("turn-first", "turn-next")
+        ]
+    )
+    await session.flush()
+    session.add_all(
+        [
+            AgentRun(
+                id=f"run-{turn_id}",
+                thread_id="archived",
+                runtime_scope_id="archived",
+                agent_slug="main",
+                uid="user-1",
+                app_id="app-1",
+                status="cancelled",
+                turn_id=turn_id,
+                session_record_id=agent_session.id,
+                input_payload={},
+            )
+            for turn_id in ("turn-first", "turn-next")
+        ]
+    )
+    await session.flush()
+    reply = Message(
+        session_record_id=agent_session.id, run_id="run-turn-first", turn_id="turn-first", role="assistant", content="first reply"
+    )
+    session.add_all(
+        [
+            reply,
+            Message(
+                session_record_id=agent_session.id, run_id="run-turn-next", turn_id="turn-next", role="user", content="later user input"
+            ),
+        ]
+    )
+    await session.flush()
+    (await session.get(AgentRun, reply.run_id)).output_message_id = reply.id
+    (await session.get(AgentTurn, reply.turn_id)).result_run_id = reply.run_id
+    await session.commit()
+    service = ThreadHistoryService(session)
+
+    with pytest.raises(ValueError, match="任务不存在或不属于可读会话"):
+        await service.read_messages(uid="user-1", app_id="app-2", thread_id="archived", turn_id="turn-first")
+    with pytest.raises(ValueError, match="历史线程不存在或不可见"):
+        await service.read_messages(uid="user-1", app_id="app-1", thread_id="archived")
+
+    result = await service.read_messages(uid="user-1", app_id="app-1", thread_id="archived", turn_id="turn-first")
+    assert result["messages"] == [{"message_id": reply.id, "turn_id": "turn-first", "role": "assistant", "content": "first reply"}]
+
+
+async def test_thread_history_tools_exclude_unproven_or_active_model_audits(session):
+    """消息列表与历史工具都只公开终态 State 已证明的 Model 工具调用。"""
     agent_session = await _session(session, thread_id="audits")
     session.add_all(
         [
@@ -782,7 +818,15 @@ async def test_memory_tools_exclude_unproven_or_active_model_audits(session):
                 content="",
                 execution_status="completed",
                 started_at=message.created_at,
-                extra_metadata={"output": f"output-{message.content}", "source_model_message_id": message.id, "tool_name": "search", "input": {}},
+                extra_metadata={
+                    "output": {
+                        "content": [{"type": "text", "text": json.dumps({"text": f"output-{message.content}", "api_key": "OUTPUT-SECRET"})}]
+                    },
+                    "source_model_message_id": message.id,
+                    "tool_name": "search",
+                    "input": {"query": "public term", "Authorization": "INPUT-SECRET"},
+                    "error_message": json.dumps({"token": "ERROR-SECRET", "message": "failure"}),
+                },
             )
             for message in messages
         ]
@@ -795,7 +839,7 @@ async def test_memory_tools_exclude_unproven_or_active_model_audits(session):
     executions = await MessageRepository(session).list_tool_executions([history[0].id])
     assert executions[0].operation_id == "call-proven"
 
-    result = await MemoryHistoryService(session).read_memory_messages(
+    result = await ThreadHistoryService(session).read_messages(
         uid="user-1",
         thread_id="audits",
         include_tools=True,
@@ -803,6 +847,28 @@ async def test_memory_tools_exclude_unproven_or_active_model_audits(session):
 
     assert [message["content"] for message in result["messages"]] == ["proven"]
     assert [tool_call["tool_call_id"] for tool_call in result["tool_calls"]] == ["call-proven"]
+    [tool_call] = result["tool_calls"]
+    assert json.loads(tool_call["input"]) == {"query": "public term", "Authorization": "[REDACTED]"}
+    [block] = json.loads(tool_call["output"])
+    assert json.loads(block["text"]) == {"text": "output-proven", "api_key": "[REDACTED]"}
+    assert json.loads(tool_call["error"]) == {"token": "[REDACTED]", "message": "failure"}
+
+    reply = Message(
+        session_record_id=agent_session.id,
+        role="assistant",
+        content="最终答复",
+        message_type="text",
+        turn_id="turn-proven",
+        run_id="run-proven",
+    )
+    session.add(reply)
+    await session.flush()
+    (await session.get(AgentRun, reply.run_id)).output_message_id = reply.id
+    (await session.get(AgentTurn, reply.turn_id)).result_run_id = reply.run_id
+    await session.commit()
+    details = await ThreadHistoryService(session).read_messages(uid="user-1", thread_id="audits", turn_id="turn-proven", include_tools=True)
+    assert [message["content"] for message in details["messages"]] == ["最终答复"]
+    assert [tool_call["tool_call_id"] for tool_call in details["tool_calls"]] == ["call-proven"]
 
 
 async def test_new_session_persists_project_binding(session):

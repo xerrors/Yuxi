@@ -61,20 +61,20 @@ def test_approval_projection_keeps_approval_protocol():
 
 def _cooperation_interrupt(interrupt_id: str, **wait) -> SimpleNamespace:
     """构造带恢复 ID 的协作等待中断。"""
-    return SimpleNamespace(id=interrupt_id, value={"kind": "cooperation", "after_cursor": 0, **wait})
+    return SimpleNamespace(id=interrupt_id, value={"kind": "cooperation", **wait})
 
 
 def test_parallel_cooperation_waits_keep_every_interrupt_id():
     """并行等待聚合为一次恢复，每个等待保留自身中断 ID 与目标。"""
     first = _cooperation_interrupt("i-1", reported_result_keys=["turn:finished"], deadline="2026-10-24T00:00:00+00:00")
-    second = _cooperation_interrupt("i-2", target_turn_id="turn-2", after_cursor=3, deadline="2026-10-24T00:01:00+00:00")
+    second = _cooperation_interrupt("i-2", target_turn_id="turn-2", deadline="2026-10-24T00:01:00+00:00")
     result = build_pending_interrupt_payload([first, second], "thread-1")
     assert result == {
         "status": "cooperation_waiting",
         "thread_id": "thread-1",
         "waits": [
-            {"interrupt_id": "i-1", "reported_result_keys": ["turn:finished"], "after_cursor": 0, "deadline": "2026-10-24T00:00:00+00:00"},
-            {"interrupt_id": "i-2", "target_turn_id": "turn-2", "after_cursor": 3, "deadline": "2026-10-24T00:01:00+00:00"},
+            {"interrupt_id": "i-1", "reported_result_keys": ["turn:finished"], "deadline": "2026-10-24T00:00:00+00:00"},
+            {"interrupt_id": "i-2", "target_turn_id": "turn-2", "deadline": "2026-10-24T00:01:00+00:00"},
         ],
     }
     waitpoint = svc._waitpoint_from_interrupt(result, "run-1")
@@ -121,7 +121,7 @@ def test_cooperation_wait_requires_a_recorded_target_or_dispatch_scope():
     """缺少等待范围的 checkpoint 不能发布为可恢复的等待点。"""
     wait = _cooperation_interrupt("i-1", deadline="2026-10-24T00:00:00+00:00")
     with pytest.raises(ValueError, match="target_turn_id"):
-        svc.build_pending_interrupt_payload([wait], "thread-1")
+        build_pending_interrupt_payload([wait], "thread-1")
 
 
 def test_extract_interrupts_collects_all_pending_waits():
