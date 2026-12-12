@@ -30,6 +30,7 @@ from yuxi.modules.agents.repositories.definitions import DEFAULT_SHARE_CONFIG
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services import browser_takeover as takeover
+from yuxi.modules.agents.services import checkpoint_state
 from yuxi.modules.agents.services import sandbox_browser as browser_view
 from yuxi.modules.agents.services.checkpoint_state import build_agent_state_projection, get_agent_state_view
 from yuxi.modules.agents.services.public_resources import public_waitpoint
@@ -781,7 +782,7 @@ async def test_product_takeover_uses_same_ticket_link_and_keeps_turn(app_takeove
         assert await db.scalar(select(AgentRun.id).where(AgentRun.resume_from_run_id == app.run_id)) is None
 
 
-async def test_takeover_public_projections_exclude_private_and_unknown_fields(app_takeover):
+async def test_takeover_public_projections_exclude_private_and_unknown_fields(app_takeover, monkeypatch):
     """真实 PG 保存私有等待点；公开等待点、持久面板及旧缓存读取均按白名单。"""
     app = app_takeover
     thread_id = app.thread_id
@@ -819,10 +820,25 @@ async def test_takeover_public_projections_exclude_private_and_unknown_fields(ap
         # 已持久化的旧面板即使含未知私有字段，读取时也必须再次投影。
         session.agent_state_view = {**session.agent_state_view, "interrupt": interrupt}
         await db.commit()
+
+    async def cached_checkpoint(*_args, **_kwargs):
+        """隔离 checkpoint oracle，只证明缓存过滤，不修改生产授权。"""
+        return "checkpoint-fixture"
+
+    # 面板缓存只在 interrupted Run 与 waiting Turn 上给出中断；本例临时对齐后恢复，后续真实 HTTP 仍按运行轮次执行。
+    monkeypatch.setattr(checkpoint_state, "get_latest_root_checkpoint_id", cached_checkpoint)
+    async with app.gateway.sessions() as db:
+        await db.execute(update(AgentRun).where(AgentRun.id == app.run_id).values(status="interrupted"))
+        await db.execute(update(AgentTurn).where(AgentTurn.id == app.turn_id).values(status="waiting"))
+        await db.commit()
     async with app.gateway.sessions() as db:
         user = await db.scalar(select(User).where(User.uid == "end-user"))
         view = await get_agent_state_view(thread_id=thread_id, current_user=user, db=db, app_id="fixture-app", include_relations=False)
         assert view["interrupt"] == {**expected_interrupt, "run_id": app.run_id}
+    async with app.gateway.sessions() as db:
+        await db.execute(update(AgentRun).where(AgentRun.id == app.run_id).values(status="running"))
+        await db.execute(update(AgentTurn).where(AgentTurn.id == app.turn_id).values(status="running"))
+        await db.commit()
 
     snapshot = await app.gateway.http.get(app.public, headers=app.headers)
     assert snapshot.status_code == 200, snapshot.text
@@ -887,8 +903,14 @@ async def test_takeover_rejects_other_key_and_revoked_original_key(app_takeover)
             )
         )
         await db.commit()
-    wrong = await app.gateway.http.get(app.public, headers={**app.headers, "Authorization": "Bearer " + key})
-    assert wrong.status_code == 403 and "原身份" in wrong.text and "ticket=" not in wrong.text
+    other_headers = {**app.headers, "Authorization": "Bearer " + key}
+    wrong = await app.gateway.http.get(app.public, headers=other_headers)
+    assert wrong.status_code == 200, wrong.text
+    assert not urlsplit(wrong.json()["yuxi"]["waitpoint"]["url"]).fragment and "ticket=" not in wrong.text
+    other_authorize = await app.gateway.http.post(
+        app.public + "/browser-takeover/authorize", headers=other_headers, json={"waitpoint_id": app.waitpoint["id"]}
+    )
+    assert other_authorize.status_code == 403 and "原身份" in other_authorize.text
     snapshot = await app.gateway.http.get(app.public, headers=app.headers)
     ticket = urlsplit(snapshot.json()["yuxi"]["waitpoint"]["url"]).fragment.removeprefix("ticket=")
     token = "5" * 64

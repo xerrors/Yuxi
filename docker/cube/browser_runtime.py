@@ -258,8 +258,13 @@ def main() -> int:
                 raise ViewError("invalid request")
         reply = asyncio.run(request(home, action, data))
     except FileNotFoundError:
-        statuses = {"status": "not_connected", "bridge_status": "unbound", "bridge_stop": "unbound"}
-        reply = {"status": statuses.get(action, "failed")}
+        # 冷 VM 未创建专用账号目录时，接管回执需与在线 describe 的离线形状一致，不能让调用方把缺字段当异常。
+        if action in {"bridge_status", "bridge_stop"}:
+            reply = {"status": "unbound", "active": False}
+        elif action == "status":
+            reply = {"status": "not_connected"}
+        else:
+            reply = {"status": "failed"}
     except (Error, OSError, ValueError, KeyError, TypeError, ViewError):
         reply = {"status": "failed"}
     sys.stdout.buffer.write(json_bytes(reply))

@@ -7,8 +7,9 @@ import sys
 from inspect import Parameter, Signature
 from pathlib import Path
 
-LAUNCHER_SHA256 = "b75f17d21ecf03ed9573c2cdf3828a663b31d46bb2b0a114547c792057d17bed"
-WORKER_SHA256 = "7e16815421d9256d2bd3c01aec930d86e2fbea06ff6930e6f23fcb879ba1965f"
+# 客户端与 worker 取自信文档固定的公开提交 8dcac0e5ed439cd9db139c0d6de0ad55b643b029 构建产物，而非官方 0.5.5 tar。
+LAUNCHER_SHA256 = "acc57694eca759c96fdb99eac2c0daa1a8c235728f8e817a15ea2597270c00ec"
+WORKER_SHA256 = "6b37e38c2a47adcb4f65cff19d9493d6f4f339b4af2db7edc0fe9d3fc4d3f89c"
 
 
 def install(installation: Path) -> None:

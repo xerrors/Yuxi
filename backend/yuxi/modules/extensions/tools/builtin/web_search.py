@@ -1,6 +1,5 @@
 """稳定注册网页工具，供应商与凭据在执行时解析。"""
 
-
 from yuxi.modules.agents.tool_results import ControlledToolError
 from yuxi.modules.extensions.tools.registry import tool
 from yuxi.modules.extensions.web.schemas import FetchInput, SearchInput

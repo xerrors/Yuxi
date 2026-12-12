@@ -6,9 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from yuxi.modules.sandbox.cube.guest import GUEST_ACCOUNT, GUEST_PYTHON
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import BrowserBinding
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
+from yuxi.modules.sandbox.cube.guest import GUEST_ACCOUNT, GUEST_PYTHON
 from yuxi.shared.errors import StateConflictError, UpstreamError
 
 CLIENT = "/opt/yuxi-managed-browser/abridge-client-browser"

@@ -1,9 +1,12 @@
-"""Guest viewer 的协议边界、租约和私有 IPC 回归，不依赖共享浏览器。"""
+"""Guest viewer 与运行时入口的协议边界、租约、私有 IPC 及冷启动回归。"""
 
 import asyncio
 import importlib.util
 import io
+import json
 import struct
+import sys
+import types
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 MODULE = Path(__file__).resolve().parents[4] / "docker/cube/browser_view.py"
+RUNTIME = Path(__file__).resolve().parents[4] / "docker/cube/browser_runtime.py"
 SPEC = importlib.util.spec_from_file_location("browser_view_guest", MODULE)
 view = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(view)
@@ -542,3 +546,52 @@ async def test_held_key_tracking_is_bounded_and_releases_each_key(guest):
     assert {struct.unpack("!BBHI", releases[offset : offset + 8]) for offset in range(0, len(releases), 8)} == {
         (4, 0, 0, key) for key in range(256)
     }
+
+
+@pytest.fixture
+def runtime_entry(monkeypatch):
+    """在不含 Playwright 的测试进程里加载 guest 运行时入口，只替身第三方导入。"""
+    sync_api = types.ModuleType("playwright.sync_api")
+
+    class Unavailable(Exception):
+        """替代 Playwright Error，入口测试不启动真实浏览器。"""
+
+    sync_api.Error = Unavailable
+    sync_api.sync_playwright = lambda: Unavailable
+    package = types.ModuleType("playwright")
+    package.sync_api = sync_api
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    spec = importlib.util.spec_from_file_location("browser_runtime_guest", RUNTIME)
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    # 入口按镜像布局自举 sys.path 并导入同目录查看模块，加载后撤销以免污染同进程的其它测试。
+    sys.path.remove(str(RUNTIME.parent))
+    monkeypatch.delitem(sys.modules, "browser_view", raising=False)
+    return runtime
+
+
+@pytest.mark.parametrize(
+    "action,reply,code",
+    [
+        ("bridge_status", {"status": "unbound", "active": False}, 0),
+        ("bridge_stop", {"status": "unbound", "active": False}, 0),
+        ("status", {"status": "not_connected"}, 0),
+        ("bridge_start", {"status": "failed"}, 1),
+    ],
+)
+def test_cold_vm_without_private_home_keeps_client_reply_shape(runtime_entry, monkeypatch, action, reply, code):
+    """账号目录尚未创建时，接管回执与在线 describe 的离线形状一致，原生状态与失败退出码不变。"""
+
+    def missing_home(*, create: bool = False):
+        """冷 VM 上专用账号目录还不存在。"""
+        raise FileNotFoundError
+
+    output = io.BytesIO()
+    monkeypatch.setattr(runtime_entry, "managed_home", missing_home)
+    monkeypatch.setattr(runtime_entry.os, "umask", lambda _mode: 0o077)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+    monkeypatch.setattr(runtime_entry.sys, "argv", [str(RUNTIME), action])
+    monkeypatch.setattr(runtime_entry.sys, "stdout", SimpleNamespace(buffer=output))
+    assert runtime_entry.main() == code
+    assert json.loads(output.getvalue()) == reply
