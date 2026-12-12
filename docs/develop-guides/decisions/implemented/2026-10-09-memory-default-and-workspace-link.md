@@ -4,6 +4,8 @@
 类型：feature
 Owner：backend/yuxi/modules/identity/preferences.py
 
+2026-12-12 更新：平台已将聊天历史和长期记忆拆分，长期记忆改为默认关闭，保留用户已保存的开关选择和文件查看入口。下文记录原决定。详见[会话历史工具的决定](./2026-12-11-session-cooperation-plugin.md)。
+
 ## 问题
 
 Memory 的用户配置默认关闭，账户设置缺少直接查看记忆文件的入口。

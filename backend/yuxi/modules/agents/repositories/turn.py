@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import aliased, defer
 
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.messages import MODEL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.input import cooperation_dispatch_condition
 from yuxi.modules.agents.repositories.pagination import order_page
 from yuxi.shared.datetime import utc_now
 
@@ -51,8 +53,6 @@ class AgentTurnRepository:
             .order_by(AgentTurn.thread_id, AgentTurn.created_at.desc(), AgentTurn.id.desc())
             .subquery()
         )
-        from sqlalchemy.orm import aliased
-
         turn = aliased(AgentTurn, latest)
         pending = (
             select(AgentInput.thread_id, func.count().label("count"))
@@ -141,6 +141,43 @@ class AgentTurnRepository:
             )
         )
         return result.scalar_one_or_none()
+
+    async def turn_result_waiters(self, turn_id: str) -> list[str]:
+        """找出等指定终态轮次或直接派发过该任务的同作用域协作等待。"""
+        settled = aliased(AgentTurn)
+        dispatchers = (
+            select(AgentRun.turn_id)
+            .join(AgentInput, cooperation_dispatch_condition(AgentRun))
+            .where(
+                AgentInput.turn_id == settled.id,
+                AgentRun.uid == settled.uid,
+                AgentRun.app_id.is_not_distinct_from(settled.app_id),
+            )
+            .correlate(settled)
+        )
+        waits = cast(AgentTurn.waitpoint["waits"], JSONB)
+        query = (
+            select(AgentTurn.id)
+            .join(
+                settled,
+                and_(
+                    settled.id == turn_id,
+                    settled.status.in_(("completed", "failed", "cancelled")),
+                    AgentTurn.uid == settled.uid,
+                    AgentTurn.app_id.is_not_distinct_from(settled.app_id),
+                ),
+            )
+            .where(
+                AgentTurn.status == "waiting",
+                AgentTurn.waitpoint["kind"].as_string() == "cooperation",
+                or_(
+                    waits.contains([{"target_turn_id": turn_id}]),
+                    and_(waits.contains([{"reported_result_keys": []}]), AgentTurn.id.in_(dispatchers)),
+                ),
+            )
+            .order_by(AgentTurn.id)
+        )
+        return list(await self.db.scalars(query))
 
     async def list_page(
         self,

@@ -150,7 +150,6 @@ def run():
         "_build_middlewares",
         "create_agent",
         "create_memory_middleware",
-        "create_cooperation_middleware",
     ):
         wrap(graph, name)
     wrap(graph, "get_langgraph_checkpointer")

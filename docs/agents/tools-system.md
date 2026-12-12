@@ -32,6 +32,8 @@ def example_tool(text: str) -> str:
 | 工具 | 作用 |
 | --- | --- |
 | `ask_user_question` | 等待用户回答交互式问题 |
+| `search_thread_messages` | 搜索当前用户和 APP 下活跃会话的正文，返回摘要、会话 ID 和消息 ID |
+| `read_thread_messages` | 读取会话消息，或按轮次和输入回执查询任务答复 |
 | `ocr_parse_file` | 把工作区中受支持的 PDF、Office 或图片转换为 Markdown |
 | `present_artifacts` | 展示当前用户可见的文件产物 |
 | `web_search` | 使用已配置的 Tavily、DeepSeek 或豆包 Custom 搜索网页 |
@@ -42,6 +44,14 @@ def example_tool(text: str) -> str:
 `present_artifacts` 接受绝对路径列表 `filepaths`，显示文件卡片，支持详情预览、下载和保存到个人空间。对话内的图片展示由内置 `chat-widgets` Skill 的 Image 或 ImageGroup 直接展示，可选短语叠放在图片左下角；path 使用当前用户可见的沙盒虚拟绝对路径。前端经当前会话鉴权读取图片，无需先登记交付物。
 
 图片生成方法由普通内置 `image-gen` Skill 提供，正文说明沙盒执行、文件位置及 `chat-widgets` 展示方式；交付物工具由智能体直接选择，不需要插件激活。
+
+## 会话历史工具
+
+平台为每个正常运行的智能体提供这两个基础工具。关闭长期记忆、未选择协作插件时也能引用对话。执行时平台核实当前 Run 和 Worker 租约，按会话所属用户和 APP 限定读取范围。
+
+- `search_thread_messages(query)` 默认返回 5 条匹配摘要，最多 10 条。
+- `read_thread_messages(thread_id)` 默认返回最近一条用户消息或未调用工具的助手消息。`limit` 可设为 1–20，`message_id` 用于定位搜索命中。需要查看工具调用和结果时传 `include_tools=true`。
+- 普通读取限活跃会话。传 `turn_id` 或 `input_id` 可定位指定任务，包括已归档会话中的任务。默认返回该轮最终答复与任务状态，尚无答复时消息列表为空。详见[会话协作](./session-cooperation.md#工具与用户操作)。
 
 ## 内置工具：向用户提问
 

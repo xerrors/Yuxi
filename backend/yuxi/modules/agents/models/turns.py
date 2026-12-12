@@ -65,3 +65,8 @@ class AgentTurn(Base):
             initially="DEFERRED",
         ),
     )
+
+    @property
+    def waiting_for_cooperation(self) -> bool:
+        """当前轮次停在可由消息唤醒的协作等待点。"""
+        return self.status == "waiting" and (self.waitpoint or {}).get("kind") == "cooperation"

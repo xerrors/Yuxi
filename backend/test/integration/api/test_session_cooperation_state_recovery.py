@@ -7,17 +7,16 @@ import uuid
 
 import pytest
 import pytest_asyncio
-
-from yuxi.infrastructure.postgres.models import load_models
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
-from yuxi.modules.agents.models.cooperation import CooperationEvent, CooperationRuntime
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.workspace.models import Project
 from yuxi.shared.datetime import utc_now
 
@@ -95,8 +94,7 @@ async def test_cooperation_observation_and_root_archive_preserve_scope_and_live_
                 status="active",
                 tree_root_thread_id=parent_thread,
                 parent_thread_id=parent_thread,
-                cooperation_name="worker",
-                cooperation_path="/root/worker",
+                title="worker",
             )
             db.add(parent)
             await db.flush()
@@ -153,7 +151,7 @@ async def test_cooperation_observation_and_root_archive_preserve_scope_and_live_
                     status="completed",
                     finished_at=utc_now(),
                     created_by_run_id=parent_id,
-                    input_payload={"runtime": {"tool_call_id": "start-probe"}},
+                    input_payload={},
                 )
             )
             await db.commit()
@@ -169,6 +167,7 @@ async def test_cooperation_observation_and_root_archive_preserve_scope_and_live_
         assert summary.status_code == 200, summary.text
         snapshot = summary.json()
         assert "agent_state" not in snapshot and "next_cursor" not in snapshot
+        assert member["parent_session_id"] == parent_thread and member["path"] == "/root/worker"
         assert {row["session_id"] for row in snapshot["sessions"]} == {parent_thread, child_thread}
         assert all("output" not in row for row in snapshot["sessions"])
         child_run_url = f"/api/v1/agents/sessions/{child_thread}/runs/{child_id}"
@@ -310,7 +309,6 @@ async def test_tree_resume_rejects_unconfirmed_cleanup_without_mutating_queue(te
             await db.execute(delete(AgentInputReceipt).where(AgentInputReceipt.thread_id == thread_id))
             await db.execute(delete(AgentInput).where(AgentInput.thread_id == thread_id))
             await db.execute(update(AgentTurn).where(AgentTurn.thread_id == thread_id).values(current_run_id=None, result_run_id=None))
-            await db.execute(delete(CooperationEvent).where(CooperationEvent.tree_root_thread_id == thread_id))
             await db.execute(delete(AgentRun).where(AgentRun.thread_id == thread_id))
             await db.execute(delete(AgentTurn).where(AgentTurn.thread_id == thread_id))
             await db.execute(delete(CooperationRuntime).where(CooperationRuntime.tree_root_thread_id == thread_id))
@@ -354,8 +352,7 @@ async def test_web_input_origins_and_navigation_reject_other_users(test_client, 
                     agent_id="origin-test",
                     tree_root_thread_id=root_id,
                     parent_thread_id=root_id,
-                    cooperation_path="/root/member",
-                    cooperation_name="member",
+                    title="member",
                 )
             )
             await db.flush()

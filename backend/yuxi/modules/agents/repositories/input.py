@@ -16,6 +16,17 @@ from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.shared.datetime import utc_now
 
 
+def cooperation_dispatch_condition(source_run):
+    """派发归属取原始提交意图，后续转为 steer 不改变归属。旧协作输入均为派发。"""
+    return and_(
+        AgentInput.source == "cooperation",
+        AgentInput.origin_metadata["cooperation_dispatch"].as_boolean().is_not(False),
+        AgentInput.origin_metadata["created_by_run_id"].as_string() == source_run.id,
+        AgentInput.uid == source_run.uid,
+        AgentInput.app_id.is_not_distinct_from(source_run.app_id),
+    )
+
+
 class AgentInputRepository:
     """所有调度变更由调用方持有 Session 锁和事务。"""
 
@@ -227,6 +238,12 @@ class AgentInputRepository:
             await self.db.execute(update(AgentAttachment).where(AgentAttachment.input_id == item.id).values(message_id=projected[-1].id))
         await self.db.flush()
         return projected
+
+    async def dispatching_turn_id(self, input_id: str) -> str | None:
+        """查找协作任务的派发轮次，排队时取消的输入没有目标轮次。"""
+        return await self.db.scalar(
+            select(AgentRun.turn_id).join(AgentInput, cooperation_dispatch_condition(AgentRun)).where(AgentInput.id == input_id)
+        )
 
     async def cancel(self, input_item: AgentInput) -> AgentInput:
         """仅取消选中的待消费输入，保留正文与附件身份。"""

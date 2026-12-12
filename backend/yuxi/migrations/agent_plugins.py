@@ -15,8 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.infrastructure.filesystem import open_regular_file_fd
 from yuxi.infrastructure.postgres.manager import PostgresManager
 from yuxi.infrastructure.postgres.models import load_models
-from yuxi.infrastructure.postgres.schema import get_schema_versions
+from yuxi.infrastructure.postgres.schema import get_schema_versions, require_workspace_schema
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
+from yuxi.migrations.business_v3 import upgrade_business_schema
 from yuxi.migrations.schema import schema_migration_lock
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
@@ -38,7 +39,7 @@ from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 SOURCE_SCHEMA_VERSIONS = {"business": 2, "knowledge": 2}
-TARGET_SCHEMA_VERSIONS = {"business": 5, "knowledge": 2}
+TARGET_SCHEMA_VERSIONS = {"business": 3, "knowledge": 2}
 DEPENDENCY_FIELDS = ("tool_dependencies", "mcp_dependencies", "skill_dependencies")
 BUILTIN_DEPENDENT_SKILLS = {"image-gen", "deep-research", "knowledge-base"}
 
@@ -69,6 +70,7 @@ async def apply_plugin_migration(manager: PostgresManager, source: Path) -> None
     async with schema_migration_lock(manager):
         versions = await get_schema_versions(manager)
         if versions == TARGET_SCHEMA_VERSIONS:
+            await require_workspace_schema(manager)
             return
         _require_source_schema(versions)
         reviewed = json.loads((source / "plan.json").read_text(encoding="utf-8"))
@@ -76,7 +78,10 @@ async def apply_plugin_migration(manager: PostgresManager, source: Path) -> None
             async with manager.async_engine.begin() as conn:
                 # 阻止迁移期间提交新输入、执行或配置；服务仍必须先离线。
                 await conn.execute(
-                    text("LOCK TABLE agent_turns, agent_runs, agent_inputs, agents, sessions, skills, mcp_servers IN ACCESS EXCLUSIVE MODE")
+                    text("""
+                    LOCK TABLE agent_turns, agent_runs, agent_inputs, agents, sessions, skills, mcp_servers, sandbox_commands
+                    IN ACCESS EXCLUSIVE MODE
+                    """)
                 )
                 get_plugins.cache_clear()
                 get_plugins()
@@ -122,6 +127,7 @@ async def apply_plugin_migration(manager: PostgresManager, source: Path) -> None
                     text("UPDATE mcp_servers SET code_owned=TRUE WHERE id = ANY(:ids)"),
                     {"ids": list(current["legacy_builtin_mcps"].values())},
                 )
+                await upgrade_business_schema(conn)
                 await conn.execute(
                     text("UPDATE yuxi_schema_migrations SET version=:version, applied_at=CURRENT_TIMESTAMP WHERE domain='business'"),
                     {"version": TARGET_SCHEMA_VERSIONS["business"]},
@@ -147,12 +153,16 @@ async def _build_plan(conn, *, legacy_builtins: tuple[str, ...], validate_deploy
     from yuxi.modules.extensions.plugins.registry import REGISTERED_PLUGINS
 
     active = await conn.scalar(
-        text("SELECT count(*) FROM agent_runs WHERE status <> ALL(:terminal)"), {"terminal": list(AGENT_RUN_TERMINAL_STATUSES)}
+        text("SELECT count(*) FROM agent_runs WHERE status <> ALL(:terminal) OR runtime_cleanup_pending"),
+        {"terminal": list(AGENT_RUN_TERMINAL_STATUSES)},
     )
     pending = await conn.scalar(text("SELECT count(*) FROM agent_inputs WHERE status='pending'"))
     resumable = await conn.scalar(text("SELECT count(*) FROM agent_turns WHERE status IN ('running', 'waiting', 'cancelling')"))
     if active or pending or resumable:
-        raise ValueError("请先排空非终态 Run、待消费 Input 和可恢复 Turn，再执行插件迁移")
+        raise ValueError("请先排空非终态 Run、待消费 Input 和可恢复 Turn，并完成运行时清理，再执行插件迁移")
+    # v0.8.0 的模型命令和文件操作都使用旧版进程标识。
+    if await conn.scalar(text("SELECT EXISTS (SELECT 1 FROM sandbox_commands)")):
+        raise ValueError("请先排空旧版沙盒命令并确认进程已清理")
     builtin_rows = await _legacy_builtin_rows(conn, legacy_builtins)
     # 只有旧库已有的内置连接能从直接选择或 all 转为插件。
     mcp_owners = {}

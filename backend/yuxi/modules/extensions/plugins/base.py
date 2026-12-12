@@ -1,8 +1,24 @@
 """随部署交付的可信插件开发接口。"""
 
 from langchain_core.tools import BaseTool
+from langgraph.prebuilt.tool_node import ToolRuntime
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from yuxi.modules.extensions.mcp.config import BuiltinMCP
+
+
+class StrictToolInput(BaseModel):
+    """严格校验模型参数，LangGraph 另外注入的运行身份由工具读取。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def model_arguments(cls, values):
+        """仅剥离框架注入的真实 ToolRuntime，其他多余字段均报错。"""
+        if isinstance(values, dict) and isinstance(values.get("runtime"), ToolRuntime):
+            return {key: value for key, value in values.items() if key != "runtime"}
+        return values
 
 
 class YuxiPlugin:

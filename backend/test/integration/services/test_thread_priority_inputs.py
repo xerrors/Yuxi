@@ -233,7 +233,7 @@ async def test_promote_keeps_original_identity_and_priority_while_paused(session
         assert isinstance(error.value, StateConflictError)
 
 
-@pytest.mark.parametrize("waiting", ["answer", "approval", "cooperation", "cancelling"])
+@pytest.mark.parametrize("waiting", ["answer", "approval", "cancelling"])
 async def test_promote_rejects_waiting_or_cleanup(sessions, waiting):
     """等待和取消边界拒绝转换并保留原始队列事实。"""
     current = await _start(sessions)

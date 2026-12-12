@@ -12,11 +12,11 @@ Owner：backend/yuxi/migrations/agent_plugins.py
 
 ### 实现方案
 
-0.8.1 的离线插件迁移在部署锁内核对完整的域版本。export 接受正式版的 2/2，apply 接受 2/2，或在已完成的 5/2 上幂等返回。部署者排空并停写，导出并审阅 Skill 包、Agent 和会话配置以及旧连接来源；apply 重新核对计划，在同一数据库事务中发布 DDL、包引用、配置和新版本。同步器与迁移共享内置 Skill 的归属校验，避免旧上传包占用目标标识时，发布了新版本才在初始化阶段遇到冲突。前置元数据重写保留正文字节，包括 CRLF 换行。新包在提交前失败时回收，提交结果未知时保留以供重试。见[操作说明](../../../agents/skills-management.md#从运行依赖升级)。
+离线升级在部署锁内核对两个域的版本。export 接受正式版的 2/2，apply 将 2/2 升至 3/2，也可在已完成的 3/2 上重跑。部署者排空并停写，导出并审阅 Skill 包、Agent 和会话配置以及旧连接来源。apply 重新核对计划，在同一数据库事务中发布 DDL、包引用、配置和新版本。业务结构变更包括会话状态、个人空间、对话命令和定时计划。同步器与迁移共用内置 Skill 的归属校验。前置元数据重写保留正文字节，包括 CRLF 换行。新包在提交前失败时回收，提交结果未知时保留以供重试。[操作说明](../../../agents/skills-management.md#从运行依赖升级)
 
 ## 替代方案
 
-为开发主线的 v4 保留第二套转换，需维护不同的 Skill 布局及设备连接归属判断。通过 app-init 自动追赶版本，会跳过部署者对自定义能力和连接归属的审阅。保留独立离线命令使已有数据升级与空库初始化各自有明确入口。
+按开发版本分段升级需要保留不同的 Schema、Skill 布局和连接归属规则。通过 app-init 自动升级会跳过部署者对自定义能力和连接归属的审阅。离线命令提供审阅和应用入口，app-init 负责空库初始化和共享内容同步。
 
 ## 后果
 
@@ -26,9 +26,11 @@ Owner：backend/yuxi/migrations/agent_plugins.py
 
 ## 验证
 
-`test_agent_plugin_migration.py` 在 PostgreSQL 中验证缺失域、过渡版本及初始化中的标记在写入前被拒绝，回读版本、配置和列结构。正常升级回读转换后的插件、MCP 与文件，重复应用保留结果。
+`test_agent_plugin_migration.py` 在 PostgreSQL 中验证旧版本、不完整的目标库和仍有执行或清理责任的旧库会被拒绝。正式版直升用例回读版本、表结构、旧 Agent 与会话的配置、计划派发历史及重复应用结果。`test_schema_migration_version.py` 验证缺失版本记录的数据库会被运行进程拒绝。
 
-使用 `git archive v0.8.0` 的源码、该标签的依赖锁和正式 app-init 在独立 PostgreSQL 16.14 建库，写入合成的会话、Input/Receipt/Message/Turn/Run、知识数据以及 Skill 文件。用候选版执行 `agent_plugins export`、`apply`、app-init，并分别重复 apply 和初始化。升级后的 53 张表、34 个序列、231 个约束、253 个索引及自定义触发器与候选空库一致。为消除 PostgreSQL 备份恢复对数组类型转换表达式的等价重排，两库经过相同的 PostgreSQL 16.14 dump/restore，再对整份 Schema dump 规范化会话随机标记和新增列及其注释的位置，结果逐字节相同。
+2→3 升级演练用正式 `v0.8.0` 标签在独立 PostgreSQL 建库，应用升级计划后回读 business 3 / knowledge 2。升级库保留旧协作收件箱表及其历史记录，空库不创建该表。
+
+早期 2→5 候选版演练使用 `git archive v0.8.0` 的源码、该标签的依赖锁和正式 app-init 在独立 PostgreSQL 16.14 建库，写入合成的会话、Input/Receipt/Message/Turn/Run、知识数据以及 Skill 文件。用候选版执行 `agent_plugins export`、`apply`、app-init，并分别重复 apply 和初始化。升级后的 53 张表、34 个序列、231 个约束、253 个索引及自定义触发器与该候选空库一致。两库经过相同的 PostgreSQL 16.14 dump/restore，并规范化整份 Schema dump 内的随机标记和新增列及注释的位置，结果逐字节相同。
 
 48 张未参与转换的表逐行相同。6 处配置按预期转换，5 个新 Skill 包保留正文和辅助文件，旧文件、用户工作区与历史版本回读一致。重复 apply 前后数据库与文件快照相同；重复 app-init 只刷新内置 Skill 的同步时间。遇到同名上传包、未确认 DeepWiki 来源、仍有活动 Run 或审阅后配置发生变化时，迁移拒绝继续。CR-only 前置头可解析，CRLF 正文的 SHA256 保持相同。演练使用合成数据，实际部署的数据量、停写时间和自定义清单需在其备份副本上核对。
 

@@ -6,36 +6,23 @@ from typing import Literal
 
 from langchain_core.tools import ToolException, tool
 from langgraph.prebuilt.tool_node import ToolRuntime
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.extensions.plugins.base import StrictToolInput
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.shared.errors import DomainError
 
 _CLEARABLE_SCHEDULE_FIELDS = ("check_script_path", "max_trigger_count", "ends_at")
 
 
-class ScheduleToolInput(BaseModel):
-    """严格校验模型参数，LangGraph 另外注入的运行身份由工具读取。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    @model_validator(mode="before")
-    @classmethod
-    def model_arguments(cls, values):
-        """仅剥离框架注入的真实 ToolRuntime，其他多余字段均报错。"""
-        if isinstance(values, dict) and isinstance(values.get("runtime"), ToolRuntime):
-            return {key: value for key, value in values.items() if key != "runtime"}
-        return values
-
-
-class ScheduleTarget(ScheduleToolInput):
+class ScheduleTarget(StrictToolInput):
     """按稳定 ID 操作一个已有任务。"""
 
     job_id: str = Field(min_length=1, max_length=64, description="任务 ID，使用任务列表或创建结果中的 job_id")
 
 
-class TaskQuery(ScheduleToolInput):
+class TaskQuery(StrictToolInput):
     """分页查询任务摘要，指定 ID 时读取任务指令。"""
 
     job_id: str | None = Field(None, min_length=1, max_length=64)
@@ -64,7 +51,7 @@ async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, 
         }
 
 
-class ScheduleChanges(ScheduleToolInput):
+class ScheduleChanges(StrictToolInput):
     """创建、修改或恢复计划任务的参数。"""
 
     job_id: str | None = Field(None, min_length=1, max_length=64, description="已有任务的 ID")
@@ -192,7 +179,7 @@ async def delete_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
         return {"job_id": job_id, "deleted": True}
 
 
-class RecentRuns(ScheduleToolInput):
+class RecentRuns(StrictToolInput):
     """限定读取范围和摘要数量。"""
 
     job_id: str | None = Field(None, min_length=1, max_length=64)

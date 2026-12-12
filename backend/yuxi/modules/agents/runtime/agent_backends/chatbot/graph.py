@@ -1,5 +1,6 @@
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
+from langchain.agents.middleware import before_model
 
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -21,7 +22,6 @@ from yuxi.modules.agents.runtime.middlewares import (
 )
 from yuxi.modules.agents.runtime.middlewares.authorization import RuntimeAuthorizationMiddleware
 from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
-from yuxi.modules.agents.runtime.middlewares.cooperation import create_cooperation_middleware
 from yuxi.modules.agents.runtime.middlewares.filesystem import create_agent_filesystem_middleware
 from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware, PluginMiddleware
 from yuxi.modules.agents.runtime.middlewares.skills import SkillsMiddleware
@@ -57,10 +57,8 @@ async def _build_middlewares(context, file_backend, *, cleanup_model=None):
     memory_middleware = None if cleanup_model else await create_memory_middleware(context)
     if memory_middleware:
         middlewares.append(memory_middleware)
-    # 清理只调用状态 API，也必须保留持久 checkpoint 的协作节点和通道。
-    cooperation_middleware = create_cooperation_middleware(context)
-    if cooperation_middleware:
-        middlewares.append(cooperation_middleware)
+    if context.run_id and getattr(context, "uid", None):
+        middlewares.append(_check_running_session)
     middlewares.extend(
         [
             create_summary_middleware_from_context(context, backend=file_backend, model=cleanup_model or None),
@@ -135,3 +133,13 @@ class ChatbotAgent(BaseAgent):
             state_schema=ChatBotState,
             checkpointer=get_langgraph_checkpointer(pg_manager),
         )
+
+
+@before_model
+async def _check_running_session(state, runtime):
+    """每次请求模型前复查执行租约和整树停止意图。"""
+    from yuxi.modules.agents.services.turns import require_running_session
+
+    context = runtime.context
+    async with pg_manager.get_async_session_context() as db:
+        await require_running_session(db, run_id=context.run_id, uid=context.uid, worker_id=context.worker_id)

@@ -189,7 +189,7 @@ test('未结束的协作轮次或未暂停的排队输入保留停止按钮', as
     ]) {
       const sessions = [
         { session_id: 'root', path: '/root', turn_status: 'completed' },
-        { session_id: 'child', path: '/root/child', name: 'child', ...session }
+        { session_id: 'child', parent_session_id: 'root', title: 'child', ...session }
       ]
       const app = createSSRApp(CooperationTree, { currentId: 'root', sessions, compact })
       app.use(createPinia())
@@ -217,10 +217,24 @@ test('每次刷新只请求一次完整协作摘要，超过百项的成员全�
   assert.equal(h.observed.sessions.value.at(-1).turn_status, 'running')
 })
 
+test('协作树以父会话计算层级，标题可重名或带斜杠', async () => {
+  const sessions = [
+    { session_id: 'root' },
+    { session_id: 'first', parent_session_id: 'root', title: '核对 A/B' },
+    { session_id: 'nested', parent_session_id: 'first', title: '汇总' },
+    { session_id: 'second', parent_session_id: 'root', title: '核对 A/B' }
+  ]
+  const app = createSSRApp(CooperationTree, { currentId: 'root', sessions })
+  app.use(createPinia())
+  const html = await renderToString(app)
+  assert.equal(html.match(/打开会话 核对 A\/B/g)?.length, 2)
+  assert.deepEqual([...html.matchAll(/padding-inline-start:(\d+)px/g)].map((match) => Number(match[1])), [12, 24, 36, 24])
+})
+
 test('完整协作列表展示百项后的运行成员，没有分页入口或不完整计数', async () => {
   const sessions = Array.from({ length: 107 }, (_, i) => ({
     session_id: `member-${i}`,
-    path: `/root/worker${i}`,
+    parent_session_id: 'root',
     name: `worker${i}`,
     turn_status: i === 106 ? 'running' : 'completed'
   }))

@@ -2,28 +2,65 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
+from yuxi.modules.agents.models.inputs import AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
+from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.cooperation_notifications import notify_turn_state, notify_user_intervention
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
 from yuxi.modules.agents.services.run_creation import create_resume_run
-from yuxi.modules.agents.services.run_lifecycle import settle_waiting_cancel
+from yuxi.modules.agents.services.run_lifecycle import settle_waiting_cancel, try_wake_turn_result_waiters
 from yuxi.modules.agents.services.scheduler import deliver
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.services.tracing import finish_turn_observation_if_terminal
 from yuxi.modules.agents.services.transport import publish_cancel_signals
 from yuxi.modules.workspace.services.bindings import ensure_session_workdir_available
 from yuxi.shared.errors import InvalidInputError, InvalidOperationError, ResourceNotFoundError, StateConflictError
+
+
+async def require_running_session(db: AsyncSession, *, run_id: str, uid: str, worker_id: str) -> tuple[AgentRun, Session]:
+    """按来源 Run 校验执行身份，不能用模型传入的 UID 扩大授权。"""
+    run = await AgentRunRepository(db).get_run_for_user(run_id, uid)
+    if run is None or not run.has_running_lease(worker_id):
+        raise ValueError("工具调用需要当前 Worker 持有有效租约的运行中 Run")
+    caller = await db.get(Session, run.session_record_id)
+    turn = await db.get(AgentTurn, run.turn_id)
+    if (
+        caller is None
+        or caller.status != "active"
+        or caller.uid != run.uid
+        or caller.app_id != run.app_id
+        or caller.thread_id != run.thread_id
+        or caller.tree_root_thread_id != run.runtime_scope_id
+        or turn is None
+        or turn.current_run_id != run.id
+        or turn.status != "running"
+    ):
+        raise ValueError("调用者的执行归属已失效")
+    if await CooperationRepository(db).is_tree_stopped(caller.tree_root_thread_id):
+        # 停止意图先于逐成员取消提交；抢先进入模型边界的成员也按取消收敛。
+        await cancel_turn(
+            db=db,
+            scope=ActorScope(uid=run.uid, app_id=run.app_id),
+            thread_id=caller.thread_id,
+            turn_id=turn.id,
+            idempotency_key=f"tree-stop:{turn.id}",
+        )
+        raise asyncio.CancelledError("协作树已停止")
+    return run, caller
 
 
 async def resume_turn(
@@ -113,7 +150,6 @@ async def resume_turn(
         run_id=run_id,
     )
 
-    await notify_user_intervention(db, agent_session, key=receipt.id, action="resume")
     await db.commit()
     await deliver(run_id)
     return _accepted(receipt)
@@ -127,30 +163,56 @@ async def cancel_turn(
     turn_id: str | None,
     idempotency_key: str,
     expected_run_id: str | None = None,
-    notify_parent: bool = True,
     cleanup_waiting: bool = True,
 ) -> dict:
     """取消指定轮次，保留已产生副作用与待消费输入。"""
     require_idempotency_key(idempotency_key)
     event_type = "agent.session.input.cancel"
-    intent_hash = input_intent_hash(event_type, turn_id, expected_run_id)
     receipt_repo = AgentInputReceiptRepository(db)
     existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
+        require_receipt_replay(existing, event_type, input_intent_hash(event_type, turn_id, expected_run_id))
         return _accepted(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
     existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
-    if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return _accepted(existing)
     turn_repo = AgentTurnRepository(db)
     turn = (
         await turn_repo.get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id, for_update=True)
         if turn_id is not None
         else await turn_repo.lock_active_for_thread(thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
     )
+    return await cancel_locked_turn(
+        db=db,
+        agent_session=agent_session,
+        turn=turn,
+        idempotency_key=idempotency_key,
+        requested_turn_id=turn_id,
+        expected_run_id=expected_run_id,
+        existing=existing,
+        cleanup_waiting=cleanup_waiting,
+    )
+
+
+async def cancel_locked_turn(
+    *,
+    db: AsyncSession,
+    agent_session: Session,
+    turn: AgentTurn | None,
+    idempotency_key: str,
+    requested_turn_id: str | None,
+    existing: AgentInputReceipt | None,
+    expected_run_id: str | None = None,
+    cleanup_waiting: bool = True,
+) -> dict:
+    """调用方按授权范围锁定会话、轮次并查询回执。取消当前轮次时，请求指纹保留原始空 ID。"""
+    thread_id = agent_session.thread_id
+    event_type = "agent.session.input.cancel"
+    intent_hash = input_intent_hash(event_type, requested_turn_id, expected_run_id)
+    if existing is not None:
+        require_receipt_replay(existing, event_type, intent_hash)
+        return _accepted(existing)
+    turn_repo = AgentTurnRepository(db)
     if turn is None:
         raise ResourceNotFoundError("Turn 不存在")
     if expected_run_id is not None and turn.current_run_id != expected_run_id:
@@ -170,7 +232,7 @@ async def cancel_turn(
         if run is None:
             raise ValueError("Turn 当前 Run 不存在")
         if run.status in {"pending", "running", "cancel_requested"}:
-            run, cancelled_run_ids = await AgentRunRepository(db).request_cancel_run(run_id=run.id, uid=scope.uid)
+            run, cancelled_run_ids = await AgentRunRepository(db).request_cancel_run(run_id=run.id, uid=agent_session.uid)
             if run.status == "cancelled" and not run.runtime_cleanup_pending:
                 await turn_repo.set_terminal(turn, status="cancelled")
                 terminal_changed = True
@@ -181,11 +243,11 @@ async def cancel_turn(
         elif run.status != "interrupted" or not waiting_cleanup:
             raise StateConflictError("当前 Run 已结束，取消目标已变化")
 
-    receipt = await receipt_repo.create(
+    receipt = await AgentInputReceiptRepository(db).create(
         receipt_id=str(uuid.uuid4()),
         idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
+        uid=agent_session.uid,
+        app_id=agent_session.app_id,
         thread_id=thread_id,
         event_type=event_type,
         intent_hash=intent_hash,
@@ -193,18 +255,15 @@ async def cancel_turn(
         run_id=turn.current_run_id,
     )
 
-    if terminal_changed:
-        await notify_turn_state(db, run)
-    if notify_parent:
-        await notify_user_intervention(db, agent_session, key=receipt.id, action="cancel_turn")
     await db.commit()
     if terminal_changed:
+        await try_wake_turn_result_waiters(turn.id)
         await finish_turn_observation_if_terminal(turn.id)
     if cancelled_run_ids:
         await publish_cancel_signals(cancelled_run_ids)
     if waiting_cleanup and cleanup_waiting:
         try:
-            await settle_waiting_cancel(thread_id=thread_id, turn_id=turn.id, uid=scope.uid, app_id=scope.app_id)
+            await settle_waiting_cancel(thread_id=thread_id, turn_id=turn.id, uid=agent_session.uid, app_id=agent_session.app_id)
         except Exception:
             # 取消已提交；保留 cancelling，由后台重试并报告恢复失败。
             logger.exception("Failed to settle accepted cancellation: {}", turn.id)

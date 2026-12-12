@@ -14,6 +14,7 @@ from yuxi.modules.agents.services.run_lifecycle import (
     finish_run_lifecycle,
     reconcile_cancelling_turns,
     reconcile_expired_run,
+    try_wake_turn_result_waiters,
 )
 from yuxi.modules.agents.services.tracing import finish_turn_observation_if_terminal
 
@@ -83,6 +84,7 @@ async def reconcile_expired_run_leases(*, now: datetime | None = None) -> list[s
             failures += 1
             logger.exception("Expired lease recovery failed: run_id={}", run_id)
     for turn_id in terminal_turn_ids:
+        await try_wake_turn_result_waiters(turn_id)
         await finish_turn_observation_if_terminal(turn_id)
     if failures:
         raise RuntimeError(f"失联执行恢复失败：{failures} 条")

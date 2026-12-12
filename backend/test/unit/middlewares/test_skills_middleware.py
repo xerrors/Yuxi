@@ -197,10 +197,24 @@ async def test_base_tools_are_registered_once_without_configuration_or_skill(run
         },
     )
     tools = await resolve_configured_runtime_tools(context)
-    assert [tool.name for tool in tools] == ["ask_user_question", "mark_for_improvement"]
-    context.tools = ["mark_for_improvement", "ask_user_question", "present_artifacts"]
+    expected = ["ask_user_question", "mark_for_improvement", "search_thread_messages", "read_thread_messages"]
+    assert [tool.name for tool in tools] == expected
+    reader = next(tool for tool in tools if tool.name == "read_thread_messages")
+    properties = reader.tool_call_schema.model_json_schema()["properties"]
+    assert properties["limit"]["default"] == 1 and properties["include_tools"]["default"] is False
+    assert not {"uid", "app_id", "runtime"} & properties.keys()
+    context.tools = [*expected, "present_artifacts"]
     tools = await resolve_configured_runtime_tools(context)
-    assert [tool.name for tool in tools] == ["ask_user_question", "mark_for_improvement", "present_artifacts"]
+    assert [tool.name for tool in tools] == [*expected, "present_artifacts"]
+
+
+@pytest.mark.asyncio
+async def test_thread_history_rejects_missing_run():
+    """缺少可信执行身份的调用不能读取会话历史。"""
+    from yuxi.modules.extensions.tools.builtin import read_thread_messages
+
+    result = await read_thread_messages.coroutine(thread_id="target", runtime=SimpleNamespace(context=SimpleNamespace(run_id=None)))
+    assert result == {"status": "error", "error": "历史读取需要有效的运行身份"}
 
 
 @pytest.mark.asyncio

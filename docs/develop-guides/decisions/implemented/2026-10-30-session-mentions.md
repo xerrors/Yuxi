@@ -14,9 +14,9 @@ Owner：backend/yuxi/modules/agents/services/mentions.py
 
 Web mention 路由仅接受产品登录 JWT，绑定或未绑定 APP 的 API Key 均返回 403；路由复用 SessionRepository 搜索入口的标题模式，只返回当前用户、Web APP 与活跃状态下的有界标题结果，不读取正文；空查询显示最近十条。前端复用现有选择器，新增对话分组，提供标题高亮、更新时间、加载、空结果与失败重试。异步返回的候选按对象身份保持键盘选择，不能让新到达的对话替代已选文件或技能。
 
-引用保存为 `@session:"thread_id 标题"`，消息保留稳定身份与标题快照，编辑器、历史正文与候选列表显示标题及描边对话气泡，不生成会话头像。标题仅作展示。Agent 直接把 ID 传给已有 `read_thread_messages`，不增加 middleware、工具、历史服务或配置；已有 Memory 开关、用户授权和读取预算继续生效。Input、Receipt、Turn、Run 接收与消费链路保留原语义。
+引用保存为 `@session:"thread_id 标题"`，消息保留稳定身份与标题快照，编辑器、历史正文与候选列表显示标题及描边对话气泡，不生成会话头像。标题仅作展示。Agent 直接把 ID 传给 `read_thread_messages`，由读取入口复核用户授权和读取预算。Input、Receipt、Turn、Run 接收与消费链路保留原语义。
 
-当前用户操作与失败条件由[Agent 运行机制](../../../mechanisms/agent-runtime.md#文件和-memory)说明。标题搜索由 mention service 与 Session repository 拥有，身份与历史读取继续由现有 Memory service/repository 拥有，显示与异步交互由前端 mention 模型及输入组件拥有。
+当前用户操作与失败条件由[Agent 运行机制](../../../mechanisms/agent-runtime.md#文件和-memory)说明。标题搜索由 mention service 与 Session repository 拥有，运行身份校验与历史读取由平台会话服务负责，显示与异步交互由前端 mention 模型及输入组件拥有。
 
 ## 替代方案
 
@@ -27,7 +27,7 @@ Web mention 路由仅接受产品登录 JWT，绑定或未绑定 APP 的 API Key
 
 ## 后果
 
-标题是选择时的快照，改名后仍按稳定 ID 读取。用户关闭 Memory 时历史工具继续不可用；归档或不可见会话明确失败，不编造内容。历史数据保持低信任参考。产品不增加跨用户共享、正文候选搜索或目标会话写入。
+标题是选择时的快照，改名后仍按稳定 ID 读取。历史数据保持低信任参考。平台按当前 Run 所属用户和 APP 授权读取。[当前读取契约](./2026-12-11-session-cooperation-plugin.md)
 
 ## 验证
 

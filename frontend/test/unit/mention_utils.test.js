@@ -91,6 +91,7 @@ test('智能体引用保存稳定 ID，同名智能体仍保持独立且可以�
     expandMentionDeletionRange
   } = mentionUtils
   const mention = {
+    plugins: [{ id: 'session-cooperation', name: '会话协作' }],
     agents: [
       { agent_id: 'research-a', name: '研究员', description: '研究资料' },
       { agent_id: 'research-b', name: '研究员', description: '核对结果' }
@@ -106,6 +107,7 @@ test('智能体引用保存稳定 ID，同名智能体仍保持独立且可以�
   const [segment] = parseMentionText(text)
   assert.equal(segment.type, 'agent')
   assert.equal(segment.value, 'research-b')
+  mention.plugins = []
   assert.equal(
     getMentionDisplayLabel(segment.type, segment.value, buildMentionDisplayLabels(mention)),
     '研究员'

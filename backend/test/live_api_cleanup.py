@@ -288,7 +288,8 @@ async def _validate_test_workdirs_exclusive(
         unexpected = owners - target_project_ids
         if unexpected:
             raise RuntimeError(
-                f"Test agent_session cleanup refuses shared or overlapping Workdir {workdir_path!r}; other projects: {', '.join(sorted(unexpected))}"
+                f"Test agent_session cleanup refuses shared or overlapping Workdir {workdir_path!r}; "
+                f"other projects: {', '.join(sorted(unexpected))}"
             )
         if not project_ids <= target_project_ids:
             raise RuntimeError(f"Test agent_session cleanup has an untracked Workdir owner: {workdir_path!r}")
@@ -345,7 +346,8 @@ async def list_test_pending_inputs(thread_ids: set[str]) -> list[tuple[str, str]
     conn = await asyncpg.connect(postgres_dsn())
     try:
         rows = await conn.fetch(
-            "SELECT thread_id, id FROM agent_inputs WHERE thread_id = ANY($1::text[]) AND kind = 'follow_up' AND status = 'pending' ORDER BY received_seq",
+            "SELECT thread_id, id FROM agent_inputs WHERE thread_id = ANY($1::text[])"
+            " AND kind = 'follow_up' AND status = 'pending' ORDER BY received_seq",
             sorted(thread_ids),
         )
         return [(str(row["thread_id"]), str(row["id"])) for row in rows]
@@ -423,7 +425,8 @@ async def _delete_test_session_rows(conn: asyncpg.Connection, thread_ids_list: l
     await conn.execute("DELETE FROM session_commands WHERE thread_id = ANY($1::text[])", thread_ids_list)
 
     session_rows = await conn.fetch(
-        "SELECT c.id, c.project_id, p.selection_status FROM sessions c JOIN projects p ON p.id = c.project_id AND p.uid = c.uid WHERE c.thread_id = ANY($1::text[])",
+        "SELECT c.id, c.project_id, p.selection_status FROM sessions c JOIN projects p ON p.id = c.project_id "
+        "AND p.uid = c.uid WHERE c.thread_id = ANY($1::text[])",
         thread_ids_list,
     )
     session_record_ids = [int(row["id"]) for row in session_rows]
@@ -449,10 +452,6 @@ async def _delete_test_session_rows(conn: asyncpg.Connection, thread_ids_list: l
     )
     message_ids = [int(row["id"]) for row in message_rows]
 
-    await conn.execute(
-        "DELETE FROM session_cooperation_events WHERE tree_root_thread_id = ANY($1::text[]) OR sender_thread_id = ANY($1::text[]) OR recipient_thread_id = ANY($1::text[])",
-        thread_ids_list,
-    )
     await conn.execute("DELETE FROM session_cooperation_runtimes WHERE tree_root_thread_id = ANY($1::text[])", thread_ids_list)
     await conn.execute("UPDATE sessions SET created_by_run_id = NULL WHERE id = ANY($1::int[])", session_record_ids)
     await conn.execute(
@@ -482,7 +481,8 @@ async def delete_orphaned_test_projects(owner_uid: str) -> None:
     conn = await asyncpg.connect(postgres_dsn())
     try:
         await conn.execute(
-            "DELETE FROM projects WHERE uid = $1 AND left(idempotency_key, char_length($2)) = $2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.project_id = projects.id)",
+            "DELETE FROM projects WHERE uid = $1 AND left(idempotency_key, char_length($2)) = $2 "
+            "AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.project_id = projects.id)",
             owner_uid,
             TEST_RESOURCE_PREFIX,
         )

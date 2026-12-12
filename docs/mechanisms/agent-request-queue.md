@@ -24,7 +24,7 @@ Message 是消费后的执行投影：`source_input_id + input_position` 唯一�
 
 两类 pending Input 都不绑定 Turn。线程没有活跃 Turn 且队列未暂停时，调度器选择就绪优先队头，在同一 Session 锁和事务内创建 Turn 与首个 pending Run，按 Input 接收序号、消息位置创建 Message，并固定 Input 与附件的消费归属。任一步失败整体回滚；提交后才投递 ARQ。多个 Input 的 `consumed_run_id` 可指向同一 Run，Run 的有序 `input_ids` 由该关系派生。steer 在途期间旧 Turn 已结束时，仍以优先输入开启下一轮。
 
-普通消息的 `mode` 表达优先级和切入时机，发送方不指定目标 Turn，HTTP/SSE 接收 Receipt 不返回有效 mode。未指定 mode 时，在 Thread 锁内按运行中 steer、空闲 follow-up 选择；幂等重试先读取原 Receipt，不重新入队。等待用户回答、审批或取消清理时拒绝普通消息；协作等待时默认为 follow-up，只进入 FIFO 队列。
+普通消息的 `mode` 表达优先级和切入时机，发送方不指定目标 Turn，HTTP/SSE 接收 Receipt 不返回有效 mode。未指定 mode 时，在 Thread 锁内按运行中 steer、空闲 follow-up 选择；幂等重试先读取原 Receipt，不重新入队。等待用户回答、审批或取消清理时拒绝普通消息；协作等待时默认 steer，唤醒当前 Turn；显式 follow-up 进入 FIFO 队列。
 
 每个 Input 在接收时复制会话的完整可配置 Context，随消息原子应用单次模型与审批覆盖，领取时不重新读取 Agent 定义或系统默认值。会话更新只影响之后接收的 Input，运行身份与授权在执行边界重新取得。空闲合批使用批次首个 Input 的冻结配置和执行来源，同 Turn 安全接管继承当前 Run 配置；批次其余 Input 的配置和来源保留审计，不在同一 Run 中切换。
 
@@ -34,7 +34,7 @@ Message 是消费后的执行投影：`source_input_id + input_position` 唯一�
 
 人工问题或审批使当前 Run `interrupted`、Turn `waiting`，等待点保存绑定的 Run、问题或工具调用 ID。等待期间已有 follow-up 保留，新普通消息被拒绝。客户端提交带 `turn_id`、`waitpoint_id` 和完整结构化回答或审批的恢复事件后，等待点只消费一次，并在同一 Turn 创建下一 Run。旧等待点不能恢复已经切换或取消的工作。
 
-`yuxi.session.input.promote` 使用 `input_id` 和 `Idempotency-Key` 将 pending follow-up 原地转为 steer，保留 ID、正文、附件及接收顺序。同命令重试返回原 Receipt；新的命令遇到仍 pending 的 steer 视为已满足，不重复调度。已消费或取消、附件未就绪、等待回答/审批/协作、取消清理期间返回 `409`。空闲时可优先开启下一轮，队列暂停时可调整优先级但不解除暂停。
+`yuxi.session.input.promote` 使用 `input_id` 和 `Idempotency-Key` 将 pending follow-up 原地转为 steer，保留 ID、正文、附件及接收顺序。同命令重试返回原 Receipt；新的命令遇到仍 pending 的 steer 视为已满足，不重复调度。协作等待期间，转为引导会唤醒当前 Turn。输入已消费或取消、附件未就绪、Turn 等待回答或审批，以及取消清理期间，返回 `409`。空闲时可优先开启下一轮，队列暂停时可调整优先级但不解除暂停。
 
 `cancel_input` 仅取消选中的 pending Input，保留正文及附件归属，不生成 Message，也不释放附件供其他输入复用。取消最后一条待办时清除空队列的暂停标记。若模型前已让位但事务内已无就绪引导，原 Run 保持 running，由同一 owner 从 checkpoint 继续，不重放原始输入或已完成工具；模型后已完成的轮次不额外调用模型。
 
@@ -66,11 +66,11 @@ Thread SSE 把输入接收、Input 消费、Run 结束、Turn 结束和短期增
 
 接收、配置治理、交互恢复和 checkpoint 结算各由所属 service 提交或回滚，仓储只查询、锁定或 flush。幂等指纹保留接收时的规范 JSON 字节；同命令同意图才重放，用户、APP、Thread 和键的唯一约束仍由 PG 拥有。锁前快速重放与锁后复查保留在各命令入口，权限和资源删除语义由所属用例决定。Run 创建在已有 Thread 锁内固定当前 Turn、冻结配置、Input 与恢复 Message；提交后通过 scheduler 投递同一个 Run。
 
-[Message 仓储](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/messages.py)拥有正式消息的共同写入和读取，工具执行只保存在 `tool_audit` Message 中；Input 消费、模型/工具审计与公开 item 仓储分别拥有原始来源投影、执行事实与公开快照的原子更新。[checkpoint 消息结算](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/checkpoint_messages.py)显式接收 AsyncSession，在同一事务对账这些事实并结算 Run/Turn。`run_lifecycle` 拥有 Thread→Turn→Input→Run 的共同结算锁序、steer 裁决及 Run/Turn 投影，继续检查 current Run 与 lease；checkpoint 用例在同一事务对账输出并显式提交。最终回答由 `result_run_id` 明确绑定。终态提交后释放运行清理责任，再发布公开事件；协作通知与业务状态在同一 PG 事务写入，观察与恢复可补读。[事件订阅](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/subscriptions.py)消费持久生命周期和 Redis 投影，[审计读取](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/message_audits.py)只组装已授权持久事实。
+[Message 仓储](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/messages.py)拥有正式消息的共同写入和读取，工具执行只保存在 `tool_audit` Message 中；Input 消费、模型/工具审计与公开 item 仓储分别拥有原始来源投影、执行事实与公开快照的原子更新。[checkpoint 消息结算](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/checkpoint_messages.py)显式接收 AsyncSession，在同一事务对账这些事实并结算 Run/Turn。`run_lifecycle` 拥有 Thread→Turn→Input→Run 的共同结算锁序、steer 裁决及 Run/Turn 投影，继续检查 current Run 与 lease；checkpoint 用例在同一事务对账输出并显式提交。最终回答由 `result_run_id` 明确绑定。终态提交后释放运行清理责任，再发布公开事件；平台尝试唤醒等待该结果的会话，恢复扫描可补读已提交的 Turn 状态。[事件订阅](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/subscriptions.py)消费持久生命周期和 Redis 投影，[审计读取](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/message_audits.py)只组装已授权持久事实。
 
 执行服务在进入模型流前提交 runtime、附件与追踪准备事务，禁用追踪时也经过此提交点；准备或提交失败会回滚、结束 observation 并进入失败收敛，图不执行。
 
-协作树和用户环境维护使用[运行锁键](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime_locks.py)。消费、输出和恢复仓储各自维护行锁次序，Input 行锁先于 Run 终态更新；新增路径需沿相同 owning transaction 检查锁序。
+[协作仓储](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/cooperation.py)用根会话 ID 获取事务锁，协调执行名额、等待恢复和整树控制。消费和结算沿用相同的行锁顺序，先锁定 Input，再更新 Run 终态。
 
 ## 工具声明与执行事实
 
@@ -82,12 +82,12 @@ flowchart LR
     Protocol --> Tool["工具 Message：执行事实"]
     Model --> Public["公开 item：身份、顺序与协议快照"]
     Tool --> Public
-    Tool --> Reads["Memory / Dashboard / 审计"]
+    Tool --> Reads["历史消息 / Dashboard / 审计"]
     Checkpoint["checkpoint：恢复上下文"] --> Reconcile["结算：对账当前 Run"]
     Reconcile --> Tool
 ```
 
-审批拒绝生成没有执行开始时间的工具结果，并记录拒绝来源。恢复后的执行通过同 Session、同 Turn 的明确 resume 来源链关联模型声明。Memory 显式请求工具详情时，只读取已授权模型消息关联的同会话、同 Turn 工具事实；Dashboard 执行统计仅计已经开始的操作，失败、中断与运行中分别按真实状态读取。
+审批拒绝生成没有执行开始时间的工具结果，并记录拒绝来源。恢复后的执行通过同 Session、同 Turn 的明确 resume 来源链关联模型声明。历史消息工具显式请求工具详情时，只读取已授权模型消息关联的同会话、同 Turn 工具事实；Dashboard 执行统计仅计已经开始的操作，失败、中断与运行中分别按真实状态读取。
 
 公开 item 保留分页、断线恢复与公开范围所需的稳定身份及快照。执行事实先提交，公开投影随后提交并发布；投影失败保留已完成的工具事实，恢复可重放补齐同一 item。工具结果的唯一持久来源是对应工具 Message 的 `extra_metadata.output`，公开投影与审计读取复用这一来源。
 
@@ -99,4 +99,4 @@ Public 身份在 HTTP 边界变为包含 `uid`、`app_id` 的作用域；接收�
 
 ## 独立委派
 
-协作会话复用持久 Input、Receipt、优先领取、提交后投递和 lease 链路，各自 Turn 拥有 current_run_id、result_run_id 和等待点。普通取消只影响指定 Turn，父 Turn 完成、失败或取消均保留后代独立工作。新工作通过 submit_input 按 FIFO 接收，队列暂停时只排队；用户显式“停止全部”才取消整树在途 Turn 并阻止各队列消费。“继续整树队列”重新调度保留输入，已取消的 Turn 保持终态。整树在途工作与清理全部结束后，用户发送新消息可解除整树停止门禁，但只恢复目标会话并优先处理该消息；其他成员的旧待办保持暂停。协作等待保存目标、游标和截止时间，在同一 Turn 建立下一 Run，等待中的普通 follow-up 只排队，steer 明确拒绝。具体约束见[会话协作](../agents/session-cooperation.md)。
+协作会话复用持久 Input、Receipt、优先领取、提交后投递和 lease 链路，各自 Turn 拥有 current_run_id、result_run_id 和等待点。普通取消只影响指定 Turn，父 Turn 完成、失败或取消均保留后代独立工作。`send_message` 默认使用 `steer`，独立工作使用 `mode="follow_up"` 排队。用户显式“停止全部”才取消整树在途 Turn 并阻止各队列消费。“继续整树队列”重新调度保留输入，已取消的 Turn 保持终态。整树在途工作与清理全部结束后，用户发送新消息可解除整树停止门禁，但只恢复目标会话并优先处理该消息；其他成员的旧待办保持暂停。协作等待按当前 Turn 的派发记录收取结果。指定会话时，等待点保存该会话当时的活动 Turn ID。用户或协作会话的 `steer` 可唤醒同一 Turn，显式 Follow Up 保持排队。具体约束见[会话协作](../agents/session-cooperation.md)。

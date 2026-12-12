@@ -20,7 +20,7 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 
 协作等待在 Turn 层保持非终态，前端以等待中的工作展示并保留停止入口。公开 item 的扩展 metadata 区分协作等待与真正中断，避免把协议的 `incomplete` 一律渲染为错误；恢复产生的结果按原调用 item 身份闭合工具状态。用户等待判断排除协作等待，使协作期间的普通输入仍按 FIFO 入队。
 
-协作服务通过 Input 或 Turn 读取精确状态与 `result_run_id` 指向的输出。`wait_inputs` 等待已提交 Input，从持久事实判断完成，覆盖尚未创建 Turn 的排队取消，不依赖最新 Turn 或消费游标。`get_result` 只允许指定一种身份，并执行用户与应用范围校验。已有 Session 事件等待保留。
+协作服务通过 Input 或 Turn 读取精确状态和 `result_run_id` 指向的输出。排队时取消的 Input 即使未创建 Turn，也能读取状态。原状态通知机制以及 `wait_inputs` 和 `get_result` 的工具契约由[会话协作插件决定](./2026-12-11-session-cooperation-plugin.md)接替。
 
 协作树摘要一次返回全部成员，批量读取且不包含输出正文。HTTP 观察入口不读取 checkpoint；前端每次轮询只发出一次请求，用完整成员状态判断整树是否可继续。
 
@@ -49,7 +49,7 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 
 ## 后果
 
-整树摘要不提供结果正文，调用者需显式按任务身份查询。旧 `wait_sessions` 表示会话事件等待，精确提交等待使用 `wait_inputs`。某条恢复失败会使该轮健康时间不更新，但其他阶段及记录仍可继续处理。HTTP 取消接受表示取消请求已持久化，不等同于 checkpoint 清理已完成。前端后台观察不会提前消除未读状态。
+整树摘要只显示成员状态。调用者可通过等待回执或按任务身份的消息读取查看答复。某条恢复失败会使该轮健康时间不更新，但其他阶段及记录仍可继续处理。HTTP 取消接受表示取消请求已持久化，不等同于 checkpoint 清理已完成。前端后台观察不会提前消除未读状态。
 
 ## 验证
 

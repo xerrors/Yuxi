@@ -190,6 +190,15 @@ class AgentRun(Base):
         ),
     )
 
+    def has_running_lease(self, worker_id: str) -> bool:
+        """检查当前执行段是否仍由指定 Worker 持有。"""
+        return (
+            self.status == "running"
+            and self.worker_id == worker_id
+            and self.lease_expires_at is not None
+            and self.lease_expires_at > utc_now()
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,

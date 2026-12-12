@@ -21,7 +21,7 @@ from test.e2e.e2e_helpers import (
 from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import send_openai_sse_response, serve_replay_handler
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(180)]
+pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
 
 
 class SessionMentionReplayHandler(BaseHTTPRequestHandler):
@@ -39,7 +39,8 @@ class SessionMentionReplayHandler(BaseHTTPRequestHandler):
         results = [message for message in messages if message["role"] == "tool"]
         if reference and not results:
             names = {tool["function"]["name"] for tool in request.get("tools", [])}
-            assert "read_thread_messages" in names
+            assert {"search_thread_messages", "read_thread_messages"} <= names
+            assert "create_session" not in names
             delta = {
                 "role": "assistant",
                 "tool_calls": [
@@ -47,16 +48,29 @@ class SessionMentionReplayHandler(BaseHTTPRequestHandler):
                         "index": 0,
                         "id": "call-session-history",
                         "type": "function",
-                        "function": {"name": "read_thread_messages", "arguments": json.dumps({"thread_id": reference.group(1)})},
-                    }
+                        "function": {
+                            "name": "read_thread_messages",
+                            "arguments": json.dumps({"thread_id": reference.group(1), "limit": 2}),
+                        },
+                    },
+                    {
+                        "index": 1,
+                        "id": "call-session-search",
+                        "type": "function",
+                        "function": {"name": "search_thread_messages", "arguments": json.dumps({"query": "REFERENCE_FACT_"})},
+                    },
                 ],
             }
             finish_reason = "tool_calls"
         else:
             content = "资料已记录。"
             if reference:
-                history = json.loads(results[-1]["content"])
-                content = "读取到的对话资料：" + next(item["content"] for item in history["messages"] if item["role"] == "user")
+                replies = {item["tool_call_id"]: json.loads(item["content"]) for item in results}
+                history = replies["call-session-history"]
+                fact = next(item["content"] for item in history["messages"] if item["role"] == "user")
+                matches = replies["call-session-search"]["items"]
+                assert any(item["thread_id"] == reference.group(1) and fact in item["content"] for item in matches)
+                content = "读取到的对话资料：" + fact
             delta = {"role": "assistant", "content": content}
             finish_reason = "stop"
         common = {"id": "chatcmpl-session-mention", "object": "chat.completion.chunk", "model": request["model"]}
@@ -89,7 +103,14 @@ async def test_worker_reads_selected_session_using_existing_history_tool(e2e_cli
                     "backend_id": "ChatbotAgent",
                     "visibility": "private",
                     "config_json": {
-                        "context": {"model": f"{provider_id}:deterministic-chat", "tools": [], "skills": [], "mcps": [], "knowledges": []}
+                        "context": {
+                            "model": f"{provider_id}:deterministic-chat",
+                            "tools": [],
+                            "plugins": [],
+                            "skills": [],
+                            "mcps": [],
+                            "knowledges": [],
+                        }
                     },
                 },
             )

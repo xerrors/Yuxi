@@ -5,12 +5,12 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test.support.sqlite import create_utc_sqlite_engine
-from yuxi.modules.agents.repositories.turn import AgentTurnRepository
-from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.infrastructure.postgres.base import Base
-from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 
@@ -145,8 +145,7 @@ async def test_usage_includes_child_run_final_model_output_but_not_child_unbound
         status="active",
         tree_root_thread_id="parent-thread",
         parent_thread_id="parent-thread",
-        cooperation_name="child",
-        cooperation_path="/root/child",
+        title="child",
     )
     session.add_all([parent_session, child_session])
     await session.flush()

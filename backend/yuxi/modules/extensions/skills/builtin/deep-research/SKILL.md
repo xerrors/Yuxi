@@ -1,7 +1,7 @@
 ---
 name: deep-research
 description: "研究任务包含多个可独立调查的问题，且结论需要跨来源取证和核验时使用。单项事实查证、单篇资料整理和简单比较可直接回答。"
-version: "2026.12.05"
+version: "2026.12.11"
 ---
 
 # 深度研究技能
@@ -10,7 +10,9 @@ version: "2026.12.05"
 
 ## 协作会话
 
-通过 `create_session(name, description)` 派发，记录返回的 session_id 和 input_id；每个会话独立保存上下文并继承当前模型、资源与共享工作目录。description 必须包含目标和必要证据，不会继承父对话。互不依赖的工作先派发，再用 `wait_inputs(input_ids=[...])` 等待这些输入完成，并逐一用 `get_result(input_id=...)` 读取对应研究正文。`list_sessions` 仅用于查看成员状态；以每份任务的精确结果与引用作为综合依据。当前协作身份中的 `tree_execution_slots` 给出本树执行上限。按独立问题的数量和可用能力安排任务；协作不可用时由当前会话完成取证。
+需要派发独立调研任务时，先调用 `load_plugin("session-cooperation")`。加载失败时由当前会话完成取证。
+
+通过 `create_session(title, description)` 派发研究问题。每个会话独立保存上下文并继承当前模型、资源与共享工作目录。description 必须包含目标和必要证据，不会继承父对话。互不依赖的工作先派发，用 `wait()` 收取本轮新完成的研究结果。每次核对哪些任务还有工作，处理已到的结果或消息，需要时再调用 `wait()`。`list_sessions` 仅用于查看成员状态；以每份任务的精确结果与引用作为综合依据。当前协作身份中的 `tree_execution_slots` 给出本树执行上限。按独立问题的数量和可用能力安排任务。
 
 以下名称用于描述工作职责，可以创建多个不同名称的会话：
 

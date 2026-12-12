@@ -283,6 +283,7 @@ async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, i
     if input_item.status != "pending":
         raise StateConflictError("Input 已被领取或取消")
     await input_repo.cancel(input_item)
+    dispatcher = await input_repo.dispatching_turn_id(input_id) if input_item.source == "cooperation" else None
     if agent_session.queue_paused:
         await pause_pending_queue(db, agent_session)
     receipt = await receipt_repo.create(
@@ -296,6 +297,10 @@ async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, i
         input_id=input_id,
     )
     await db.commit()
+    if dispatcher:
+        from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
+
+        await try_recover_cooperation_wait(dispatcher)
     return control_accepted(receipt)
 
 
@@ -328,7 +333,7 @@ async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, 
         raise StateConflictError("Input 已被领取、取消或会话已归档")
     await ensure_session_workdir_available(agent_session=agent_session, uid=scope.uid, db=db)
     active = await AgentTurnRepository(db).lock_active_for_thread(thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
-    if active is not None and active.status in {"waiting", "cancelling"}:
+    if active is not None and active.status in {"waiting", "cancelling"} and not active.waiting_for_cooperation:
         raise StateConflictError("当前任务正在等待或取消清理，不能转为引导")
     if await AttachmentRepository(db).has_unready(input_id):
         raise StateConflictError("附件尚未就绪")
@@ -344,10 +349,6 @@ async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, 
         intent_hash=intent_hash,
         input_id=input_id,
     )
-    if changed:
-        from yuxi.modules.agents.services.cooperation_notifications import notify_user_intervention
-
-        await notify_user_intervention(db, agent_session, key=receipt.id, action="steer")
     await db.commit()
     if changed:
         from yuxi.modules.agents.services.scheduler import dispatch_next_input

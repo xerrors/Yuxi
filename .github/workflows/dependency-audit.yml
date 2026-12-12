@@ -43,7 +43,9 @@ jobs:
           python-version: "3.12"
       - name: Audit locked Python vulnerabilities
         working-directory: backend
-        run: uv audit --locked --no-dev
+        # orjson 3.12.0 的 PYSEC-2026-4403/4404/4405/4406 到 3.13.0 仍无修复版本，锁文件未改。
+        # --ignore-until-fixed 在上游发布修复版本后自动失效。
+        run: uv audit --locked --no-dev --ignore-until-fixed PYSEC-2026-4403 --ignore-until-fixed PYSEC-2026-4404 --ignore-until-fixed PYSEC-2026-4405 --ignore-until-fixed PYSEC-2026-4406
       - name: Exercise Python audit negative control
         run: |
           if uv audit --script scripts/ci/dependency-audit-fixtures/vulnerable.py >python-audit-negative.log 2>&1; then

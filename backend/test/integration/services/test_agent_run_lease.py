@@ -14,10 +14,11 @@ from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 from sqlalchemy import text
 
-import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.modules.agents.services.leases as lease_worker
+import yuxi.modules.agents.services.run_lifecycle as lifecycle
 import yuxi.modules.agents.services.runner as run_worker
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
@@ -102,6 +103,7 @@ async def test_claim_run_during_user_sandbox_maintenance(postgres_sessions):
                 run = await db.get(AgentRun, run_id)
                 assert (run.status, run.worker_id) == ("running", "chat-owner")
                 assert run.lease_expires_at is not None
+                assert await db.get(CooperationRuntime, run.runtime_scope_id) is None
     finally:
         await cleanup_agent_run_threads(sessions, [thread_id])
 
@@ -486,8 +488,7 @@ async def test_root_failure_preserves_independent_child_turn(postgres_sessions, 
                 agent_id="worker",
                 tree_root_thread_id=parent_thread_id,
                 parent_thread_id=parent_thread_id,
-                cooperation_name="worker",
-                cooperation_path="/root/worker",
+                title="worker",
                 status="active",
             )
             db.add(child_thread)

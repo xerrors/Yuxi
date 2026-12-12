@@ -118,7 +118,7 @@ curl --fail "$BASE_URL/api/v1/agents/sessions" \
 
 向已有 Thread 提交普通排队消息使用 `yuxi.mode=follow_up`；优先处理使用 `yuxi.mode=steer`。steer 位于所有 follow-up 前面，每次提交保留独立 Input，领取时才合批。待领取期间可以逐条取消。普通消息不接受 `yuxi.turn_id`。Input 在消费时固定 Turn/Run，接收回执不返回 mode。即使发送期间当前 Turn 已结束，steer 仍会优先开启新 Turn。
 
-未指定 mode 时，服务在 Thread 锁内按运行中 steer、空闲 follow-up 选择；等待用户回答、审批或取消清理时拒绝普通消息；协作等待时默认为 follow-up，只进入 FIFO 队列。一次 POST 只接收一个事件，事件内可有最多 20 条有序消息。幂等重试返回同一回执与 Input ID，不重新入队。提交、转引导和取消输入的回执及 accepted SSE 始终保持 Turn/Run 为空。Input 查询在消费后返回实际 Turn/Run 归属，两类 pending Input 的 Turn/Run ID 均为空。
+未指定 mode 时，服务在 Thread 锁内按运行中 steer、空闲 follow-up 选择；等待用户回答、审批或取消清理时拒绝普通消息；协作等待时默认为 steer，在同一 Turn 处理；显式 follow_up 进入 FIFO 队列。一次 POST 只接收一个事件，事件内可有最多 20 条有序消息。幂等重试返回同一回执与 Input ID，不重新入队。提交、转引导和取消输入的回执及 accepted SSE 始终保持 Turn/Run 为空。Input 查询在消费后返回实际 Turn/Run 归属，两类 pending Input 的 Turn/Run ID 均为空。
 
 新 Input 在接收时冻结完整的可配置 Context，包含模型、审批模式、提示词、资源选择和执行限制。`follow_up` 的单次模型与审批覆盖随消息原子接收，仅作用于该输入。steer 不接受显式模型或审批配置。空闲调度使用合批首个 Input 的冻结配置和执行来源，运行中安全接管沿用当前 Run 配置。运行身份由 worker 注入，资源权限在准备和工具执行时校验。调度和暂停的详细规则见[输入队列机制](../mechanisms/agent-request-queue.md)，逐条取消的详细规则也在该页。
 
@@ -133,7 +133,7 @@ curl --fail -X POST "$BASE_URL/api/v1/agents/sessions/$SESSION_ID/events" \
 
 Input 查询返回原始有序 `messages`、原始 `attachment_file_ids`、现存 `attachments`、附件准备状态及消费归属。`items` 在 pending/cancelled 时为空，消费后为真实 Message。正式历史不包含排队内容。消费消息的 `received_at` 是接收时间，`created_at` 是执行投影时间；历史遵循服务端分页顺序，不能按接收时间重排。Run 详情、Turn 的 runs、历史运行元信息和生命周期 SSE 使用有序 `input_ids`；提交回执仍使用单个 `input_id`。
 
-`yuxi.session.input.promote` 控制事件携带 `input_id`，并复用 `Idempotency-Key`，将未消费 follow-up 转为引导。已消费/取消、附件未就绪、等待回答/审批/协作或取消清理时返回 `409`。暂停队列允许调整优先级但不恢复执行；任务结束后的 pending 输入可优先开启下一轮。相同命令重试返回原回执，新的命令转换仍 pending 的 steer 视为已满足，不重复调度。客户端在成功或 `409` 后回读队列。
+`yuxi.session.input.promote` 控制事件携带 `input_id`，并复用 `Idempotency-Key`，将未消费 follow-up 转为引导。协作等待期间，转为引导会唤醒当前 Turn。输入已消费或取消、附件未就绪、Turn 等待回答或审批，以及取消清理期间，返回 `409`。暂停队列允许调整优先级但不恢复执行；任务结束后的 pending 输入可优先开启下一轮。相同命令重试返回原回执，新的命令转换仍 pending 的 steer 视为已满足，不重复调度。客户端在成功或 `409` 后回读队列。
 
 ## 图片与文件附件
 
@@ -200,7 +200,7 @@ SSE 断开后保留最后一条已成功处理事件的 `id`，通过 `Last-Even
 
 ## 等待、取消与队列
 
-Turn 等待用户回答或审批时普通消息被拒绝，协作等待时 follow-up 只进入 FIFO 队列。Turn 资源的 `yuxi.waitpoint` 提供 `id`、`kind` 和应回答的问题或应决策的工具调用。恢复事件必须提供 `turn_id`、`waitpoint_id`，并按等待点完整提交 `answer` 或 `approval` 响应；旧等待点或重复改变意图返回 `409`。
+Turn 等待用户回答或审批时普通消息被拒绝，协作等待时 steer 可唤醒当前 Turn，follow-up 进入 FIFO 队列。Turn 资源的 `yuxi.waitpoint` 提供 `id`、`kind` 和应回答的问题或应决策的工具调用。恢复事件必须提供 `turn_id`、`waitpoint_id`，并按等待点完整提交 `answer` 或 `approval` 响应；旧等待点或重复改变意图返回 `409`。
 
 ```json
 {"events":[{"type":"yuxi.session.input.resume","turn_id":"<turn-id>","waitpoint_id":"<waitpoint-id>","response":{"type":"answer","answers":[{"question_id":"<question-id>","answer":"确认"}]}}]}

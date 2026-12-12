@@ -224,7 +224,7 @@ export const testCases = [
     title: '三路并行子任务',
     difficulty: 3,
     tags: ['create_session', '并行派发', '汇总'],
-    note: '验证多智能体并行派发、wait_inputs 等待与逐路结果/失败状态汇总。',
+    note: '验证多智能体并行派发、wait() 等待本轮任务与逐项结果汇总。',
     prompt:
       '把下面三个互不依赖的子任务并行派发给子智能体，等全部完成后再汇总：\n' +
       '① 在沙盒里实现快速排序并用 1000 个随机数验证正确性；\n' +

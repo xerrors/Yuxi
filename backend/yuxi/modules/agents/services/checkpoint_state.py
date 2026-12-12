@@ -47,6 +47,8 @@ async def get_agent_state_view(
             and (latest_run is None or (terminal_run and projection.get("run_id") == str(latest_run.id)))
             and checkpoint_id == await get_latest_root_checkpoint_id(db, thread_id=thread_id)
         )
+        interrupts = None
+        interrupt_payload = None
         if projection_fresh:
             values = projection.get("values") or {}
             interrupt_payload = projection.get("interrupt") if isinstance(projection.get("interrupt"), dict) else None
@@ -55,9 +57,8 @@ async def get_agent_state_view(
             # 否则该会话在反序列化期间停在 idle in transaction，占住池连接并钉住快照内的 autovacuum。
             await db.commit()
             checkpoint_id, values, interrupts = await _read_checkpoint_state(uid=current_uid, thread_id=thread_id)
-            interrupt_payload = build_pending_interrupt_payload(interrupts, thread_id) if interrupts else None
         response = {"agent_state": extract_agent_state(_projection_values(values))}
-        if latest_run and latest_run.status == "interrupted" and interrupt_payload:
+        if latest_run and latest_run.status == "interrupted" and (interrupt_payload or interrupts):
             turn = await AgentTurnRepository(db).get_for_scope(
                 turn_id=latest_run.turn_id,
                 thread_id=thread_id,
@@ -71,6 +72,9 @@ async def get_agent_state_view(
                 and turn.waitpoint
                 and turn.waitpoint["run_id"] == latest_run.id
             ):
+                # 已结算的旧执行可能留有中断。只有仍可恢复的等待点需要解析。
+                if interrupts:
+                    interrupt_payload = build_pending_interrupt_payload(interrupts, thread_id)
                 response["interrupt"] = {**interrupt_payload, "run_id": latest_run.id}
         if include_relations:
             response["agent_state"]["cooperation"] = await tree_snapshot(db, agent_session)

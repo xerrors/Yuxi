@@ -152,7 +152,7 @@ def _interrupt_terminal_details(interrupt: dict[str, Any]) -> tuple[str, str]:
     if status == "human_approval_required":
         return status, "需要用户审批工具操作"
     if status == "cooperation_waiting":
-        return status, "等待其他 Session 更新"
+        return status, "等待协作结果"
     questions = interrupt.get("questions")
     if isinstance(questions, list) and questions and isinstance(questions[0], dict):
         question = str(questions[0].get("question") or "").strip()
@@ -269,20 +269,31 @@ async def stream_agent_execution(
             thread_id=thread_id,
             prepared_execution=prepared_execution,
         )
-        if is_resume:
-            graph_input = Command(resume=resume_input)
-            message_type = "resume"
-        else:
-            graph_input = [message.require_langchain_message() for message in input_messages]
-            message_type = input_messages[0].message_type
+        user_messages = []
+        if input_messages:
             message_ids = [message.extra_metadata["message_id"] for message in input_messages]
             attachments = await AttachmentRepository(db).for_messages(message_ids)
             attachment_paths = [item.path for records in attachments.values() for item in records]
             if attachment_paths:
                 await asyncio.to_thread(require_attachment_files, str(current_user.uid), attachment_paths)
-            for position, message_id in enumerate(message_ids):
+            for message, message_id in zip(input_messages, message_ids):
                 visible = [serialize_attachment(item, thread_id=thread_id) for item in attachments[message_id]]
-                graph_input[position] = _with_attachment_context(graph_input[position], visible)
+                user_message = message.require_langchain_message()
+                sender = message.extra_metadata.get("cooperation_sender_thread_id")
+                if sender and message.extra_metadata.get("input_source", {}).get("source") == "cooperation":
+                    user_message = user_message.model_copy(update={"content": f"[Session {sender} / message] {message.content}"})
+                user_message = _with_attachment_context(user_message, visible)
+                if is_resume:
+                    user_message = user_message.model_copy(update={"id": f"user-input:{message_id}"})
+                user_messages.append(user_message)
+        if is_resume:
+            # 恢复先补齐原工具结果，模型安全边界再追加用户消息。
+            update = {"resume_user_input": (meta["run_id"], user_messages)} if user_messages else None
+            graph_input = Command(resume=resume_input, update=update)
+            message_type = "resume"
+        else:
+            graph_input = user_messages
+            message_type = input_messages[0].message_type
         langfuse_run = _build_langfuse_run_context(
             current_user=current_user,
             thread_id=thread_id,

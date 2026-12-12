@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from yuxi.modules.agents.models.cooperation import cooperation_wait_record
 from yuxi.modules.agents.tool_results import json_safe
 
 if TYPE_CHECKING:
@@ -58,17 +59,7 @@ def _coerce_interrupt_payload(info: Any) -> dict:
         return info
 
     payload = getattr(info, "value", None)
-    if isinstance(payload, dict):
-        return payload
-
-    questions = getattr(info, "questions", None)
-    source = getattr(info, "source", None)
-    result: dict[str, Any] = {}
-    if isinstance(questions, list):
-        result["questions"] = questions
-    if isinstance(source, str) and source.strip():
-        result["source"] = source
-    return result
+    return payload if isinstance(payload, dict) else {}
 
 
 def _build_tool_approval_payload(payload: dict) -> dict[str, Any] | None:
@@ -90,9 +81,4 @@ def _cooperation_wait_entry(info: Any, coerced: dict) -> dict:
     interrupt_id = getattr(info, "id", None)
     if not isinstance(interrupt_id, str) or not interrupt_id:
         raise ValueError("协作等待缺少可恢复的中断 ID")
-    target = (
-        {"target_inputs": coerced["target_inputs"]}
-        if "target_inputs" in coerced
-        else {"target_sessions": coerced["target_sessions"], "after_cursor": coerced["after_cursor"]}
-    )
-    return {"interrupt_id": interrupt_id, **target, "deadline": coerced["deadline"]}
+    return {**cooperation_wait_record.validate_python(coerced, strict=True), "interrupt_id": interrupt_id}

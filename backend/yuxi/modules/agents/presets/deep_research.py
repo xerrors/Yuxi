@@ -13,5 +13,6 @@ PRESET = AgentPreset(
     context={
         "system_prompt": SYSTEM_PROMPT,
         "skills": ["deep-research"],
+        "plugins": ["session-cooperation"],
     },
 )

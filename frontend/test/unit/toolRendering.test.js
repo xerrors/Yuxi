@@ -574,13 +574,78 @@ test('协作工具保留动作、会话入口和超时状态，不展示请求�
   }
 })
 
+test('wait 区分本轮任务与指定会话，提前唤醒不冒充任务结束', async () => {
+  const cooperationView = { sessions: [{ session_id: 'child', name: 'B' }], tasks: new Map(), openSession() {} }
+  const renderWait = (args, result, status) => render(ToolCallRenderer, {
+    toolCall: { name: 'wait', args, result, status }, cooperationView
+  })
+  assert.match(await renderWait({}, undefined, 'waiting'), /等待本轮派发的任务/)
+  const targeted = await renderWait({ thread_id: 'child' }, undefined, 'waiting')
+  assert.match(targeted, /<span[^>]*>B<\/span>/)
+  assert.match(targeted, /等待中/)
+  assert.doesNotMatch(targeted, /本轮派发/)
+  const empty = { reason: 'nothing_to_wait_for', results: [] }
+  assert.match(await renderWait({}, empty), /本轮暂无待办任务/)
+  assert.match(await renderWait({ thread_id: 'child' }, { ...empty, thread_id: 'child' }), /目标空闲/)
+
+  const multipleTasks = await renderWait({}, { reason: 'results_ready', results: [
+    { input_id: 'first', turn_id: 'completed-turn', thread_id: 'child', terminal: true, status: 'completed', output: '本轮正文' },
+    { input_id: 'another', turn_id: 'completed-turn', thread_id: 'child', terminal: true, status: 'completed', output: '本轮正文' },
+    { input_id: 'second', session_id: 'child', terminal: false, status: 'running', output: '暂未完成正文' }
+  ] })
+  assert.match(multipleTasks, /结果已就绪/)
+  assert.equal((multipleTasks.match(/<span[^>]*>B<\/span>/g) || []).length, 1)
+  assert.equal((multipleTasks.match(/本轮正文/g) || []).length, 1)
+  assert.doesNotMatch(multipleTasks, /暂未完成正文/)
+
+  for (const [reason, label] of [
+    ['user_message', /收到用户补充/],
+    ['session_message', /收到协作消息/],
+    ['timeout', /等待超时/]
+  ]) {
+    const html = await renderWait({}, { reason, results: [{ session_id: 'child', output: '完整输出' }] })
+    assert.match(html, label)
+    assert.match(html, /<span[^>]*>B<\/span>/)
+    assert.doesNotMatch(html, /等待本轮派发的任务|完整输出/)
+  }
+})
+
+test('提前唤醒的协作等待仍可展开已完成的结果并看见失败原因', async () => {
+  const longOutput = ['首行 <script>', ...Array.from({ length: 5 }, (_, index) => `结果第 ${index + 2} 行`)].join('\n')
+  const html = await render(ToolCallRenderer, {
+    toolCall: {
+      name: 'wait',
+      args: {},
+      result: {
+        reason: 'session_message',
+        results: [
+          { session_id: 'a', turn_id: 'one', terminal: true, status: 'completed', output: longOutput },
+          { session_id: 'b', turn_id: 'two', terminal: true, status: 'failed', error: { message: '执行环境不可用' } },
+          { session_id: 'a', turn_id: 'three', terminal: true, status: 'cancelled' }
+        ]
+      }
+    },
+    cooperationView: { sessions: [{ session_id: 'a', name: '校对员' }, { session_id: 'b', name: '评审员' }], tasks: new Map(), openSession() {} }
+  })
+  assert.match(html, /收到协作消息/)
+  const details = html.match(/<details\b[^>]*>[\s\S]*?<\/details>/)?.[0]
+  assert.ok(details)
+  const summary = details.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0]
+  assert.ok(summary)
+  assert.match(summary, /首行 &lt;script&gt;[\s\S]*展开结果/)
+  assert.doesNotMatch(summary, /结果第 6 行/)
+  assert.match(details, /结果第 6 行/)
+  assert.match(html, /评审员<\/span><span[^>]*>任务失败<\/span><\/div>[\s\S]*执行环境不可用/)
+  assert.match(html, /已取消/)
+  assert.doesNotMatch(html, /<script\b|"terminal"|原始结果/i)
+})
+
 test('会话查询只展示真实范围和本页计数，历史回执不冒充本项目查询', async () => {
   const sessions = [{ session_id: 'hidden-session', title: '不应展示的会话标题', current_run_id: '不应展示的执行标识' }]
   for (const [args, result, label] of [
     [{ scope: 'all' }, { scope: 'project', sessions }, '本项目'],
     [{ scope: 'project' }, { scope: 'all', sessions }, '历史'],
-    [{}, { sessions }, '历史'],
-    [{ scope: 'project' }, { sessions }, '本项目']
+    [{}, { sessions }, '']
   ]) {
     const html = await render(ToolCallRenderer, {
       toolCall: { name: 'list_sessions', args, result },
@@ -663,7 +728,7 @@ test('摘要保留失败、等待、中断和空计数，不显示回执详情',
     ['list_agents', { agents: [] }, /0 个可用/],
     ['search_thread_messages', { items: [] }, /0 条/],
     ['read_thread_messages', { messages: [], tool_calls: [] }, /0 条/],
-    ['list_sessions', { sessions: [] }, /查看了历史会话.*0 个/],
+    ['list_sessions', { scope: 'all', sessions: [] }, /查看了历史会话.*0 个/],
     ['list_sessions', { scope: 'project', sessions: [] }, /查看了本项目会话.*0 个/]
   ]) {
     assert.match(await render(ToolCallRenderer, { toolCall: { name, result }, defaultExpanded: true }), expected)

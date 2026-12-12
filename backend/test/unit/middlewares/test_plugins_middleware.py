@@ -431,7 +431,7 @@ async def test_reading_skill_body_does_not_activate_plugin(context):
     assert "activated_skills" not in result
 
 
-@pytest.mark.parametrize("name", ["present_artifacts", "read_file", "load_plugin", "remember_memory", "create_session"])
+@pytest.mark.parametrize("name", ["present_artifacts", "read_file", "load_plugin", "remember_memory", "read_thread_messages"])
 def test_registry_rejects_owned_tool_using_platform_name(name):
     """即使用户未开启通用或可选中间件能力，插件也不能占用其工具身份。"""
     from langchain_core.tools import StructuredTool

@@ -647,7 +647,7 @@ const openTurnSourcesPanel = (payload, threadId = currentChatId.value) => {
     turnId,
     title: threadId === currentChatId.value
       ? TURN_SOURCES_SECTION.title
-      : `${member?.name || '协作成员'}的来源`,
+      : `${member?.title || member?.name || '协作成员'}的来源`,
     sources: {
       knowledgeChunks: Array.isArray(payload?.knowledgeChunks) ? payload.knowledgeChunks : [],
       webSources: Array.isArray(payload?.webSources) ? payload.webSources : []
@@ -663,6 +663,7 @@ const visibleAgentPanelSections = computed(() => {
   )
   const sections = agentPanelSections.value.map((section) => ({
     ...section,
+    title: section.type === 'session' ? sessions.get(section.sessionId)?.title || section.title : section.title,
     attentionLabel:
       section.type === 'session' ? getSessionAttentionLabel(sessions.get(section.sessionId)) : ''
   }))
@@ -755,7 +756,7 @@ const openCooperationSession = (sessionId, title) => {
   showSection({
     key,
     type: 'session',
-    title: title || session?.name || session?.path?.split('/').pop() || '协作会话',
+    title: session?.title || title || session?.name || '协作会话',
     sessionId,
     avatarSeed: sessionId
   })

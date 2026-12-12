@@ -75,7 +75,7 @@ Skill 不接受 `tool_dependencies`、`mcp_dependencies`、`skill_dependencies` 
 
 ## 从运行依赖升级
 
-0.8.1 的离线迁移仅支持正式 `v0.8.0`。先按[部署指南](../advanced/deployment.md#_3-数据库与文件目录)确认 business 2 / knowledge 2，暂停新提交，排空待消费 Input、非终态 Run 和可恢复 Turn，停止 API 和 worker 并成套备份。准备目标版本的 API 镜像，保留原有数据库、用户工作区、共享 Skill 和实例配置。迁移期间保持消费者停机，提供 PostgreSQL 连接。
+离线迁移的起点是正式 `v0.8.0` 的 business 2 / knowledge 2。按[部署指南](../advanced/deployment.md#_3-数据库与文件目录)排空任务、停写并成套备份。使用目标版本的 API 镜像、原数据库和原工作区及 Skill 挂载。
 
 ### 导出与审阅
 
@@ -107,9 +107,9 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
   apply /migration/agent-plugins
 ```
 
-应用命令在锁内复核源数据、Skill 内容、部署声明与审阅计划。它将受影响的当前 Skill 写到新包引用，转换 Agent 配置和会话快照，删除 `skills` 的三个依赖列，给 `mcp_servers` 增加 `code_owned` 并记录核实过的归属。历史 Input、Run manifest、Skill 历史版本及个人 MCP 凭证保留。
+应用命令在锁内复核源数据、Skill 内容、部署声明与审阅计划。命令转换受影响的 Skill、智能体和会话配置，完成目标版本需要的业务表结构升级，并在同一数据库事务登记 business 3。历史 Input、Run manifest、Skill 历史版本及个人 MCP 凭证保留。会话协作插件沿用原有选择。
 
-回读域版本应为 business 5 / knowledge 2。在该版本上可重复执行 apply。从[会话状态迁移](../advanced/deployment.md#会话状态迁移)起依次完成后续数据库迁移，再重跑 app-init、启动 API 和 worker，并用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前成套备份及旧代码。
+回读域版本应为 business 3 / knowledge 2。该版本可重复执行 `apply`。按[迁移后恢复服务](../advanced/deployment.md#迁移后恢复服务)启动目标版本，用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前成套备份及旧代码。
 
 ## 安装方式
 
@@ -206,7 +206,9 @@ Agent 配置中的 Skill 选择不能扩大用户的文件、知识库或 MCP �
 
 系统启动时同步仓库内置 Skills。对话里的图表、图片卡片、推荐列表由 `chat-widgets` 维护，使用方法见[对话组件 Skill](#对话组件-skill)。旧 `html:preview` 围栏作为代码展示，移除行为与重建环境的前提由[移除决定](../develop-guides/decisions/implemented/2026-10-12-remove-inline-html-preview.md)维护。
 
-已有部署会保留「深度研究」智能体保存的系统提示词。如果该提示词仍要求每项研究都派发子会话，超级管理员可在智能体配置中收窄这项要求，保留自己的其他设置。新提示词在新建会话中生效。单项查证、摘要和简单比较可直接在聊天中完成。多个可独立调查的问题需要跨来源取证时，使用 `deep-research`；该流程默认在当前 Workdir 中合适的位置生成独立、响应式的 HTML 阅读文档，并通过交付物入口展示；用户明确指定其他格式时除外。宽屏报告可以提供侧栏目录，窄屏隐藏或折叠侧栏。报告可以按内容需要使用外部图片等公开资源，来源以普通链接呈现。
+已有部署会保留「深度研究」智能体保存的系统提示词。如果提示词仍要求每项研究都派发子会话，或引用了 `wait_sessions`、`wait_inputs`、`submit_input`，超级管理员可编辑系统提示词，让智能体读取 `deep-research` Skill 并采用其中的协作流程。需要主动派发任务时，勾选「会话协作」插件。保留其他设置，保存后新建会话。[启用会话协作](./session-cooperation.md#启用会话协作)
+
+单项查证、摘要和简单比较可直接在聊天中完成。多个可独立调查的问题需要跨来源取证时，使用 `deep-research`。该流程默认在当前 Workdir 中生成独立、响应式的 HTML 阅读文档，由交付物入口展示。用户可指定其他格式。宽屏报告可以提供侧栏目录，窄屏隐藏或折叠侧栏。报告可以按内容需要使用外部图片等公开资源，来源以普通链接呈现。
 
 ## 运行时文件行为
 

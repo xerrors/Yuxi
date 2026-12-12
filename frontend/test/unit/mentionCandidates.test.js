@@ -33,11 +33,12 @@ test('mention 的智能体与对话各显示前五个匹配项，对话排在智
       createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null
     })
     let state
+    const cooperation = { id: 'session-cooperation', name: '会话协作' }
     const props = reactive({ modelValue: '', enableUploads: true, threadId: 'current', mention: {
         agents: Array.from({ length: 8 }, (_, i) => ({ agent_id: `agent-${i}`, name: `智能体 ${i}` })),
         knowledgeBases: [{ kb_id: 'kb', name: '知识库' }],
         mcps: [{ slug: 'mcp', name: 'MCP' }],
-        plugins: [{ id: 'custom-image', name: '自定义图像', description: '绘制插图' }],
+        plugins: [{ id: 'custom-image', name: '自定义图像', description: '绘制插图' }, cooperation],
         skills: [{ slug: 'skill', name: 'Skill' }]
     } })
     app = renderer.createApp({ setup() {
@@ -58,7 +59,7 @@ test('mention 的智能体与对话各显示前五个匹配项，对话排在智
     assert.deepEqual(state.mentionItems.value.sessions.map((item) => item.value),
       ['session-0', 'session-1', 'session-2', 'session-3', 'session-4'])
     assert.deepEqual(state.mentionSelectableItems.value.map((item) => item.type), [
-      'action', 'action', 'knowledge', 'mcp', 'plugin', 'skill',
+      'action', 'action', 'knowledge', 'mcp', 'plugin', 'plugin', 'skill',
       'agent', 'agent', 'agent', 'agent', 'agent',
       'session', 'session', 'session', 'session', 'session'
     ])
@@ -76,13 +77,17 @@ test('mention 的智能体与对话各显示前五个匹配项，对话排在智
     assert.equal(state.mentionSelectableItems.value[state.mentionSelectedIndex.value].type, 'plugin')
     assert.equal(state.isItemSelected(state.mentionItems.value.plugins[0]), true)
     state.handleMentionNavigation({ key: 'ArrowDown', preventDefault() {} })
+    assert.equal(state.isItemSelected(state.mentionItems.value.plugins[1]), true)
+    state.handleMentionNavigation({ key: 'ArrowDown', preventDefault() {} })
     assert.equal(state.mentionSelectableItems.value[state.mentionSelectedIndex.value].type, 'skill')
     state.handleMentionNavigation({ key: 'ArrowUp', preventDefault() {} })
     assert.equal(state.mentionSelectableItems.value[state.mentionSelectedIndex.value].type, 'plugin')
-    for (const query of ['图像', 'CUSTOM-IMAGE', '插图', 'plugin']) {
+    for (const query of ['图像', 'CUSTOM-IMAGE', '插图']) {
       state.updateMentionItems(query)
       assert.deepEqual(state.mentionItems.value.plugins.map((item) => item.value), ['custom-image'])
     }
+    state.updateMentionItems('plugin')
+    assert.deepEqual(state.mentionItems.value.plugins.map((item) => item.value), ['custom-image', 'session-cooperation'])
     state.updateMentionItems('不可匹配')
     assert.deepEqual(state.mentionItems.value.plugins, [])
 
@@ -100,10 +105,11 @@ test('mention 的智能体与对话各显示前五个匹配项，对话排在智
     props.mention.plugins = []
     await nextTick()
     assert.deepEqual(state.mentionItems.value.plugins, [])
+    assert.deepEqual(state.mentionItems.value.agents, [])
     assert.equal(state.mentionSelectedIndex.value, 0)
-    props.mention.plugins = [{ id: 'abridge', name: '设备操作' }]
+    props.mention.plugins = [cooperation, { id: 'abridge', name: '设备操作' }]
     await nextTick()
-    assert.deepEqual(state.mentionItems.value.plugins.map((item) => item.value), ['abridge'])
+    assert.deepEqual(state.mentionItems.value.plugins.map((item) => item.value), ['session-cooperation', 'abridge'])
 
     assert.equal(deviceRequests.length, 1)
     state.mentionPopupVisible.value = false

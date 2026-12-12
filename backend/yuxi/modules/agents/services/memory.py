@@ -9,7 +9,6 @@ from sqlalchemy import text
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.services.memory_history import MemoryHistoryService
 from yuxi.modules.identity.preferences import UserConfig
 from yuxi.modules.workspace.filesystem import Workspace
 
@@ -98,47 +97,6 @@ async def remember_memory(
             "start_line": start_line,
             "end_line": end_line,
         }
-
-
-async def search_thread_messages(*, uid: str, query: str, limit: int = 5) -> dict:
-    """搜索 Memory 已启用用户的可见主 Agent 历史。"""
-    normalized_uid = str(uid or "").strip()
-    if not normalized_uid:
-        raise ValueError("历史搜索缺少用户身份")
-    async with pg_manager.get_async_session_context() as db:
-        config = await UserConfig.load(db, normalized_uid)
-        if not config.schema.enable_memory:
-            raise ValueError("Memory 已关闭")
-        return await MemoryHistoryService(db).search_memory_messages(
-            uid=normalized_uid,
-            query=query,
-            limit=limit,
-        )
-
-
-async def read_thread_messages(
-    *,
-    uid: str,
-    thread_id: str,
-    message_id: int | None = None,
-    limit: int = 20,
-    include_tools: bool = False,
-) -> dict:
-    """读取 Memory 已启用用户的可见主 Agent 历史。"""
-    normalized_uid = str(uid or "").strip()
-    if not normalized_uid:
-        raise ValueError("历史读取缺少用户身份")
-    async with pg_manager.get_async_session_context() as db:
-        config = await UserConfig.load(db, normalized_uid)
-        if not config.schema.enable_memory:
-            raise ValueError("Memory 已关闭")
-        return await MemoryHistoryService(db).read_memory_messages(
-            uid=normalized_uid,
-            thread_id=thread_id,
-            message_id=message_id,
-            limit=limit,
-            include_tools=include_tools,
-        )
 
 
 def _validate_argument(value: str, *, name: str) -> str:

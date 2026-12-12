@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/runtime/agent_backends/chatbot/graph.py
 
 BaseAgent 只在交给 LangGraph 的 metadata 副本中把业务 run_id 移为 yuxi_run_id，追踪与数据库保持原业务身份。Chatbot 继续沿用现有构图函数。工具来源及重名处理由[外部 MCP 工具的模型名称](./2026-12-01-mcp-tool-namespace.md)接替。
 
-checkpoint_only 继续禁止模型、资源发现和实际工具执行，同时保留只声明节点与工具的协作中间件，使状态 API 看到原始节点和通道。协作精确结果查询只选择普通 get_result 用例需要的 Input、Run 和 Message 字段，保留 Session、Turn 归属及 result_run_id 校验；不新增状态查询 API。
+checkpoint_only 继续禁止模型、资源发现和实际工具执行，同时保留只声明节点与工具的协作中间件，使状态 API 看到原始节点和通道。协作精确结果查询只选择读取结果所需的 Input、Run 和 Message 字段，保留 Session、Turn 归属及 result_run_id 校验。现行读取入口见[会话协作插件决定](./2026-12-11-session-cooperation-plugin.md)。
 
 ## 替代方案
 
@@ -26,7 +26,7 @@ checkpoint_only 继续禁止模型、资源发现和实际工具执行，同时�
 
 LangGraph checkpoint 保存 yuxi_run_id 和 turn_id，追踪与数据库继续使用原业务 Run ID。checkpoint_only 保留协作节点声明，状态 API 不执行模型或工具，也不读取运行资源。
 
-协作结果仍以精确 Turn.result_run_id 指向的 Run 和输出 Message 为准，不从相邻 Run 补结果。列投影只服务现有 get_result 消费者，不新增状态查询 API 或输出开关。结果查询不再读取整个 Input、Run 或 Message 行，实际 SQL 证明大字段不进入选择列表；这不是延迟或吞吐基准。
+协作结果以精确 Turn.result_run_id 指向的 Run 和输出 Message 为准。列投影服务精确结果读取。实际 SQL 验证选择列表只含所需列，证据范围限于读取字段。
 
 ## 验证
 

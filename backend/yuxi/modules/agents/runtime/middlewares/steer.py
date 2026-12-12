@@ -7,12 +7,19 @@ class SteerMiddleware(AgentMiddleware):
     """在安全生命周期边界结束当前 Run，让队列优先执行 Steer。"""
 
     @hook_config(can_jump_to=["end"])
-    async def abefore_model(self, state, runtime):  # noqa: ARG002
-        """模型调用前读取 Steer 待接管事实，命中则结束当前 Run 让队列接管。"""
+    async def abefore_model(self, state, runtime):
+        """工具结果补齐后写入本段用户消息，再检查后续引导。"""
+        update = {}
+        if suspended_input := state.get("resume_user_input"):
+            run_id, messages = suspended_input
+            update["resume_user_input"] = None
+            if run_id == runtime.context.run_id:
+                update["messages"] = messages
         jump = await self._jump_if_steer_requested(runtime)
         if jump is not None:
             runtime.context.steer_before_model = True
-        return jump
+            update.update(jump)
+        return update or None
 
     @hook_config(can_jump_to=["end"])
     async def aafter_model(self, state, runtime):

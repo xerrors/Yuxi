@@ -250,7 +250,7 @@ Runner 的独立控制协程通常每秒续租并读取已提交的停止意图�
 
 ## 后果
 
-每套部署维护一个独立消费者和一个受限数据库身份。开发和生产分别按 `--profile container` 或 `--profile cube` 启动。两种后端按命令读取当前配置，同一 Run 中后续命令可以使用更新后的环境变量。已经启动的进程保持原有环境。新库和从 business 9 升级的库使用 business 10。升级与密钥管理见[部署指南](../../../advanced/deployment.md#对话命令迁移)。
+每套部署维护一个独立消费者和一个受限数据库身份。开发和生产分别按 `--profile container` 或 `--profile cube` 启动。两种后端按命令读取当前配置，同一 Run 中后续命令可以使用更新后的环境变量。已经启动的进程保持原有环境。正式版数据库升级创建对话命令表。[数据库升级](../../../advanced/deployment.md#_3-数据库与文件目录) · [沙盒数据库与密钥](../../../advanced/deployment.md#沙盒数据库与密钥)
 
 所有结果使用同一输出上限，持续输出增加数据库写入量。省略游标会从头重读保留日志。最近 20 条结果包含快速退出的命令，更早的命令可以按编号回查。控制面无法确认停止时保留清理责任。Runner 有空闲槽位时和每个工具等待期间约每半秒各发一次 PostgreSQL 短查询。等待轮询省略输出正文，终态可见延迟受轮询间隔影响。
 
@@ -275,7 +275,7 @@ Runner 管理原环境中的目标进程组。Container 适用于可信代码。
 | 等待 600 秒，命令时限 180 秒 | 命令仍受原时限约束。取消 Run 能打断等待，执行槽占满时仍可按编号停止命令 |
 | 正常跨轮、异常结束、停止旧命令 | Run 取消或失败后，已登记许可仍可领取，已启动命令继续。拒绝审批无副作用，跨对话无法读或停 |
 | Worker 退出、Runner 崩溃、投递恢复 | 人工或故障重启后仍只接手有效的待启动记录。已接手命令不重跑。Run 执行出错后结算失败，仍为 `pending` 的 Run 可补投，已提交命令继续由 Runner 处理 |
-| 两种后端与升级 | 用真实 Container 和 Cube 验证停止、回收、代次隔离和空环境。business 9 在清理旧同步命令后可离线升级到 business 10 |
+| 两种后端与升级 | 用真实 Container 和 Cube 验证停止、回收、代次隔离和空环境。早期迁移演练在清理旧同步命令后从 business 9 升至 10 |
 | Cube 结算与空闲回收 | `test_finishing_cube_command_updates_idle_clock` 从 PostgreSQL 回读命令终态与原 VM 的 `last_active_at`。巡检按同一环境状态判断休眠，使用 `test_vm_service_occupancy_keeps_original_vm_running_until_released` 回读运行和暂停状态 |
 
 Container E2E 通过 API、Worker 和 Runner 回读同会话两个 Run 的主机名和临时文件。Docker 集成测试覆盖共享 Workdir 的两个会话各用独立容器，以及容器销毁后项目文件保留。Runner 离线场景通过 API 检查同一会话的纯聊天输入依次完成。

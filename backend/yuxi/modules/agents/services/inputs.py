@@ -12,11 +12,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.input_messages import AgentRunInputMessage, serialize_input_message
-from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.inputs import AgentInputReceipt, queue_resume_payload
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
@@ -26,7 +26,6 @@ from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.attachments import serialize_attachment, stage_input_attachments
-from yuxi.modules.agents.services.cooperation_notifications import notify_user_intervention
 from yuxi.modules.agents.services.input_config import (
     configured_agent_context,
     merge_mcp_selections,
@@ -347,10 +346,8 @@ async def accept_message_in_transaction(
             return InputAcceptance(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-    if scheduled:
-        runtime = await db.get(CooperationRuntime, agent_session.tree_root_thread_id)
-        if agent_session.queue_paused or (runtime is not None and runtime.stopped):
-            raise InputTemporarilyBlockedError("定时任务等待会话恢复")
+    if scheduled and (agent_session.queue_paused or await CooperationRepository(db).is_tree_stopped(agent_session.tree_root_thread_id)):
+        raise InputTemporarilyBlockedError("定时任务等待会话恢复")
     existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
     if existing is not None:
         try:
@@ -467,15 +464,10 @@ async def accept_locked(
         raise StateConflictError("Thread 已归档")
     turn_repo = AgentTurnRepository(db)
     active_turn = await turn_repo.lock_active_for_thread(thread_id=agent_session.thread_id, uid=scope.uid, app_id=scope.app_id)
-    cooperation_wait = (
-        active_turn is not None and active_turn.status == "waiting" and (active_turn.waitpoint or {}).get("kind") == "cooperation"
-    )
-    if active_turn is not None and (active_turn.status == "cancelling" or (active_turn.status == "waiting" and not cooperation_wait)):
+    if active_turn is not None and active_turn.status in {"waiting", "cancelling"} and not active_turn.waiting_for_cooperation:
         raise InputTemporarilyBlockedError("当前 Turn 正在等待控制输入或取消清理")
 
-    mode = mode or ("follow_up" if cooperation_wait or active_turn is None else "steer")
-    if cooperation_wait and mode == "steer":
-        raise StateConflictError("协作等待中请提交排队输入或取消当前 Turn")
+    mode = mode or ("follow_up" if active_turn is None else "steer")
     input_repo = AgentInputRepository(db)
     if mode == "steer" and (model_spec is not None or tool_approval_mode is not None):
         raise InvalidInputError("Steer 不指定模型或审批配置")
@@ -539,9 +531,6 @@ async def accept_locked(
     if input_item.attachment_file_ids:
         await stage_input_attachments(db=db, scope=scope, input_item=input_item, file_ids=input_item.attachment_file_ids)
 
-    # 只有公开接口接收的用户输入会向父会话发送人工介入通知。
-    if source == "public_api":
-        await notify_user_intervention(db, agent_session, key=receipt.id, action=mode)
     return receipt
 
 

@@ -7,10 +7,10 @@ import pytest
 from sqlalchemy import delete, select
 
 from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
-from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.services import preparation, runner
 from yuxi.modules.identity.models import User
@@ -23,7 +23,6 @@ pytest_plugins = ["test.integration.services.agent_input_fixtures"]
     ("fault", "error_type", "message"),
     [
         ("payload", "invalid_input_payload", "run input_payload 必须是对象"),
-        ("runtime", "invalid_runtime_payload", "run input_payload.runtime 必须是对象"),
         ("messages", "input_message_not_found", "运行任务缺少输入消息"),
         ("metadata", "invalid_input_metadata", "输入消息 metadata 必须是对象"),
         ("user", "user_not_found", f"user {SCOPE.uid} not found"),
@@ -43,8 +42,6 @@ async def test_admission_rejection_persists_original_reason_and_finishes_cleanup
         original_message = await db.get(Message, current.input_message_id)
         if fault == "payload":
             current.input_payload = []
-        elif fault == "runtime":
-            current.input_payload = {"runtime": "invalid"}
         elif fault == "messages":
             current.input_message_id = None
             await db.execute(delete(Message).where(Message.run_id == run.id))

@@ -16,7 +16,7 @@ Owner：backend/yuxi/modules/schedules/script_checks.py
 
 ### 实现方案
 
-普通计划和脚本计划走同一套创建审批。计划域构造脚本 argv、签发启动许可、解释 stdout。Sandbox 提供通用的进程启动、输出限制和清理。Container Runner 通过受限 PostgreSQL 函数核对许可，Cube 用业务连接复用同一查询。查询只读取后台作业和检查记录。数据库授权见 [Container 计划检查权限](../../../advanced/deployment.md#container-计划检查权限)。
+普通计划和脚本计划走同一套创建审批。计划域构造脚本 argv、签发启动许可、解释 stdout。Sandbox 提供通用的进程启动、输出限制和清理。Container Runner 通过受限 PostgreSQL 函数核对许可，Cube 用业务连接复用同一查询。查询只读取后台作业和检查记录。数据库授权见[迁移后恢复服务](../../../advanced/deployment.md#迁移后恢复服务)。
 
 计划行锁内的触发登记是计次边界。截止和次数上限属于计划规则，在领取和结算时判断。这样 Runner 只需要知道本次脚本是否获准执行，计划域决定脚本结果是否进入会话。触发记录分别保存脚本正文和任务指令，派发时把 stdout 作为有明确边界的 JSON 文本附在指令后。检查结果、撤销和派发规则见[用户定时 Agent](../../../mechanisms/agent-runtime.md#用户定时-agent)。
 
@@ -28,7 +28,7 @@ Owner：backend/yuxi/modules/schedules/script_checks.py
 
 ## 后果
 
-出网取决于部署的沙盒策略。business 10 和 11 离线迁移至 business 12，保留计划、触发记录和已有数据。早期 v11 与当前库用版本号区分，缺列的库在迁移前无法通过启动检查。升级路径见[计划任务迁移](../../../advanced/deployment.md#计划任务迁移)。
+出网取决于部署的沙盒策略。正式版数据库升级补齐计划检查所需字段，保留计划和触发记录。[数据库升级](../../../advanced/deployment.md#_3-数据库与文件目录)
 
 ## 验证
 
