@@ -637,7 +637,7 @@ test('提前唤醒的协作等待仍可展开已完成的结果并看见失败�
   assert.match(details, /结果第 6 行/)
   assert.match(html, /评审员<\/span><span[^>]*>任务失败<\/span><\/div>[\s\S]*执行环境不可用/)
   assert.match(html, /已取消/)
-  assert.doesNotMatch(html, /<script>|"terminal"|原始结果/)
+  assert.doesNotMatch(html, /<script\b|"terminal"|原始结果/i)
 })
 
 test('会话查询只展示真实范围和本页计数，历史回执不冒充本项目查询', async () => {
