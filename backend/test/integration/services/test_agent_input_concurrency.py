@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import asynccontextmanager
 
 import pytest
 from sqlalchemy import func, select
@@ -23,7 +22,7 @@ from test.integration.services.agent_input_fixtures import prepare_input_workdir
 from test.integration.services.agent_input_fixtures import (
     queue_inputs as _queue_inputs,
 )
-from yuxi.modules.agents.services.run_lifecycle import settle_run
+from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
@@ -32,6 +31,7 @@ from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepo
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.shared.errors import StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -91,12 +91,6 @@ async def test_recovery_republishes_committed_pending_run(monkeypatch) -> None:
             assert claimed_run_id is not None
             await db.commit()
 
-        @asynccontextmanager
-        async def test_session():
-            """让恢复用例读取隔离 Schema 的真实已提交记录。"""
-            async with sessions() as db:
-                yield db
-
         sent = []
 
         async def record_delivery(run_id: str) -> bool:
@@ -104,7 +98,7 @@ async def test_recovery_republishes_committed_pending_run(monkeypatch) -> None:
             sent.append(run_id)
             return True
 
-        monkeypatch.setattr(scheduler.pg_manager, "get_async_session_context", test_session)
+        monkeypatch.setattr(pg_manager, "get_async_session_context", sessions)
         monkeypatch.setattr(scheduler, "deliver", record_delivery)
         await scheduler.recover_pending_dispatches()
         assert sent == [claimed_run_id]
@@ -231,6 +225,8 @@ async def test_same_key_concurrent_cancel_replays_receipt_after_thread_lock(monk
 
             monkeypatch.setattr(turns, "finish_turn_observation_if_terminal", ignore_external)
             monkeypatch.setattr(turns, "publish_cancel_signals", ignore_external)
+            # 取消提交后会查询协作等待方，查询须使用本用例的 Schema 和连接池。
+            monkeypatch.setattr(pg_manager, "get_async_session_context", sessions)
         original = AgentInputReceiptRepository.get_for_scope
         seen_sessions, start = set(), asyncio.Event()
 
