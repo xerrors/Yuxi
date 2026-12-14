@@ -1,15 +1,12 @@
 # 参与贡献
 
-欢迎提交 Bug 修复、功能改进，也欢迎测试和文档。本文是 Fork → 开发 → 验证 → PR 的完整流程。只想了解仓库入口时，可以先看 [CONTRIBUTING.md](https://github.com/xerrors/Yuxi/blob/main/.github/CONTRIBUTING.md)。
+日常开发从 [Spec Loop](./spec-loop.md) 和[本地验证表](./testing-guidelines.md#本地验证与-ci)开始。外部贡献者可从下面的 Fork 流程开始。所有贡献使用同一套审阅要求和 PR 模板。
 
 ## 开始前
 
-- 先搜索 [Issues](https://github.com/xerrors/Yuxi/issues)，确认问题没有重复。
-- 如果任务来自 GitHub Project，读完任务描述、关联 Issue、验收标准和讨论，并确认任务已经分配给你。
-- 判断需求是否非平凡、何时需要 decision，按[工程决策记录](./decisions/README.md#何时需要)和 [Yuxi Spec Loop](./spec-loop.md)执行；需要时先在 Issue 或 [Discussions](https://github.com/xerrors/Yuxi/discussions) 对齐方案。
-- 一个 PR 解决一个清楚的问题。无关的格式化、重构请另开 PR，“顺手优化”也请另开 PR。
-
-接手不熟悉的模块时，从用户遇到的问题进入[按任务阅读机制](../mechanisms/index.md#从一个任务开始)，再沿对应入口核对当前 service、持久事实和测试。跨模块变更先读 [ARCHITECTURE.md](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md) 中的进程与业务边界。
+- 搜索 [Issues](https://github.com/xerrors/Yuxi/issues)，避免重复工作。领取 GitHub Project 任务时，核对分配、验收标准和讨论。
+- 一次改动解决一个问题。需要维护者决定兼容范围、数据去留等重要取舍时，在 Issue 或 [Discussions](https://github.com/xerrors/Yuxi/discussions) 讨论，参考[何时需要决策记录](./decisions/README.md#何时需要)。
+- 不熟悉的模块可从[用户操作](../mechanisms/index.md#从一个任务开始)找到代码和测试。跨模块变更查阅[架构](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md)相关章节。
 
 ## 1. Fork、同步和建分支
 
@@ -61,7 +58,7 @@ docker compose restart api worker
 
 ## 3. 实现原则
 
-根 [AGENTS.md](https://github.com/xerrors/Yuxi/blob/main/AGENTS.md) 记录项目共同遵循的实现原则，包括变更范围、事务顺序、后端授权、文件隔离及中文 docstring。修复 Bug 时先补一个能稳定复现问题的回归测试，再改实现。
+项目约定见根 [AGENTS.md](https://github.com/xerrors/Yuxi/blob/main/AGENTS.md)。修复缺陷先复现问题。已有用例能暴露原故障就复用，缺少证据时按[覆盖取舍](./testing-guidelines.md#覆盖取舍)补测。临时测试脚本用完删除，不提交。需要长期防止复发的用例放入正式测试目录。
 
 知识库管理从负责该用例的领域 service 进入，检索和处理调度由 `KnowledgeBaseManager` 选择 executor。修改前按[知识库源码定位](../mechanisms/knowledge-base.md#源码定位与验证)选择用例与验证入口。
 
@@ -69,30 +66,23 @@ docker compose restart api worker
 
 后端代码位于 `backend/`。新增测试放在 `backend/test/unit`、`backend/test/integration` 或 `backend/test/e2e`，按测试实际依赖选择层级。测试分层、fixture 和 skip 规则见[测试规范](./testing-guidelines.md)。
 
-以下排版规则只适用于 `backend/` 的 Python。Ruff 行宽上限为 140，配置由 `backend/pyproject.toml` 拥有；行宽是上限。行宽不是填满目标。
-
-能清楚写在一行的调用保持一行：
-
-```python
-if not await repo.try_lock(turn_id):
-    raise StateConflictError("本轮正在标注来源，请稍后读取结果", code="references_busy")
-```
-
-需要折行的调用按参数分行，关键字参数各占一行；参数内的集合或表达式继续按自身结构展开。只折开括号、多个参数仍挤在同一行的布局，改成清楚的单行调用或按参数分行。多行数据、有说明性注释的参数和复杂调用保留有意义的分组，不为压缩行数强行合并。
-
-不同语义阶段之间留空行，例如授权与读取之间，也包括事实写入与提交、提交与投递；紧密相关的短语句放在一起。必要注释靠近约束或副作用，说明非显然的事务时序、Owner、路径边界或调用义务；较长的处理段可在段首用一句话概括该段职责与阶段。显然的赋值、条件和函数名不逐行复述。保持完整配置、SQL、prompt 与其他字符串内容不变，用等价排版改善阅读。
+Python 版本与格式以 `backend/pyproject.toml` 和 Ruff 为准。沿用所在模块的写法。公开接口和有隐含约束的函数、类使用简洁中文 docstring，重点说明事务顺序、授权条件和调用方的责任。
 
 ### 前端
 
-前端代码位于 `frontend/`，使用 `pnpm` 和 LESS：
+前端代码位于 `frontend/`，使用 `pnpm` 和 LESS。API 封装放在 `frontend/src/apis`。界面布局和交互参考[界面设计指南](./design.md)。
 
-- API 封装放在 `frontend/src/apis`；
-- 图标优先使用 `@lucide/vue`；
-- 颜色优先使用 `base.css` 和 `base.dark.css` 的变量；
-- 浅色、暗色、loading、empty、error、focus 和响应式状态都要检查，适配与验收宽度遵循[设计规范的响应式范围](./design.md#_8-响应式行为)；
-- UI 改动遵循[产品体验与界面设计规范](./design.md)。
+- 优先复用 Ant Design Vue 和现有共享组件。颜色与字体沿用 `base.css` 和 `base.dark.css` 的变量，通用控件的外观由主题配置和共享样式维护。
+- 图标优先使用 `@lucide/vue`。Ant Design Vue 按钮使用 `#icon` 插槽，原生图标按钮复用 `lucide-icon-btn`。纯图标按钮提供可访问名称。
+- 在真实页面检查浅色与深色主题下的加载、空状态、错误和键盘焦点。
 
 不要为单次需求引入新的依赖、样式体系或抽象。确需新增依赖时，在 PR 中说明用途、替代方案和许可证影响。
+
+#### 桌面适配范围
+
+桌面端支持的最小浏览器视口宽度为 **1024 CSS 像素**，无需适配手机。组件按容器的可用空间布局。侧栏和预览面板展开后，正文、输入区和主要操作仍要可读、可达。
+
+日常预览使用目标桌面宽度。涉及布局、换行、滚动或断点的改动，补查 1024px 边界。
 
 ## 4. 检查和测试
 
@@ -102,15 +92,7 @@ if not await repo.try_lock(turn_id):
 
 改变权限、隔离、凭据、持久数据、迁移、事务、队列或恢复、外部副作用、公开兼容承诺、模型可执行操作，或削弱合并与测试保障的变更，必须在提交前经过独立审阅。影响这些边界的部署说明与命令示例同样适用。审阅可由未参与实现的开发者，或未继承实现对话的 Agent 承担。提供原始需求、完整 diff、适用规范、决策、测试结果和未验证范围。Fork PR 的维护者在合并前核对审阅记录。
 
-局部文案、机械更名及不触及上述边界的常规修复，提交者自查需求、diff 和相关测试即可。仓库既有合并审批照常执行。独立审阅关注以下问题：
-
-1. 主路径、边界、错误处理和回归测试是否完整；
-2. 路由、服务、仓储、前端 API 和测试是否位于正确边界；涉及接口复用或新增条件分支时，按[语义边界检查](./spec-loop.md#接口复用与语义边界)核对契约与消费者；
-3. 是否引入不必要的抽象、fallback、配置或维护表面；
-4. 权限、文件隔离、事务、Run ownership 和外部副作用是否闭合；
-5. 文档是否写对当前行为，oracle 是否独立，负向案例是否能让目标缺陷变红。
-
-发现影响功能、边界、证据可信度或认知负担的问题，先修正再提交。独立 Review 不能替代真实测试和最终事实回读。
+其余变更由提交者自查需求、差异和验证结果。独立审阅重点检查可能出错的场景、受影响的调用方和测试能否发现原故障。共享接口要核对[调用方与行为](./spec-loop.md#接口复用与语义边界)。发现问题先修正，再复核受影响的部分，不要求固定轮数。审阅不能替代真实验证或仓库已有的合并审批。
 
 ## 6. Commit 和 Pull Request
 
@@ -130,7 +112,7 @@ git diff --check
 git diff
 ```
 
-PR 标题说明目标。简介写给还没看过 Issue 和代码的维护者。用一两个短段落讲清谁在做什么、遇到了什么困难、这次怎样解决，以及合并后有什么变化。修复缺陷可以对照同一个操作的前后结果。内部改动也可以从开发、测试或部署中的具体困难讲起。
+使用[统一 PR 模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE.md)。标题说明目标，**简介必填，小改动也要讲清楚**。假设读者没看过 Issue、讨论和代码。让他们读完简介就知道谁在做什么、遇到什么困难、有什么影响、这次怎样解决，以及合并后同一操作会有什么变化。内部改动可以从开发、测试或部署中的具体困难讲起。文件清单和链接不能代替说明。
 
 例如，修改并行环境指南的 PR 可以这样写：
 
@@ -142,12 +124,7 @@ PR 标题说明目标。简介写给还没看过 Issue 和代码的维护者。�
 
 Agent 创建 PR 前，先把拟提交的标题和完整正文展示给用户，得到明确确认后再创建。确认不代表跳过测试、敏感信息检查或 CI。
 
-PR 正文按创建方式选择模板：
-
-- Agent 创建的 PR 使用默认的 [Agent PR 模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE.md)；
-- 人工或其他非 Agent 方式创建的 PR 可使用[简化模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE/non-agent.md)。使用 GitHub compare 页面时增加 `template=non-agent.md` 查询参数，使用 GitHub CLI 时传入 `--template .github/PULL_REQUEST_TEMPLATE/non-agent.md`。
-
-两种模板遵循相同的验证和审阅条件。来自 Fork 的 PR 默认无法读取主仓库 Secrets。不要通过修改工作流、打印环境变量或扩大权限绕过这一限制。如果验证必须依赖受保护凭证，应在 PR 中说明并由维护者执行对应检查。
+来自 Fork 的 PR 默认无法读取主仓库 Secrets。不要通过修改工作流、打印环境变量或扩大权限绕过这一限制。如果验证必须依赖受保护凭证，应在 PR 中说明并由维护者执行对应检查。
 
 ### 候选版本与正式发布
 

@@ -18,7 +18,7 @@ Agent 与 User 的默认头像需要共享风格、完整色卡、明暗版本�
 
 调用方只传真实实体身份与自定义图片，不构造默认图片地址。子智能体标签使用 Agent 身份。没有自定义图片时在浏览器本地生成，Gaze 保持透明。自定义图片加载失败或生成失败时显示本地 Lucide Bot/User 图标及浅色背景，发出包含原因的 fallback 事件；更换来源或网络恢复后重新尝试。图片 DOM 身份检查隔离迟到的旧请求错误，空图片字段和数字身份 0 均保留正确语义。
 
-依赖固定为 DiceBear core 10.7.0、styles 10.6.0，只导入实际支持的四种定义。Glyphs 夜间仅开放底纸颜色，不改蒙版和几何，发布包含 [署名许可](https://github.com/xerrors/Yuxi/blob/main/frontend/public/avatar-licenses.txt)。组件参数、主题与失败语义由 [设计规范](../../design.md#头像组件) 说明。MCP、模型供应商、品牌头像与后端持久化保持现有职责；本阶段没有头像配置数据库或新上传接口。
+依赖固定为 DiceBear core 10.7.0、styles 10.6.0，只导入实际支持的四种定义。Glyphs 夜间仅开放底纸颜色，不改蒙版和几何，发布包含 [署名许可](https://github.com/xerrors/Yuxi/blob/main/frontend/public/avatar-licenses.txt)。MCP、模型供应商、品牌头像与后端持久化保持现有职责；本阶段没有头像配置数据库或新上传接口。
 
 ## 替代方案
 

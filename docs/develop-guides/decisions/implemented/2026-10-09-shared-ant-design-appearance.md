@@ -12,7 +12,7 @@ Owner：frontend/src/shared/model/theme.js
 
 ### 实现方案
 
-CSS 色板拥有颜色、字体、圆角和浮层阴影。theme Store 在根节点完成主题切换后读取实际 CSS 色值，装配 Ant Design token 与组件 token。当前 Ant Design Vue 4.2.6 的全局设计 token 同时服务静态 message、notification 和确认弹窗；静态调用保留原接口。全局样式维护固定字重、说明文字、弹窗间距和底部按钮排列，不重复定义反馈皮肤。基础外观的使用方式由[设计规范](../../design.md#共享基础外观)维护。
+CSS 色板拥有颜色、字体、圆角和浮层阴影。theme Store 在根节点完成主题切换后读取实际 CSS 色值，装配 Ant Design token 与组件 token。当前 Ant Design Vue 4.2.6 的全局设计 token 同时服务静态 message、notification 和确认弹窗；静态调用保留原接口。全局样式维护固定字重、说明文字、弹窗间距和底部按钮排列，不重复定义反馈皮肤。基础外观的用法见[贡献指南](../../contributing.md#前端)。
 
 按钮的文字与普通反色文字使用不同语义色。主按钮和危险按钮的 hover、active 使用现有色阶；带文字的 Switch 使用自己的组件 token，避免按钮文字色影响其他组件。
 

@@ -178,17 +178,31 @@ Owner 与 gate 必须在同一变更中保持一致。
             any("禁止手工中央主张清单" in error for error in self._errors())
         )
 
-    def test_decision_missing_heading_is_rejected(self) -> None:
-        path = (
-            self.root
-            / "docs/develop-guides/decisions/implemented/2026-08-15-valid-decision.md"
-        )
-        path.write_text(
-            path.read_text(encoding="utf-8").replace("## 问题", "## 背景"),
-            encoding="utf-8",
+    def _write_decision(self, body: str, status: str = "implemented") -> None:
+        """创建采用简介格式的决策记录。"""
+        self._write(
+            f"docs/develop-guides/decisions/{status}/2026-12-13-session-name.md",
+            f"# 会话改名\n\n{body}\n\n---\n\n状态：{status}\n类型：simplification\nOwner：owner.md\n",
         )
 
-        self.assertTrue(any("缺少标题：## 问题" in error for error in self._errors()))
+    def test_new_decision_requires_intro_before_details(self) -> None:
+        """背景说明不能把简介挤到后面。"""
+        self._write_decision("## 取舍\n用编号。\n\n## 简介\n同名会话容易收错消息。")
+        self.assertTrue(any("标题后须先写" in error for error in self._errors()))
+
+    def test_decision_intro_requires_text(self) -> None:
+        """注释和末尾的元信息不能代替简介。"""
+        self._write_decision("## 简介\n<!--\n待填写\n-->", status="proposed")
+        self.assertTrue(any("简介缺少正文" in error for error in self._errors()))
+
+    def test_decision_body_is_free_form(self) -> None:
+        """状态不同的记录均可自行组织正文。"""
+        for status in ("proposed", "implemented", "rejected", "archived"):
+            self._write_decision(
+                "## 简介\n会话改名后，消息仍要送给原来的会话。\n\n## 取舍\n固定编号不受重名影响。",
+                status,
+            )
+        self.assertEqual(self._errors(), [])
 
     def test_decision_missing_owner_is_rejected(self) -> None:
         path = (
@@ -231,31 +245,10 @@ Owner 与 gate 必须在同一变更中保持一致。
 
         self.assertTrue(any("符号链接逃逸仓库" in error for error in self._errors()))
 
-    def test_implemented_progress_heading_is_rejected(self) -> None:
-        path = (
-            self.root
-            / "docs/develop-guides/decisions/implemented/2026-08-15-valid-decision.md"
-        )
-        path.write_text(
-            path.read_text(encoding="utf-8") + "\n## 进度\n已完成。\n", encoding="utf-8"
-        )
-
-        self.assertTrue(
-            any("不能保留提案或进度标题" in error for error in self._errors())
-        )
-
     def test_heading_in_code_fence_does_not_count(self) -> None:
-        path = (
-            self.root
-            / "docs/develop-guides/decisions/implemented/2026-08-15-valid-decision.md"
-        )
-        text = path.read_text(encoding="utf-8").replace(
-            "## 验证\n运行 verifier 及其负向测试。",
-            "```markdown\n## 验证\n伪造内容。\n```",
-        )
-        path.write_text(text, encoding="utf-8")
-
-        self.assertTrue(any("缺少标题：## 验证" in error for error in self._errors()))
+        """示例代码中的简介不能替代可见的简介。"""
+        self._write_decision("```markdown\n## 简介\n示例内容。\n```")
+        self.assertTrue(any("标题后须先写" in error for error in self._errors()))
 
     def test_workflow_command_drift_is_rejected(self) -> None:
         path = self.root / ".github/workflows/trust.yml"
@@ -642,104 +635,6 @@ Owner 与 gate 必须在同一变更中保持一致。
 
         self.assertEqual(self._errors(), [])
 
-    def test_proposed_decision_missing_acceptance_heading_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-flawed-proposal.md",
-            "# 有缺陷的提案\n\n状态：proposed\nOwner：owner.md\n\n## 问题\n缺验收标准。\n\n## 提案\n占位。\n\n## 替代方案\n无。\n\n## 风险\n无。\n",
-        )
-
-        self.assertTrue(
-            any("缺少标题：## 验收标准" in error for error in self._errors())
-        )
-
-    def test_proposed_decision_accepts_observable_criteria_in_prose(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-prose-criteria.md",
-            """# 以文字说明验收的提案
-
-状态：proposed
-类型：feature
-Owner：owner.md
-
-## 问题
-问题。
-
-## 提案
-方案。
-
-## 替代方案
-替代。
-
-## 验收标准
-旧版本数据库在启动前报告不兼容，业务数据保持原值。
-
-## 风险
-风险。
-""",
-        )
-
-        self.assertEqual(self._errors(), [])
-
-    def test_simplification_without_deletion_contract_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/proposed/2026-08-16-weak-simplification.md",
-            """# 不完整的简化提案
-
-状态：proposed
-类型：simplification
-Owner：owner.md
-
-## 问题
-问题。
-
-## 提案
-方案。
-
-## 替代方案
-替代。
-
-## 验收标准
-| 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
-|---|---|---|---|---|---|
-| 简化 | 旧实现残留 | owner.md | 搜索 | 恢复旧入口 | Not run |
-
-## 风险
-风险。
-""",
-        )
-
-        errors = self._errors()
-        self.assertTrue(any("旧能力不存在：" in error for error in errors))
-        self.assertTrue(any("重新引入条件：" in error for error in errors))
-
-    def test_implemented_simplification_without_deletion_contract_is_rejected(
-        self,
-    ) -> None:
-        path = (
-            self.root
-            / "docs/develop-guides/decisions/implemented/2026-08-15-valid-decision.md"
-        )
-        path.write_text(
-            path.read_text(encoding="utf-8").replace(
-                "类型：process", "类型：simplification"
-            ),
-            encoding="utf-8",
-        )
-
-        errors = self._errors()
-        self.assertTrue(
-            any(
-                "simplification ## 验证 缺少：旧能力不存在：" in error
-                for error in errors
-            )
-        )
-        self.assertTrue(
-            any(
-                "simplification ## 验证 缺少：重新引入条件：" in error
-                for error in errors
-            )
-        )
-
     def test_postmortem_readme_missing_is_rejected(self) -> None:
         (self.root / "docs/develop-guides/postmortems/README.md").unlink()
 
@@ -782,26 +677,6 @@ Owner：owner.md
                 "postmortem 模板标题下没有内容：## 防复发措施" in error
                 for error in self._errors()
             )
-        )
-
-    def test_rejected_decision_missing_rejection_reason_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/rejected/2026-08-16-flawed-rejection.md",
-            "# 缺拒绝理由\n\n状态：rejected\nOwner：owner.md\n\n## 问题\n占位。\n\n## 提案\n占位。\n\n## 替代方案\n无。\n",
-        )
-
-        self.assertTrue(
-            any("缺少标题：## 拒绝理由" in error for error in self._errors())
-        )
-
-    def test_archived_decision_with_progress_heading_is_rejected(self) -> None:
-        self._write(
-            "docs/develop-guides/decisions/archived/2026-08-16-flawed-archive.md",
-            "# 带进度章节的归档\n\n状态：archived\nOwner：owner.md\n\n## 问题\n占位。\n\n## 决策\n占位。\n\n## 替代方案\n无。\n\n## 后果\n无。\n\n## 验证\n占位。\n\n## Checklist\n遗留清单。\n",
-        )
-
-        self.assertTrue(
-            any("不能保留提案或进度标题" in error for error in self._errors())
         )
 
     def test_decision_status_must_match_lifecycle_directory(self) -> None:

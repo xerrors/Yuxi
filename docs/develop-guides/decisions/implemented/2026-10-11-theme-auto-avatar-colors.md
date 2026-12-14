@@ -18,7 +18,7 @@ Lorelei 与 Notionists 的主题配色遵循[按实体区分头像](2026-10-31-a
 
 [用户菜单](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/settings/ui/UserInfoComponent.vue) 拥有浮层开关，主题操作保持展开，其他操作与点击外部关闭。菜单与 Dashboard 主题入口显示当前模式并按 light → dark → auto → light 轮换。
 
-[头像色卡](https://github.com/xerrors/Yuxi/blob/main/frontend/src/shared/lib/avatar/presets.js) 拥有配色：命名色卡明暗共用主体颜色，夜间底纸和墨色独立；官方原色保留上游原生主体与对比色，仅对 Glyphs、Clay 切换底纸。Shape Grid 保留彩色背景与原生对比形状。设计约定由[设计规范](../../design.md)解释。
+[头像色卡](https://github.com/xerrors/Yuxi/blob/main/frontend/src/shared/lib/avatar/presets.js) 拥有配色：命名色卡明暗共用主体颜色，夜间底纸和墨色独立；官方原色保留上游原生主体与对比色，仅对 Glyphs、Clay 切换底纸。Shape Grid 保留彩色背景与原生对比形状。
 
 ## 替代方案
 

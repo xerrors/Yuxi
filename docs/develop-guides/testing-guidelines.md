@@ -12,7 +12,7 @@
 | Web unit | `frontend/test/unit` | 前端状态、组件和交互逻辑 | 通过 `pnpm test:unit` |
 | CLI | `packages/yuxi-cli/test` | npm CLI 配置、命令、Public v1 客户端和协议逻辑 | Node.js 22+，静态测试不依赖运行中的服务 |
 
-同一个子项目只保留一个测试根目录，不要同时创建 `test` 和 `tests`。
+正式回归用例放在子项目已有的测试目录。可以写小脚本复现问题、排查故障或核对结果。临时脚本不纳入版本控制，不随 PR 提交。任务结束时删除脚本、临时数据和本次生成的产物。需要长期防止复发的行为，保留正式回归用例。
 
 高风险 Agent 主链路优先使用不依赖外部密钥的 deterministic assembled-path E2E；真实模型、浏览器和外部服务用于手工或周期探针。E2E 需要经过实际 API、worker、SSE 和最终持久化事实，不能用进程内 monkeypatch 代替。
 
@@ -104,7 +104,7 @@ test_agent_bubble_sort_run_creates_expected_artifacts
 
 ## 修改 Bug 或既有功能
 
-复现原问题，优先使用已有用例。若撤回修复后已有用例仍会通过，就补一个能观察该故障的代表用例。不同层只有能发现另一种失败时才增加检查。完成条件见 [Spec Loop](./spec-loop.md)。
+复现原问题，优先使用已有用例。若撤回修复后已有用例仍会通过，就按[覆盖取舍](#覆盖取舍)选择手测或补一个能观察该故障的代表用例。不同层只有能发现另一种失败时才增加检查。完成条件见 [Spec Loop](./spec-loop.md)。
 
 ## 本地验证与 CI
 
@@ -287,17 +287,11 @@ docker compose exec api uv run --no-sync --group test pytest test/unit/performan
 
 矩阵只在[隔离槽位](./parallel-worktree-environments.md)运行。先导出槽位变量、测试认证变量和 `MATRIX_FINE_TIMING`，用 `docker compose -f docker-compose.yml -f backend/test/performance/compose.yml up -d --no-deps api` 装配实验 API；矩阵命令按 `--workers` 重建实验 Worker。采样结束或中断后，用普通 Compose 的 `up -d --no-deps --force-recreate --scale worker=1 api worker` 恢复普通入口。探针属于实验装配，不进入 shipping 启动。
 
-`report` 默认只读已有样本，在相同目录生成 `stages.json` 与 `report.md`，不访问容器或模型，不改原始样本；仅在实验容器仍运行时显式使用 `--refresh` 补齐日志，并另外保存 `complete.json`。本地派生报告不替代决策记录中的可审阅结果。
+`report` 默认只读已有样本，在相同目录生成 `stages.json` 与 `report.md`，不访问容器或模型，不改原始样本；仅在实验容器仍运行时显式使用 `--refresh` 补齐日志，并另外保存 `complete.json`。关键结果和运行条件写在 PR 中。
 
 ## 证据和报告
 
-测试结果必须说明：
-
-- 实际执行的完整命令；
-- 通过、失败或未执行；
-- 失败时的环境和影响；
-- 外部服务、凭证或浏览器未覆盖的范围；
-- 需要回读确认的最终状态、文件或协议结果。
+PR 写清实际执行的命令、结果、未验证的范围和原因。临时脚本用完删除，记录复现条件、关键操作和观察结果，让读者无需脚本也能复核。回放和真实服务的结果分开写。
 
 `Passed` 只表示命令成功且结果已核对；`Not run` 必须说明原因。HTTP 200、任务完成提示、日志关键词、mock 调用次数和 Agent 自述都不能单独形成完成证据。
 
@@ -305,8 +299,8 @@ docker compose exec api uv run --no-sync --group test pytest test/unit/performan
 
 - 测试位于正确层级，且名称表达行为。
 - 断言了业务结果和关键副作用。不要只断言 HTTP 状态码。
-- 新增 guard 有一条能恢复目标缺陷的代表负例。覆盖取舍里退出自动化的面不补矩阵。
-- fixture 不依赖共享默认数据，测试数据会清理。
+- 新增保护逻辑有一条能复现目标缺陷的代表反例。覆盖取舍里退出自动化的面不补矩阵。
+- fixture 不依赖共享默认数据。已清理测试数据和临时脚本，提交内容只含需要保留的用例。
 - skip 有明确原因。原因是可选外部依赖，或是缺失的环境变量。
 - 真实 API、数据库、worker、文件或对象语义按风险验证。浏览器只验证真实 DOM 交互。
 - expected output、fixture 和 snapshot 的更新经过人工审阅。

@@ -17,20 +17,9 @@ DECISION_FILE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*\.md$"
 DECISION_TYPES = frozenset(
     {"feature", "bug-fix", "simplification", "architecture", "process", "testing"}
 )
-DECISION_REQUIRED_HEADINGS = {
-    "implemented": ("## 问题", "## 决策", "## 替代方案", "## 后果", "## 验证"),
-    "proposed": ("## 问题", "## 提案", "## 替代方案", "## 验收标准", "## 风险"),
-    "rejected": ("## 问题", "## 提案", "## 替代方案", "## 拒绝理由"),
-    "archived": ("## 问题", "## 决策", "## 替代方案", "## 后果", "## 验证"),
-}
-IMPLEMENTED_BANNED_HEADINGS = (
-    "## 提案",
-    "## 实施步骤",
-    "## 迁移步骤",
-    "## Checklist",
-    "## 进度",
-)
-SIMPLIFICATION_REQUIRED_LABELS = ("旧能力不存在：", "重新引入条件：")
+DECISION_STATES = ("implemented", "proposed", "rejected", "archived")
+# 文件名保留创建日期，旧决定不用为格式变化补写正文。
+DECISION_INTRO_SINCE = "2026-12-13"
 POSTMORTEM_TEMPLATE_HEADINGS = (
     "## 影响",
     "## 事实时间线",
@@ -678,6 +667,20 @@ def _decision_sections(lines: list[str]) -> dict[str, list[str]]:
     return sections
 
 
+def _check_decision_intro(lines: list[str], relative: Path, errors: list[str]) -> None:
+    """检查标题后的简介，具体取舍交给读者审阅。"""
+    visible = (line.strip() for line in lines if line.strip())
+    if not next(visible, "").startswith("# ") or next(visible, "") != "## 简介":
+        errors.append(f"{relative} 标题后须先写「## 简介」")
+        return
+    for line in visible:
+        if line.startswith(("#", "状态：", "类型：", "Owner：")) or line == "---":
+            break
+        if re.search(r"\w", line):
+            return
+    errors.append(f"{relative} 简介缺少正文")
+
+
 def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
     decisions_root = root / DECISIONS_PATH
     projection: list[dict[str, str]] = []
@@ -685,7 +688,7 @@ def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
         errors.append(f"缺少决策记录目录：{DECISIONS_PATH}")
         return projection
 
-    for lifecycle, headings in DECISION_REQUIRED_HEADINGS.items():
+    for lifecycle in DECISION_STATES:
         lifecycle_dir = decisions_root / lifecycle
         if not lifecycle_dir.is_dir():
             errors.append(f"缺少决策 lifecycle 目录：{lifecycle_dir.relative_to(root)}")
@@ -694,8 +697,12 @@ def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
             relative = path.relative_to(root)
             if not DECISION_FILE_PATTERN.fullmatch(path.name):
                 errors.append(f"决策记录文件名必须是 YYYY-MM-DD-topic.md：{relative}")
-            lines = _visible_markdown_lines(path.read_text(encoding="utf-8"))
-            sections = _decision_sections(lines)
+            content = re.sub(
+                r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.DOTALL
+            )
+            lines = _visible_markdown_lines(content)
+            if path.name[:10] >= DECISION_INTRO_SINCE:
+                _check_decision_intro(lines, relative, errors)
             status = _metadata(lines, "状态：")
             if status != lifecycle:
                 errors.append(f"{relative} 状态必须是 {lifecycle}，实际为 {status!r}")
@@ -708,31 +715,6 @@ def _validate_decisions(root: Path, errors: list[str]) -> list[dict[str, str]]:
             _require_repository_path(
                 root, owner, f"{relative} Owner", errors, file_only=True
             )
-            for heading in headings:
-                if heading not in sections:
-                    errors.append(f"{relative} 缺少标题：{heading}")
-                elif not any(
-                    line.strip() and not line.lstrip().startswith("<!--")
-                    for line in sections[heading]
-                ):
-                    errors.append(f"{relative} 标题下没有内容：{heading}")
-            if lifecycle in {"implemented", "archived"}:
-                for heading in IMPLEMENTED_BANNED_HEADINGS:
-                    if heading in sections:
-                        errors.append(
-                            f"当前/归档记录不能保留提案或进度标题：{relative} -> {heading}"
-                        )
-            if decision_type == "simplification" and lifecycle in {
-                "proposed",
-                "implemented",
-            }:
-                target_heading = "## 验收标准" if lifecycle == "proposed" else "## 验证"
-                target_text = "\n".join(sections.get(target_heading, []))
-                for label in SIMPLIFICATION_REQUIRED_LABELS:
-                    if label not in target_text:
-                        errors.append(
-                            f"{relative} simplification {target_heading} 缺少：{label}"
-                        )
             projection.append(
                 {
                     "path": relative.as_posix(),
