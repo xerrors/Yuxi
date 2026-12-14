@@ -14,6 +14,7 @@ from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services.cooperation import tree_snapshot
 from yuxi.modules.agents.state_projection import build_pending_interrupt_payload, extract_agent_state
+from yuxi.modules.agents.takeover_payloads import public_takeover_interrupt
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import ResourceNotFoundError
 
@@ -75,7 +76,7 @@ async def get_agent_state_view(
                 # 已结算的旧执行可能留有中断。只有仍可恢复的等待点需要解析。
                 if interrupts:
                     interrupt_payload = build_pending_interrupt_payload(interrupts, thread_id)
-                response["interrupt"] = {**interrupt_payload, "run_id": latest_run.id}
+                response["interrupt"] = {**_public_interrupt(interrupt_payload), "run_id": latest_run.id}
         if include_relations:
             response["agent_state"]["cooperation"] = await tree_snapshot(db, agent_session)
             response["parent_thread_id"] = agent_session.parent_thread_id
@@ -92,6 +93,13 @@ async def get_agent_state_view(
     raise ResourceNotFoundError("对话线程不存在")
 
 
+def _public_interrupt(interrupt: dict | None) -> dict | None:
+    """状态面板不暴露 APP Key 快照和来宾绑定。"""
+    if interrupt and interrupt.get("kind") == "browser_takeover":
+        return public_takeover_interrupt(interrupt)
+    return interrupt
+
+
 def build_agent_state_projection(
     values: Any,
     interrupt_payload: dict | None = None,
@@ -105,7 +113,7 @@ def build_agent_state_projection(
     if run_id is not None:
         payload["run_id"] = str(run_id)
     if interrupt_payload:
-        payload["interrupt"] = json.loads(json.dumps(interrupt_payload, ensure_ascii=False, default=str))
+        payload["interrupt"] = json.loads(json.dumps(_public_interrupt(interrupt_payload), ensure_ascii=False, default=str))
     return payload
 
 

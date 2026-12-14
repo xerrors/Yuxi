@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import httpx
@@ -11,7 +12,7 @@ from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.identity.provider import ProviderError
 from yuxi.modules.identity.services.provider import ProviderService
-from yuxi.shared.errors import PermissionDeniedError, StateConflictError
+from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError
 
 if TYPE_CHECKING:
     from yuxi.modules.agents.runtime.context import BaseContext
@@ -27,6 +28,7 @@ class AbridgeAuth(httpx.Auth):
         self.uid = uid
         self.settings = settings
         self.before_request = before_request
+        self.context = context
         self.scope = context.actor_scope if context is not None else None
         self.run_id = context.run_id if context is not None else None
         self.worker_id = context.worker_id if context is not None else None
@@ -42,8 +44,28 @@ class AbridgeAuth(httpx.Auth):
             raise StateConflictError("aBridge 请求目标与配置不一致")
         if self.before_request is not None:
             await self.before_request(request)
+            if self.scope is not None and self.scope.uid == self.uid:
+                await self._wake_browser_for_session(request, current)
         request.headers["Authorization"] = "Bearer " + await self._issue_token(current)
         yield request
+
+    async def _wake_browser_for_session(self, request: httpx.Request, settings: AbridgeConnection) -> None:
+        """仅在工具和出站策略授权通过后，按 aBridge 实际收到的工具参数唤醒。"""
+        device_id = _session_browser_device(request)
+        if device_id is None:
+            return
+
+        from yuxi.modules.extensions.plugins.abridge.managed_browser import wake_registered_browser
+
+        try:
+            await wake_registered_browser(self.context, device_id, settings=settings)
+        except DomainError as exc:
+            if isinstance(exc, PermissionDeniedError) and exc.code not in {
+                "abridge_managed_browser_binding_missing",
+                "abridge_managed_browser_revoked",
+            }:
+                raise
+            raise MCPUnavailableError(exc.message, retryable=True) from exc
 
     async def _issue_token(self, settings: AbridgeConnection) -> str:
         """个人委托仅接收有效人类用户，APP 委托绑定当前 Run 和 Worker。"""
@@ -77,6 +99,28 @@ class AbridgeAuth(httpx.Auth):
             }:
                 raise MCPUnavailableError(exc.message, retryable=False) from exc
             raise
+
+
+def _session_browser_device(request: httpx.Request) -> str | None:
+    """只接受 aBridge 单设备纯浏览器会话请求，其余形态交由 MCP 校验。"""
+    if request.method != "POST" or not request.content:
+        return None
+    payload = json.loads(request.content)
+    if payload.get("method") != "tools/call":
+        return None
+    params = payload.get("params", {})
+    if params.get("name") != "session_open":
+        return None
+    args = params.get("arguments")
+    if not isinstance(args, dict) or set(args) != {"device_id", "capabilities"}:
+        return None
+    device_id = args["device_id"]
+    if not isinstance(device_id, str) or not 1 <= len(device_id) <= 100:
+        return None
+    capabilities = args["capabilities"]
+    if not isinstance(capabilities, list) or not 1 <= len(capabilities) <= 5:
+        return None
+    return device_id if all(item == "browser" for item in capabilities) else None
 
 
 async def abridge_mcp_connection(*, uid: str, before_request=None, context: BaseContext | None = None) -> dict:

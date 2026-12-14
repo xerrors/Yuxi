@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db
@@ -16,6 +16,7 @@ from yuxi.api.routers.public_v1.agents.schemas import (
     TurnList,
     TurnResponse,
 )
+from yuxi.modules.agents.services.browser_takeover import authenticated_waitpoint
 from yuxi.modules.agents.services.inputs import get_input_snapshot, get_receipt_snapshot
 from yuxi.modules.agents.services.message_audits import get_thread_audits
 from yuxi.modules.agents.services.public_items import list_session_items
@@ -109,6 +110,7 @@ async def retrieve_public_input(
 async def retrieve_public_turn(
     session_id: str,
     turn_id: str,
+    response: Response,
     context: PublicAgentContext = Depends(require_public_context),
     db: AsyncSession = Depends(get_db),
 ):
@@ -119,6 +121,8 @@ async def retrieve_public_turn(
     output 只来自 result_run_id 指向的顶层 Run。模型正文 done 或 Run interrupted/yielded 不证明完成。
     """
     result = await get_turn_snapshot(db=db, scope=context.scope, thread_id=session_id, turn_id=turn_id)
+    response.headers["Cache-Control"] = "no-store"
+    result["waitpoint"] = await authenticated_waitpoint(context.scope, session_id, turn_id, result["waitpoint"])
     return_keys = {"current_run_id", "result_run_id", "waitpoint", "cancellation_pending", "runs", "output", "usage"}
     return {
         **result["core"],

@@ -22,6 +22,7 @@
     "@file-viewer/renderer-word": "^3.3.6",
     "@file-viewer/vue3": "^3.3.6",
     "@lucide/vue": "^1.34.0",
+    "@novnc/novnc": "1.6.0",
     "@opencode-ai/models": "0.0.55",
     "@vscode/markdown-it-katex": "^1.1.2",
     "@vueuse/core": "^14.4.0",

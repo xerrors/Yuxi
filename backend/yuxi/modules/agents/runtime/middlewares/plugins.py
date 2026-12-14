@@ -90,16 +90,17 @@ class PluginLoaderMiddleware(AgentMiddleware):
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
-            loaded = await self._load_mcps(context, plugin.mcp_slugs())
-            missing = [server for server in plugin.mcp_slugs() if server not in loaded]
-            if missing:
+            servers = plugin.mcp_slugs()
+            loaded = await self._load_mcps(context, servers)
+            missing = [server for server in servers if server not in loaded]
+            if missing and plugin.requires_all_mcps:
                 details = [
                     f"连接器 {server} 不可用：{context.mcp_unavailable.get(server, '服务连接或发现失败，请检查连接器后重试')}"
                     for server in missing
                 ]
                 return ToolMessage(content="插件未激活：" + "；".join(details), tool_call_id=runtime.tool_call_id, status="error")
             try:
-                register_mcp_tools(context, loaded, require_all=True)
+                registered = register_mcp_tools(context, loaded, require_all=plugin.requires_all_mcps)
             except ValueError as exc:
                 return ToolMessage(content=f"插件未激活：{exc}", tool_call_id=runtime.tool_call_id, status="error")
             entry_path = snapshot["runtime_skills"][plugin.entry_skill]["path"]
@@ -111,6 +112,9 @@ class PluginLoaderMiddleware(AgentMiddleware):
             ]
             if references:
                 content += "\n\n配套说明（按需读取）：\n" + "\n".join(references)
+            unavailable = [server for server in servers if server not in registered]
+            if unavailable:
+                content += "\n\n当前不可用的连接器：" + "、".join(unavailable) + "。插件本地工具仍可使用。"
             return Command(
                 update={
                     "activated_plugins": [plugin_id],

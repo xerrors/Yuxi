@@ -16,7 +16,7 @@ from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRu
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.openai_events import OpenAIEventAdapter
-from yuxi.modules.agents.services.public_resources import turn_core
+from yuxi.modules.agents.services.public_resources import public_waitpoint, turn_core
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.services.transport import list_recent_run_stream_events, list_run_stream_events
 from yuxi.shared.datetime import utc_now
@@ -195,7 +195,9 @@ async def stream_thread_events(
                     yield (
                         cursor.encode(),
                         {
-                            **adapter.extension("turn.waiting", "waiting", waitpoint=turn.waitpoint, current_run_id=turn.current_run_id),
+                            **adapter.extension(
+                                "turn.waiting", "waiting", waitpoint=public_waitpoint(turn.waitpoint), current_run_id=turn.current_run_id
+                            ),
                             "turn": turn_core(turn, run, started_at=start_times[turn.id]),
                         },
                     )

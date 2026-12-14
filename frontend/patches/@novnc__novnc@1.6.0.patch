@@ -1,0 +1,15 @@
+diff --git a/lib/util/browser.js b/lib/util/browser.js
+index 8121bc15babc99bb9483bba18e84f674e34f82d0..25a91898f982184664f36f006e977fc7509c3871 100644
+--- a/lib/util/browser.js
++++ b/lib/util/browser.js
+@@ -176,4 +176,9 @@ function _checkWebCodecsH264DecodeSupport2() {
+   }));
+   return _checkWebCodecsH264DecodeSupport2.apply(this, arguments);
+ }
+-exports.supportsWebCodecsH264Decode = supportsWebCodecsH264Decode = await _checkWebCodecsH264DecodeSupport();
++// npm 1.6.0 的 CommonJS 产物不能使用顶层 await；探测完成前不声明可选 H.264 能力。
++_checkWebCodecsH264DecodeSupport().then(function (supported) {
++  exports.supportsWebCodecsH264Decode = supportsWebCodecsH264Decode = supported;
++}, function () {
++  Log.Warn("H.264 capability check failed; using standard RFB encodings");
++});

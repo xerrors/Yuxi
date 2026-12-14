@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from cubesandbox import Config
 
 from yuxi.modules.sandbox.cube.adapter import CubeAdapter, Environment, connect_events
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
@@ -168,12 +169,12 @@ async def test_isolated_cube_command_only_starts_with_current_authorization(prov
         return SimpleNamespace(
             close=lambda: None,
             get_host=lambda _port: "envd.test",
-            _build_data_client=lambda: httpx.Client(transport=httpx.MockTransport(start)),
         )
 
-    adapter = object.__new__(CubeAdapter)
+    adapter = CubeAdapter(Config(api_key=None, proxy_node_ip=None))
     monkeypatch.setattr(provider, "_ensure", prepare)
     monkeypatch.setattr(adapter, "connect", connect)
+    monkeypatch.setattr(adapter, "_process_client", lambda _environment: httpx.Client(transport=httpx.MockTransport(start)))
     monkeypatch.setattr(adapter, "cancel_internal_command", provider.adapter.cancel_internal_command)
     provider.adapter = adapter
     operation = provider.run_isolated_command(uid="fixture", argv=argv, timeout=10, output_budget=2, before_start=authorize)

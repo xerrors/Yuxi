@@ -23,6 +23,7 @@ overrides:
 patchedDependencies:
   '@file-viewer/renderer-pptx@3.3.6': 3a7cc95fb6d221209758e69bf2ea69faedd42bee6e2cd1ead9a04caaf0c08fa7
   '@file-viewer/renderer-spreadsheet@3.3.6': d61a2cf869ed1dff2c33a01ac0c8225b7a1802c215df2a6d8208dccc7083d3d4
+  '@novnc/novnc@1.6.0': 3a94d28472f43b67421335674103ee862e160122d222c8810ca646a6481d02cc
   e-virt-table@1.4.18: eeddead6a99dcaa795719dbb3b2145c85302bb68f9f4c91ab77bd8da6726c8f1
 
 importers:
@@ -53,6 +54,9 @@ importers:
       '@lucide/vue':
         specifier: ^1.34.0
         version: 1.34.0(vue@3.5.44(typescript@6.0.3))
+      '@novnc/novnc':
+        specifier: 1.6.0
+        version: 1.6.0(patch_hash=3a94d28472f43b67421335674103ee862e160122d222c8810ca646a6481d02cc)
       '@opencode-ai/models':
         specifier: 0.0.55
         version: 0.0.55
@@ -653,6 +657,9 @@ packages:
   '@napi-rs/canvas@1.0.8':
     resolution: {integrity: sha512-/SaLcvlqGWdm0HSCWMgHu7cjJiQXfP8/mOY+6dUyV9flQz7sPBBZ+ed2zYtoukojPmxOaL7bm+d/G4GeWWoN7g==}
     engines: {node: '>= 10'}
+
+  '@novnc/novnc@1.6.0':
+    resolution: {integrity: sha512-CJrmdSe9Yt2ZbLsJpVFoVkEu0KICEvnr3njW25Nz0jodaiFJtg8AYLGZogRYy0/N5HUWkGUsCmegKXYBSqwygw==}
 
   '@opencode-ai/models@0.0.55':
     resolution: {integrity: sha512-dJTGe3XMq0T/UYVmwjyWly4xsGuVbWaAqCMTTxjWYbLBuos6c+46SQjFnnXk+nzOkJu5guuGJl7gvW5q1Z0pGA==}
@@ -2816,6 +2823,8 @@ snapshots:
       '@napi-rs/canvas-win32-arm64-msvc': 1.0.8
       '@napi-rs/canvas-win32-x64-msvc': 1.0.8
     optional: true
+
+  '@novnc/novnc@1.6.0(patch_hash=3a94d28472f43b67421335674103ee862e160122d222c8810ca646a6481d02cc)': {}
 
   '@opencode-ai/models@0.0.55': {}
 

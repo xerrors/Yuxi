@@ -434,6 +434,7 @@ import { useSessionCooperation } from '../model/useSessionCooperation'
 import { normalizeArtifacts } from '../model/artifacts'
 import { getStatePanelPlacement } from '../model/statePanelLayout'
 import {
+  BROWSER_SECTION,
   COOPERATION_SECTION,
   FILE_TREE_SECTION,
   MESSAGE_DEBUG_SECTION,
@@ -623,6 +624,7 @@ const {
 const startPanelSections = computed(() => [
   FILE_TREE_SECTION,
   WORKSPACE_TREE_SECTION,
+  BROWSER_SECTION,
   ...(cooperationSessions.value.length > 1 ? [COOPERATION_SECTION] : []),
   ...(messageDebugEnabled.value ? [MESSAGE_DEBUG_SECTION] : [])
 ])

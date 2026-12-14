@@ -61,7 +61,7 @@ async function refresh() {
   loading.value = true
   readError.value = ''
   try {
-    status.value = (await devicesApi.getSandboxBrowser(request)).status
+    status.value = (await devicesApi.getBrowserEnrollment(request)).status
     if (status.value === 'ready') connectError.value = ''
   } catch (failure) {
     if (controller.signal.aborted) return
@@ -77,7 +77,7 @@ async function connect() {
   connecting.value = true
   connectError.value = ''
   try {
-    status.value = (await devicesApi.connectSandboxBrowser(request)).status
+    status.value = (await devicesApi.enrollBrowser(request)).status
   } catch (failure) {
     if (controller.signal.aborted) return
     connectError.value = failure.response?.data?.detail?.code === 'sandbox_service_unsupported'
