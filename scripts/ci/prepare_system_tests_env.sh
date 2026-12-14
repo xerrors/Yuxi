@@ -18,17 +18,12 @@ state = Path(os.environ["RUNNER_TEMP"]) / "yuxi-state"
 values.update(
     YUXI_INSTANCE_ID="ci-system-tests",
     YUXI_STATE_DIR=str(state),
-    COMPOSE_PROFILES="container",
     SANDBOX_BACKEND="container",
-    SANDBOX_RUNNER_URL="http://sandbox-runner:8090",
     SANDBOX_RUNNER_TOKEN=secrets.token_urlsafe(32),
     SANDBOX_POSTGRES_PASSWORD=secrets.token_hex(32),
     YUXI_ENCRYPTION_KEY=base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
     # API 与 worker 的本地 MCP 重放显式使用隔离开发例外，不靠直接写库绕过策略。
     MCP_ALLOW_INSECURE_HTTP="true",
-    CUBE_API_URL="",
-    CUBE_API_KEY="",
-    CUBE_PROXY_NODE_IP="",
 )
 lines = [line for line in Path(".env.template").read_text().splitlines() if line.split("=", 1)[0] not in values]
 lines.extend(f"{key}={value}" for key, value in values.items())

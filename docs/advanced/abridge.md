@@ -21,7 +21,7 @@ uv run --project backend python scripts/init_abridge.py \
 docker compose -f docker-compose.yml -f docker-compose.abridge.yml up -d --wait
 ```
 
-Container 沙盒按原部署方式附加 `--profile container`；生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 固定官方 aBridge 0.5.5 多架构镜像摘要，沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。
+生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 固定官方 aBridge 0.5.5 多架构镜像摘要，沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。
 
 公开来源是浏览器和设备使用的地址。生产 Yuxi 的 OIDC 回调使用 HTTPS。初始化器只接受回环地址上的 HTTP 来源。隔离部署已配置 HTTP 来源时，需在 Yuxi 与 aBridge 显式设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。aBridge 的 OIDC backchannel 在 Compose 中映射到 `http://api:5050`，只改变服务器请求的传输地址，issuer、浏览器跳转和令牌受众仍使用公开来源。使用浏览器可以访问的公开地址。
 
@@ -47,7 +47,7 @@ aBridge 从智能体的直接 MCP 选择和会话连接器提及列表中排除�
 
 在「个人空间 → 设备与运行环境」的运行环境区点击「连接沙盒浏览器」。首次连接会准备本人的 Cube，并把其中的浏览器登记到本人的 aBridge 账号。在同页的「我的设备」点击「刷新设备」即可在当前授权范围内看到它。启用了 aBridge 插件的智能体通过同一个设备列表使用浏览器。Cube 休眠时，列表里的设备会显示离线。在运行环境点击「重新连接」可唤醒它。在 aBridge 重新生成设备凭据后，也从这里连接原来的浏览器。
 
-aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记控制会话。浏览器在第一条操作前就开始占用 VM。授权操作、授权结果查询和仍在执行的请求会续期，单独的设备心跳只维持在线状态。控制会话默认空闲五分钟到期，显式关闭、断开连接或撤权也会释放占用。Cube 在空闲巡检时读取 VM 内浏览器客户端的状态。巡检读到有效会话时，VM 保持运行。最后一个会话释放后，已到空闲阈值的 VM 可在下一轮巡检进入休眠。休眠判定见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。
+aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记控制会话。浏览器在第一条操作前就开始占用 VM。授权操作、授权结果查询和仍在执行的请求会续期，单独的设备心跳只维持在线状态。控制会话默认空闲五分钟到期，显式关闭、断开连接或撤权也会释放占用。Runner 在空闲巡检时读取 VM 内浏览器客户端的状态。巡检读到有效会话时，VM 保持运行。最后一个会话释放后，已到空闲阈值的 VM 可在下一轮巡检进入休眠。休眠判定见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。
 
 如果你在 aBridge 只授权了指定设备，请在那里把新设备加入授权范围。撤销过平台授权的账号，需要在 aBridge 显式重新授权。
 
@@ -76,9 +76,9 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      --writable-layer-size 2G --expose-port 49983 --probe 49983 --probe-path /health
    ```
 
-   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。已有 VM 按下节安装同一构建的客户端。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
+   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 Sandbox Runner 配置 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。已有 VM 按下节安装同一构建的客户端。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
 3. 从 Cube 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。aBridge 客户端使用该地址兑换票据和建立浏览器连接。Cube 默认拒绝访问私网地址。API 和 Worker 从已配置的内部服务 URL 调用登记和 MCP。隔离测试环境如需使用 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
-4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后通过私有 stdin 将一次性票据交给来宾客户端。就绪要求扩展已经连通，且 aBridge 确认同一设备和登记版本在线。
+4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后由 Runner 通过私有 stdin 将一次性票据交给来宾客户端。就绪要求扩展已经连通，且 aBridge 确认同一设备和登记版本在线。
 
 关闭开关后，Yuxi 拒绝新的 APP 登记和委托。已经签发的委托最长一分钟到期，设备仍按 aBridge 的登记与授权运行。要立即作废该设备的密钥、一次性票据及受限连接，请在 aBridge 撤权。
 
@@ -122,8 +122,8 @@ import sys
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
-from yuxi.modules.agents.services.sandbox import get_user_sandbox, rebuild_user_sandbox
 from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.modules.sandbox.client import SandboxClient
 
 async def recover(uid):
     load_models()
@@ -132,10 +132,12 @@ async def recover(uid):
         user = await UserRepository().get_by_uid(uid)
         if user is None or user.is_deleted or user.user_kind != "end_user":
             raise SystemExit("请核对当前部署的 APP 终端 UID")
-        status = await get_user_sandbox(uid)
-        if not status.get("rebuild_required") or status["busy"]:
+        sandbox = SandboxClient()
+        status = await sandbox.status(uid)
+        rebuild = status["actions"].get("rebuild")
+        if status["state"] != "failed" or not rebuild or not rebuild["enabled"]:
             raise SystemExit("当前环境未处于可重建的故障状态")
-        result = await rebuild_user_sandbox(uid, failed_generation=status["generation"])
+        result = await sandbox.rebuild(uid, rebuild_token=rebuild["token"])
         print(result["state"], result["generation"])
     finally:
         await pg_manager.close()

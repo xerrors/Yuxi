@@ -41,12 +41,12 @@ chore/<topic>     工程辅助
 Yuxi 的开发拓扑以 Docker Compose 为准。首次启动前，根据 `.env.template` 准备 `.env`，再运行：
 
 ```bash
-docker compose --profile container up -d
-docker compose --profile container ps
-docker compose --profile container logs --tail=100 api
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100 api
 ```
 
-默认 Container 需启用 `container` profile；显式选择 Cube 时去掉该参数并先准备执行节点。`make up` 同样默认启用 Container，Cube 可用 `make COMPOSE="docker compose" up`。
+`docker compose up -d` 和 `make up` 都按 `SANDBOX_BACKEND` 启动 Runner。默认使用 Container。选择 Cube 时，先准备执行节点。
 
 `frontend` 使用 Vite 热更新。`api` 与 `worker` 保留源码挂载，源码修改通过显式重启生效。重启前检查活动任务，避免中断正在执行的 Run。按改动范围选择服务，例如后端公共代码修改后运行：
 
@@ -118,7 +118,7 @@ git diff
 
 > 开发者在一台机器上启动第二套 Yuxi 时，照着指南里的命令操作，会漏掉负责执行沙盒任务的服务，智能体就用不了这套环境的默认沙盒。
 >
-> 这次给启动命令补上了 `--profile container`。第二套环境会一起启动沙盒服务。示例还给两套环境使用的沙盒镜像取了不同的名字，重建其中一个时不会覆盖另一个。
+> 现在只要选好沙盒后端，两套环境都会随应用启动各自的 Runner。示例还给两套环境使用的沙盒镜像取了不同的名字，重建其中一个时不会覆盖另一个。
 
 正文补充维护者需要判断的取舍、影响范围和验证结果。有决策记录时附链接；需要独立审阅时附审阅结论和能暴露目标缺陷的反例。涉及迁移、兼容或事故复盘时，补充对应证据。UI 附件按[验证表](./testing-guidelines.md#本地验证与-ci)提供。
 

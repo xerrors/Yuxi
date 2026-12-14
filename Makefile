@@ -1,6 +1,6 @@
 .PHONY: up down logs format lint test audit-dependencies audit-licenses
 
-COMPOSE ?= docker compose --profile container
+COMPOSE ?= docker compose
 BACKEND_PYTHON ?= $(shell cat backend/.python-version)
 
 up:

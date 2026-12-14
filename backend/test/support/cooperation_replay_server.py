@@ -353,7 +353,15 @@ class CooperationReplayHandler(BaseHTTPRequestHandler):
             raise AssertionError("passive member was not rejected by tool authorization")
         calls = []
         completion = OUTPUT
-        if "USER_SCOPE_" in serialized:
+        probe = re.search(r"COOP_CHECK_PRESERVED:(cooperation-shared-[0-9a-f]{32})", serialized)
+        if probe:
+            if "check-preserved" in results:
+                calls = _wait_for_gate_command(results, "check-preserved", wait_seconds=10, output="cooperation verifiedshared")
+            else:
+                path = f"/tmp/{probe.group(1)}"
+                calls = [("check-preserved", "execute", {"command": f"cat cooperation.txt && cat {path} && rm -- {path}"})]
+            completion = "COOP_PRESERVED_OK"
+        elif "USER_SCOPE_" in serialized:
             calls = user_scope_calls(messages, results)
             if any(m["role"] == "user" and "USER_SCOPE_CHILD FOLLOWUP" in str(m["content"]) for m in messages):
                 completion = "CROSS_TREE_FOLLOWUP_OK"

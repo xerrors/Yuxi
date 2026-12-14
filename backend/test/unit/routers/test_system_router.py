@@ -67,13 +67,13 @@ def test_readiness_reports_sandbox_failure_without_blocking_api(monkeypatch):
     async def ready():
         return None
 
-    async def sandbox_offline():
+    async def sandbox_offline(self):
         raise RuntimeError("sandbox offline")
 
     monkeypatch.setattr(readiness, "_probe_postgres", ready)
     monkeypatch.setattr(readiness, "_probe_redis", ready)
     monkeypatch.setattr(readiness, "_probe_worker", ready)
-    monkeypatch.setattr(readiness, "require_sandbox_consumer", sandbox_offline)
+    monkeypatch.setattr(readiness.SandboxClient, "require_ready", sandbox_offline)
     app = FastAPI()
     app.state.startup_complete = True
     app.include_router(system, prefix="/api")

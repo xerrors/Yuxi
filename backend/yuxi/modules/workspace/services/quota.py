@@ -11,7 +11,7 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_int_env
-from yuxi.modules.sandbox.environment import get_sandbox_provider
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.workspace.paths import measure_allocated_bytes
 from yuxi.modules.workspace.repositories.usage import get_usage, save_usage, usage_attempts
 from yuxi.modules.workspace.usage_changes import acknowledge_workspace_change, pending_workspace_changes, workspace_usage_scan_lock
@@ -67,7 +67,7 @@ async def _scan_marked_workspaces() -> None:
         attempts = await usage_attempts(db, [change.uid for change in pending])
 
     try:
-        active = await asyncio.to_thread(get_sandbox_provider().active_workspace_uids, list(attempts)) if attempts else set()
+        active = await SandboxClient().active_workspace_uids(list(attempts)) if attempts else set()
     except Exception:
         logger.exception("无法确认沙盒活动状态，本轮保留所有用量标记")
         active = set(attempts)

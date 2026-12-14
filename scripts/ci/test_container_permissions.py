@@ -118,7 +118,7 @@ class ContainerPermissionTests(unittest.TestCase):
                 "NEO4J_PASSWORD": "test-neo4j",
                 "MINIO_ACCESS_KEY": "test-access",
                 "MINIO_SECRET_KEY": "test-secret",
-                "CUBE_API_URL": "http://example.invalid:3000",
+                "CUBE_ENDPOINT": "http://example.invalid:3000",
                 "CUBE_PROXY_NODE_IP": "example.invalid",
                 "CUBE_NODE_USER_DATA_DIR": "/data/shared/test/threads",
                 "CUBE_NODE_SKILL_PROJECTION_DIR": "/data/shared/test/skills",

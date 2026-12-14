@@ -551,19 +551,6 @@ wheels = [
 ]
 
 [[package]]
-name = "cubesandbox"
-version = "0.7.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "httpx" },
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/88/8268b855f8b8cced152bdc20377b2ac112a0cfd00314f0483863eaced23b/cubesandbox-0.7.3.tar.gz", hash = "sha256:70f5615603ce07d0885c5ae7142746157cad71b0e04bbf7cc07456eb924e501c", size = 76843, upload-time = "2026-10-12T08:40:50.855Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/07/da5528b21fdd3116411ab12d269cb28fb23caba76efb95d405ffb13be49a/cubesandbox-0.7.3-py3-none-any.whl", hash = "sha256:811ba07d97b2756f68299213881f93f04bc4e61f89bf60ed870a923807a9d087", size = 50875, upload-time = "2026-10-12T08:40:49.794Z" },
-]
-
-[[package]]
 name = "dashscope"
 version = "1.27.1"
 source = { registry = "https://pypi.org/simple" }
@@ -3543,7 +3530,6 @@ dependencies = [
     { name = "beautifulsoup4" },
     { name = "chardet" },
     { name = "croniter" },
-    { name = "cubesandbox" },
     { name = "dashscope" },
     { name = "deepagents" },
     { name = "docling-slim", extra = ["format-office", "format-pdf-pypdfium2"] },
@@ -3615,7 +3601,6 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "chardet", specifier = ">=5.0.0" },
     { name = "croniter", specifier = ">=6.0.0" },
-    { name = "cubesandbox", specifier = "==0.7.3" },
     { name = "dashscope", specifier = ">=1.23.2" },
     { name = "deepagents", specifier = ">=0.7.7,<0.8" },
     { name = "docling-slim", extras = ["format-office", "format-pdf-pypdfium2"], specifier = "==2.132.0" },

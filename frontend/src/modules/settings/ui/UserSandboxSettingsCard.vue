@@ -12,9 +12,7 @@
           <component :is="statePresentation.icon" :size="14" aria-hidden="true" />
           <span>{{ statePresentation.label }}</span>
         </span>
-        <span v-if="ephemeral" class="sandbox-scope" title="每个任务独立临时环境，任务结束后销毁"
-          >任务独立</span
-        >
+        <span v-if="sessionScoped" class="sandbox-scope" :title="stateTitle">会话独立</span>
         <span v-if="timingText" class="sandbox-timing">{{ timingText }}</span>
       </div>
       <div class="settings-header-actions">
@@ -29,7 +27,7 @@
           <template #icon><RefreshCw :size="16" /></template>
         </a-button>
         <ActionDropdown
-          v-if="status && !ephemeral"
+          v-if="status?.actions.rebuild"
           v-model:open="menuOpen"
           :width="144"
           align="end"
@@ -51,8 +49,8 @@
               type="button"
               role="menuitem"
               class="config-dropdown-item sandbox-rebuild"
-              :disabled="!status || status.busy || loading || rebuilding"
-              :title="status?.busy ? '存在活动任务或待清理操作，暂不可重建' : undefined"
+              :disabled="!rebuildToken"
+              :title="status.actions.rebuild.reason"
               @click="confirmRebuild"
             >
               重建环境
@@ -66,70 +64,62 @@
       <div class="sandbox-overview">
         <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
         <SandboxBrowserSettings
-          v-if="status?.backend === 'cube'"
+          v-if="status"
           :key="status.generation || 1"
           :environment="status"
           @environment-changed="refresh"
         />
         <div
-          v-if="status && !ephemeral"
+          v-if="status?.actions.disk_usage"
           class="sandbox-disk"
           title="系统和主目录所在磁盘，不含共享工作区"
         >
           <div class="sandbox-disk-heading">
             <span class="settings-form-label">磁盘</span>
-            <span v-if="diskUsage" class="sandbox-disk-content" title="上次手动查询的结果"
-              >已用 {{ formatFileSize(diskUsage.used_bytes) }} · 可用
-              {{ formatFileSize(diskUsage.available_bytes) }}</span
-            >
+            <span v-if="diskUsage" class="sandbox-disk-content" title="上次手动查询的结果">
+              {{ diskUsage.label }}
+            </span>
             <a-button
               v-else
               class="sandbox-disk-action"
               type="link"
               :loading="diskLoading"
-              :disabled="!['running', 'paused'].includes(status?.state)"
+              :disabled="!status.actions.disk_usage.enabled"
               :aria-label="diskActionLabel"
-              :title="diskActionLabel"
+              :title="status.actions.disk_usage.reason || diskActionLabel"
               @click="readDiskUsage"
             >
               {{ diskActionLabel }}
             </a-button>
           </div>
           <div
-            v-if="diskPercent !== null"
+            v-if="diskUsage?.percent != null"
             class="sandbox-disk-meter"
             role="meter"
             aria-label="磁盘用量"
             aria-valuemin="0"
             aria-valuemax="100"
-            :aria-valuenow="diskPercent"
-            :aria-valuetext="`已用 ${formatFileSize(diskUsage.used_bytes)}，可用 ${formatFileSize(diskUsage.available_bytes)}`"
+            :aria-valuenow="diskUsage.percent"
+            :aria-valuetext="diskUsage.label"
           >
-            <div class="sandbox-disk-fill" :style="{ width: `${diskPercent}%` }" />
+            <div class="sandbox-disk-fill" :style="{ width: `${diskUsage.percent}%` }" />
           </div>
         </div>
       </div>
       <p v-if="diskError" class="settings-section-description" role="alert">{{ diskError }}</p>
       <a-alert
-        v-if="error || failedGeneration"
+        v-if="error || status?.state === 'failed'"
         type="error"
         :message="error || '运行环境异常'"
-        :description="failedGeneration ? '可在「环境操作」菜单中重建环境。' : undefined"
+        :description="
+          status?.state === 'failed' && status.actions.rebuild?.enabled
+            ? '可在「环境操作」菜单中重建环境。'
+            : undefined
+        "
         show-icon
       />
-      <ul v-if="status?.active_runs?.length" class="sandbox-runs">
-        <li v-for="run in status.active_runs" :key="run.id">
-          <span>{{ run.status === 'cancel_requested' ? '取消处理中' : '任务处理中' }}</span>
-          <RouterLink
-            target="_blank"
-            rel="noopener noreferrer"
-            :to="{ name: 'AgentCompWithThreadId', params: { thread_id: run.thread_id } }"
-            >查看对话</RouterLink
-          >
-        </li>
-      </ul>
       <p v-if="status?.active_operations" class="settings-section-description">
-        活动操作及待清理命令：{{ status.active_operations }} 项。
+        有 {{ status.active_operations }} 项操作正在执行或清理。
       </p>
     </div>
   </section>
@@ -162,12 +152,6 @@ const loading = ref(false)
 const rebuilding = ref(false)
 const menuOpen = ref(false)
 const diskUsage = ref(null)
-const diskPercent = computed(() => {
-  if (!diskUsage.value) return null
-  const { used_bytes: used, available_bytes: available } = diskUsage.value
-  const capacity = used + available
-  return capacity > 0 ? (used / capacity) * 100 : null
-})
 const diskLoading = ref(false)
 const diskError = ref('')
 let diskVersion = 0
@@ -191,16 +175,17 @@ const statePresentation = computed(
       ? { label: '读取中', icon: LoaderCircle, tone: 'muted' }
       : { label: '状态未知', icon: CircleHelp, tone: 'muted' })
 )
-const ephemeral = computed(() => status.value?.backend === 'container')
-const failedGeneration = computed(() =>
-  status.value?.rebuild_required ? status.value.generation : undefined
-)
+const sessionScoped = computed(() => status.value?.scope === 'session')
+const rebuildToken = computed(() => {
+  const action = status.value?.actions.rebuild
+  return action?.enabled && !loading.value && !rebuilding.value ? action.token : null
+})
 const diskActionLabel = computed(() => {
   return status.value?.state === 'paused' ? '唤醒并查询磁盘用量' : '查看磁盘用量'
 })
 const stateTitle = computed(() => {
   const value = status.value
-  if (ephemeral.value) return '任务首次执行命令时创建，任务结束后销毁'
+  if (sessionScoped.value) return '同一会话的命令共用临时环境，空闲后自动回收'
   if (value?.state === 'paused' && value.paused_at)
     return `休眠于 ${formatFullDateTime(value.paused_at)}`
   if (value?.state === 'not_created') return '首次执行时自动创建'
@@ -209,13 +194,13 @@ const stateTitle = computed(() => {
     : ''
 })
 const timingText = computed(() => {
-  if (ephemeral.value) return ''
+  if (sessionScoped.value) return ''
   const serverTime = Date.parse(status.value?.server_time)
   return sandboxTimingText(status.value, serverTime + clock.value - receivedAt.value)
 })
 
 function updateStatus(value) {
-  if (status.value && value.generation !== status.value.generation) {
+  if (!value.actions.disk_usage?.enabled || value.generation !== status.value?.generation) {
     clearDiskUsage()
   }
   receivedAt.value = clock.value = Date.now()
@@ -254,13 +239,15 @@ async function readDiskUsage() {
   diskLoading.value = true
   diskError.value = ''
   try {
-    const value = await sandboxApi.diskUsage()
-    if (version === diskVersion) diskUsage.value = value
-  } catch (failure) {
-    if (version === diskVersion) {
-      diskUsage.value = null
-      diskError.value = failure.message || '磁盘用量读取失败，请重试'
+    const { used_bytes: used, available_bytes: available } = await sandboxApi.diskUsage()
+    if (version !== diskVersion) return
+    const capacity = used + available
+    diskUsage.value = {
+      label: `已用 ${formatFileSize(used)} · 可用 ${formatFileSize(available)}`,
+      percent: capacity > 0 ? (used / capacity) * 100 : null
     }
+  } catch (failure) {
+    if (version === diskVersion) diskError.value = failure.message || '磁盘用量读取失败，请重试'
   } finally {
     if (version === diskVersion) {
       diskLoading.value = false
@@ -271,22 +258,11 @@ async function readDiskUsage() {
 
 let rebuildConfirmation
 
-async function confirmRebuild() {
-  const displayedFailure = failedGeneration.value
+function confirmRebuild() {
+  // 弹窗期间状态可能自动刷新，确认只对打开弹窗时看到的环境有效。
+  const token = rebuildToken.value
+  if (!token) return
   menuOpen.value = false
-  const request = refresh()
-  const version = refreshVersion
-  await request
-  if (
-    !props.active ||
-    version !== refreshVersion ||
-    loading.value ||
-    !status.value ||
-    status.value.busy
-  )
-    return
-  const generation = failedGeneration.value
-  if (displayedFailure !== undefined && displayedFailure !== generation) return
   rebuildConfirmation = Modal.confirm({
     title: '确认重建运行环境',
     content: '重建将清除已安装软件及用户主目录中的文件与配置。工作区文件与技能将保留。',
@@ -297,7 +273,7 @@ async function confirmRebuild() {
       if (!props.active) return
       rebuilding.value = true
       try {
-        const value = await sandboxApi.rebuild(generation)
+        const value = await sandboxApi.rebuild(token)
         if (props.active) {
           refreshVersion++
           loading.value = false
@@ -447,20 +423,7 @@ defineExpose({ refresh })
   cursor: not-allowed;
 }
 .sandbox-surface > :deep(.ant-alert),
-.sandbox-surface > .settings-section-description,
-.sandbox-runs {
+.sandbox-surface > .settings-section-description {
   margin: 12px 0 0;
-}
-.sandbox-runs {
-  padding: 0;
-  list-style: none;
-  font-size: 12px;
-}
-.sandbox-runs li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 0;
 }
 </style>

@@ -3,49 +3,49 @@
     <DashboardMetricGrid>
       <DashboardMetricCard
         :icon="MessageCircle"
-        :value="basicValue(props.basicStats?.total_sessions)"
+        :value="basicValue(basicStats?.total_sessions)"
         label="累计会话"
         tone="primary"
       >
-        <template #meta v-if="props.basicStats?.session_trend">
-          <span class="metric-trend" :class="props.basicStats.session_trend > 0 ? 'up' : 'down'">
-            <TrendingUp v-if="props.basicStats.session_trend > 0" />
+        <template #meta v-if="basicStats?.session_trend">
+          <span class="metric-trend" :class="basicStats.session_trend > 0 ? 'up' : 'down'">
+            <TrendingUp v-if="basicStats.session_trend > 0" />
             <TrendingDown v-else />
-            {{ Math.abs(props.basicStats.session_trend) }}%
+            {{ Math.abs(basicStats.session_trend) }}%
           </span>
         </template>
       </DashboardMetricCard>
 
       <DashboardMetricCard
         :icon="Activity"
-        :value="basicValue(props.basicStats?.active_sessions)"
+        :value="basicValue(basicStats?.active_sessions)"
         label="未归档会话"
         tone="success"
       />
       <DashboardMetricCard
         :icon="Mail"
-        :value="basicValue(props.basicStats?.total_messages)"
+        :value="basicValue(basicStats?.total_messages)"
         label="总消息数"
         tone="info"
       />
       <DashboardMetricCard
         :icon="Users"
-        :value="basicValue(props.basicStats?.total_users)"
+        :value="basicValue(basicStats?.total_users)"
         label="用户数"
         tone="warning"
       />
       <DashboardMetricCard
         :icon="MonitorCheck"
         :value="vmValue(vmStats?.active_vms)"
-        label="当前活跃 VM"
-        title="执行节点当前运行中的 VM"
+        label="运行中的环境"
+        :title="titlesByScope[vmStats?.scope]?.running"
         tone="success"
       />
       <DashboardMetricCard
         :icon="Server"
         :value="vmValue(vmStats?.total_vms)"
-        label="VM 总数"
-        title="执行节点全部 VM，包含休眠实例"
+        label="环境总数"
+        :title="titlesByScope[vmStats?.scope]?.total"
         tone="accent"
       >
         <template #meta>
@@ -53,7 +53,7 @@
             type="button"
             class="vm-refresh"
             :disabled="vmStatsLoading"
-            :aria-label="vmStatsError ? '重试 VM 统计' : '刷新 VM 统计'"
+            :aria-label="vmStatsError ? '重试运行环境统计' : '刷新运行环境统计'"
             @click="$emit('refresh-vms')"
           >
             <RefreshCw aria-hidden="true" />
@@ -61,11 +61,11 @@
         </template>
       </DashboardMetricCard>
     </DashboardMetricGrid>
-    <div v-if="props.basicStatsError" class="stats-error" role="status">
+    <div v-if="basicStatsError" class="stats-error" role="status">
       <span>统计数据加载失败，当前不显示具体数值。</span>
       <button type="button" class="stats-retry" @click="$emit('refresh-basic')">重试</button>
     </div>
-    <p v-if="vmStatsError" class="vm-stats-error" role="status">VM 统计暂不可用，请重试</p>
+    <p v-if="vmStatsError" class="vm-stats-error" role="status">运行环境统计暂不可用，请重试</p>
   </div>
 </template>
 
@@ -112,6 +112,11 @@ const props = defineProps({
   }
 })
 defineEmits(['refresh-vms', 'refresh-basic'])
+
+const titlesByScope = {
+  node: { running: 'Cube 节点上正在运行的虚拟机', total: 'Cube 节点上的全部虚拟机，含休眠实例' },
+  deployment: { running: '本部署正在运行的沙盒容器', total: '本部署管理的全部沙盒容器' }
+}
 
 /** 基础统计未就绪或失败时保留未知值，避免把加载失败展示为零。 */
 const basicValue = (value) => {

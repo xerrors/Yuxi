@@ -1,5 +1,6 @@
 """真实 VM、文件工具与 HTTP 预览读取同一用户投影。"""
 
+import asyncio
 import base64
 import shutil
 import uuid
@@ -8,6 +9,7 @@ import pytest
 from sqlalchemy import delete, update
 
 from test.integration.api.helpers import create_default_agent_thread, delete_created_threads
+from test.integration.sandbox.cube_requests import ensure_environment
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.skills.access import get_skills_root_dir
 from yuxi.modules.extensions.skills.models import Skill
@@ -47,13 +49,13 @@ async def test_skill_projection_bytes_match_vm_and_http(resources, test_client, 
         (source / "image.png").write_bytes(png + b"new-source-version")
         path = f"/home/user/skills/{slug}/image.png"
 
-        guest = backend.execute(f"base64 -w0 {path}")
+        guest = await asyncio.to_thread(backend.execute, f"base64 -w0 {path}")
         assert guest.exit_code == 0, guest.output
         assert base64.b64decode(guest.output) == png
         files = WorkspaceFileBackend(uid=uid)
         assert base64.b64decode(files.read(path).file_data["content"]) == png
         assert files.write(path, "forbidden").error is not None
-        readonly = backend.execute(f"printf forbidden > {path}")
+        readonly = await asyncio.to_thread(backend.execute, f"printf forbidden > {path}")
         assert readonly.exit_code != 0
         assert (projection / "image.png").read_bytes() == png
 
@@ -71,7 +73,7 @@ async def test_skill_projection_bytes_match_vm_and_http(resources, test_client, 
         assert saved.status_code == 200, saved.text
         assert base64.b64decode(files.read(saved.json()["saved_path"]).file_data["content"]) == png
 
-        environment = provider.get(uid)
+        environment = ensure_environment(provider, uid)
         provider.adapter.pause(environment)
         paused = await test_client.get(url, params={"preview": "true"}, headers=headers)
         assert paused.status_code == 200, paused.text

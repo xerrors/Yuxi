@@ -1,16 +1,14 @@
-"""镜像内 aBridge 客户端的固定命令和私有交接协议。"""
+"""aBridge 客户端的绑定校验与私有交接协议。"""
 
-import asyncio
-import json
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import BrowserBinding
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
-from yuxi.shared.errors import StateConflictError, UpstreamError
-
-CLIENT = "/opt/yuxi-managed-browser/abridge-client-browser"
+from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest
+from yuxi.modules.sandbox.client import SandboxClient
+from yuxi.shared.errors import UpstreamError
 
 
 class BrowserGuestStatus(BaseModel):
@@ -35,30 +33,19 @@ class BrowserGuestStatus(BaseModel):
         return self.status == "running" and self.connected and binding.status == "online" and self.matches(binding, settings)
 
 
-async def require_browser_client(provider, uid: str, generation: int) -> None:
-    """登记前检查客户端安装标记，为普通旧镜像给出升级提示。"""
-    code, _ = await asyncio.to_thread(
-        provider.run_guest_program,
-        uid,
-        generation,
-        user="user",
-        command="/usr/bin/test",
-        arguments=["-r", "/opt/yuxi-managed-browser/service-v3"],
-        timeout=5,
-    )
-    if code == 1:
-        raise StateConflictError("运行环境需要升级浏览器客户端", code="sandbox_service_unsupported")
-    if code:
-        raise UpstreamError("无法确认运行环境的浏览器客户端", code="sandbox_service_unavailable")
+async def prepare_browser(client: SandboxClient, target: BrowserRequest) -> tuple[BrowserInstance, BrowserGuestStatus]:
+    """一次准备取得同一实例的安装身份及本地绑定。"""
+    instance, payload = await client.prepare_browser(target)
+    return instance, _verified(payload)
 
 
-async def browser_status(provider, uid: str, generation: int) -> BrowserGuestStatus:
-    """回读已安装客户端的本地绑定和连接状态。"""
-    return await _client(provider, uid, generation, "status")
+async def browser_status(client: SandboxClient, target: BrowserRequest) -> BrowserGuestStatus:
+    """核对客户端的本地绑定和连接状态。"""
+    return _verified(await client.browser_status(target))
 
 
 async def start_browser(
-    provider, uid: str, generation: int, settings: AbridgeConnection, binding: BrowserBinding, *, token: str | None
+    client: SandboxClient, target: BrowserRequest, settings: AbridgeConnection, binding: BrowserBinding, *, token: str | None
 ) -> None:
     """经专用账号的 stdin 启动先前确认过的客户端，不向普通命令暴露票据。"""
     handoff = {"browser_origin": settings.public_origin, "device_id": binding.device_id, "revision": binding.revision}
@@ -66,27 +53,15 @@ async def start_browser(
         handoff["bootstrap_token"] = token
     if settings.public_origin.startswith("http://"):
         handoff["http_confirmed_origin"] = settings.public_origin
-    await _client(provider, uid, generation, "start", json.dumps(handoff).encode() + b"\n")
+    _verified(await client.start_browser(target, handoff))
 
 
-async def _client(provider, uid: str, generation: int, action: Literal["start", "status"], data: bytes | None = None) -> BrowserGuestStatus:
-    """固定入口和工作目录由适配器拥有，退出码和回执必须同时有效。"""
-    code, output = await asyncio.to_thread(
-        provider.run_guest_program,
-        uid,
-        generation,
-        user="managed-browser",
-        command="/usr/local/bin/python3",
-        arguments=["-I", CLIENT, action],
-        timeout=45 if action == "start" else 10,
-        stdin_data=data,
-        touch_idle=action == "start",
-    )
+def _verified(payload: dict) -> BrowserGuestStatus:
+    """客户端必须明确报告未绑定或返回完整的登记事实。"""
     try:
-        if code == 0:
-            status = BrowserGuestStatus.model_validate_json(output)
-            if status.status == "unbound" or (status.browser_origin and status.device_id and status.revision is not None):
-                return status
+        status = BrowserGuestStatus.model_validate(payload)
+        if status.status == "unbound" or (status.browser_origin and status.device_id and status.revision is not None):
+            return status
     except ValueError:
         pass
     raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")

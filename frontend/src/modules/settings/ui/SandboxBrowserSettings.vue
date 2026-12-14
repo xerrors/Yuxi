@@ -1,17 +1,30 @@
 <template>
-  <div class="sandbox-browser" role="group" aria-label="沙盒浏览器">
+  <!-- 首次连接可能触发环境创建，轮询读到创建中时仍须等待本次连接返回。 -->
+  <div
+    v-if="browserAction || connecting"
+    class="sandbox-browser"
+    role="group"
+    aria-label="沙盒浏览器"
+  >
     <div class="sandbox-browser-summary">
       <h3 class="settings-form-label">沙盒浏览器</h3>
       <span class="settings-section-description" role="status">{{ stateLabel }}</span>
-      <p v-if="environmentUsable && error" class="sandbox-browser-error" role="alert">{{ error }}</p>
+      <p v-if="error" class="sandbox-browser-error" role="alert">{{ error }}</p>
     </div>
-    <a-button v-if="connecting || canConnect" size="small" :loading="connecting" :disabled="loading" @click="connect">
+    <a-button
+      v-if="connecting || canConnect"
+      size="small"
+      :loading="connecting"
+      :disabled="!canRequest"
+      @click="connect"
+    >
       {{ status === 'offline' ? '重新连接' : '连接沙盒浏览器' }}
     </a-button>
     <a-button
-      v-else-if="environmentUsable && (readError || status === 'connecting')"
+      v-else-if="readError || status === 'connecting'"
       size="small"
       :loading="loading"
+      :disabled="!canRequest"
       @click="refresh"
     >
       检查连接
@@ -34,15 +47,15 @@ const readError = ref('')
 const connectError = ref('')
 const controller = new AbortController()
 const request = { signal: controller.signal }
-const environmentUsable = computed(() => ['not_created', 'running', 'paused'].includes(props.environment.state))
-const canConnect = computed(() => environmentUsable.value && ['not_connected', 'offline'].includes(status.value))
+const browserAction = computed(() => props.environment.actions.browser)
+const canRequest = computed(
+  () => browserAction.value?.enabled && !loading.value && !connecting.value
+)
+const canConnect = computed(() => ['not_connected', 'offline'].includes(status.value))
 const error = computed(() => readError.value || connectError.value)
 const stateLabel = computed(() => {
   if (connecting.value) return '正在连接…'
-  if (!environmentUsable.value) {
-    if (props.environment.rebuild_required) return '恢复运行环境后可连接浏览器'
-    return props.environment.state === 'failed' ? '运行环境暂不可达，请刷新状态' : '等待运行环境就绪'
-  }
+  if (browserAction.value?.reason) return browserAction.value.reason
   if (loading.value && status.value == null) return '正在读取状态…'
   const labels = {
     not_connected: props.environment.state === 'not_created' ? '首次连接会创建运行环境' : '未连接',
@@ -57,7 +70,7 @@ const stateLabel = computed(() => {
 })
 
 async function refresh() {
-  if (!environmentUsable.value || connecting.value || loading.value) return
+  if (!canRequest.value) return
   loading.value = true
   readError.value = ''
   try {
@@ -73,16 +86,17 @@ async function refresh() {
 }
 
 async function connect() {
-  if (connecting.value || loading.value || !canConnect.value) return
+  if (!canRequest.value || !canConnect.value) return
   connecting.value = true
   connectError.value = ''
   try {
     status.value = (await devicesApi.connectSandboxBrowser(request)).status
   } catch (failure) {
     if (controller.signal.aborted) return
-    connectError.value = failure.response?.data?.detail?.code === 'sandbox_service_unsupported'
-      ? '此环境需要升级浏览器客户端，请联系管理员'
-      : failure.message || '连接沙盒浏览器失败'
+    connectError.value =
+      failure.response?.data?.detail?.code === 'sandbox_service_unsupported'
+        ? '此环境需要升级浏览器客户端，请联系管理员'
+        : failure.message || '连接沙盒浏览器失败'
   } finally {
     connecting.value = false
     if (!controller.signal.aborted) emit('environment-changed')

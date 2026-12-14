@@ -19,7 +19,7 @@ export function sandboxTimingText(status, now) {
     return formatSandboxDuration(elapsed)
   }
   if (status.state !== 'running') return ''
-  if (status.busy) return '任务或操作进行中，暂不休眠'
+  if (status.busy) return '环境使用中，暂不休眠'
   if (!status.idle_deadline_at) return ''
   const remaining = (Date.parse(status.idle_deadline_at) - now) / 1000
   if (remaining <= 0) return '已达到空闲时限，等待休眠'

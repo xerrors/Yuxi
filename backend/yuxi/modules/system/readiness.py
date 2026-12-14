@@ -20,8 +20,8 @@ from yuxi.infrastructure.worker_health import (
     WORKER_HEALTH_MAX_TTL_MS,
     WORKER_RECONCILIATION_HEALTH_KEY,
     WORKER_RECONCILIATION_HEALTH_TTL_SECONDS,
-    require_sandbox_consumer,
 )
+from yuxi.modules.sandbox.client import SandboxClient
 
 READINESS_PROBE_TIMEOUT_SECONDS = float(os.getenv("READINESS_PROBE_TIMEOUT_SECONDS", "2"))
 READINESS_CACHE_TTL_SECONDS = float(os.getenv("READINESS_CACHE_TTL_SECONDS", "1"))
@@ -98,7 +98,7 @@ async def _compute_readiness(*, startup_complete: bool, component_snapshot: tupl
         _run_probe(_probe_postgres),
         _run_probe(_probe_redis),
         _run_probe(_probe_worker),
-        _run_probe(require_sandbox_consumer),
+        _run_probe(SandboxClient().require_ready),
     )
     components = {
         name: {

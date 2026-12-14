@@ -15,7 +15,7 @@ export TEST_BASE_URL=http://127.0.0.1:1
 export SANDBOX_BACKEND=container
 export SANDBOX_RUNNER_URL=http://127.0.0.1:1
 export SANDBOX_RUNNER_TOKEN=ci-service-integration-unused-token
-export CUBE_API_URL=http://127.0.0.1:1
+export CUBE_ENDPOINT=http://127.0.0.1:1
 export CUBE_PROXY_NODE_IP=127.0.0.1
 export CUBE_PROXY_PORT_HTTP=1
 export TEST_USERNAME= TEST_PASSWORD=

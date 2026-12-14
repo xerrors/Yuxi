@@ -6,7 +6,7 @@
 
 普通 Docker/Podman 与宿主共享内核，**不是**多租户强隔离。Container 模式只适合单租户部署、可信代码或本地开发；不可信用户代码应继续使用 Cube 的 Linux/KVM 隔离。本模式不引入 gVisor、Kata 或 Firecracker，也不承诺与 Cube 相同的隔离等级。
 
-只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Runner 使用独立数据库账号读取已登记的 Run 命令、复核执行归属并写入结果。容器查询和专用 Skill 获取使用内网 HTTP 和 Bearer token。配置见[沙盒数据库与密钥](deployment.md#沙盒数据库与密钥)。
+只有 `sandbox-runner` 挂载 Docker socket，负责镜像校验、挂载解析、资源限制和容器清理。Runner 使用独立数据库账号读取已登记的 Run 命令、复核执行归属并写入结果。同步操作使用内网 HTTP 和 Bearer token。配置见[沙盒数据库与密钥](deployment.md#沙盒数据库与密钥)。
 
 ## 配置
 
@@ -21,45 +21,40 @@ SANDBOX_CONTAINER_IMAGE_DIGEST=sha256:<digest>
 SANDBOX_CONTAINER_NETWORK=none
 ```
 
-启动时显式启用 profile：
+保存配置后启动服务。
 
 ```bash
-docker compose --profile container up -d
+docker compose up -d
 ```
 
 生产 Compose 的 `sandbox-image` 服务负责预拉取镜像。镜像缺失、digest 不匹配、Docker 不可用或 token 未配置时，`sandbox-runner` 会报告未就绪。API 仍接收流量并报告沙盒降级，`execute` 拒绝登记新命令。镜像、资源与空闲期限配置由 Runner 使用。
 
-开发环境可以先构建本地镜像：
-
-```bash
-docker build -f docker/sandbox.Dockerfile -t yuxi-sandbox:0.8.0 .
-docker image inspect yuxi-sandbox:0.8.0 --format '{{.Id}}'
-```
+开发环境由 Compose 构建 `sandbox-image`，需要单独构建时见[运维与验证](#运维与验证)。
 
 `SANDBOX_CONTAINER_IMAGE` 保留可拉取的 `name:tag` 或 `name@sha256:<manifest-digest>`；把本机镜像 ID（`sha256:...`）写入 `SANDBOX_CONTAINER_IMAGE_DIGEST` 用于校验。生产初始化要求 image 与 digest 非空，runner 在 `YUXI_ENV=production` 时拒绝未固定 digest 的镜像；本地开发允许只配置 tag，runner 会在启动时固定当前镜像 ID，但重启后不会继承该固定值。
 
-Runner 直接运行在宿主机（不在 Compose 内）时，需要把 `SANDBOX_CONTAINER_DATA_MOUNT`、`SANDBOX_CONTAINER_SKILL_MOUNT` 设为本地实际路径，并显式设置 Docker daemon 视角的 `SANDBOX_CONTAINER_HOST_DATA_DIR`、`SANDBOX_CONTAINER_HOST_SKILL_DIR`。API、Worker 和 Runner 使用相同的 `SANDBOX_RUNNER_TOKEN`，供容器查询和 Skill 获取认证。Compose 拓扑使用默认 `/sandbox-data`、`/sandbox-skill-projections`，由 Runner 从自身挂载反查宿主 Source。
+Runner 直接运行在宿主机（不在 Compose 内）时，需要把 `SANDBOX_CONTAINER_DATA_MOUNT`、`SANDBOX_CONTAINER_SKILL_MOUNT` 设为本地实际路径，并显式设置 Docker daemon 视角的 `SANDBOX_CONTAINER_HOST_DATA_DIR`、`SANDBOX_CONTAINER_HOST_SKILL_DIR`。API、Worker 和 Runner 使用相同的 `SANDBOX_RUNNER_TOKEN`，用于内部 HTTP 认证。Compose 拓扑使用默认 `/sandbox-data`、`/sandbox-skill-projections`，由 Runner 从自身挂载反查宿主 Source。
 
 ## 生命周期
 
 1. Worker 提交命令登记。Runner 轮询到待接手命令后，按部署、用户 UID 和会话的 `thread_id` 创建或复用容器。Worker 在登记时核验执行批次和租约并保存授权的 Workdir。环境就绪后，Runner 根据命令许可在 30 秒内领取。等待与输出规则见[对话后台命令](../mechanisms/sandbox.md#对话后台命令)。
 2. 同一会话的命令可复用临时文件、安装的软件和仍在运行的本地服务。两个会话即使使用同一 Project Workdir，也分别使用各自的容器。命令准备、运行及清理期间保留环境。
 3. 最后一项活动结束后开始计时。`sandbox-runner` 定时回收达到空闲期限的容器。再次执行时按需创建新容器，Workdir 和持久 Skills 保留。容器异常退出时，后续执行可替换容器。
-4. 枚举、容量和清理均限定在部署 scope，Runner 在删除前核对原容器 ID。容器列表由认证接口 `GET /v1/containers` 提供，统计区分正在执行和空闲保留的容器。获批的 `stop_command` 通过 `session_commands` 停止指定命令。Run 收尾与容器回收各自结算。
+4. 枚举、容量和清理均限定在部署 scope，Runner 在删除前核对原容器 ID。获批的 `stop_command` 通过 `sandbox_executions` 提交停止意图。Run 收尾与容器回收各自结算。
 
-Workspace 用量扫描通过认证接口 `GET /v1/workspace-mount-owners` 读取可写挂载的归属。已停止的容器仍计入，直到容器删除。
+Workspace 用量扫描通过 Runner 读取可写挂载的归属。已停止的容器仍计入，直到容器删除。
 
 部署 scope 由 Docker 宿主数据根派生。不同数据槽位可共享 Docker daemon，同一数据根使用一个 Runner。空闲会话仅保留临时容器，执行名额与每条命令的时限仍按配置独立约束。
 
-升级时进入维护窗口，停止接收新沙盒命令，在旧部署中排空命令及清理责任。再重启 API、Worker 和 Runner。Runner 独立清扫尚未回收的旧 Run 容器，并保留仍有命令或清理责任的实例。完整停机和数据库步骤见[部署指南](deployment.md#_3-数据库与文件目录)。
+升级前按[部署指南](deployment.md#_3-数据库与文件目录)排空命令、确认清理并停机。Runner 巡检会回收遗留的旧 Run 容器，保留仍有命令或清理责任的实例。
 
 ## 远程 Skill 获取
 
-扩展页的远程发现、搜索和安装没有聊天 Run。API/worker 经认证 runner 请求启动一次性获取容器，只运行镜像内固定版本的 Skills CLI。参数仅允许发现、搜索和下载指定 Skill；来源白名单仍由 Skill service 执行。容器只挂载本次请求的临时目录，不挂载应用文件、其他 Workspace 或共享 Skill，不注入应用凭据和用户环境变量。来源包中的脚本不会在获取时执行。
+扩展页的远程发现、搜索和安装没有聊天 Run。API 和 Worker 向 Runner 提交搜索、列举或下载请求。Runner 在一次性容器中运行镜像内固定版本的 Skills CLI。Skill 服务负责校验来源白名单。容器只挂载本次请求的临时目录，不挂载应用文件、其他 Workspace 或共享 Skill，不注入应用凭据和用户环境变量。来源包中的脚本不会在获取时执行。
 
-获取容器使用独立 bridge 网络，最长执行 300 秒，沿用非 root、只读根文件系统和资源上限。runner 在正常返回前销毁容器。调用方取消时等待当前 HTTP 调用结束；传输失败或 runner 崩溃时，遗留容器由六分钟期限回收。获取容器没有业务 Run，worker 按请求期限识别它，不按“Run 不存在”提前删除。常规聊天容器继续使用部署的网络配置。
+获取容器使用独立 bridge 网络，最长执行 300 秒，沿用非 root、只读根文件系统和资源上限。Runner 在正常返回前销毁容器。断开连接时按[同步操作的清理规则](../mechanisms/sandbox.md#统一执行与清理)处理。常规聊天容器继续使用部署的网络配置。
 
-升级已有部署时，重新构建或更新包含 `skills@1.7.4` 的沙盒镜像。生产部署同时更新 `SANDBOX_CONTAINER_IMAGE_DIGEST`，使 runner 的镜像校验指向新版本。
+升级已有部署时，重新构建或更新沙盒镜像，确保与 [Cube 模板](sandbox-operations.md#个人-skill-标准目录)预装相同版本的 Skills CLI。生产部署同时更新 `SANDBOX_CONTAINER_IMAGE_DIGEST`，使 runner 的镜像校验指向新版本。
 
 ## 挂载与镜像
 
@@ -118,36 +113,35 @@ Shell 命名空间包含当前会话的 Workdir、当前用户个人 Skill 目�
 
 ```bash
 # runner 就绪状态；同时检查 Docker、镜像和挂载根
-docker compose --profile container exec sandbox-runner curl -fsS http://localhost:8090/ready
+docker compose ps sandbox-runner
 
 # 只查看受管容器
 docker ps -a --filter label=yuxi.managed=true --format '{{.Names}}\t{{.Status}}\t{{.Label "yuxi.environment_key"}}'
 
 # 查看 runner 生命周期日志（不记录命令正文或环境变量值）
-docker compose --profile container logs --tail=100 sandbox-runner
+docker compose logs --tail=100 sandbox-runner
 ```
 
 手工清理只能是运维兜底；正常回收由 Runner 定时执行。删除临时容器后，同一会话再次执行会创建新容器。
 
-真实 Docker 验证：
-
-该测试必须在能访问 Docker daemon、Docker CLI 和宿主数据路径的机器上运行；API 容器不持有 Docker socket，不能通过 `docker compose exec api` 执行：
+在已初始化的 Container 开发环境中，从仓库根目录运行真实 Docker 测试。宿主机需要 Docker CLI、Docker daemon 和本机数据路径的访问权限。API 容器没有 Docker socket。
 
 ```bash
-docker build -f docker/sandbox.Dockerfile -t yuxi-sandbox:0.8.0 .
+docker compose build sandbox-image
+image="$(docker compose config --images sandbox-image)"
 cd backend
 SANDBOX_CONTAINER_TEST=1 \
-SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.8.0 \
-SANDBOX_CONTAINER_IMAGE_DIGEST="$(docker image inspect yuxi-sandbox:0.8.0 --format '{{.Id}}')" \
-uv run --no-sync --group test pytest test/integration/sandbox/test_container_sandbox.py -q
+SANDBOX_CONTAINER_IMAGE="$image" \
+SANDBOX_CONTAINER_IMAGE_DIGEST="$(docker image inspect "$image" --format '{{.Id}}')" \
+uv run --locked --group test pytest test/integration/sandbox/test_container_sandbox.py -q
 ```
 
-完整 API/worker/runner 链路可在已部署的 container 栈上运行：
+在 `backend/` 下连接已部署的 Container 环境，验证 API、Worker 与 Runner 的完整链路。
 
 ```bash
 TEST_BASE_URL=http://127.0.0.1:5050 \
 POSTGRES_URL='postgresql://<user>:<password>@127.0.0.1:<published-port>/<db>' \
-E2E_USERNAME=<admin> E2E_PASSWORD=<password> \
+E2E_USERNAME='<admin>' E2E_PASSWORD='<password>' \
 CONTAINER_E2E_REPLAY_URL_TEMPLATE='http://host.docker.internal:{port}/v1' \
 uv run --no-sync --group test pytest test/e2e/test_container_agent_execution_e2e.py -q
 ```
@@ -160,5 +154,4 @@ Docker 集成测试读取真实 Docker 事实：镜像、用户、挂载、网�
 
 - 单个 runner 实例；多副本、跨节点调度和水平扩容需要额外设计。
 - 容器启动成本高于复用 Cube VM；高并发时受 `SANDBOX_CONTAINER_MAX_CONTAINERS` 限制。
-- `stdin` 文件临时写入当前 Workdir，命令启动后立即删除；runner 崩溃时由下一次容器清理移除。
 - Podman 需要让 `sandbox-runner` 挂载 Podman 的 Docker 兼容 socket，并把 `SANDBOX_CONTAINER_SOCKET` 指到该路径；本页的默认 Compose 使用 Docker socket。

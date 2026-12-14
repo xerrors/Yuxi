@@ -27,25 +27,16 @@ class ExecDeadlineExceeded(EngineError):
 
 
 class DockerEngine:
-    """只实现 runner 需要的容器、exec、镜像与 archive 操作。"""
+    """只实现 Runner 需要的容器、exec 和镜像操作。"""
 
     def __init__(self, socket_path: str):
         """固定 Unix socket，不读取宿主环境代理。"""
         self.socket_path = socket_path
 
-    def ping(self) -> str:
+    def ping(self) -> None:
         """确认 daemon 可响应，不创建资源。"""
         with self._client(read_timeout=10) as client:
-            response = client.get("/_ping")
-            self._check(response)
-            return response.text.strip()
-
-    def version(self) -> dict:
-        """读取 daemon 版本，用于健康输出。"""
-        with self._client(read_timeout=10) as client:
-            response = client.get("/version")
-            self._check(response)
-            return response.json()
+            self._check(client.get("/_ping"))
 
     def image_identity(self, image: str) -> dict:
         """读取本地镜像 ID 与 RepoDigests；不触发拉取。"""
@@ -179,9 +170,11 @@ class DockerEngine:
             raise EngineError("exec 检查返回无效结果")
         return payload
 
-    def inspect_exec(self, exec_id: str, *, timeout: float = 10) -> int:
-        """轮询读取退出码，未取得终态则显式失败。"""
-        deadline = time.monotonic() + timeout
+    def run_probe(self, container_id: str, *, cmd: list[str], workdir: str, user: str) -> int:
+        """执行 Runner 自有短命令，排空输出并等待可靠退出码。"""
+        exec_id = self.create_exec(container_id, cmd=cmd, env=[], workdir=workdir, user=user)
+        self.start_exec(exec_id, read_timeout=15, output_budget=0)
+        deadline = time.monotonic() + 15
         while True:
             payload = self.exec_status(exec_id)
             exit_code = payload.get("ExitCode")
@@ -190,21 +183,6 @@ class DockerEngine:
             if time.monotonic() >= deadline:
                 raise EngineError("exec 未取得可靠终态")
             time.sleep(0.05)
-
-    def run_probe(
-        self,
-        container_id: str,
-        *,
-        cmd: list[str],
-        env: list[str],
-        workdir: str,
-        user: str,
-        timeout: float = 15,
-    ) -> int:
-        """执行 runner 自有短命令，排空输出并核对退出码。"""
-        exec_id = self.create_exec(container_id, cmd=cmd, env=env, workdir=workdir, user=user)
-        self.start_exec(exec_id, read_timeout=timeout, output_budget=0)
-        return self.inspect_exec(exec_id, timeout=max(5, timeout))
 
     def _client(self, *, read_timeout: float) -> httpx.Client:
         """每个请求独立客户端，避免跨线程共享连接状态。"""

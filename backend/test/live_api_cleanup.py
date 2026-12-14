@@ -13,7 +13,7 @@ import httpx
 
 from test.support.postgres import postgres_dsn
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES
-from yuxi.modules.agents.models.session_commands import COMMAND_OBLIGATION
+from yuxi.modules.sandbox.models import COMMAND_OBLIGATION
 from yuxi.modules.workspace.paths import normalize_managed_workdir_path, normalize_workdir_path, user_workdir_host_dir
 
 TEST_RESOURCE_PREFIX = "YUXI_TEST_"
@@ -412,7 +412,8 @@ async def delete_test_session_resources(
 async def _unfinished_test_commands(conn: asyncpg.Connection, thread_ids: list[str]) -> list[asyncpg.Record]:
     """工作目录仍由独立 Sandbox 命令使用时，保留测试资源。"""
     return await conn.fetch(
-        f"SELECT id, status, cleanup_pending FROM session_commands WHERE thread_id = ANY($1::text[]) AND {COMMAND_OBLIGATION}",
+        "SELECT id, status, cleanup_pending FROM session_commands JOIN sandbox_executions USING (id) "
+        f"WHERE thread_id = ANY($1::text[]) AND {COMMAND_OBLIGATION}",
         thread_ids,
     )
 
@@ -422,7 +423,11 @@ async def _delete_test_session_rows(conn: asyncpg.Connection, thread_ids_list: l
 
     if await _unfinished_test_commands(conn, thread_ids_list):
         raise RuntimeError("Test agent_session cleanup refuses active Sandbox commands")
-    await conn.execute("DELETE FROM session_commands WHERE thread_id = ANY($1::text[])", thread_ids_list)
+    await conn.execute(
+        "WITH removed AS (DELETE FROM session_commands WHERE thread_id = ANY($1::text[]) RETURNING id) "
+        "DELETE FROM sandbox_executions USING removed WHERE sandbox_executions.id=removed.id",
+        thread_ids_list,
+    )
 
     session_rows = await conn.fetch(
         "SELECT c.id, c.project_id, p.selection_status FROM sessions c JOIN projects p ON p.id = c.project_id "

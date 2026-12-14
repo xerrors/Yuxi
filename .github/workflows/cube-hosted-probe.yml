@@ -36,10 +36,7 @@ jobs:
       - name: Execute sandbox and reread shared workspace
         env:
           PYTHONPATH: backend
-          CUBE_API_URL: http://127.0.0.1:3000
-          CUBE_PROXY_NODE_IP: 127.0.0.1
-          CUBE_PROXY_PORT_HTTP: '80'
-          CUBE_TEMPLATE_ID: yuxi-user
+          CUBE_ENDPOINT: http://127.0.0.1:3000
         run: uv run --project backend --locked --no-dev python scripts/ci/probe_cube_workspace.py
       - name: Inspect final resources
         if: always()

@@ -21,23 +21,13 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 @pytest.mark.self_managed_resources
 async def test_dashboard_vm_stats_match_live_control_plane(test_client, admin_headers):
-    """真实 HTTP 计数与节点只读列表一致，不依赖数据库登记状态。"""
-    import httpx
+    """概览与同一部署的 Runner 真实计数一致，API 无需持有执行节点凭据。"""
+    from yuxi.modules.sandbox.client import SandboxClient
 
-    from yuxi.modules.sandbox.cube.adapter import CubeAdapter
-
-    adapter = CubeAdapter()
-    headers = {"X-API-Key": adapter.config.api_key} if adapter.config.api_key else {}
-    async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-        response = await client.get(f"{adapter.config.api_url}/v2/sandboxes", headers=headers)
-    response.raise_for_status()
-    instances = response.json()
+    expected = await SandboxClient().vm_stats()
     stats = await test_client.get("/api/dashboard/stats/vms", headers=admin_headers)
     assert stats.status_code == 200, stats.text
-    assert stats.json() == {
-        "active_vms": sum(instance["state"].lower() == "running" for instance in instances),
-        "total_vms": len(instances),
-    }
+    assert stats.json() == expected
 
 
 @pytest.mark.self_managed_resources

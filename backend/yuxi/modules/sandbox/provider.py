@@ -3,25 +3,94 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
 
-from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, Operation, ProcessProbeResult
+from yuxi.modules.workspace.paths import normalize_workdir_path
+from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
+
+
+class SandboxError(RuntimeError):
+    """runner 对调用方暴露的受控错误。"""
+
+    status_code = 500
+
+
+class SandboxValidationError(SandboxError):
+    """请求参数或路径不满足挂载与执行契约。"""
+
+    status_code = 400
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessSpec:
+    """后端只接收启动参数。mount 是工作区相对挂载，cwd 是来宾绝对路径。"""
+
+    identity: CommandIdentity
+    argv: list[str] = field(repr=False)
+    cwd: str
+    timeout: int
+    output_budget: int
+    envs: dict[str, str] = field(repr=False)
+    mount: str | None
+    network: Literal["none", "bridge", "default"] = "default"
+
+    @classmethod
+    def from_request(cls, request: CommandRequest | Operation, *, command_output_budget: int) -> ProcessSpec:
+        """在 Runner 内一次性确定 Shell、目录和资源预算，授权与登记仍由 Runner 管理。"""
+        if isinstance(request, Operation):
+            return cls(
+                request.identity,
+                request.argv,
+                request.cwd,
+                request.timeout,
+                request.output_budget,
+                request.envs,
+                mount=request.mount,
+                network=request.network,
+            )
+        try:
+            workdir = normalize_workdir_path(request.workdir)
+        except ValueError as exc:
+            raise SandboxValidationError("workdir 非法") from exc
+        return cls(
+            request.identity,
+            ["/bin/bash", "-lc", request.command],
+            runtime_workdir_path(workdir),
+            request.timeout,
+            command_output_budget,
+            request.envs,
+            mount=workdir,
+        )
 
 
 class SandboxProvider(Protocol):
     """统一两种后端对命令执行与环境巡检的承诺。"""
 
-    def health(self) -> dict:
-        """核实运行后端可用。"""
+    def status(self, uid: str) -> dict:
+        """读取环境状态，不创建或唤醒。"""
         ...
 
-    def prepare_managed(self, request: CommandRequest, ref: str) -> dict:
+    def active_workspace_uids(self, uids: list[str]) -> set[str]:
+        """查找仍可能持有可写挂载的用户。"""
+        ...
+
+    def vm_stats(self) -> dict[str, int | str]:
+        """返回当前部署的运行和总实例数。"""
+        ...
+
+    def health(self) -> None:
+        """核实运行后端可用，检查失败时抛出异常。"""
+        ...
+
+    def prepare_managed(self, process: ProcessSpec, ref: str) -> dict:
         """准备环境并返回原实例的资源句柄。"""
         ...
 
     def execute_managed(
         self,
-        request: CommandRequest,
+        process: ProcessSpec,
         resource: dict,
         observe: Callable[[bytes], None],
         before_start: Callable[[], bool],

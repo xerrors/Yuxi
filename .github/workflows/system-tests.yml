@@ -495,7 +495,7 @@ jobs:
         run: docker compose exec -T -e TEST_USERNAME="$E2E_USERNAME" -e TEST_PASSWORD="$E2E_PASSWORD" api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-18.xml --durations=20 test/integration/api/test_agent_create_resources.py -q
       - name: Verify Input attachment persistence and object storage
         run: >-
-          docker compose exec -T -e TEST_BASE_URL=http://127.0.0.1:1 -e CUBE_API_URL=http://127.0.0.1:1
+          docker compose exec -T -e TEST_BASE_URL=http://127.0.0.1:1 -e SANDBOX_RUNNER_URL=http://127.0.0.1:1
           -e TEST_USERNAME=fixture-probe -e TEST_PASSWORD=fixture-probe api uv run --no-sync --no-dev pytest
           --junitxml=test/ci-reports/system-21.xml --durations=20
           test/integration/services/test_input_attachments.py

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test.integration.support.postgres_schema import (
     create_isolated_manager as _create_isolated_manager,
 )
+from test.integration.support.postgres_schema import create_legacy_sandbox_commands
 from test.integration.support.postgres_schema import (
     drop_isolated_schema as _drop_isolated_schema,
 )
@@ -182,7 +183,14 @@ async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_
         assert await get_schema_versions(manager) == {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
         async with engine.connect() as conn:
             tables = set((await conn.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))).scalars())
-            assert {"user_sandboxes", "sandbox_commands", "checkpoints", "checkpoint_blobs", "checkpoint_writes"} <= tables
+            assert {
+                "user_sandboxes",
+                "session_commands",
+                "sandbox_executions",
+                "checkpoints",
+                "checkpoint_blobs",
+                "checkpoint_writes",
+            } <= tables
             assert await conn.scalar(text("SELECT count(*) FROM checkpoint_migrations")) > 0
             paused_at = (
                 await conn.execute(
@@ -229,4 +237,71 @@ async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_
             assert await conn.scalar(text("SELECT count(*) FROM knowledge_bases")) == 2
     finally:
         await pool.close()
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_execution_upgrade_requires_drain_and_preserves_history():
+    """任一旧执行未清理时拒绝迁移，排空后原编号和全部审计、输出及进程事实仍可回读。"""
+    schema, admin, engine, manager = await _create_isolated_manager("pytest_execution_upgrade")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 3)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE session_commands"))
+            await create_legacy_sandbox_commands(conn)
+            await conn.execute(
+                text("""
+                    CREATE TABLE session_commands (
+                        id VARCHAR(32) PRIMARY KEY, thread_id VARCHAR(64) NOT NULL, uid VARCHAR(128) NOT NULL,
+                        app_id VARCHAR(128), run_id VARCHAR(64) NOT NULL, owner VARCHAR(128) NOT NULL, workdir_path TEXT NOT NULL,
+                        command TEXT NOT NULL, started_at TIMESTAMPTZ NOT NULL, timeout_seconds INTEGER NOT NULL,
+                        observed_at TIMESTAMPTZ NOT NULL, status VARCHAR(16) NOT NULL, claimed_at TIMESTAMPTZ,
+                        executor_id VARCHAR(128), cancel_requested_at TIMESTAMPTZ, cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE,
+                        process_ref JSON, output TEXT NOT NULL, output_incomplete BOOLEAN NOT NULL DEFAULT FALSE,
+                        output_position BIGINT NOT NULL DEFAULT 0, exit_code INTEGER, truncated BOOLEAN NOT NULL
+                    )
+                """)
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO session_commands VALUES (
+                        'cmd', 'thread', 'user', 'app', 'run', 'owner', 'project', 'echo test', now(), 30, now(),
+                        'running', now(), 'runner', now(), false, '{"ref":"original"}', '输出', true, 10, 0, true
+                    )
+                """)
+            )
+        with pytest.raises(RuntimeError, match="待清理进程"):
+            await schema_bootstrap.initialize_schema(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE session_commands SET status='unknown', cleanup_pending=true"))
+        with pytest.raises(RuntimeError, match="待清理进程"):
+            await schema_bootstrap.initialize_schema(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE session_commands SET status='exited', cleanup_pending=false"))
+            await conn.execute(
+                text("""
+                    INSERT INTO user_sandboxes(uid,generation,traffic_token,envd_token,state,operation_id,last_active_at)
+                    VALUES ('user',1,'','','running','op',now())
+                """)
+            )
+            await conn.execute(
+                text("INSERT INTO sandbox_commands(id,uid,generation,kind,phase,deadline) VALUES ('sync','user',1,'file','cleanup',now())")
+            )
+        with pytest.raises(RuntimeError, match="待清理进程"):
+            await schema_bootstrap.initialize_schema(manager)
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('sandbox_executions')")) is None
+            assert await conn.scalar(text("DELETE FROM sandbox_commands RETURNING id")) == "sync"
+            before = (await conn.execute(text("SELECT * FROM session_commands"))).mappings().one()
+        await schema_bootstrap.initialize_schema(manager)
+        await schema_bootstrap.initialize_schema(manager)
+        await require_current_schema(manager)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('sandbox_commands')")) is None
+            after = (await conn.execute(text("SELECT * FROM session_commands JOIN sandbox_executions USING(id)"))).mappings().one()
+            assert dict(after) == {**before, "kind": "session", "request_key": None}
+    finally:
         await _drop_isolated_schema(schema, admin, engine)

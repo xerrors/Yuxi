@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import create_isolated_manager, create_legacy_sandbox_commands, drop_isolated_schema
 from yuxi.infrastructure.postgres.schema import require_current_schema
 from yuxi.migrations.agent_plugins import apply_plugin_migration, export_plugin_migration
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, create_schema_version_table, record_schema_version
@@ -60,6 +60,7 @@ async def create_legacy_schema(manager):
         await conn.execute(text("ALTER TABLE scheduled_agent_runs ADD CONSTRAINT uq_scheduled_agent_runs_thread UNIQUE(thread_id)"))
         await conn.execute(text("ALTER TABLE scheduled_agent_runs ALTER COLUMN input_id SET NOT NULL"))
         await conn.execute(text("DROP TABLE session_commands"))
+        await create_legacy_sandbox_commands(conn)
         await conn.execute(text("DROP TABLE workspace_usage"))
         await conn.execute(text("DROP TABLE workspace_recent_files"))
         await conn.execute(
@@ -95,7 +96,7 @@ async def assert_legacy_schema(conn):
     "versions,apply_error,apply_message",
     [
         pytest.param({"business": 1, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="older-business"),
-        pytest.param({"business": 3, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
+        pytest.param({"business": 4, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
     ],
 )
 async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions, apply_error, apply_message):
@@ -207,7 +208,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
     }
     try:
         await create_legacy_schema(manager)
-        with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
+        with pytest.raises(RuntimeError, match=r"business=2 \(required 4\)"):
             await require_current_schema(manager)
         snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
         async with engine.begin() as conn:
@@ -260,7 +261,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 }
             async with engine.connect() as conn:
                 assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == {
-                    "business": 3 if action == "apply" else 2,
+                    "business": 4 if action == "apply" else 2,
                     "knowledge": 2,
                 }
         await require_current_schema(manager)
@@ -462,7 +463,7 @@ async def create_legacy_schedule(conn):
 
 
 async def assert_migrated_schedule(conn):
-    """回读版本 3 的旧计划状态、历史归属和新项目约束。"""
+    """回读升级后的旧计划状态、历史归属和新项目约束。"""
     job = await conn.execute(
         text("""
             SELECT target, project_id, enabled, cron_expression, next_run_at, check_script_path, max_trigger_count, trigger_count

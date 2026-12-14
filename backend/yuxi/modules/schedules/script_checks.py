@@ -5,19 +5,12 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.sandbox.environment import get_sandbox_provider
-from yuxi.modules.schedules.check_transport import (
-    SCRIPT_MAX_BYTES,
-    SCRIPT_OUTPUT_BYTES,
-    SCRIPT_TIMEOUT_SECONDS,
-    request_schedule_check,
-    schedule_check_argv,
-)
+from yuxi.modules.sandbox.client import SandboxClient
+from yuxi.modules.schedules.check_transport import SCRIPT_MAX_BYTES
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
-from yuxi.modules.schedules.script_check_authorization import resolve_authorized_check_uid
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.shared.datetime import utc_now
-from yuxi.shared.errors import InvalidInputError, StateConflictError
+from yuxi.shared.errors import InvalidInputError
 
 if TYPE_CHECKING:
     from yuxi.workers.background_job_context import BackgroundJobContext
@@ -32,7 +25,13 @@ async def run_script_check_job(context: "BackgroundJobContext") -> dict:
     if digest != context.payload["digest"]:
         return {"error": "检查脚本内容已更改，请重新保存脚本路径"}
     try:
-        output, exit_code, truncated = await execute_script_check(context, script, digest=digest)
+        output, exit_code, truncated = await SandboxClient().schedule_check(
+            uid=context.payload["uid"],
+            check_job_id=context.job_id,
+            worker_id=context.worker_id,
+            script=script,
+            scheduled_for=context.payload["scheduled_for"],
+        )
     except Exception as exc:
         logger.warning("计划脚本检查的沙盒执行失败: check_job={}, error_type={}", context.job_id, type(exc).__name__)
         return {"error": "沙盒执行失败，请检查运行环境"}
@@ -110,32 +109,3 @@ async def read_check_script(uid: str, path: str) -> tuple[str, str]:
     except (OSError, ValueError):
         raise InvalidInputError("无法读取检查脚本，请核对路径、编码和文件大小") from None
     return script, hashlib.sha256(source).hexdigest()
-
-
-async def execute_script_check(context: "BackgroundJobContext", script: str, *, digest: str) -> tuple[str, int, bool]:
-    """按部署选择计划检查入口，由实际执行方复核租约。"""
-    environment = get_sandbox_provider()
-    scheduled_for = context.payload["scheduled_for"]
-    if environment.backend == "container":
-        return await request_schedule_check(
-            environment.client,
-            check_job_id=context.job_id,
-            worker_id=context.worker_id,
-            script=script,
-            scheduled_for=scheduled_for,
-        )
-
-    uid = context.payload["uid"]
-
-    def require_execution_permission() -> None:
-        """核对作业租约仍有效且执行环境属于登记用户。"""
-        if resolve_authorized_check_uid(context.job_id, context.worker_id, digest) != uid:
-            raise StateConflictError("计划检查作业租约已失效")
-
-    return await environment.run_isolated_command(
-        uid=uid,
-        argv=schedule_check_argv(script=script, scheduled_for=scheduled_for),
-        timeout=SCRIPT_TIMEOUT_SECONDS,
-        output_budget=SCRIPT_OUTPUT_BYTES,
-        before_start=require_execution_permission,
-    )

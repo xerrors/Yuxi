@@ -17,7 +17,9 @@ import pytest
 
 from test.e2e.e2e_helpers import wait_for_consumed_input, wait_model_provider_cache
 from yuxi.modules.identity.security import AuthUtils
-from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.client import SandboxClient
+from yuxi.modules.sandbox.cube.adapter import CubeAdapter, Environment
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 pytestmark = [pytest.mark.self_managed_resources, pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.timeout(420)]
@@ -37,7 +39,7 @@ def active_commands(conn, uid, run_id=None):
     """从命令业务记录核对 Runner 领取和 Cube 实际进程组，不依赖内部同步操作表。"""
     return conn.execute(
         "SELECT run_id,owner,output_position,process_ref->>'pgid' AS pgid,process_ref->>'generation' AS generation "
-        "FROM session_commands WHERE uid=%s AND (status='running' OR cleanup_pending) "
+        "FROM session_commands JOIN sandbox_executions USING (id) WHERE uid=%s AND (status='running' OR cleanup_pending) "
         "AND (%s::text IS NULL OR run_id=%s)",
         (uid, run_id, run_id),
     ).fetchall()
@@ -114,7 +116,8 @@ async def let_command_finish(repository, uid, run_id, workdir):
         while True:
             with repository.connect() as conn:
                 row = conn.execute(
-                    "SELECT status, exit_code, cancel_requested_at FROM session_commands WHERE uid=%s AND run_id=%s",
+                    "SELECT status, exit_code, cancel_requested_at "
+                    "FROM session_commands JOIN sandbox_executions USING (id) WHERE uid=%s AND run_id=%s",
                     (uid, run_id),
                 ).fetchone()
             if row["status"] != "running":
@@ -145,7 +148,8 @@ def start_test_worker(workers):
         "from yuxi.modules.agents.services.leases import WORKER_ID; "
         f"Path({str(owner_file)!r}).write_text(WORKER_ID); main()"
     )
-    process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("CUBE_")}
+    process = subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     workers.append((process, owner_file))
     return process
 
@@ -181,13 +185,16 @@ def execution_resources():
             replay.join(timeout=5)
 
 
+@pytest.mark.usefixtures("service_postgres")
 async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resources):
     """取消或判失联只结算 Agent Run，个人 VM 内的命令继续执行。"""
     own_workers = os.getenv("CUBE_TEST_OWN_WORKERS") == "1"
     server, workers = execution_resources
-    provider = CubeSandboxProvider()
-    repo = provider.repository
+    if not os.getenv("CUBE_ENDPOINT"):
+        pytest.skip("需要独立 Cube 测试节点，使用 scripts/ci/run_cube_tests.sh")
+    repo = SandboxRepository()
     uid = "cube-e2e-" + uuid.uuid4().hex
+    assert (await SandboxClient().status(uid))["scope"] == "user"
     password = "Test!" + uuid.uuid4().hex
     provider_id = "cube-replay-" + uuid.uuid4().hex[:8]
     slug = "cube-agent-" + uuid.uuid4().hex[:8]
@@ -281,8 +288,10 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
                 os.kill(workers[0][0].pid, signal.SIGCONT)
             assert {command["run_id"] for command in commands} == {a[1]["run_id"], b[1]["run_id"]}
             assert len({command["generation"] for command in commands}) == 1
-            busy = await client.post("/api/user/sandbox/rebuild", headers=headers)
-            assert busy.status_code == 409, busy.text
+            state = (await client.get("/api/user/sandbox", headers=headers)).json()
+            assert state["active_operations"] == 2 and not state["actions"]["rebuild"]["enabled"]
+            busy = await client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": "0" * 64})
+            assert busy.status_code == 409 and busy.json()["detail"]["code"] == "sandbox_busy", busy.text
             cancel = await client.post(
                 f"/api/v1/agents/sessions/{a[0]}/events",
                 headers={**headers, "Idempotency-Key": uuid.uuid4().hex},
@@ -426,8 +435,8 @@ async def test_agent_shared_vm_cancellation_preserves_other_run(execution_resour
             with repo.user_lock(uid) as conn:
                 row = repo.environment(conn, uid)
                 if row and row["sandbox_id"]:
-                    provider.adapter.destroy(provider._reference(row))
-                conn.execute("DELETE FROM sandbox_commands WHERE uid=%s", (uid,))
+                    CubeAdapter().destroy(Environment(row["sandbox_id"], row["traffic_token"], row["envd_token"]))
+                conn.execute("DELETE FROM sandbox_executions WHERE uid=%s AND kind='request'", (uid,))
                 conn.execute("DELETE FROM user_sandboxes WHERE uid=%s", (uid,))
                 # 会话保留审计事实，账号软删除不影响其历史归属。
                 conn.execute("UPDATE users SET is_deleted=1,deleted_at=now() WHERE uid=%s", (uid,))

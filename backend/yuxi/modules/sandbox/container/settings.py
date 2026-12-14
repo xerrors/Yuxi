@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from yuxi.infrastructure.runtime_settings import get_int_env
+
+DEFAULT_IMAGE = "yuxi-sandbox:0.8.1.beta2"
+
 
 @dataclass(frozen=True, slots=True)
 class ContainerSettings:
-    """保存 Container Runner 的资源、镜像、挂载与认证配置。"""
+    """保存 Container Runner 的资源、镜像、挂载配置。"""
 
-    token: str
     socket_path: str
     image: str
     image_digest: str
@@ -34,9 +37,6 @@ class ContainerSettings:
     @classmethod
     def from_env(cls) -> ContainerSettings:
         """只读取部署环境，非法值直接阻止 runner 提供执行能力。"""
-        token = os.environ.get("SANDBOX_RUNNER_TOKEN", "").strip()
-        if len(token) < 16:
-            raise RuntimeError("SANDBOX_RUNNER_TOKEN 必须至少 16 个字符")
         socket_path = os.environ.get("SANDBOX_CONTAINER_SOCKET", "/var/run/docker.sock").strip()
         if socket_path.startswith("unix://"):
             socket_path = socket_path[len("unix://") :]
@@ -45,7 +45,7 @@ class ContainerSettings:
         network = os.environ.get("SANDBOX_CONTAINER_NETWORK", "none").strip().lower()
         if network not in {"none", "bridge"}:
             raise RuntimeError("SANDBOX_CONTAINER_NETWORK 只能是 none 或 bridge")
-        image = os.environ.get("SANDBOX_CONTAINER_IMAGE", "yuxi-sandbox:0.8.1.beta2").strip()
+        image = os.environ.get("SANDBOX_CONTAINER_IMAGE", DEFAULT_IMAGE).strip()
         if not image:
             raise RuntimeError("SANDBOX_CONTAINER_IMAGE 不能为空")
         digest = os.environ.get("SANDBOX_CONTAINER_IMAGE_DIGEST", "").strip()
@@ -61,39 +61,26 @@ class ContainerSettings:
             if value is not None and not value.startswith("/"):
                 raise RuntimeError(f"{name} 必须是绝对路径")
         return cls(
-            token=token,
             socket_path=socket_path,
             image=image,
             image_digest=digest,
             network=network,
-            memory_bytes=_env_int("SANDBOX_CONTAINER_MEMORY_BYTES", 1024 * 1024 * 1024),
+            memory_bytes=get_int_env("SANDBOX_CONTAINER_MEMORY_BYTES", 1024 * 1024 * 1024),
             cpus=_env_float("SANDBOX_CONTAINER_CPUS", 1.0),
-            pids_limit=_env_int("SANDBOX_CONTAINER_PIDS_LIMIT", 256, minimum=16),
-            home_bytes=_env_int("SANDBOX_CONTAINER_HOME_BYTES", 256 * 1024 * 1024),
-            tmp_bytes=_env_int("SANDBOX_CONTAINER_TMP_BYTES", 256 * 1024 * 1024),
-            max_containers=_env_int("SANDBOX_CONTAINER_MAX_CONTAINERS", 32),
-            max_execs=_env_int("SANDBOX_CONTAINER_MAX_EXECS", 8),
-            idle_seconds=_env_int("SANDBOX_IDLE_SECONDS", 300),
+            pids_limit=get_int_env("SANDBOX_CONTAINER_PIDS_LIMIT", 256, minimum=16),
+            home_bytes=get_int_env("SANDBOX_CONTAINER_HOME_BYTES", 256 * 1024 * 1024),
+            tmp_bytes=get_int_env("SANDBOX_CONTAINER_TMP_BYTES", 256 * 1024 * 1024),
+            max_containers=get_int_env("SANDBOX_CONTAINER_MAX_CONTAINERS", 32),
+            max_execs=get_int_env("SANDBOX_CONTAINER_MAX_EXECS", 8),
+            idle_seconds=get_int_env("SANDBOX_IDLE_SECONDS", 300),
             host_data_dir=host_data_dir,
             host_skill_dir=host_skill_dir,
             data_mount=data_mount,
             skill_mount=skill_mount,
-            run_uid=_env_int("SANDBOX_CONTAINER_UID", 1000, minimum=1),
-            run_gid=_env_int("SANDBOX_CONTAINER_GID", 1000, minimum=1),
+            run_uid=get_int_env("SANDBOX_CONTAINER_UID", 1000),
+            run_gid=get_int_env("SANDBOX_CONTAINER_GID", 1000),
             environment=os.environ.get("YUXI_ENV", "development").strip().lower(),
         )
-
-
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
-    """读取正整数配置，拒绝零、负数和非法文本。"""
-    raw = os.environ.get(name, str(default))
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise RuntimeError(f"{name} 必须是整数") from exc
-    if value < minimum:
-        raise RuntimeError(f"{name} 必须不小于 {minimum}")
-    return value
 
 
 def _env_float(name: str, default: float) -> float:

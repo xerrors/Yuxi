@@ -3,6 +3,7 @@
 import asyncio
 import os
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -22,7 +23,6 @@ from yuxi.modules.agents.models.session_commands import SessionCommand
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.session_commands import (
-    RunnerCommandRepository,
     SessionCommandRepository,
 )
 from yuxi.modules.agents.runtime import run_commands
@@ -33,6 +33,7 @@ from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.managed_process import ProcessProbeResult
 from yuxi.modules.sandbox.models import UserSandbox
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.sandbox.repositories.executions import ExecutionRepository
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.services.projects import delete_project_view
 from yuxi.sandbox_runner import commands as consumer
@@ -69,7 +70,7 @@ async def connect(sessions, monkeypatch):
 async def runtime(sessions, connect):
     """创建一个有租约的 Run 和执行该命令的 Runner 仓储。"""
     run = await start_input_run(sessions)
-    return run, (run.uid, run.app_id, run.thread_id), RunnerCommandRepository(connect)
+    return run, (run.uid, run.app_id, run.thread_id), ExecutionRepository(connect)
 
 
 async def test_container_activity_spans_preparation_and_uses_exact_container(sessions, runtime):
@@ -82,7 +83,7 @@ async def test_container_activity_spans_preparation_and_uses_exact_container(ses
     assert activity("original", thread_id=run.thread_id) == (True, None)
     assert activity("original") == (False, None)
     candidate = find_candidate(executor, COMMAND_ID)
-    assert candidate["thread_id"] == run.thread_id
+    assert candidate.identity.environment_key == run.thread_id
     assert executor.claim(candidate, {"backend": "container", "container_id": "original"})
     active, claimed_at = activity("original", thread_id=run.thread_id)
     assert active and claimed_at is not None
@@ -102,18 +103,18 @@ async def test_runner_batches_candidates_with_persisted_workdir(sessions, runtim
         assert await register(db, runtime)
         (await db.get(SessionCommand, first_id)).started_at -= timedelta(seconds=1)
 
-    assert [row["id"] for row in executor.pending_candidates(2, exclude=[])] == [first_id, COMMAND_ID]
+    assert [row.identity.command_id for row in executor.pending_candidates(2, exclude=[])] == [first_id, COMMAND_ID]
     [first] = executor.pending_candidates(1, exclude=[])
-    assert first["id"] == first_id
+    assert first.identity.command_id == first_id
     [candidate] = executor.pending_candidates(1, exclude=[first_id])
-    assert (candidate["id"], candidate["workdir"], candidate["env"]) == (COMMAND_ID, WORKDIR, {})
+    assert (candidate.identity.command_id, candidate.workdir, candidate.envs) == (COMMAND_ID, WORKDIR, {})
 
     async with sessions.begin() as db:
         db.add(AgentEnv(uid=run.uid, env={"AFTER": "new value"}))
         (await db.get(Project, "input-project")).workdir_path = "projects/renamed"
-    assert not executor.claim({**candidate, "workdir": "projects/renamed"}, {})
+    assert not executor.claim(replace(candidate, workdir="projects/renamed"), {})
     [candidate] = executor.pending_candidates(1, exclude=[first_id])
-    assert (candidate["id"], candidate["workdir"], candidate["env"]) == (COMMAND_ID, WORKDIR, {"AFTER": "new value"})
+    assert (candidate.identity.command_id, candidate.workdir, candidate.envs) == (COMMAND_ID, WORKDIR, {"AFTER": "new value"})
     assert executor.claim(candidate, {})
 
 
@@ -129,7 +130,7 @@ async def test_finishing_cube_command_updates_idle_clock(sessions, runtime, conn
         if rollback:
             raise RuntimeError("模拟结算中断")
 
-    executor = RunnerCommandRepository(connect, on_released=record_release)
+    executor = ExecutionRepository(connect, on_released=record_release)
     before = utc_now() - timedelta(minutes=10)
     async with sessions.begin() as db:
         db.add(
@@ -156,12 +157,12 @@ async def test_finishing_cube_command_updates_idle_clock(sessions, runtime, conn
     rollback = False
     with sandbox.user_lock(run.uid) as connection, connection.transaction():
         stale = sandbox.environment(connection, run.uid)
-        sandbox.add_command(connection, {"id": "independent", "uid": run.uid, "generation": 1, "kind": "file", "deadline": utc_now()})
+        executor.register_request("independent", run.uid, 30)
         assert executor.finish(COMMAND_ID, ProcessProbeResult("exited", 0), OutputSnapshot())
         latest = sandbox.environment(connection, run.uid)["last_active_at"]
         sandbox.save_environment(connection, stale)
         assert sandbox.environment(connection, run.uid)["last_active_at"] == latest
-        sandbox.remove_command(connection, run.uid, "independent")
+        executor.discard_request("independent")
         assert sandbox.environment(connection, run.uid)["last_active_at"] == latest
     async with sessions() as db:
         row = await db.get(UserSandbox, run.uid)
@@ -196,7 +197,7 @@ async def test_expiring_permit_excludes_replay_waiting_on_command_lock(sessions,
     async with sessions.begin() as db:
         assert await register(db, runtime)
     [candidate] = executor.pending_candidates(10, exclude=[])
-    assert candidate["id"] == COMMAND_ID
+    assert candidate.identity.command_id == COMMAND_ID
     async with sessions.begin() as db:
         await db.scalar(select(SessionCommand.id).where(SessionCommand.id == COMMAND_ID).with_for_update())
         late = asyncio.create_task(asyncio.to_thread(executor.claim, candidate, {}))
@@ -234,7 +235,7 @@ async def test_runner_expires_only_unlocked_stale_permits(sessions, runtime):
         for identity in stale:
             assert (await db.get(SessionCommand, identity)).status == "starting"
     executor.expire_starting(limit=10)
-    assert [row["id"] for row in executor.pending_candidates(10, exclude=[])] == [COMMAND_ID]
+    assert [row.identity.command_id for row in executor.pending_candidates(10, exclude=[])] == [COMMAND_ID]
     async with sessions() as db:
         for identity in stale:
             assert (await db.get(SessionCommand, identity)).status == "not_started"
@@ -248,7 +249,7 @@ async def test_claim_persists_output_and_independent_cursors(sessions, runtime, 
         (await db.get(SessionCommand, COMMAND_ID)).started_at -= timedelta(seconds=25)
     candidate = find_candidate(executor, COMMAND_ID)
     assert executor.claim(candidate, {})
-    assert not RunnerCommandRepository(connect).claim(candidate, {})
+    assert not ExecutionRepository(connect).claim(candidate, {})
     executor.publish_output(COMMAND_ID, OutputSnapshot(6, "中文尾"))
 
     async with sessions() as db:
@@ -435,7 +436,7 @@ async def test_connection_failure_settles_run_without_replaying(sessions, connec
         else:
             assert command is None
     if submit_command:
-        executor = RunnerCommandRepository(connect)
+        executor = ExecutionRepository(connect)
         assert executor.claim(find_candidate(executor, COMMAND_ID), {})
 
 
@@ -461,15 +462,13 @@ async def test_failed_preparation_does_not_block_next_command(sessions, runtime,
         return 0
 
     backend = SimpleNamespace(
-        health=lambda: {"ok": True},
         prepare_managed=prepare,
         execute_managed=execute,
         probe_managed=lambda *_: ProcessProbeResult("exited", 0),
         release_managed=Mock(),
     )
     runner = SandboxCommandRunner(backend, executor, max_jobs=1)
-    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_KEY", f"pytest-sandbox-health:{uuid.uuid4().hex}")
-    async with consumer.sandbox_consumer(runner):
+    async with consumer.sandbox_consumer(runner, readiness_probe=lambda: None):
         succeeded = await wait_for_command(sessions, lambda row: row.status == "exited", command_id=next_id)
         assert (succeeded.output, succeeded.exit_code) == ("next", 0)
         async with sessions() as db:
@@ -520,11 +519,9 @@ async def test_stop_settles_while_output_stream_is_blocked(sessions, runtime, is
         probe_managed=probe,
         isolate_managed=isolate,
         release_managed=Mock(),
-        health=lambda: {"ok": True},
     )
     runner = SandboxCommandRunner(backend, executor, max_jobs=1)
-    monkeypatch.setattr(consumer, "SANDBOX_HEALTH_KEY", f"pytest-sandbox-health:{uuid.uuid4().hex}")
-    async with consumer.sandbox_consumer(runner):
+    async with consumer.sandbox_consumer(runner, readiness_probe=lambda: None):
         try:
             running = await wait_for_command(sessions, lambda row: row.output == "kept")
             assert running.status == "running" and running.claimed_at is not None
@@ -574,7 +571,7 @@ async def test_runner_recovery_marks_output_incomplete_with_trusted_exit(session
         return ProcessProbeResult("exited", 7)
 
     backend = SimpleNamespace(probe_managed=probe, release_managed=Mock())
-    runner = SandboxCommandRunner(backend, RunnerCommandRepository(connect), max_jobs=1)
+    runner = SandboxCommandRunner(backend, ExecutionRepository(connect), max_jobs=1)
     try:
         await runner.maintain()
         assert await asyncio.to_thread(probe_started.wait, 5)
@@ -608,7 +605,7 @@ async def test_recovery_fences_old_executor_and_retains_unconfirmed_resources(se
         row.observed_at -= timedelta(seconds=31)
 
     sandbox = SandboxRepository()
-    replacement = RunnerCommandRepository(connect)
+    replacement = ExecutionRepository(connect)
     [recovered] = replacement.recover(1)
     assert recovered["process_ref"] == reference
     assert find_candidate(executor, COMMAND_ID) is None
@@ -662,7 +659,7 @@ async def test_project_delete_waits_for_command_cleanup_after_run_ends(sessions,
 
 def find_candidate(executor, command_id):
     """从当前测试登记的少量候选中查找指定许可。"""
-    return next((row for row in executor.pending_candidates(10, exclude=[]) if row["id"] == command_id), None)
+    return next((row for row in executor.pending_candidates(10, exclude=[]) if row.identity.command_id == command_id), None)
 
 
 async def register(db, runtime, identity=COMMAND_ID):
@@ -685,3 +682,37 @@ async def wait_for_command(sessions, condition, *, command_id=COMMAND_ID):
                 await asyncio.sleep(0.1)
     except TimeoutError:
         pytest.fail(f"Command {command_id} did not reach the expected state; last status: {status}")
+
+
+async def test_synchronous_execution_recovers_only_cleanup_and_never_stores_output(runtime, connect):
+    """同步占用独立于对话。失联后只能接管原句柄，未确认清理前不能释放。"""
+    run, _, executor = runtime
+    sandbox = SandboxRepository()
+    replacement = ExecutionRepository(connect)
+    executor.register_request(COMMAND_ID, run.uid, 30)
+    executor.register_request("abandoned", run.uid, 30)
+    with connect() as conn:
+        assert sandbox.active_operation_count(conn, run.uid) == 2
+        conn.execute("UPDATE sandbox_executions SET observed_at=now()-interval '1 minute' WHERE id='abandoned'")
+    assert executor.pending_candidates(10, exclude=[]) == []
+    assert not executor.claim_request("abandoned", {})
+    replacement.expire_starting(limit=10)
+    assert executor.heartbeat([COMMAND_ID, "abandoned"]) == {COMMAND_ID: False}
+
+    resource = {"backend": "cube", "generation": 1, "cube_id": "original", "ref": COMMAND_ID}
+    assert executor.claim_request(COMMAND_ID, resource)
+    assert not replacement.claim_request(COMMAND_ID, resource)
+    executor.discard_request(COMMAND_ID)
+    assert executor.finish(COMMAND_ID, ProcessProbeResult("unknown", cleanup_pending=True), OutputSnapshot(6, "secret"))
+    with connect() as conn:
+        assert sandbox.active_operation_count(conn, run.uid) == 1
+        assert not conn.execute("SELECT 1 FROM session_commands").fetchone()
+        assert "secret" not in conn.execute("SELECT row_to_json(e)::text FROM sandbox_executions e").fetchone()["row_to_json"]
+        conn.execute("UPDATE sandbox_executions SET observed_at=now()-interval '1 minute'")
+    [recovered] = replacement.recover(1)
+    assert recovered["kind"] == "request" and recovered["thread_id"] is None and recovered["process_ref"] == resource
+    assert not executor.finish(COMMAND_ID, ProcessProbeResult("cancelled"), OutputSnapshot())
+    assert replacement.finish(COMMAND_ID, ProcessProbeResult("cancelled"), OutputSnapshot())
+    with connect() as conn:
+        assert sandbox.active_operation_count(conn, run.uid) == 0
+        assert not conn.execute("SELECT 1 FROM sandbox_executions").fetchone()

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from test.integration.sandbox.cube_requests import execute_request
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
@@ -32,9 +33,7 @@ def resources():
 
     def execute(command, *, timeout=None):
         """让集成测试检查内部进程行为与输出。"""
-        output, exit_code, truncated = provider._run_internal_operation(
-            uid, ["/bin/bash", "-lc", command], WORKSPACE_PATH, timeout or 180, kind="process", load_user_env=True
-        )
+        output, exit_code, truncated = execute_request(provider, uid, ["/bin/bash", "-lc", command], WORKSPACE_PATH, timeout or 180)
         return SimpleNamespace(output=output, exit_code=exit_code, truncated=truncated)
 
     yield uid, password, provider, SimpleNamespace(execute=execute)
@@ -42,7 +41,7 @@ def resources():
         row = repo.environment(conn, uid)
         if row and row["sandbox_id"]:
             provider.adapter.destroy(provider._reference(row))
-        conn.execute("DELETE FROM sandbox_commands WHERE uid=%s", (uid,))
+        conn.execute("DELETE FROM sandbox_executions WHERE kind='request' AND uid=%s", (uid,))
         conn.execute("DELETE FROM user_sandboxes WHERE uid=%s", (uid,))
         conn.execute("DELETE FROM agent_envs WHERE uid=%s", (uid,))
         conn.execute("DELETE FROM user_config WHERE uid=%s", (uid,))

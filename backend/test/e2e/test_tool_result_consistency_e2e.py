@@ -1,8 +1,6 @@
 """真实 HTTP、worker 与沙盒验证知识库失败和 Workspace 搜索。"""
 
-import asyncio
 import json
-import os
 import re
 import shlex
 import uuid
@@ -23,7 +21,6 @@ from test.e2e.e2e_helpers import (
 from test.integration.api.helpers import get_thread_workdir_path
 from test.live_api_cleanup import make_test_session_title
 from test.support.openai_replay_server import serve_replay_handler
-from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.workspace.filesystem import Workspace
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.self_managed_resources, pytest.mark.timeout(240)]
@@ -65,6 +62,7 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
                 ("grep", {"pattern": "needle", "path": guest_path, "output_mode": "content"}),
                 ("load_plugin", {"plugin_id": "knowledge-base"}),
                 ("query_kb", {"kb_id": "p2-unavailable-kb", "query_text": "needle"}),
+                ("execute", {"command": f"rm -- {shlex.quote(guest_path)} && test ! -e {shlex.quote(guest_path)}"}),
             ]
             step = len(observed)
             if step < len(calls):
@@ -144,7 +142,9 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
             turn = await wait_for_terminal_turn(e2e_client, e2e_headers, thread_id, turn_id)
             assert turn["status"] == "completed", turn
             assert "P2_CONSISTENCY_OK" in output_text(turn["yuxi"]["output"])
-            assert set(observed) == {f"call-p2-{index}" for index in range(6)}
+            assert set(observed) == {f"call-p2-{index}" for index in range(7)}
+            cleanup = json.loads(observed["call-p2-6"])
+            assert cleanup["status"] == "exited" and cleanup["exit_code"] == 0, cleanup
             setup = json.loads(observed["call-p2-0"])
             assert setup["status"] == "exited" and setup["exit_code"] == 0, setup
             for index, count, truncated in [(1, 2, False), (2, 1, True)]:
@@ -178,24 +178,6 @@ async def test_worker_persists_knowledge_error_and_consistent_grep(e2e_client, e
         finally:
             if thread_id:
                 await archive_public_thread(e2e_client, e2e_headers, thread_id, turn_id=turn_id)
-                if os.environ.get("SANDBOX_BACKEND", "cube") == "cube":
-                    provider = get_sandbox_provider()
-                    environment = await asyncio.to_thread(provider.get, uid)
-                    cleanup = await asyncio.to_thread(
-                        provider.adapter.run, environment, f"rm -f -- {shlex.quote(guest_path)} && test ! -e {shlex.quote(guest_path)}"
-                    )
-                    assert cleanup.exit_code == 0, cleanup.stderr
-                else:
-                    # container 的 guest 文件属于已终态 Run，持久 Project 文件归 Workspace 清理。
-                    async with asyncio.timeout(30):
-                        while True:
-                            status = await e2e_client.get("/api/user/sandbox", headers=e2e_headers)
-                            assert status.status_code == 200, status.text
-                            state = status.json()
-                            assert state["backend"] == "container", state
-                            if not state["active_runs"] and not state["busy"] and state["state"] == "not_created":
-                                break
-                            await asyncio.sleep(0.1)
                 if workdir:
                     filesystem = Workspace(uid)
                     root = f"/{workdir.strip('/')}"

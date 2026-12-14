@@ -14,7 +14,7 @@ export const dashboardApi = {
     return apiAdminGet('/api/dashboard/stats')
   },
 
-  /** 读取执行节点当前运行与全部 VM 数量。 */
+  /** 读取运行环境计数和统计范围。 */
   getVmStats: () => apiAdminGet('/api/dashboard/stats/vms'),
 
   /** 按创建范围读取智能体会话分布及平均消息数。 */

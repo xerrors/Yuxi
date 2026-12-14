@@ -5,11 +5,13 @@ import secrets
 import tempfile
 from pathlib import Path
 
+
 def main() -> None:
     """只创建本探针的 VM 和临时目录，结束时回收 VM。"""
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("探针仅允许在 GitHub 临时托管执行器运行")
     from yuxi.modules.sandbox.cube.adapter import CubeAdapter
+    from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
 
     adapter = CubeAdapter()
     adapter.health()
@@ -21,17 +23,26 @@ def main() -> None:
         marker = secrets.token_hex(16)
         try:
             environment = adapter.create(
-                mounts=[{"hostPath": root, "mountPath": "/home/user/workspace", "readOnly": False}],
+                mounts=[{"hostPath": root, "mountPath": WORKSPACE_PATH, "readOnly": False}],
                 metadata={"purpose": "github-hosted-probe"},
                 envd_token=secrets.token_urlsafe(32),
                 on_created=created.append,
             )
-            result = adapter.run(environment, f"printf '%s' '{marker}' > probe.txt && id -u")
-            if result.exit_code != 0 or result.stdout.strip() != "1000":
-                raise RuntimeError(f"普通用户执行失败: {result.exit_code}: {result.stdout!r}")
+            code, output = adapter.run_user_probe(environment, f"printf '%s' '{marker}' > probe.txt && id -u", timeout=30)
+            if code != 0 or output.strip() != b"1000":
+                raise RuntimeError(f"普通用户执行失败: {code}: {output!r}")
             if (workspace / "probe.txt").read_bytes() != marker.encode():
                 raise RuntimeError("宿主共享文件字节与沙盒写入不一致")
-            print("Cube shipping 模板、普通用户执行与宿主共享文件回读通过")
+            code, output = adapter.run_guest_program(
+                environment,
+                user="root",
+                command="/usr/local/libexec/yuxi/vm-service-status",
+                arguments=[],
+                timeout=10,
+            )
+            if code != 0 or output.splitlines() != [b"idle"]:
+                raise RuntimeError("Cube 模板服务占用探针检查失败")
+            print("Cube 模板、普通用户执行、共享文件回读与占用探针通过")
         finally:
             for environment in created:
                 adapter.destroy(environment)

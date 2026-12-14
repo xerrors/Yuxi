@@ -4,9 +4,9 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 from datetime import timedelta
-from unittest.mock import AsyncMock
 
 import httpx
 import jwt
@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from psycopg.rows import dict_row
 from sqlalchemy import func, select, update
 
 from test.integration.support.module_audit import isolated_audit_store, serve_http
@@ -31,15 +32,19 @@ from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.models import MCPServer
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools, runtime_mcp_failure
-from yuxi.modules.extensions.plugins.abridge import managed_browser
 from yuxi.modules.extensions.plugins.abridge.client import abridge_mcp_connection, issue_abridge_delegation
 from yuxi.modules.extensions.plugins.abridge.options import abridge_options
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.provider import ProviderError
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.sandbox.browser import BrowserRequest, RunOwner
+from yuxi.modules.sandbox.client import SandboxClient
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.models import UserSandbox
+from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.modules.system.models import ConfigOption
 from yuxi.modules.workspace.models import Project
+from yuxi.sandbox_runner import main as runner
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError, UpstreamError
 
@@ -252,13 +257,22 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
             schema = await db.scalar(select(func.current_schema()))
         admin_header = {"Authorization": "Bearer " + AuthUtils.create_access_token({"sub": str(admin.id), "auth_method": "password"})}
 
-        class CubeFixture:
+        class FixtureRepository(SandboxRepository):
+            """仅访问本例的隔离 schema。"""
+
+            def connect(self):
+                return psycopg.connect(
+                    postgres_conninfo(os.environ["POSTGRES_URL"]), options=f"-c search_path={schema}", row_factory=dict_row
+                )
+
+        class CubeFixture(CubeSandboxProvider):
             """替换需要节点的两次调用，代次仍写入隔离 PostgreSQL。"""
 
             backend = "cube"
 
-            def prepare_instance(self, uid):
+            def prepare_instance(self, uid, *, expected=None, owner):
                 """写入 Cube 代次。"""
+                assert owner is None
                 preparations.append(uid)
                 with psycopg.connect(postgres_conninfo(os.environ["POSTGRES_URL"]), options=f"-c search_path={schema}") as conn:
                     conn.execute(
@@ -269,9 +283,9 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                     )
                 return 7, "guest-id"
 
-            def run_guest_program(self, uid, generation, *, user, command, arguments, timeout, stdin_data=None, touch_idle=False):
+            def run_guest_program(self, uid, generation, *, owner, user, command, arguments, timeout, stdin_data=None, touch_idle=False):
                 """单独记录本地进程存活和 aBridge 设备在线。"""
-                assert generation == 7
+                assert generation == 7 and owner is None
                 if command == "/usr/bin/test":
                     assert user == "user" and arguments == ["-r", "/opt/yuxi-managed-browser/service-v3"] and not touch_idle
                     return (0 if template_installed else 1), b""
@@ -312,12 +326,15 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                     }
                 ).encode()
 
-        monkeypatch.setattr("yuxi.modules.extensions.plugins.abridge.managed_browser.get_sandbox_provider", CubeFixture)
+        monkeypatch.setattr(runner.app.state, "provider", CubeFixture(repository=FixtureRepository()), raising=False)
+        monkeypatch.setattr(runner.app.state, "token", "fixture-bridge-runner-token", raising=False)
+        monkeypatch.setenv("SANDBOX_RUNNER_TOKEN", "fixture-bridge-runner-token")
         app = FastAPI()
         app.add_exception_handler(DomainError, domain_error_handler)
         app.include_router(public_agents_router, prefix="/api")
         app.include_router(system, prefix="/api")
-        async with serve_http(app) as http:
+        async with serve_http(runner.app) as sandbox_http, serve_http(app) as http:
+            monkeypatch.setenv("SANDBOX_RUNNER_URL", str(sandbox_http.base_url))
             option_path = "/api/system/config/options/abridge_options"
             toggle = {"value": {"allow_shadow_managed_browser": True}}
             denied_header = {**APP_HEADER, "X-End-User-Id": "denied-fixture"}
@@ -353,7 +370,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
             assert unsupported.status_code == 409 and not sent and not launches
             template_installed = True
 
-            def failed_environment(self, uid):
+            def failed_environment(self, uid, *, expected=None, owner):
                 """复现已持久化的失败环境，禁止重复登记。"""
                 raise StateConflictError("请在设置中显式重建", code="sandbox_unavailable")
 
@@ -436,6 +453,30 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                 db.add(run)
                 await db.commit()
 
+            # Runner 不能只在收到 HTTP 请求时验租约。来宾程序真正启动前可能已换执行者。
+            provider = CubeSandboxProvider(repository=FixtureRepository())
+
+            def switch_worker_before_start(environment, *, before_start, **kwargs):
+                with provider.repository.connect() as conn:
+                    conn.execute("UPDATE agent_runs SET worker_id='successor' WHERE id='run'")
+                before_start()
+                pytest.fail("租约已切换，不能再执行来宾程序")
+
+            with monkeypatch.context() as ownership:
+                ownership.setattr(runner.app.state, "provider", provider)
+                ownership.setattr(provider.adapter, "run_guest_program", switch_worker_before_start)
+                sandbox = SandboxClient()
+                instance = await sandbox.inspect_browser(uid)
+                target = BrowserRequest(uid=uid, identity=instance.identity, owner=RunOwner(run_id="run", worker_id="managed-worker"))
+                with pytest.raises(StateConflictError) as denied:
+                    await sandbox.browser_status(target)
+                assert denied.value.code == "lease_lost"
+                with pytest.raises(StateConflictError) as denied:
+                    await sandbox.prepare_browser(target)
+                assert denied.value.code == "lease_lost"
+                async with sessions.begin() as db:
+                    await db.execute(update(AgentRun).where(AgentRun.id == "run").values(worker_id="managed-worker"))
+
             context = BaseContext(
                 uid=uid,
                 actor_scope=ActorScope(uid=uid, app_id="app-one", api_key_id=one.id),
@@ -475,11 +516,40 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
 
             config = await abridge_mcp_connection(uid=uid, context=context)
             async with httpx.AsyncClient(auth=config["auth"]) as mcp_http:
+                # 最后一次实例查询期间发生执行者切换，即使返回原实例也不能签发委托。
+                waiting, release = threading.Event(), threading.Event()
+                read_instance = FixtureRepository.registered_sandbox
+                reads = 0
+
+                def block_final_read(repository, owner):
+                    nonlocal reads
+                    row = read_instance(repository, owner)
+                    reads += 1
+                    if reads == 2:
+                        waiting.set()
+                        assert release.wait(5)
+                    return row
+
+                with monkeypatch.context() as delayed:
+                    delayed.setattr(FixtureRepository, "registered_sandbox", block_final_read)
+                    issued = sent.count(("abridge-delegation", uid))
+                    pending = asyncio.create_task(mcp_http.post(config["url"], json={"method": "tools/list"}))
+                    try:
+                        assert await asyncio.to_thread(waiting.wait, 5)
+                        async with sessions.begin() as db:
+                            await db.execute(update(AgentRun).where(AgentRun.id == "run").values(worker_id="successor"))
+                    finally:
+                        release.set()
+                    with pytest.raises(PermissionDeniedError, match="有效运行租约"):
+                        await pending
+                    assert sent.count(("abridge-delegation", uid)) == issued
+                    async with sessions.begin() as db:
+                        await db.execute(update(AgentRun).where(AgentRun.id == "run").values(worker_id="managed-worker"))
+
                 before = list(sent)
                 with monkeypatch.context() as deployment:
-                    deployment.setattr(CubeFixture, "backend", "container")
-                    deployment.setattr(managed_browser, "registered_sandbox", AsyncMock(return_value=None))
-                    with pytest.raises(MCPUnavailableError, match="不支持 Cube"):
+                    deployment.setattr(runner.app.state, "provider", object())
+                    with pytest.raises(MCPUnavailableError, match="不支持托管浏览器"):
                         await mcp_http.post(config["url"], json={"method": "tools/list"})
                 assert sent == before
                 lease = {

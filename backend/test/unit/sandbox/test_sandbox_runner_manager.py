@@ -4,22 +4,24 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from test.support.sandbox import run_request
 from yuxi.modules.sandbox.container.provider import (
     ContainerSandboxProvider,
     SandboxCapacityError,
     SandboxConflictError,
-    SandboxError,
-    SandboxValidationError,
 )
 from yuxi.modules.sandbox.container.settings import ContainerSettings
-from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, Operation
+from yuxi.modules.sandbox.provider import ProcessSpec, SandboxError, SandboxValidationError
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
 from yuxi.shared.datetime import utc_now
+from yuxi.shared.errors import StateConflictError, UpstreamError
 
 
 class FakeEngine:
@@ -35,11 +37,8 @@ class FakeEngine:
     def image_identity(self, image):
         return {"id": "sha256:" + "a" * 64, "repo_digests": []}
 
-    def version(self):
-        return {"Version": "test"}
-
-    def ping(self):
-        return "OK"
+    def ping(self) -> None:
+        pass
 
     def inspect_container(self, reference):
         if self.container and reference in {self.container["Id"], self.container["Name"].lstrip("/")}:
@@ -80,7 +79,7 @@ class FakeEngine:
         self.removed.append(container_id)
         self.container = None
 
-    def run_probe(self, container_id, *, cmd, env, workdir, user, timeout=15):
+    def run_probe(self, container_id, *, cmd, workdir, user):
         return self.probe_result
 
 
@@ -89,7 +88,6 @@ def settings(tmp_path: Path, *, uid: int | None = None, max_containers: int = 2)
     skills = tmp_path / "skills"
     skills.mkdir(exist_ok=True)
     return ContainerSettings(
-        token="t" * 32,
         socket_path="/nonexistent",
         image="yuxi-sandbox:test",
         image_digest="",
@@ -126,7 +124,7 @@ def activity(monkeypatch):
 def prepare(manager, *, uid="one", key="session-1", workdir="projects/demo"):
     """通过 Manager 命令入口准备容器和实际句柄。"""
     request = CommandRequest(CommandIdentity("c" * 32, uid, key), workdir, 10, "true", {})
-    return manager.prepare_managed(request, "f" * 32)
+    return manager.prepare_managed(ProcessSpec.from_request(request, command_output_budget=1024), "f" * 32)
 
 
 @pytest.fixture
@@ -154,6 +152,15 @@ def test_unpinned_or_mismatched_image_fails_startup(tmp_path, environment):
     config = replace(config, image_digest="sha256:" + "b" * 64)
     with pytest.raises(SandboxError, match="digest"):
         ContainerSandboxProvider(config, engine=FakeEngine())
+
+
+def test_readiness_requires_original_image(manager, monkeypatch):
+    """守护进程在线，但启动时固定的镜像已改变，Runner 仍须拒绝就绪。"""
+    provider, engine, _ = manager
+    provider.health()
+    monkeypatch.setattr(engine, "image_identity", lambda _: {"id": "sha256:" + "b" * 64})
+    with pytest.raises(SandboxError, match="镜像 ID 已改变"):
+        provider.health()
 
 
 def test_create_mounts_workdir_personal_skills_and_readonly_shared_skills(manager):
@@ -280,7 +287,12 @@ def test_sweep_uses_last_completed_operation_across_runner_restart(manager, acti
     restarted = ContainerSandboxProvider(value.settings, engine=engine)
 
     assert restarted.sweep_containers() == 0
-    assert restarted.list_containers()["containers"][0]["active"] is False
+    monkeypatch.setattr(restarted.repository, "connect", nullcontext)
+    monkeypatch.setattr(restarted.repository, "active_operation_count", lambda *_: 0)
+    status = restarted.status("one")
+    assert status["state"] == "running" and not status["busy"] and status["idle_deadline_at"]
+    assert status["actions"] == {} and "active_runs" not in status
+    assert restarted.status("two")["state"] == "not_created"
     monkeypatch.setattr("yuxi.modules.sandbox.container.provider.time.time", lambda: activity[container_id][1].timestamp() + 301)
     assert restarted.sweep_containers() == 1
     assert engine.removed == [container_id]
@@ -323,7 +335,7 @@ def test_sweep_uses_one_shot_expiry_across_purpose_changes(manager):
     }
     previous = engine.create_container(name=value._container_name("previous"), config={"Labels": labels})["Id"]
 
-    assert value.list_containers()["containers"][0]["active"] is True
+    assert value.vm_stats()["active_vms"] == 1
     assert value.sweep_containers() == 0
     labels["yuxi.expires_at"] = str(time.time() - 1)
     assert value.sweep_containers() == 1
@@ -353,8 +365,8 @@ def test_independent_data_roots_cannot_manage_each_others_containers(manager, tm
     other_root.mkdir()
     other = ContainerSandboxProvider(settings(other_root), engine=engine)
 
-    assert other.list_containers() == {"containers": []}
-    assert other.stats() == {"active_containers": 0, "total_containers": 0}
+    assert engine.list_containers(scope=other.scope) == []
+    assert other.vm_stats() == {"active_vms": 0, "total_vms": 0, "scope": "deployment"}
     engine.container["Config"]["Labels"]["yuxi.created_at"] = str(int(time.time()) - 601)
     assert other.sweep_containers() == 0
     assert engine.inspect_container(created["container_id"]) is not None
@@ -372,19 +384,12 @@ def test_container_without_deployment_scope_cannot_be_removed_or_reused(manager)
     assert engine.removed == []
 
 
-def test_trusted_env_rejects_reserved_override_and_keeps_markers_last(tmp_path):
-    """用户环境不能覆盖 runner 的执行标识。"""
-    value = ContainerSandboxProvider.__new__(ContainerSandboxProvider)
-    value.settings = settings(tmp_path)
-    env = value._trusted_env(
-        {"A": "B", "YUXI_EXECUTION_ID": "forged"},
-        command_id="c" * 32,
-        uid="one",
-    )
-    assert env.count(f"YUXI_EXECUTION_ID={'c' * 32}") == 1
-    assert "YUXI_EXECUTION_ID=forged" not in env
+def test_trusted_env_rejects_reserved_override():
+    """执行标识由来宾写入，用户身份只能来自 Runner。"""
+    env = ContainerSandboxProvider._trusted_env({"A": "B", "YUXI_EXECUTION_ID": "forged", "YUXI_UID": "other"}, uid="one")
+    assert env == ["A=B", "YUXI_UID=one"]
     with pytest.raises(SandboxValidationError):
-        value._trusted_env({"BAD-KEY": "x"}, command_id="c" * 32, uid="one")
+        ContainerSandboxProvider._trusted_env({"BAD-KEY": "x"}, uid="one")
 
 
 @pytest.mark.parametrize("label_kind", ["slash", "dotdot", "dot", "backslash", "nul", "overlong"])
@@ -459,79 +464,94 @@ class _IsolatedEngine(FakeEngine):
     def start_exec(self, exec_id, **kwargs):
         self.starts.append((exec_id, kwargs))
         if exec_id == "exec-1":
-            return self.output
+            kwargs["observe"](self.output[0])
+            return b"", False
         return self.probe[0], False
 
-    def inspect_exec(self, exec_id, **kwargs):
-        return self.probe[1]
+    def exec_status(self, exec_id):
+        return {"ContainerID": "cid1", "Running": False, "ExitCode": self.probe[1]}
 
 
 def _isolated_command(**overrides) -> dict:
     """提供有效的固定 argv、限额和归属。"""
     return {
-        "operation_id": "fixture-operation",
+        "operation_id": "f" * 32,
         "argv": ["/usr/bin/printf", "%s", "raw 'argument'\n"],
         "timeout": 20,
-        "output_budget": 32768,
+        "output_budget": 14,
         "before_start": lambda: "one",
         **overrides,
     }
 
 
-def test_isolated_command_uses_guest_command_without_mounts(manager):
+async def isolated(manager, *, operation_id, argv, timeout, output_budget, before_start):
+    """用正式执行器验证临时容器。"""
+    op = Operation(
+        CommandIdentity(operation_id, "one", None, kind="request"),
+        argv,
+        "/tmp",
+        timeout,
+        output_budget,
+        authorize=before_start,
+        network="default",
+    )
+    return await run_request(manager, op)
+
+
+async def test_isolated_command_uses_guest_command_without_mounts(manager):
     """一次性命令原样传递 argv，无挂载，完成后回收容器。"""
     value, _, _ = manager
-    engine = _IsolatedEngine((b'["exited", 0]', 0), output=(b"command output", True))
+    engine = _IsolatedEngine((b'["exited", 0]', 0), output=(b"truncated command output", True))
     value.engine = engine
     command = _isolated_command()
 
-    with pytest.raises(SandboxConflictError, match="许可已失效"):
-        value.run_isolated_command(**_isolated_command(before_start=lambda: None))
+    with pytest.raises(StateConflictError, match="许可已失效"):
+        await isolated(value, **_isolated_command(before_start=lambda: None))
     assert engine.created == 0 and engine.execs == []
 
-    result = value.run_isolated_command(**command)
+    result = await isolated(value, **command)
 
     assert result == {"output": "command output", "exit_code": 0, "truncated": True}
     config = engine.configs[0]
     assert config["HostConfig"]["Mounts"] == []
     assert config["HostConfig"]["NetworkMode"] == value.settings.network
-    assert config["Labels"]["yuxi.purpose"] == "isolated-command"
+    assert config["Labels"]["yuxi.purpose"] == "request"
     run, probe = engine.execs
     assert run["cmd"][:3] == ["/usr/bin/python3", "-I", "-c"]
     assert run["cmd"][5:7] == ["run", "20"]
     assert run["cmd"][7:] == command["argv"]
-    assert run["workdir"] == "/home/user"
+    assert run["workdir"] == "/tmp"
     assert probe["cmd"][4:6] == [run["cmd"][4], "inspect"]
     assert probe["workdir"] == "/tmp"
-    assert engine.starts[0][1]["output_budget"] == command["output_budget"]
+    assert engine.starts[0][1]["observe"] is not None
     assert engine.removed == ["cid1"]
     assert engine.container is None
 
 
-def test_isolated_command_maps_timeout_and_rejects_a_mismatched_exit(manager):
+async def test_isolated_command_maps_timeout_and_rejects_a_mismatched_exit(manager):
     """超时保持失败退出码；supervisor 与探针不一致时不能当成命中。"""
     value, _, _ = manager
     command = _isolated_command()
     timed_out = _IsolatedEngine((b'["timed_out", null]', 0))
     value.engine = timed_out
-    assert value.run_isolated_command(**command)["exit_code"] == 124
+    assert (await isolated(value, **command))["exit_code"] == 124
     assert timed_out.removed == ["cid1"]
 
     mismatched = _IsolatedEngine((b'["exited", 0]', 5))
     value.engine = mismatched
-    with pytest.raises(SandboxError, match="可靠退出状态"):
-        value.run_isolated_command(**command)
+    with pytest.raises(UpstreamError, match="可靠结果"):
+        await isolated(value, **command)
     assert mismatched.removed == ["cid1"]
 
 
-def test_isolated_command_stops_before_start_when_the_owner_changes(manager):
+async def test_isolated_command_stops_before_start_when_the_owner_changes(manager):
     """容器准备之后、exec 启动之前许可归属改变时，不发送启动请求。"""
     value, _, _ = manager
     engine = _IsolatedEngine((b'["exited", 0]', 0))
     value.engine = engine
     answers = iter(("one", "two"))
-    with pytest.raises(SandboxConflictError, match="许可已失效"):
-        value.run_isolated_command(**_isolated_command(before_start=lambda: next(answers)))
+    with pytest.raises(StateConflictError, match="许可已失效"):
+        await isolated(value, **_isolated_command(before_start=lambda: next(answers)))
     assert engine.starts == []
     assert len(engine.execs) == 1
     assert engine.removed == ["cid1"]
@@ -547,7 +567,7 @@ def test_isolated_command_stops_before_start_when_the_owner_changes(manager):
         ({"output_budget": 0}, "输出限额"),
     ],
 )
-def test_isolated_command_rejects_invalid_inputs_before_creating_container(manager, overrides, message):
+async def test_isolated_command_rejects_invalid_inputs_before_creating_container(manager, overrides, message):
     """无效参数在检查许可或创建容器前拒绝。"""
     value, engine, _ = manager
 
@@ -555,6 +575,6 @@ def test_isolated_command_rejects_invalid_inputs_before_creating_container(manag
         """参数校验未完成时无需读取授权。"""
         pytest.fail("checked authorization for an invalid operation")
 
-    with pytest.raises(SandboxValidationError, match=message):
-        value.run_isolated_command(**_isolated_command(before_start=unexpected_authorization, **overrides))
+    with pytest.raises(ValueError, match=message):
+        await isolated(value, **_isolated_command(before_start=unexpected_authorization, **overrides))
     assert engine.created == 0

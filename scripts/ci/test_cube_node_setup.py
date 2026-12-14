@@ -1,76 +1,91 @@
-"""验证嵌套节点安装入口只修改 host.quota，并拒绝未知布局。"""
+"""验证官方安装入口和 Yuxi 模板探针。"""
 
+import os
+import re
+import runpy
+import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
-BASE = '''other:
-  enabled: true
-host:
-  quota:
-    mcpu_limit: 0
-    mem_limit: ""
-    mvm_limit: 0
-    creation_concurrent_num: 0
-    paused_resource_release_ratio: 0.0
-  gc:
-    creation_concurrent_num: 99
-'''
-
-EXPECTED = '''other:
-  enabled: true
-host:
-  quota:
-    mcpu_limit: 128000
-    mem_limit: "128Gi"
-    mvm_limit: 512
-    creation_concurrent_num: 4
-    paused_resource_release_ratio: 1.0
-  gc:
-    creation_concurrent_num: 99
-'''
+ROOT = Path(__file__).resolve().parents[2]
+SETUP = ROOT / "docker/cube/setup-node.sh"
 
 
 class CubeNodeSetupTest(unittest.TestCase):
-    """在临时文件中执行实际安装脚本的配额编辑代码。"""
+    """保持一键入口与官方发行包一致。"""
 
-    def run_editor(self, content: str) -> tuple[subprocess.CompletedProcess, str]:
-        """替换固定配置路径，不执行安装或节点重启。"""
-        script = Path(__file__).resolve().parents[2] / 'docker/cube/setup-node.sh'
-        code = script.read_text().split("    python3 - <<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    def test_sandbox_images_pin_the_same_skills_cli(self):
+        """两个独立构建入口都要提供同一版 CLI，避免解析与执行行为漂移。"""
+        images = (ROOT / "docker/sandbox.Dockerfile", SETUP.parent / "Dockerfile.user")
+        versions = [re.findall(r"\bskills@(\d+\.\d+\.\d+)\b", image.read_text()) for image in images]
+        self.assertEqual(len(versions[0]), 1)
+        self.assertEqual(*versions)
+
+    def test_installer_uses_official_bundle(self):
+        """安装过程不改写发行包，不调整节点配额。"""
+        subprocess.run(["bash", "-n", SETUP], check=True)
+        setup = SETUP.read_text()
+        self.assertIn('bash "$release/install.sh" --yes', setup)
+        self.assertNotIn("ONE_CLICK_PACKAGE_TAR", setup)
+        self.assertNotIn("cubeopscli", setup)
+        self.assertNotIn("kernel-cmdline", (SETUP.parent / "build-template.sh").read_text())
+
+    def test_cube_tests_require_explicit_isolation_and_private_endpoint(self):
+        """缺失专用拓扑或地址时拒绝执行，凭据不能出现在 Docker 命令参数中。"""
         with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / 'conf.yaml'
-            config.write_text(content)
-            code = code.replace('/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml', str(config))
-            result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
-            return result, config.read_text()
-
-    def test_updates_only_quota_and_is_idempotent(self):
-        """同名兄弟字段保持原值，重复配置得到相同结果。"""
-        for source in (BASE, EXPECTED):
-            with self.subTest(source=source):
-                result, content = self.run_editor(source)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(content, EXPECTED)
-
-    def test_rejects_unknown_layout_without_writing(self):
-        """缺段、缺字段及重复字段在正确原因上失败且不改文件。"""
-        cases = [
-            (BASE.replace('host:', 'another:'), '缺少 host 段'),
-            (BASE.replace('  quota:', '  wrong:'), '缺少 host.quota 段'),
-            (BASE.replace('    mvm_limit: 0\n', ''), '配额字段数量异常：mvm_limit'),
-            (BASE.replace('    mvm_limit: 0\n', '    mvm_limit: 0\n    mvm_limit: 1\n'), '配额字段数量异常：mvm_limit'),
-        ]
-        for source, error in cases:
-            with self.subTest(error=error):
-                result, content = self.run_editor(source)
+            docker = Path(directory) / "docker"
+            docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            docker.chmod(0o700)
+            env = {"PATH": f"{directory}:{os.environ['PATH']}", "CUBE_API_KEY": "test-key"}
+            script = ROOT / "scripts/ci/run_cube_tests.sh"
+            for overrides in ({}, {"CUBE_TEST_ISOLATED_TOPOLOGY": "1"}, {"CUBE_ENDPOINT": "http://node:3000"}):
+                result = subprocess.run(["bash", script], env={**env, **overrides}, capture_output=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stderr)
-                self.assertEqual(content, source)
+                self.assertFalse(result.stdout)
+            env.update(CUBE_TEST_ISOLATED_TOPOLOGY="1", CUBE_ENDPOINT="http://node:3000")
+            result = subprocess.run(["bash", script, "test.py"], env=env, check=True, capture_output=True, text=True, timeout=5)
+            args = result.stdout.splitlines()
+            self.assertIn("CUBE_API_KEY", args)
+            self.assertNotIn("test-key", result.stdout)
+            self.assertEqual(args[-2:], ["pytest", "test.py"])
 
 
-if __name__ == '__main__':
+class BrowserProbeTest(unittest.TestCase):
+    """普通模板只允许替换受保护的默认探针。"""
+
+    def test_upgrade_replaces_only_the_trusted_idle_probe(self):
+        """保留未知和可写的入口，合法入口可切换到浏览器探针并重复核对。"""
+        module = runpy.run_path(str(ROOT / "scripts/abridge/upgrade-managed-browser.py"))
+        prepare = module["_prepare_probe_entry"]
+        original = Path.lstat
+
+        def owned_by_root(path):
+            """沿用临时目录的真实类型和权限，模拟管理员拥有文件。"""
+            fields = list(original(path))
+            fields[stat.ST_UID] = 0
+            return os.stat_result(fields)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "lstat", owned_by_root):
+            probe = Path(directory) / "libexec/yuxi/vm-service-status"
+            target = Path(directory) / "browser-status"
+            prepare.__globals__["PROBE"] = probe
+            self.assertFalse(prepare(target))
+            for content, mode in ((b"custom", 0o700), (module["IDLE_PROBE"], 0o777)):
+                probe.write_bytes(content)
+                probe.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "已被占用"):
+                    prepare(target)
+                self.assertEqual(probe.read_bytes(), content)
+            probe.chmod(0o700)
+            self.assertFalse(prepare(target))
+            module["_publish_probe"](target)
+            self.assertTrue(prepare(target))
+            self.assertEqual(probe.readlink(), target)
+
+
+if __name__ == "__main__":
     unittest.main()

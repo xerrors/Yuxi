@@ -41,12 +41,10 @@ from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
-from yuxi.modules.sandbox.environment import get_sandbox_provider
 from yuxi.modules.system.options import system_options
 from yuxi.modules.system.repositories.options import get_option
 from yuxi.modules.system.services.options import invalidate_option_cache
 from yuxi.modules.workspace.paths import user_workspace_dir
-from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(240)]
 OUTPUT = "DETERMINISTIC_AGENT_E2E_OK"
@@ -64,7 +62,9 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
     """根工具创建普通会话，结果通过持久等待返回，文件在同一 Project 中。"""
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
     uid = me.json()["uid"]
-    sandbox_backend = os.getenv("SANDBOX_BACKEND", "cube")
+    status = await e2e_client.get("/api/user/sandbox", headers=e2e_headers)
+    assert status.status_code == 200, status.text
+    sandbox_backend = status.json().get("backend")
     assert sandbox_backend in {"cube", "container"}
     await _provider(e2e_client, e2e_headers, base_url=os.environ["COOPERATION_REPLAY_URL"], provider_id="cooperation-replay")
     slug = await _agent(
@@ -113,7 +113,10 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         workdir = root["workdir_path"]
         path = f"/home/user/workspace/{workdir}/cooperation.txt"
         probe_name = f"cooperation-shared-{uuid.uuid4().hex}"
-        runtime_probe = f"/tmp/{probe_name}" if sandbox_backend == "cube" else f"/home/user/workspace/{workdir}/{probe_name}"
+        # 取消分支提前返回，使用随测试 Project 一起清除的探针。
+        runtime_probe = (
+            f"/tmp/{probe_name}" if sandbox_backend == "cube" and not cancel_wait else f"/home/user/workspace/{workdir}/{probe_name}"
+        )
         question_marker = " PARALLEL_QUESTION" if parallel_question else ""
         selection_marker = f" SELECT_AGENT:{target_slug}" if select_agent else ""
         hold_marker = " COOP_HOLD_CHILD_WAIT" if cancel_wait else ""
@@ -255,7 +258,6 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             received = await wait_for_terminal_turn(e2e_client, e2e_headers, child["thread_id"], delivery["turn_id"])
             assert received["status"] == "completed", received
             assert output_text(received["yuxi"]["output"]) == "PASSIVE_MEMBER_INPUT_OK"
-        provider = get_sandbox_provider()
         backend = WorkspaceFileBackend(uid=uid, workdir_path=root["workdir_path"])
         missing_path = path + ".missing.txt"
         for read_result in [await asyncio.to_thread(backend.read, missing_path), await backend.aread(missing_path)]:
@@ -264,11 +266,9 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
         assert (await asyncio.to_thread(backend.write, missing_path, "write then read verified")).error is None
         for read_result in [await asyncio.to_thread(backend.read, missing_path), await backend.aread(missing_path)]:
             assert read_result.error is None and read_result.file_data["content"] == "write then read verified"
-        temporary = f"/tmp/cooperation-{uuid.uuid4().hex}"
         if sandbox_backend == "cube":
-            connection = await asyncio.to_thread(provider.get, uid)
-            assert connection is not None
-            assert (await asyncio.to_thread(provider.adapter.run, connection, f"printf transient > {temporary}")).exit_code == 0
+            vm_id = await conn.fetchval("SELECT sandbox_id FROM user_sandboxes WHERE uid=$1", uid)
+            assert vm_id
         # 两种后端都保留 Project 文件；持久 VM 额外保留同一 /tmp 与执行身份。
         for target in (thread_id, child["thread_id"]):
             compressed = await e2e_client.post(f"/api/v1/agents/sessions/{target}/compress", headers=e2e_headers)
@@ -276,16 +276,24 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
             preserved = await backend.aread(path)
             assert preserved.error is None and preserved.file_data["content"] == "cooperation verified"
             if sandbox_backend == "cube":
-                preserved = await asyncio.to_thread(provider.adapter.run, connection, f"cat {temporary}")
-                assert preserved.exit_code == 0 and preserved.stdout == "transient"
-                assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
+                assert await conn.fetchval("SELECT sandbox_id FROM user_sandboxes WHERE uid=$1", uid) == vm_id
         if sandbox_backend == "cube":
-            preserved = await asyncio.to_thread(
-                provider.adapter.run, connection, f"cat {path} && cat {temporary}", cwd=runtime_workdir_path(root["workdir_path"])
+            # 通过 Agent 的正式执行入口从压缩后的原 VM 读出并清理临时文件。
+            event = {
+                "type": "agent.session.input.message",
+                "input": [_message(f"COOP_CHECK_PRESERVED:{probe_name}")],
+                "yuxi": {"mode": "follow_up", "tool_approval_mode": "always_trust"},
+            }
+            followup = await e2e_client.post(
+                f"/api/v1/agents/sessions/{thread_id}/events",
+                headers={**e2e_headers, "Idempotency-Key": str(uuid.uuid4())},
+                json={"events": [event]},
             )
-            assert preserved.exit_code == 0 and preserved.stdout == "cooperation verifiedtransient"
-            assert (await asyncio.to_thread(provider.get, uid)).sandbox_id == connection.sandbox_id
-            assert (await asyncio.to_thread(provider.adapter.run, connection, f"rm -- {temporary}")).exit_code == 0
+            assert followup.status_code == 202, followup.text
+            turn_id = (await wait_for_consumed_input(e2e_client, e2e_headers, followup.json()))["turn_id"]
+            checked = await wait_for_terminal_turn(e2e_client, e2e_headers, thread_id, turn_id)
+            assert checked["status"] == "completed" and output_text(checked["yuxi"]["output"]) == "COOP_PRESERVED_OK", checked
+            assert await conn.fetchval("SELECT sandbox_id FROM user_sandboxes WHERE uid=$1", uid) == vm_id
         else:
             async with asyncio.timeout(30):
                 while True:
@@ -295,7 +303,7 @@ async def test_sessions_use_public_state_and_shared_sandbox(e2e_client, e2e_head
                     assert state["backend"] == "container", state
                     assert state["error"] is None, state
                     # 命令结束后，会话容器仍可保温以复用临时状态。
-                    if not state["active_runs"] and not state["busy"] and state["state"] in {"running", "not_created"}:
+                    if not state["busy"] and state["state"] in {"running", "not_created"}:
                         break
                     await asyncio.sleep(0.1)
 

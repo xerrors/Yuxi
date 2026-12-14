@@ -12,6 +12,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.6 /uv /uvx /usr/local/bin/
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && node --version && npm --version && git --version
+RUN npm install --global --ignore-scripts skills@1.11.0 && npm cache clean --force
 RUN UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_BIN_DIR=/usr/local/bin \
         uv python install --default 3.13.15 \
     && sandbox_python_bin="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" \
@@ -34,4 +35,7 @@ RUN rm -f /etc/sudoers.d/user \
     && mkdir -p /home/user/workspace /home/user/skills /home/user/.agents \
     && ln -s /home/user/workspace/agents/skills /home/user/.agents/skills \
     && chown user:user /home/user/workspace /home/user/.agents \
+    && install -d -m 0755 /usr/local/libexec/yuxi \
+    && printf '#!/bin/sh\necho idle\n' > /usr/local/libexec/yuxi/vm-service-status \
+    && chmod 0700 /usr/local/libexec/yuxi/vm-service-status \
     && touch /var/log/envd.log && chmod 0600 /var/log/envd.log

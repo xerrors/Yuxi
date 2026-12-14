@@ -1,8 +1,8 @@
 """验证 aBridge 凭据用途、地址修订与初始化产物。"""
 
+import asyncio
 import hashlib
 import importlib.util
-import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -20,7 +20,7 @@ from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.mcp.service import runtime_mcp_failure
 from yuxi.modules.extensions.plugins.abridge import browser_enrollment, client, managed_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, abridge_options
-from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox
+from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError, UpstreamError
 
@@ -213,16 +213,18 @@ def test_managed_browser_http_requires_deployment_opt_in(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("exit_code", "payload"), [(1, b'{"status":"running"}'), (0, b"invalid"), (0, b'{"status":"running"}')])
-async def test_browser_client_requires_a_successful_exit_and_complete_status(exit_code, payload):
-    """进程失败、回执损坏和缺少绑定均不能报告已连接。"""
-
-    def run_guest_program(uid, generation, *, command, **options):
-        return (0, b"") if command == "/usr/bin/test" else (exit_code, payload)
-
+@pytest.mark.parametrize("payload", [{"error": "invalid"}, {"status": "running"}])
+async def test_browser_client_requires_a_complete_status(payload):
+    """回执损坏和缺少绑定均不能报告已连接。"""
+    browser = SimpleNamespace(browser_status=AsyncMock(return_value=payload))
     with pytest.raises(UpstreamError) as failure:
-        await managed_browser.browser_status(SimpleNamespace(run_guest_program=run_guest_program), "owner", 1)
+        await managed_browser.browser_status(browser, BrowserRequest(uid="owner", identity=_instance("running").identity, owner=None))
     assert failure.value.code == "sandbox_service_unavailable"
+
+
+def _instance(state):
+    """模拟仅有安装摘要的 Runner 公开身份。"""
+    return BrowserInstance(identity="1" * 64, installation_id=hashlib.sha256(b"existing-vm").hexdigest(), state=state)
 
 
 @pytest.mark.asyncio
@@ -233,6 +235,8 @@ async def test_browser_client_requires_a_successful_exit_and_complete_status(exi
         ("running", "offline", "offline"),
         ("paused", "online", "offline"),
         ("failed", "online", "not_connected"),
+        (None, "online", "not_connected"),
+        ("unsupported", "online", "unavailable"),
     ],
 )
 async def test_personal_browser_status_reads_registered_device_without_guest_commands(monkeypatch, state, remote, expected):
@@ -255,12 +259,15 @@ async def test_personal_browser_status_reads_registered_device_without_guest_com
     monkeypatch.setattr(managed_browser.pg_manager, "get_async_session_context", database)
     monkeypatch.setattr(managed_browser, "_require_actor", AsyncMock())
     monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(return_value=settings))
-    monkeypatch.setattr(managed_browser, "registered_sandbox", AsyncMock(return_value=RegisteredSandbox(1, "existing-vm", state)))
-    monkeypatch.setattr(managed_browser, "get_sandbox_provider", lambda: SimpleNamespace(backend="cube"))
+    client = SimpleNamespace(inspect_browser=AsyncMock(return_value=_instance(state) if state else None))
+    if state == "unsupported":
+        client.inspect_browser.side_effect = StateConflictError("不支持", code="abridge_managed_browser_requires_cube")
+    monkeypatch.setattr(managed_browser, "SandboxClient", lambda: client)
     monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(return_value=binding))
     monkeypatch.setattr(managed_browser, "browser_status", guest)
 
     assert (await managed_browser.personal_browser_status("owner")).status == expected
+    client.inspect_browser.assert_awaited_once_with("owner")
     guest.assert_not_awaited()
 
 
@@ -344,10 +351,10 @@ async def test_abridge_app_delegation_distinguishes_connector_and_execution_fail
 @pytest.mark.parametrize(
     ("sandbox_state", "remote_state", "local_binding_present", "lease_lost", "expected_actions"),
     [
-        ("running", "offline", True, False, ["resume", "status", "start", "status"]),
+        ("running", "offline", True, False, ["resume", "start", "status"]),
         ("running", "online", True, False, []),
-        ("paused", "online", True, False, ["resume", "status", "start", "status"]),
-        ("paused", "online", False, False, ["resume", "status"]),
+        ("paused", "online", True, False, ["resume", "start", "status"]),
+        ("paused", "online", False, False, ["resume"]),
         ("paused", "online", True, True, ["resume"]),
     ],
 )
@@ -358,7 +365,7 @@ async def test_app_run_recovers_only_the_existing_browser(
     """APP 续跑可恢复休眠实例，丢失绑定需用户连接，Worker 不发票据。"""
     settings = AbridgeConnection("http://abridge:8765", "https://bridge.example", True, allow_shadow_managed_browser=True)
     scope = ActorScope(uid="owner", app_id="app", api_key_id=1)
-    instance = (3, "existing-vm")
+    instance = _instance(sandbox_state)
     binding = managed_browser.BrowserBinding(
         installation_id=hashlib.sha256(b"existing-vm").hexdigest(), revision=2, device_id="device", status=remote_state, key_issued=True
     )
@@ -366,6 +373,7 @@ async def test_app_run_recovers_only_the_existing_browser(
         app_id="app",
         api_key_id=1,
         status="running",
+        runtime_cleanup_pending=False,
         worker_id="worker",
         lease_expires_at=utc_now() + timedelta(minutes=1),
     )
@@ -375,41 +383,45 @@ async def test_app_run_recovers_only_the_existing_browser(
     async def database():
         yield None
 
-    def prepare(uid, *, expected):
-        assert uid == "owner" and expected == instance
+    expected = BrowserRequest(uid="owner", identity=instance.identity, owner=RunOwner(run_id="run", worker_id="worker"))
+
+    async def prepare(target):
+        assert target == expected
         actions.append("resume")
         if lease_lost:
             raise StateConflictError("Run 执行租约已失效", code="lease_lost")
-        return expected
+        return instance, local_status()
 
-    def run_guest_program(uid, generation, *, user, command, arguments, timeout, stdin_data=None, touch_idle=False):
-        assert uid == "owner" and generation == instance[0]
-        if command == "/usr/bin/test":
-            return 0, b""
-        action, handoff = arguments[-1], stdin_data
-        actions.append(action)
-        if action == "start":
-            assert json.loads(handoff) == {"revision": 2, "device_id": "device", "browser_origin": settings.public_origin}
+    async def invoke(target, handoff=None):
+        assert target == expected
+        actions.append("start" if handoff else "status")
+        if handoff:
+            assert handoff == {"revision": 2, "device_id": "device", "browser_origin": settings.public_origin}
             binding.status = "online"
-        if not local_binding_present:
-            return 0, b'{"status":"unbound"}'
-        return 0, json.dumps(
-            {
-                "status": "running" if "start" in actions else "bound",
-                "revision": 2,
-                "device_id": "device",
-                "browser_origin": settings.public_origin,
-                "connected": "start" in actions,
-            }
-        ).encode()
+        return local_status()
 
-    provider = SimpleNamespace(backend="cube", prepare_instance=prepare, run_guest_program=run_guest_program)
+    def local_status():
+        if not local_binding_present:
+            return {"status": "unbound"}
+        return {
+            "status": "running" if "start" in actions else "bound",
+            "revision": 2,
+            "device_id": "device",
+            "browser_origin": settings.public_origin,
+            "connected": "start" in actions,
+        }
+
+    client = SimpleNamespace(
+        inspect_browser=AsyncMock(return_value=instance),
+        prepare_browser=prepare,
+        browser_status=invoke,
+        start_browser=invoke,
+    )
     monkeypatch.setattr(managed_browser.pg_manager, "get_async_session_context", database)
     monkeypatch.setattr(managed_browser.AgentRunRepository, "get_run_for_user", AsyncMock(return_value=run))
     monkeypatch.setattr(managed_browser, "_require_actor", AsyncMock())
     monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(return_value=settings))
-    monkeypatch.setattr(managed_browser, "registered_sandbox", AsyncMock(return_value=RegisteredSandbox(*instance, sandbox_state)))
-    monkeypatch.setattr(managed_browser, "get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr(managed_browser, "SandboxClient", lambda: client)
     monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(return_value=binding))
     monkeypatch.setattr(managed_browser, "sign_browser_request", lambda *args, **claims: claims)
 
@@ -424,3 +436,49 @@ async def test_app_run_recovers_only_the_existing_browser(
             await managed_browser.managed_run_delegation(scope, "run", "worker", settings)
         assert denied.value.code == "abridge_managed_browser_binding_missing"
     assert actions == expected_actions
+
+
+@pytest.mark.asyncio
+async def test_registration_rechecks_authorization_after_instance_lookup(monkeypatch):
+    """登记前的 Runner 请求返回时，吊销的 APP Key 不得再换取票据。"""
+    scope = ActorScope(uid="owner", app_id="app", api_key_id=1)
+    settings = AbridgeConnection("http://abridge:8765", "https://bridge.example", True, allow_shadow_managed_browser=True)
+    instance = _instance("running")
+    waiting, release = asyncio.Event(), asyncio.Event()
+    revoked = False
+
+    @asynccontextmanager
+    async def database():
+        yield None
+
+    async def actor(db, scope):
+        if revoked:
+            raise PermissionDeniedError("APP Key 不可用")
+        return SimpleNamespace(username="owner")
+
+    async def lookup(uid):
+        if not sandbox.prepare_browser.await_count:
+            return instance
+        waiting.set()
+        await release.wait()
+        return instance
+
+    sandbox = SimpleNamespace(
+        prepare_browser=AsyncMock(return_value=(instance, {"status": "unbound"})),
+        inspect_browser=lookup,
+    )
+    register = AsyncMock(side_effect=AssertionError("授权已撤销，禁止登记"))
+    monkeypatch.setattr(managed_browser.pg_manager, "get_async_session_context", database)
+    monkeypatch.setattr(managed_browser, "_require_actor", actor)
+    monkeypatch.setattr(managed_browser, "connection_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(managed_browser, "SandboxClient", lambda: sandbox)
+    monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(return_value=None))
+    monkeypatch.setattr(managed_browser, "register_browser", register)
+    pending = asyncio.create_task(managed_browser.provision_managed_browser(scope))
+    await asyncio.wait_for(waiting.wait(), 2)
+    revoked = True
+    release.set()
+    with pytest.raises(PermissionDeniedError, match="Key 不可用"):
+        await pending
+    sandbox.prepare_browser.assert_awaited_once_with(BrowserRequest(uid=scope.uid, identity=instance.identity, owner=None))
+    register.assert_not_awaited()

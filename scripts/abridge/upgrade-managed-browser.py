@@ -20,6 +20,7 @@ ACCOUNT = "managed-browser"
 ACCOUNT_HOME = Path("/var/lib/yuxi-managed-browser")
 PROBE = Path("/usr/local/libexec/yuxi/vm-service-status")
 PROBE_NAME = "abridge-vm-service-status"
+IDLE_PROBE = b"#!/bin/sh\necho idle\n"
 
 COPY_PROFILE = """
 import os, re, shutil, sys
@@ -97,18 +98,26 @@ def install(archive: Path, checksum: str, origin: str) -> None:
             ],
             check=True,
         )
-        if not probe_published:
-            PROBE.symlink_to(probe_target)
+        if INSTALLATION.exists():
+            INSTALLATION.rename(prior)
         try:
-            if INSTALLATION.exists():
-                INSTALLATION.rename(prior)
             bundle.rename(INSTALLATION)
-        except OSError:
             if not probe_published:
-                PROBE.unlink()
+                _publish_probe(probe_target)
+        except OSError:
+            if INSTALLATION.exists():
+                INSTALLATION.rename(bundle)
             if prior.exists():
                 prior.rename(INSTALLATION)
             raise
+
+
+def _publish_probe(target: Path) -> None:
+    """在同一受保护的目录中原子替换普通模板的空闲探针。"""
+    with TemporaryDirectory(dir=PROBE.parent) as temp:
+        link = Path(temp) / PROBE.name
+        link.symlink_to(target)
+        link.replace(PROBE)
 
 
 def _prepare_probe_entry(target: Path) -> bool:
@@ -120,9 +129,19 @@ def _prepare_probe_entry(target: Path) -> bool:
             raise ValueError("VM 服务占用入口目录不受系统保护")
     if PROBE.is_symlink() and PROBE.readlink() == target:
         return True
-    if PROBE.exists() or PROBE.is_symlink():
-        raise ValueError("VM 服务占用入口已被占用")
-    return False
+    try:
+        entry = PROBE.lstat()
+    except FileNotFoundError:
+        return False
+    if (
+        stat.S_ISREG(entry.st_mode)
+        and entry.st_uid == 0
+        and stat.S_IMODE(entry.st_mode) == 0o700
+        and entry.st_size == len(IDLE_PROBE)
+        and PROBE.read_bytes() == IDLE_PROBE
+    ):
+        return False
+    raise ValueError("VM 服务占用入口已被占用")
 
 
 def _origin_key(origin: str) -> str:

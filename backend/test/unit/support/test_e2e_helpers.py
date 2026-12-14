@@ -11,15 +11,14 @@ from test.e2e.test_container_agent_execution_e2e import wait_sandbox_idle
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["cube", None])
-async def test_container_cleanup_check_rejects_wrong_backend_instead_of_skipping(backend, monkeypatch):
+async def test_container_cleanup_check_rejects_wrong_backend_instead_of_skipping(backend):
     """选择 container 专项后，错误或缺失的后端不能产生绿色 skip。"""
-    monkeypatch.setenv("SANDBOX_BACKEND", "container")
-    state = {"backend": backend, "state": "not_created", "active_runs": [], "busy": False}
+    state = {"backend": backend, "state": "not_created", "busy": False}
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=state)), base_url="http://test"
     ) as client:
         with pytest.raises(AssertionError):
-            await wait_sandbox_idle(client, {})
+            await wait_sandbox_idle(client, {}, expected_backend="container")
 
 
 @pytest.mark.asyncio

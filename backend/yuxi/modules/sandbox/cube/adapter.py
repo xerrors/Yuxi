@@ -4,24 +4,51 @@ import base64
 import json
 import os
 import re
-import secrets
 import struct
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
-from importlib.resources import files
+from urllib.parse import urlsplit
 
 import httpx
-from cubesandbox import Config, Sandbox
 
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
 from yuxi.shared.errors import StateConflictError
 
 USER = "user"
 MAX_FRAME_BYTES = 1024 * 1024
-# 独立来宾操作的源码随调用送入 VM，不在宿主执行。模型命令使用 managed_process.GUEST_COMMAND。
-_INTERNAL_GUEST = files(__package__).joinpath("internal_guest.py").read_text(encoding="utf-8")
+
+
+@dataclass
+class CubeConfig:
+    """控制面和数据面独立寻址，管理密钥只发送给控制面。"""
+
+    api_url: str = field(default_factory=lambda: (os.getenv("CUBE_ENDPOINT") or "http://127.0.0.1:3000").rstrip("/"))
+    api_key: str = field(default_factory=lambda: os.getenv("CUBE_API_KEY", ""), repr=False)
+    proxy_node_ip: str = field(default_factory=lambda: os.getenv("CUBE_PROXY_NODE_IP", ""))
+    proxy_port: int = field(default_factory=lambda: int(os.getenv("CUBE_PROXY_PORT_HTTP") or "80"))
+    template_id: str = field(default_factory=lambda: os.getenv("CUBE_TEMPLATE_ID") or "yuxi-user")
+
+    def __post_init__(self) -> None:
+        endpoint = urlsplit(self.api_url)
+        if (
+            endpoint.scheme not in {"http", "https"}
+            or not endpoint.hostname
+            or endpoint.username is not None
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise RuntimeError("CUBE_ENDPOINT 必须是有效的 HTTP(S) 地址")
+        self.proxy_node_ip = self.proxy_node_ip or endpoint.hostname
+        if not 1 <= self.proxy_port <= 65535 or any(c in self.proxy_node_ip for c in "/@?#"):
+            raise RuntimeError("CubeProxy 地址或端口无效")
+
+    @property
+    def proxy_url(self) -> str:
+        """代理默认和控制面使用同一主机。"""
+        host = self.proxy_node_ip.strip("[]")
+        return f"http://[{host}]:{self.proxy_port}" if ":" in host else f"http://{host}:{self.proxy_port}"
 
 
 @dataclass
@@ -31,6 +58,16 @@ class Environment:
     sandbox_id: str
     traffic_token: str = field(repr=False)
     envd_token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _sandbox_id(self.sandbox_id)
+
+
+def _sandbox_id(value: object) -> str:
+    """实例 ID 只能占用一个路径段，禁止将异常返回拼入后续删除请求。"""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise RuntimeError("Cube 实例身份未确认")
+    return value
 
 
 class CubeInstanceNotFound(RuntimeError):
@@ -98,29 +135,40 @@ def _exit_code(event: dict) -> int:
 class CubeAdapter:
     """连接 Cube 控制面及沙盒内 envd。"""
 
-    def __init__(self, config: Config | None = None):
-        """装配固定版本 SDK，固定控制面和代理地址。"""
-        self.config = config or Config(
-            api_url=os.environ.get("CUBE_API_URL", "http://127.0.0.1:13000"),
-            proxy_node_ip=os.environ.get("CUBE_PROXY_NODE_IP", "127.0.0.1"),
-            proxy_port=int(os.environ.get("CUBE_PROXY_PORT_HTTP", "18080")),
-            template_id=os.environ.get("CUBE_TEMPLATE_ID", "yuxi-user"),
-        )
+    def __init__(self, config: CubeConfig | None = None):
+        self.config = config or CubeConfig()
+
+    def _control(self, method: str, path: str, *, timeout: float = 10, **kwargs) -> httpx.Response:
+        """仅对明确提示稍后重试的读操作和恢复操作重试一次，创建和进程启动不重放。"""
+        headers = {"X-API-Key": self.config.api_key} if self.config.api_key else {}
+        with httpx.Client(base_url=self.config.api_url, headers=headers, timeout=timeout, trust_env=False) as client:
+            response = client.request(method, path, **kwargs)
+            if response.status_code == 503 and (method == "GET" or (method == "POST" and path.endswith("/connect"))):
+                delay = response.headers.get("Retry-After", "")
+                if delay.isdecimal() and int(delay) <= 5:
+                    time.sleep(int(delay))
+                    response = client.request(method, path, **kwargs)
+            response.raise_for_status()
+            return response
+
+    def _proxy(self, environment: Environment) -> httpx.Client:
+        """通过固定 CubeProxy 地址路由到原实例，不转发控制面密钥。"""
+        headers = {"E2b-Sandbox-Id": environment.sandbox_id, "E2b-Sandbox-Port": "49983"}
+        if environment.traffic_token:
+            headers["E2b-Traffic-Access-Token"] = environment.traffic_token
+        return httpx.Client(base_url=self.config.proxy_url, headers=headers, trust_env=False)
 
     def health(self) -> dict:
         """确认控制面、模板与 HTTP 代理在线，不创建或唤醒沙盒。"""
-        with httpx.Client(timeout=5, trust_env=False) as client:
-            response = client.get(f"{self.config.api_url}/health", headers=self._api_headers())
-            response.raise_for_status()
-            template = client.get(f"{self.config.api_url}/templates/aliases/{self.config.template_id}", headers=self._api_headers())
-            template.raise_for_status()
-            try:
-                proxy = client.get(f"http://{self.config.proxy_node_ip}:{self.config.proxy_port}/")
-            except httpx.HTTPError as exc:
-                raise RuntimeError("CubeProxy 数据代理未能响应 HTTP 请求") from exc
-            if proxy.status_code != 400 or proxy.json().get("error") != "bad request":
-                raise RuntimeError(f"CubeProxy 数据代理健康探测返回异常 HTTP {proxy.status_code}")
-            return response.json()
+        health = self._control("GET", "/health", timeout=5).json()
+        self._control("GET", f"/templates/aliases/{self.config.template_id}", timeout=5)
+        try:
+            proxy = httpx.get(self.config.proxy_url + "/", timeout=5, trust_env=False)
+        except httpx.HTTPError as exc:
+            raise RuntimeError("CubeProxy 数据代理未能响应 HTTP 请求") from exc
+        if proxy.status_code != 400 or proxy.json().get("error") != "bad request":
+            raise RuntimeError(f"CubeProxy 数据代理健康探测返回异常 HTTP {proxy.status_code}")
+        return health
 
     def create(
         self,
@@ -135,7 +183,7 @@ class CubeAdapter:
             "POST",
             "/sandboxes",
             timeout=120,
-            payload={
+            json={
                 "templateID": self.config.template_id,
                 "timeout": -1,
                 "lifecycle": {"onTimeout": "pause", "autoResume": False},
@@ -149,61 +197,82 @@ class CubeAdapter:
                     "host-mount": json.dumps(mounts),
                 },
             },
-        )
-        sandbox = Sandbox(data, config=self.config)
-        environment = Environment(sandbox.sandbox_id, sandbox.traffic_access_token or "", envd_token)
-        try:
-            on_created(environment)
-            client = sandbox._build_data_client()
-            with client:
-                response = client.post(
-                    f"http://{sandbox.get_host(49983)}/init",
-                    json={"accessToken": environment.envd_token, "defaultUser": USER, "defaultWorkdir": WORKSPACE_PATH},
-                    timeout=30,
-                )
-                response.raise_for_status()
-            self._install_tokens(sandbox, environment)
-            result = sandbox.commands.run("id -u", user=USER, cwd=WORKSPACE_PATH, timeout=10)
-            if result.exit_code != 0 or not result.stdout.strip().isdigit() or int(result.stdout.strip()) == 0:
-                raise RuntimeError("模板普通用户不可用")
-            return environment
-        finally:
-            sandbox.close()
+        ).json()
+        environment = Environment(data["sandboxID"], data.get("trafficAccessToken") or "", envd_token)
+        on_created(environment)
+        with self._proxy(environment) as client:
+            client.post(
+                "/init",
+                json={"accessToken": environment.envd_token, "defaultUser": USER, "defaultWorkdir": WORKSPACE_PATH},
+                timeout=30,
+            ).raise_for_status()
+        code, output = self.run_user_probe(environment, "id -u", timeout=10)
+        uid = output.strip()
+        if code != 0 or not uid.isdigit() or int(uid) == 0:
+            raise RuntimeError("模板普通用户不可用")
+        return environment
 
-    def connect(self, environment: Environment) -> Sandbox:
-        """重连或唤醒原实例，恢复控制侧凭据。"""
-        data = self._control("POST", f"/sandboxes/{environment.sandbox_id}/connect", timeout=60, payload={"timeout": -1})
-        sandbox = Sandbox(data, config=self.config)
-        self._install_tokens(sandbox, environment)
-        return sandbox
+    def resume(self, environment: Environment) -> None:
+        """仅在显式准备环境时唤醒原 VM。"""
+        data = self._control("POST", f"/sandboxes/{environment.sandbox_id}/connect", timeout=160, json={"timeout": -1}).json()
+        if data.get("sandboxID") != environment.sandbox_id or self.state(environment) != "running":
+            raise RuntimeError("Cube 原实例恢复未确认")
 
     def state(self, environment: Environment) -> str:
-        """读取状态，不调用会自动恢复的 connect。"""
-        with httpx.Client(timeout=10, trust_env=False) as client:
-            response = client.get(f"{self.config.api_url}/sandboxes/{environment.sandbox_id}", headers=self._api_headers())
-            response.raise_for_status()
-            return response.json().get("state", "unknown")
+        """只读详情，不触发恢复。仅明确的 404 表示实例不存在。"""
+        try:
+            data = self._control("GET", f"/sandboxes/{environment.sandbox_id}").json()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise CubeInstanceNotFound("原 Cube 实例不存在") from exc
+            raise
+        if not isinstance(data, dict) or data.get("sandboxID") != environment.sandbox_id:
+            raise RuntimeError("Cube 实例身份未确认")
+        return data.get("state", "unknown")
+
+    def _instances(self, **filters: str) -> Iterator[dict]:
+        """读取全部页面，包括默认被 Cube 隐藏的创建中和异常实例。"""
+        params = {"state": "running,paused,pausing,unknown", **filters}
+        seen = set()
+        while True:
+            response = self._control("GET", "/v2/sandboxes", params=params)
+            rows = response.json()
+            if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("state"), str) for row in rows):
+                raise ValueError("Cube 实例列表格式异常")
+            yield from rows
+            cursor = response.headers.get("x-next-token")
+            if not cursor:
+                return
+            if cursor in seen:
+                raise ValueError("Cube 实例列表分页游标重复")
+            seen.add(cursor)
+            params["nextToken"] = cursor
 
     def vm_stats(self) -> dict[str, int]:
-        """只读控制面全部实例，休眠 VM 计入总数且不会被唤醒。"""
-        with httpx.Client(timeout=10, trust_env=False) as client:
-            response = client.get(f"{self.config.api_url}/v2/sandboxes", headers=self._api_headers())
-            response.raise_for_status()
-            instances = response.json()
-        if not isinstance(instances, list) or any(
-            not isinstance(instance, dict) or not isinstance(instance.get("state"), str) for instance in instances
-        ):
-            raise ValueError("Cube 实例列表格式异常")
-        return {
-            "active_vms": sum(instance["state"].lower() == "running" for instance in instances),
-            "total_vms": len(instances),
-        }
+        """统计节点全部实例，只有 running 计入活跃数。"""
+        active = total = 0
+        for instance in self._instances():
+            total += 1
+            active += instance["state"] == "running"
+        return {"active_vms": active, "total_vms": total}
+
+    def find_created(self, operation_id: str) -> list[str]:
+        """先核对全部候选的操作标识和实例 ID，再允许重建删除。"""
+        ids = []
+        for row in self._instances(metadata=f"yuxi-operation={operation_id}"):
+            if (row.get("metadata") or {}).get("yuxi-operation") != operation_id:
+                raise RuntimeError("Cube 创建操作身份未确认")
+            ids.append(_sandbox_id(row.get("sandboxID")))
+        return ids
 
     def pause(self, environment: Environment) -> bool:
         """暂停原实例；返回是否由本次操作确认休眠，已暂停返回 False。"""
-        if self.state(environment).lower() == "paused":
+        state = self.state(environment)
+        if state == "paused":
             return False
-        self._control("POST", f"/sandboxes/{environment.sandbox_id}/pause", timeout=60)
+        if state != "running":
+            raise RuntimeError("Cube 实例未就绪，无法暂停")
+        self._control("POST", f"/sandboxes/{environment.sandbox_id}/pause", timeout=160)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.state(environment).lower() == "paused":
@@ -213,25 +282,17 @@ class CubeAdapter:
 
     def destroy(self, environment: Environment) -> None:
         """删除旧 VM，Workspace 由独立目录拥有。"""
-        with httpx.Client(timeout=60, trust_env=False) as client:
-            response = client.delete(f"{self.config.api_url}/sandboxes/{environment.sandbox_id}", headers=self._api_headers())
-            if response.status_code != 404:
-                response.raise_for_status()
-
-    def run(self, environment: Environment, command: str, cwd: str = WORKSPACE_PATH, timeout: float = 30):
-        """执行控制侧探针，执行身份始终固定普通用户。"""
-        sandbox = self.connect(environment)
         try:
-            return sandbox.commands.run(command, user=USER, cwd=cwd, timeout=timeout)
-        finally:
-            sandbox.close()
+            self._control("DELETE", f"/sandboxes/{environment.sandbox_id}", timeout=60)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
 
-    def find_created(self, operation_id: str) -> list[dict]:
-        """核对控制调用断连后是否已经创建带本次操作标识的实例。"""
-        with httpx.Client(timeout=10, trust_env=False) as client:
-            response = client.get(f"{self.config.api_url}/v2/sandboxes", headers=self._api_headers())
-            response.raise_for_status()
-            return [row for row in response.json() if row.get("metadata", {}).get("yuxi-operation") == operation_id]
+    def run_user_probe(self, environment: Environment, command: str, *, timeout: float) -> tuple[int, bytes]:
+        """按模板普通用户的登录环境核对工作区和身份。"""
+        return self.run_guest_program(
+            environment, user=USER, command="/bin/bash", arguments=["-lc", command], cwd=WORKSPACE_PATH, timeout=timeout
+        )
 
     def stream_guest_program(
         self,
@@ -251,132 +312,8 @@ class CubeAdapter:
         if envs is not None:
             process["envs"] = envs
         payload = {"process": process, "stdin": stdin_data is not None}
-        with closing(self._running_sandbox(environment)) as sandbox:
-            yield from self._stream_process(
-                sandbox, environment, user, payload, timeout, stdin_data, hard_deadline=True, before_start=before_start
-            )
-
-    def run_guest_program(
-        self,
-        environment: Environment,
-        *,
-        user: str,
-        command: str,
-        arguments: list[str],
-        timeout: float,
-        stdin_data: bytes | None = None,
-        before_start: Callable[[], bool | None] | None = None,
-    ) -> tuple[int, bytes]:
-        """通过 envd 执行平台指定的程序，私有输入发送完毕后关闭 stdin。"""
-        exit_code = None
-        stdout = bytearray()
-        with closing(
-            self.stream_guest_program(
-                environment,
-                user=user,
-                command=command,
-                arguments=arguments,
-                timeout=timeout,
-                stdin_data=stdin_data,
-                before_start=before_start,
-            )
-        ) as events:
-            for event in events:
-                if (chunk := event.get("data", {}).get("stdout")) is not None:
-                    stdout.extend(chunk)
-                    if len(stdout) > 4096:
-                        raise RuntimeError("Cube 来宾程序输出超出限制")
-                if "end" in event:
-                    exit_code = event["end"]["exitCode"]
-        if exit_code is None:
-            raise RuntimeError("Cube 进程退出未确认")
-        return exit_code, bytes(stdout)
-
-    def stream_internal_command(
-        self,
-        environment: Environment,
-        child: list[str],
-        cwd: str,
-        execution_id: str,
-        envs: dict[str, str] | None = None,
-        timeout: float = 180,
-        stdin_data: bytes | None = None,
-        *,
-        before_start: Callable[[], None] | None = None,
-    ) -> Iterator[dict]:
-        """为 sandbox_commands 创建独立进程组。child 原样交给来宾 wrap。"""
-        payload = {
-            "process": {
-                "cmd": "python3",
-                "args": ["-c", _INTERNAL_GUEST, "wrap", *child],
-                "cwd": cwd,
-                "envs": {**(envs or {}), "YUXI_EXECUTION_ID": execution_id},
-            },
-            "stdin": stdin_data is not None,
-        }
-        with closing(self.connect(environment)) as sandbox:
-            yield from self._stream_process(sandbox, environment, USER, payload, timeout, stdin_data, before_start=before_start)
-
-    def cancel_internal_command(
-        self, environment: Environment, pgid: int | None, execution_id: str, *, terminal_confirmed: bool = False
-    ) -> None:
-        """终止带本次标识的内部命令组。取消程序经 wrap 启动，因此不读取用户 shell 配置。"""
-        ended = False
-        for event in self.stream_internal_command(
-            environment,
-            ["/usr/bin/python3", "-c", _INTERNAL_GUEST, "cancel"],
-            "/home/user",
-            secrets.token_hex(16),
-            {
-                "YUXI_PGID": str(pgid) if pgid is not None else "",
-                "YUXI_EXECUTION": execution_id,
-                "YUXI_TERMINAL": "1" if terminal_confirmed else "0",
-            },
-            timeout=10,
-        ):
-            if "end" in event:
-                if event["end"]["exitCode"] != 0:
-                    raise RuntimeError("目标命令组取消失败")
-                ended = True
-        if not ended:
-            raise RuntimeError("目标命令组取消未确认")
-
-    def _control(self, method: str, path: str, *, timeout: float, payload: dict | None = None) -> dict:
-        """控制请求设置明确超时，不继承平台 HTTP 代理。"""
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            response = client.request(method, f"{self.config.api_url}{path}", headers=self._api_headers(), json=payload)
-            response.raise_for_status()
-            return response.json() if response.content else {}
-
-    def _running_sandbox(self, environment: Environment) -> Sandbox:
-        """从只读详情构造 envd 连接，避免隐式恢复 VM。"""
-        try:
-            data = self._control("GET", f"/sandboxes/{environment.sandbox_id}", timeout=10)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                raise CubeInstanceNotFound("原 Cube 实例不存在") from exc
-            raise
-        if not isinstance(data, dict) or data.get("sandboxID") != environment.sandbox_id:
-            raise RuntimeError("Cube 实例身份未确认")
-        if data.get("state") != "running":
+        if self.state(environment) != "running":
             raise StateConflictError("当前 Cube 未运行", code="sandbox_changed")
-        sandbox = Sandbox(data, config=self.config)
-        self._install_tokens(sandbox, environment)
-        return sandbox
-
-    def _stream_process(
-        self,
-        sandbox: Sandbox,
-        environment: Environment,
-        user: str,
-        payload: dict,
-        timeout: float,
-        stdin_data: bytes | None,
-        *,
-        hard_deadline: bool = False,
-        before_start: Callable[[], bool | None] | None = None,
-    ) -> Iterator[dict]:
-        """使用固定的 envd 传输读取进程终态和发送限定的 stdin。"""
         body = json.dumps(payload).encode()
         headers = {
             "Content-Type": "application/connect+json",
@@ -384,11 +321,11 @@ class CubeAdapter:
             "Connect-Content-Encoding": "identity",
             "Authorization": "Basic " + base64.b64encode(f"{user}:".encode()).decode(),
             "X-Access-Token": environment.envd_token,
+            "Connect-Timeout-Ms": str(int(timeout * 1000)),
         }
-        stream_headers = {**headers, "Connect-Timeout-Ms": str(int(timeout * 1000))} if hard_deadline else headers
         ended = False
-        address = f"http://{sandbox.get_host(49983)}/process.Process"
-        with sandbox._build_data_client() as client:
+        address = "/process.Process"
+        with self._proxy(environment) as client:
             # 控制面查询与启动间可能已取消 Run，在发送进程请求前重验。
             if before_start is not None and before_start() is False:
                 return
@@ -396,7 +333,7 @@ class CubeAdapter:
                 "POST",
                 f"{address}/Start",
                 content=b"\x00" + struct.pack(">I", len(body)) + body,
-                headers=stream_headers,
+                headers=headers,
                 timeout=httpx.Timeout(connect=15, read=timeout + 10, write=30, pool=15),
             ) as response:
                 response.raise_for_status()
@@ -443,13 +380,40 @@ class CubeAdapter:
         response.raise_for_status()
         return True
 
-    def _api_headers(self) -> dict[str, str]:
-        """只向控制面附加部署凭据。"""
-        return {"X-API-Key": self.config.api_key} if self.config.api_key else {}
-
-    @staticmethod
-    def _install_tokens(sandbox: Sandbox, environment: Environment) -> None:
-        """将 SDK 缺少公开参数的令牌适配限制在一处。"""
-        # 固定 cubesandbox 0.7.3；connect 不回传 traffic token，envd token 默认为 None。
-        sandbox._data["envdAccessToken"] = environment.envd_token
-        sandbox._data["trafficAccessToken"] = environment.traffic_token
+    def run_guest_program(
+        self,
+        environment: Environment,
+        *,
+        user: str,
+        command: str,
+        arguments: list[str],
+        timeout: float,
+        cwd: str = "/",
+        stdin_data: bytes | None = None,
+        before_start: Callable[[], bool | None] | None = None,
+    ) -> tuple[int, bytes]:
+        """通过 envd 执行平台指定的程序，私有输入发送完毕后关闭 stdin。"""
+        exit_code = None
+        stdout = bytearray()
+        with closing(
+            self.stream_guest_program(
+                environment,
+                user=user,
+                cwd=cwd,
+                command=command,
+                arguments=arguments,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                before_start=before_start,
+            )
+        ) as events:
+            for event in events:
+                if (chunk := event.get("data", {}).get("stdout")) is not None:
+                    stdout.extend(chunk)
+                    if len(stdout) > 4096:
+                        raise RuntimeError("Cube 来宾程序输出超出限制")
+                if "end" in event:
+                    exit_code = event["end"]["exitCode"]
+        if exit_code is None:
+            raise RuntimeError("Cube 进程退出未确认")
+        return exit_code, bytes(stdout)

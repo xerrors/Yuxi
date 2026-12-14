@@ -1,5 +1,7 @@
 """真实 Cube、npm 和 Git 来源的个人技能 CLI 安装验收。"""
 
+import asyncio
+
 import pytest
 
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -17,7 +19,8 @@ async def test_cli_global_install_is_discovered_in_personal_workspace(resources)
     root = user_workspace_dir(uid)
     (root / "keep.txt").write_text("keep", encoding="utf-8")
     try:
-        result = backend.execute(
+        result = await asyncio.to_thread(
+            backend.execute,
             "npx -y skills add mattpocock/skills --skill grill-me -g -y -a codex",
             timeout=300,
         )

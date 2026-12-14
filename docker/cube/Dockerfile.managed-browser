@@ -18,6 +18,6 @@ RUN test -f /opt/yuxi-managed-browser/extension/manifest.json \
 COPY --chmod=0700 abridge-vm-service-status /opt/yuxi-managed-browser/abridge-vm-service-status
 
 RUN install -d -m 0755 /usr/local/libexec/yuxi \
-    && ln -s /opt/yuxi-managed-browser/abridge-vm-service-status /usr/local/libexec/yuxi/vm-service-status \
+    && ln -sfT /opt/yuxi-managed-browser/abridge-vm-service-status /usr/local/libexec/yuxi/vm-service-status \
     && /usr/local/libexec/yuxi/vm-service-status \
     && install -m 0644 /dev/null /opt/yuxi-managed-browser/service-v3
