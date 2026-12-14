@@ -33,16 +33,7 @@ def main() -> None:
                 raise RuntimeError(f"普通用户执行失败: {code}: {output!r}")
             if (workspace / "probe.txt").read_bytes() != marker.encode():
                 raise RuntimeError("宿主共享文件字节与沙盒写入不一致")
-            code, output = adapter.run_guest_program(
-                environment,
-                user="root",
-                command="/usr/local/libexec/yuxi/vm-service-status",
-                arguments=[],
-                timeout=10,
-            )
-            if code != 0 or output.splitlines() != [b"idle"]:
-                raise RuntimeError("Cube 模板服务占用探针检查失败")
-            print("Cube 模板、普通用户执行、共享文件回读与占用探针通过")
+            print("Cube 模板、普通用户执行与共享文件回读通过")
         finally:
             for environment in created:
                 adapter.destroy(environment)

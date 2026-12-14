@@ -35,7 +35,4 @@ RUN rm -f /etc/sudoers.d/user \
     && mkdir -p /home/user/workspace /home/user/skills /home/user/.agents \
     && ln -s /home/user/workspace/agents/skills /home/user/.agents/skills \
     && chown user:user /home/user/workspace /home/user/.agents \
-    && install -d -m 0755 /usr/local/libexec/yuxi \
-    && printf '#!/bin/sh\necho idle\n' > /usr/local/libexec/yuxi/vm-service-status \
-    && chmod 0700 /usr/local/libexec/yuxi/vm-service-status \
     && touch /var/log/envd.log && chmod 0600 /var/log/envd.log

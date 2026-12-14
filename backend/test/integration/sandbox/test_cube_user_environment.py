@@ -248,73 +248,48 @@ def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, mon
             conn.execute("DELETE FROM projects WHERE id=%s", (project_id,))
 
 
-def test_vm_service_occupancy_keeps_original_vm_running_until_released(resources, monkeypatch):
-    """通过真实 envd 读取镜像发布的忙闲状态，并保持原空闲时钟。"""
+def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resources, monkeypatch):
+    """休眠检查与暂停使用同一用户锁，等待暂停的调用方必须复核授权再恢复。"""
     uid, _, provider, _ = resources
-    reference = ensure_environment(provider, uid)
-    status_path = "/usr/local/libexec/yuxi/vm-service-status"
-    state_path = "/usr/local/libexec/yuxi/test-state"
-    program = f'#!/bin/sh\n[ "$(id -u)" = 0 ] || exit 2\ncat {state_path}\n'
-    code, output = provider.adapter.run_guest_program(
-        reference,
-        user="root",
-        command="/bin/sh",
-        arguments=[
-            "-ec",
-            f"install -d /usr/local/libexec/yuxi; printf %s {shlex.quote(program)} > {status_path}; chmod 700 {status_path}",
-        ],
-        timeout=5,
-    )
-    assert code == 0, output
-
-    def write_status(result: str) -> None:
-        """切换来宾服务的忙闲结果。"""
-        code, output = provider.adapter.run_guest_program(
-            reference,
-            user="root",
-            command="/bin/sh",
-            arguments=["-ec", f"printf '%s\\n' {shlex.quote(result)} > {state_path}"],
-            timeout=5,
-        )
-        assert code == 0, output
-
-    write_status("busy")
-    with provider.repository.connect() as conn:
-        conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
-        candidate = provider.repository.environment(conn, uid)
-    monkeypatch.setattr(provider.repository, "idle_candidates", lambda _before: [candidate])
+    expected = provider.prepare_instance(uid)
+    repo = provider.repository
+    with repo.connect() as db:
+        db.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
+        candidate = repo.environment(db, uid)
+    monkeypatch.setattr(repo, "idle_candidates", lambda _: [candidate])
     monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
-
-    code, _ = provider.adapter.run_guest_program(
-        reference, user="user", command="/bin/sh", arguments=["-c", f"echo bad > {status_path}"], timeout=5
-    )
-    assert code != 0
+    reference = provider._reference(candidate)
+    provider.pause_checks = (lambda _: True, lambda instance: instance != expected[1])
     provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "running"
-    with provider.repository.connect() as conn:
-        observed = provider.repository.environment(conn, uid)
-    assert observed["last_active_at"] == candidate["last_active_at"]
-    assert observed["sandbox_id"] == reference.sandbox_id
 
-    write_status("unknown")
-    with pytest.raises(UpstreamError, match="环境维护未完成"):
+    with repo.connect() as db:
+        assert repo.environment(db, uid)["last_active_at"] == candidate["last_active_at"]
+
+    def unavailable(_):
+        raise httpx.ReadTimeout("offline")
+
+    provider.pause_checks = (unavailable,)
+    with pytest.raises(UpstreamError):
         provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "running"
 
-    code, _ = provider.adapter.run_guest_program(
-        reference, user="root", command="/bin/mv", arguments=[status_path, status_path + ".bak"], timeout=5
-    )
-    assert code == 0
-    with pytest.raises(UpstreamError, match="环境维护未完成"):
-        provider.maintain_environments()
-    assert provider.adapter.state(reference) == "running"
-    code, _ = provider.adapter.run_guest_program(
-        reference, user="root", command="/bin/mv", arguments=[status_path + ".bak", status_path], timeout=5
-    )
-    assert code == 0
-    write_status("idle")
+    def check(instance):
+        assert instance == expected[1]
+        # 巡检拿到空闲结果时若恰有打开请求，不能从旧的在线状态直接返回成功。
+        with pytest.raises(StateConflictError) as conflict:
+            provider.prepare_instance(uid, expected=expected, skip_if_running=True)
+        assert conflict.value.code == "sandbox_busy"
+        return True
+
+    provider.pause_checks = (check,)
     provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "paused"
+    with pytest.raises(StateConflictError):
+        provider.prepare_instance(uid, expected=(expected[0] + 1, expected[1]))
+    assert provider.adapter.state(reference).lower() == "paused"
+    assert provider.prepare_instance(uid, expected=expected, skip_if_running=True) == expected
+    assert provider.adapter.state(reference).lower() == "running"
 
 
 def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resources):

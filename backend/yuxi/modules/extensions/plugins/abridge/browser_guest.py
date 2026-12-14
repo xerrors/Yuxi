@@ -39,6 +39,12 @@ async def prepare_browser(client: SandboxClient, target: BrowserRequest) -> tupl
     return instance, _verified(payload)
 
 
+async def restore_browser(client: SandboxClient, target: BrowserRequest, *, online: bool) -> BrowserGuestStatus | None:
+    """在线快路径由 Runner 确认，其余情况核对本地绑定。"""
+    payload = await client.restore_browser(target, online=online)
+    return _verified(payload) if payload is not None else None
+
+
 async def browser_status(client: SandboxClient, target: BrowserRequest) -> BrowserGuestStatus:
     """核对客户端的本地绑定和连接状态。"""
     return _verified(await client.browser_status(target))

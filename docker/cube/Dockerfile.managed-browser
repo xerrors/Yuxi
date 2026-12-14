@@ -12,10 +12,3 @@ RUN --mount=type=bind,source=check_abridge_client.py,target=/tmp/check_abridge_c
     && ln -s /opt/yuxi-managed-browser/chromium /home/user/.cache/ms-playwright \
     && chown -R root:root /opt/yuxi-managed-browser \
     && chmod -R a+rX,go-w /opt/yuxi-managed-browser
-
-COPY --chmod=0700 abridge-vm-service-status /opt/yuxi-managed-browser/abridge-vm-service-status
-
-RUN install -d -m 0755 /usr/local/libexec/yuxi \
-    && ln -sfT /opt/yuxi-managed-browser/abridge-vm-service-status /usr/local/libexec/yuxi/vm-service-status \
-    && /usr/local/libexec/yuxi/vm-service-status \
-    && install -m 0644 /dev/null /opt/yuxi-managed-browser/service-v3

@@ -175,6 +175,15 @@ class SandboxClient:
             raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
         return instance, result["guest"]
 
+    async def restore_browser(self, target: BrowserRequest, *, online: bool) -> dict | None:
+        """只恢复已核对的安装。Runner 在锁内确认仍在线时不读取来宾。"""
+        result = await self._request("POST", "/v1/browser/restore", payload={**target.model_dump(), "online": online}, timeout=180)
+        if online and "guest" in result and result["guest"] is None:
+            return None
+        if not isinstance(result.get("guest"), dict):
+            raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
+        return result["guest"]
+
     async def browser_status(self, target: BrowserRequest) -> dict:
         """核验客户端安装与当前绑定，不刷新环境空闲时间。"""
         return await self._request("POST", "/v1/browser/status", payload=target.model_dump(), timeout=BROWSER_STATUS.http)

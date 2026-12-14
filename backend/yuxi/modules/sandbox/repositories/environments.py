@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 from datetime import datetime
 
+from psycopg.errors import LockNotAvailable
+
 from yuxi.infrastructure.postgres.connection import connect_postgres
 from yuxi.modules.sandbox.locks import user_environment_lock_key
 from yuxi.modules.sandbox.models import COMMAND_OBLIGATION
@@ -15,12 +17,17 @@ class SandboxRepository:
     connect = staticmethod(connect_postgres)
 
     @contextmanager
-    def user_lock(self, uid: str, *, wait: bool = True):
+    def user_lock(self, uid: str, *, wait: bool = True, timeout: int | None = None):
         """外部调用期间持 session 锁，提交操作记录后仍保持互斥。"""
         with self.connect() as connection:
             key = user_environment_lock_key(uid)
             function = "pg_advisory_lock" if wait else "pg_try_advisory_lock"
-            locked = connection.execute(f"SELECT {function}(hashtextextended(%s, 0)) AS locked", (key,)).fetchone()
+            if wait and timeout is not None:
+                connection.execute("SELECT set_config('lock_timeout', %s, false)", (f"{timeout}s",))
+            try:
+                locked = connection.execute(f"SELECT {function}(hashtextextended(%s, 0)) AS locked", (key,)).fetchone()
+            except LockNotAvailable as exc:
+                raise StateConflictError("环境正在操作，请重试", code="sandbox_busy") from exc
             if not wait and not locked["locked"]:
                 yield None
                 return

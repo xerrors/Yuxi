@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import httpx
@@ -50,9 +51,12 @@ class AbridgeAuth(httpx.Auth):
         scope = self.scope
         if scope is not None and scope.uid != self.uid:
             raise PermissionDeniedError("aBridge 缺少匹配的执行身份")
+        host_context = None
+        if scope and self.run_id and self.worker_id:
+            host_context = json.dumps(dict(run_id=self.run_id, worker_id=self.worker_id, app_id=scope.app_id, api_key_id=scope.api_key_id))
         if scope is None or scope.app_id is None:
             try:
-                return await issue_abridge_delegation(self.uid, settings.public_origin + "/mcp")
+                return await issue_abridge_delegation(self.uid, settings.public_origin + "/mcp", host_context=host_context)
             except ProviderError as exc:
                 if exc.status != 403:
                     raise
@@ -64,10 +68,8 @@ class AbridgeAuth(httpx.Auth):
         from yuxi.modules.extensions.plugins.abridge.managed_browser import managed_run_delegation
 
         try:
-            return await managed_run_delegation(scope, self.run_id, self.worker_id, settings)
+            return await managed_run_delegation(scope, self.run_id, self.worker_id, settings, host_context=host_context)
         except (PermissionDeniedError, StateConflictError) as exc:
-            if exc.code == "abridge_managed_browser_offline":
-                raise MCPUnavailableError(exc.message, retryable=True) from exc
             if exc.code in {
                 "abridge_managed_browser_binding_missing",
                 "abridge_managed_browser_disabled",
@@ -120,7 +122,7 @@ def abridge_http_client(headers=None, timeout=None, auth=None) -> httpx.AsyncCli
     return _DelegationHttpClient(headers=headers, timeout=timeout, auth=auth, trust_env=False, follow_redirects=False)
 
 
-async def issue_abridge_delegation(uid: str, audience: str) -> str:
+async def issue_abridge_delegation(uid: str, audience: str, *, host_context: str | None = None) -> str:
     """只供可信运行上下文调用，短期委托仍由 aBridge 执行本地设备授权。"""
     async with pg_manager.get_async_session_context() as db:
         service = ProviderService(db)
@@ -133,4 +135,5 @@ async def issue_abridge_delegation(uid: str, audience: str) -> str:
             scope="devices:read devices:operate",
             name=user.username,
             client_id=service.config.client_id,
+            **({"host_context": host_context} if host_context else {}),
         )

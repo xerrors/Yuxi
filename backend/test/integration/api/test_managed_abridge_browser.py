@@ -21,6 +21,7 @@ from sqlalchemy import func, select, update
 
 from test.integration.support.module_audit import isolated_audit_store, serve_http
 from yuxi.api.errors import domain_error_handler
+from yuxi.api.routers.extensions.devices import devices
 from yuxi.api.routers.public_v1.agents import public_agents_router
 from yuxi.api.routers.system import system
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
@@ -86,6 +87,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
     template_installed = True
     guest_origin = PUBLIC_ORIGIN
     installation = hashlib.sha256(b"guest-id").hexdigest()
+    personal_installation = hashlib.sha256(b"personal-guest").hexdigest()
     ticket = "a" * 43
 
     def signed(request, purpose):
@@ -100,7 +102,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
         assert claims["purpose"] == purpose and claims["client_id"] == "bridge-test"
         assert claims["exp"] - claims["iat"] == 60
         assert claims["iat"] <= int(time.time())
-        if purpose != "abridge-managed-browser-status":
+        if purpose not in {"abridge-managed-browser-status", "abridge-personal-browser-status"}:
             assert claims["installation_id"] == installation
             sent.append((purpose, claims["sub"]))
         return claims
@@ -131,6 +133,17 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
             "enabled": upstream_mode != "disabled",
             "browser_origin": "https://other.example" if upstream_mode == "wrong-origin" else PUBLIC_ORIGIN,
             "binding": view(uid),
+        }
+
+    @bridge.get("/api/personal-browsers/status")
+    async def personal_status(request: Request):
+        """关闭新登记后，已有个人设备仍可由授权客户端直接打开。"""
+        assert signed(request, "abridge-personal-browser-status")["sub"] == "owner"
+        return {
+            "version": 2,
+            "enabled": False,
+            "browser_origin": PUBLIC_ORIGIN,
+            "binding": dict(installation_id=personal_installation, device_id="personal", revision=1, key_issued=True, status="online"),
         }
 
     @bridge.post("/api/managed-browsers/provision")
@@ -164,6 +177,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
         claims = signed(request, "abridge-delegation")
         uid = claims["sub"]
         assert claims["revision"] == registrations[uid]["revision"]
+        assert json.loads(claims["host_context"]) == dict(run_id="run", worker_id="managed-worker", app_id="app-one", api_key_id=one.id)
         body = await request.json()
         method = body["method"]
         if method == "initialize":
@@ -287,7 +301,7 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                 """单独记录本地进程存活和 aBridge 设备在线。"""
                 assert generation == 7 and owner is None
                 if command == "/usr/bin/test":
-                    assert user == "user" and arguments == ["-r", "/opt/yuxi-managed-browser/service-v3"] and not touch_idle
+                    assert user == "user" and arguments == ["-x", "/opt/yuxi-managed-browser/abridge-client-browser"] and not touch_idle
                     return (0 if template_installed else 1), b""
                 assert command == "/usr/local/bin/python3" and user == "managed-browser"
                 assert arguments[:2] == ["-I", "/opt/yuxi-managed-browser/abridge-client-browser"]
@@ -333,6 +347,9 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
         app.add_exception_handler(DomainError, domain_error_handler)
         app.include_router(public_agents_router, prefix="/api")
         app.include_router(system, prefix="/api")
+        app.include_router(devices, prefix="/api")
+        monkeypatch.setenv("ABRIDGE_URL", str(upstream.base_url).rstrip("/"))
+        monkeypatch.setenv("ABRIDGE_BROWSER_HOST_TOKEN", "x" * 32)
         async with serve_http(runner.app) as sandbox_http, serve_http(app) as http:
             monkeypatch.setenv("SANDBOX_RUNNER_URL", str(sandbox_http.base_url))
             option_path = "/api/system/config/options/abridge_options"
@@ -468,12 +485,66 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                 sandbox = SandboxClient()
                 instance = await sandbox.inspect_browser(uid)
                 target = BrowserRequest(uid=uid, identity=instance.identity, owner=RunOwner(run_id="run", worker_id="managed-worker"))
+                callback = "/api/devices/sandbox-browser/prepare"
+                body = dict(
+                    subject=uid,
+                    scope="managed",
+                    issuer=ISSUER,
+                    client_id="bridge-test",
+                    installation_id=instance.installation_id,
+                    device_id=registrations[uid]["device_id"],
+                    revision=registrations[uid]["revision"],
+                    delegated=True,
+                    host_context=json.dumps(dict(run_id="run", worker_id="managed-worker", app_id="app-one", api_key_id=one.id)),
+                )
+                host = {"Authorization": "Bearer " + "x" * 32}
+                assert (await http.post(callback, json=body)).status_code == 403
+                assert (await http.post(callback, json=body, headers=host)).status_code == 204
+                # 直连仅限已授权的个人浏览器。不能去掉委托身份冒用 APP，也不能伪造缺少执行者的委托。
+                direct = {**body, "delegated": False}
+                del direct["host_context"]
+                assert (await http.post(callback, json=direct, headers=host)).status_code == 403
+                async with sessions.begin() as db:
+                    db.add(
+                        UserSandbox(uid="owner", sandbox_id="personal-guest", state="running", envd_token="fixture", operation_id="create")
+                    )
+                direct.update(subject="owner", scope="personal", device_id="personal", revision=1, installation_id=personal_installation)
+                assert (await http.post(callback, json=direct, headers=host)).status_code == 204
+                assert (await http.post(callback, json={**direct, "delegated": True}, headers=host)).status_code == 403
+                async with sessions.begin() as db:
+                    await db.execute(update(UserSandbox).where(UserSandbox.uid == "owner").values(sandbox_id="replacement"))
+                assert (await http.post(callback, json={**direct, "verify_only": True}, headers=host)).status_code == 409
+                # 巡检先拿锁。请求必须等待锁释放并退回 Server 重审，不能沿用旧在线快照。
+                with provider.repository.user_lock(uid) as locked:
+                    pending = asyncio.create_task(http.post(callback, json=body, headers=host))
+                    async with asyncio.timeout(4):
+                        while not locked.execute(
+                            "SELECT 1 FROM pg_locks w JOIN pg_locks h USING (locktype, database, classid, objid, objsubid) "
+                            "WHERE h.pid=pg_backend_pid() AND h.locktype='advisory' AND NOT w.granted"
+                        ).fetchone():
+                            await asyncio.sleep(0.01)
+                assert (await pending).status_code == 423
+                # 锁等待超时也要允许 Server 重新鉴权并重试。缩短真实 PostgreSQL 的等待上限。
+                user_lock = provider.repository.user_lock
+                with user_lock(uid), monkeypatch.context() as contention:
+                    contention.setattr(
+                        provider.repository,
+                        "user_lock",
+                        lambda key, *, wait=True, timeout=None: user_lock(key, wait=wait, timeout=1 if timeout else None),
+                    )
+                    assert (await http.post(callback, json=body, headers=host)).status_code == 423
+                    assert (await http.post(callback, json={**body, "verify_only": True}, headers=host)).status_code == 204
                 with pytest.raises(StateConflictError) as denied:
                     await sandbox.browser_status(target)
                 assert denied.value.code == "lease_lost"
                 with pytest.raises(StateConflictError) as denied:
                     await sandbox.prepare_browser(target)
                 assert denied.value.code == "lease_lost"
+                with pytest.raises(StateConflictError) as denied:
+                    await sandbox.restore_browser(target, online=True)
+                assert denied.value.code == "lease_lost"
+                assert (await http.post(callback, json=body, headers=host)).status_code == 403
+                assert (await http.post(callback, json={**body, "verify_only": True}, headers=host)).status_code == 403
                 async with sessions.begin() as db:
                     await db.execute(update(AgentRun).where(AgentRun.id == "run").values(worker_id="managed-worker"))
 

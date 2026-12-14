@@ -19,6 +19,7 @@ services:
       - "${YUXI_OIDC_PROVIDER_KEY_GID:?Run scripts/init_abridge.py first}"
     environment:
       <<: *identity-env
+      ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
     volumes:
       - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:?Run scripts/init_abridge.py first}:/run/yuxi-identity/provider.pem:ro
   worker:
@@ -26,6 +27,7 @@ services:
       - "${YUXI_OIDC_PROVIDER_KEY_GID:?Run scripts/init_abridge.py first}"
     environment:
       <<: *identity-env
+      ABRIDGE_BROWSER_HOST_TOKEN: ""
     volumes:
       - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:?Run scripts/init_abridge.py first}:/run/yuxi-identity/provider.pem:ro
   abridge:
@@ -33,6 +35,8 @@ services:
     restart: unless-stopped
     environment:
       ABRIDGE_DB: /data/server.db
+      ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
+      ABRIDGE_BROWSER_HOST_URL: ${ABRIDGE_BROWSER_HOST_TOKEN:+http://api:5050/api/devices/sandbox-browser/prepare}
       ABRIDGE_ADMIN_TOKEN: ${ABRIDGE_ADMIN_TOKEN:?Run scripts/init_abridge.py first}
       ABRIDGE_PUBLIC_ORIGIN: ${ABRIDGE_PUBLIC_ORIGIN:?Set browser-accessible aBridge origin}
       ABRIDGE_ALLOWED_HOSTS: abridge:8765
@@ -53,7 +57,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8765/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8765/health').then(async r=>{if(!r.ok || ((process.env.ABRIDGE_BROWSER_HOST_TOKEN || process.env.ABRIDGE_MANAGED_BROWSER_ENABLED==='true') && !(await r.json()).browser_host))process.exit(1)}).catch(()=>process.exit(1))"]
       start_period: 10s
       interval: 30s
       timeout: 5s

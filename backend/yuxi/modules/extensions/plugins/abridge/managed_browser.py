@@ -1,21 +1,23 @@
-"""个人及 APP 的托管浏览器登记与 APP 运行委托。"""
+"""个人及 APP 的 Cube 浏览器登记与运行时恢复。"""
 
 import asyncio
 import os
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, Json
 
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.extensions.plugins.abridge.activity import browser_host_origin
 from yuxi.modules.extensions.plugins.abridge.browser_enrollment import (
     BrowserBinding,
     read_binding,
     register_browser,
     sign_browser_request,
 )
-from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, prepare_browser, start_browser
+from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, prepare_browser, restore_browser, start_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
@@ -78,10 +80,38 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
     return PersonalBrowserStatus(status="offline")
 
 
-async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> str:
+class BrowserExecution(BaseModel):
+    """仅由已验证的平台委托携带，来自工具参数的身份无效。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: str = Field(min_length=1, max_length=128)
+    worker_id: str = Field(min_length=1, max_length=128)
+    app_id: str | None
+    api_key_id: int | None
+
+
+class BrowserOpen(BaseModel):
+    """aBridge 授权后从已登记设备解析的宿主请求。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    subject: str = Field(min_length=1, max_length=160)
+    scope: Literal["personal", "managed"]
+    issuer: str
+    client_id: str
+    installation_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    device_id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=1)
+    delegated: bool
+    verify_only: bool = False
+    host_context: Json[BrowserExecution] | None = None
+
+
+async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection, *, host_context: str) -> str:
     """只为 APP 的当前执行者签发已登记设备的受限委托。"""
+    if not scope.app_id or scope.api_key_id is None:
+        raise PermissionDeniedError("托管浏览器需要当前 APP 凭据")
     async with pg_manager.get_async_session_context() as db:
-        await _require_app_run(db, scope, run_id, worker_id, settings)
+        await _require_run(db, scope, run_id, worker_id, settings)
     client = SandboxClient()
     instance = await client.inspect_browser(scope.uid)
     if instance is None:
@@ -93,30 +123,66 @@ async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str,
         binding.require_available()
     if binding is None or binding.installation_id != instance.installation_id or not binding.key_issued:
         raise StateConflictError("请先登记当前用户的托管浏览器", code="abridge_managed_browser_binding_missing")
-    if instance.state != "running" or binding.status != "online":
-        # 排队和审批期间可能休眠。Worker 仅恢复当前安装已经确认的绑定，无权登记或换钥。
-        target = BrowserRequest(uid=scope.uid, identity=instance.identity, owner=RunOwner(run_id=run_id, worker_id=worker_id))
-        try:
-            _, guest = await prepare_browser(client, target)
-            if not guest.matches(binding, settings):
-                raise PermissionDeniedError("沙盒浏览器绑定已丢失，请通过 APP 接口重新连接", code="abridge_managed_browser_binding_missing")
-            if guest.status != "running":
-                await _installation_access(scope, settings, instance=instance)
-                await start_browser(client, target, settings, binding, token=None)
-            online = await _wait_browser_online(client, scope, target, settings, binding)
-        except StateConflictError as exc:
-            if exc.code == "lease_lost":
-                raise PermissionDeniedError("托管浏览器执行租约已失效") from exc
-            raise
-        if not online:
-            raise StateConflictError("沙盒浏览器已离线，请通过 APP 接口重新连接", code="abridge_managed_browser_offline")
     await _require_same_instance(scope.uid, instance)
     # 外部请求可能跨越一次租约切换，最后一次数据库复核后立即签发。
     async with pg_manager.get_async_session_context() as db:
-        await _require_app_run(db, scope, run_id, worker_id, settings)
+        await _require_run(db, scope, run_id, worker_id, settings)
         return sign_browser_request(
-            scope.uid, settings, "/mcp", "abridge-delegation", installation_id=binding.installation_id, revision=binding.revision
+            scope.uid,
+            settings,
+            "/mcp",
+            "abridge-delegation",
+            installation_id=binding.installation_id,
+            revision=binding.revision,
+            host_context=host_context,
         )
+
+
+async def prepare_browser_open(request: BrowserOpen) -> None:
+    """仅在 Server 已授权的打开请求中恢复原登记，禁止创建 VM、换绑或发放票据。"""
+    execution = request.host_context
+    if (
+        request.issuer != (os.getenv("YUXI_OIDC_PROVIDER_ISSUER") or get_public_url() + "/api/auth/provider").rstrip("/")
+        or request.client_id != os.getenv("YUXI_OIDC_PROVIDER_CLIENT_ID", "abridge")
+        or request.delegated != (execution is not None)
+        or (request.scope == "managed") != bool(execution and execution.app_id)
+    ):
+        raise PermissionDeniedError("浏览器宿主请求身份不匹配")
+    scope = ActorScope(request.subject, execution.app_id if execution else None, execution.api_key_id if execution else None)
+    settings = await connection_settings()
+    if settings.service_origin != browser_host_origin():
+        raise StateConflictError("浏览器宿主与当前运行环境不匹配")
+    owner = RunOwner(run_id=execution.run_id, worker_id=execution.worker_id) if execution else None
+    await _require_access(scope, settings, owner)
+    client = SandboxClient()
+    instance = await client.inspect_browser(scope.uid)
+    if instance is None or instance.installation_id != request.installation_id:
+        raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
+    # 连接确认后的最终复核只读。设备、授权和凭据版本由 Server 在建会话前再次核对。
+    if request.verify_only:
+        if instance.state != "running":
+            raise StateConflictError("运行环境已改变", code="sandbox_changed")
+        await _require_access(scope, settings, owner)
+        return
+    binding = await read_binding(scope, settings, existing=True)
+    if (
+        binding is None
+        or not binding.key_issued
+        or (binding.device_id, binding.installation_id, binding.revision) != (request.device_id, request.installation_id, request.revision)
+    ):
+        raise StateConflictError("沙盒浏览器登记已改变，请重试", code="abridge_managed_browser_stale")
+    binding.require_available()
+    await _require_access(scope, settings, owner)
+    target = BrowserRequest(uid=scope.uid, identity=instance.identity, owner=owner)
+    guest = await restore_browser(client, target, online=binding.status == "online" and instance.state == "running")
+    if guest is not None:
+        if not guest.matches(binding, settings):
+            raise PermissionDeniedError("沙盒浏览器绑定已丢失，请重新连接", code="abridge_managed_browser_binding_missing")
+        if guest.status != "running":
+            await _require_access(scope, settings, owner)
+            await start_browser(client, target, settings, binding, token=None)
+    await _require_same_instance(scope.uid, instance)
+    await _require_access(scope, settings, owner)
 
 
 async def _provision(scope: ActorScope) -> ManagedBrowserStatus:
@@ -184,14 +250,21 @@ async def _wait_browser_online(
         await asyncio.sleep(0.5)
 
 
-async def _require_app_run(db, scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> None:
-    """核对 APP 权限和当前执行身份，租约核验放在最后。"""
+async def _require_access(scope: ActorScope, settings: AbridgeConnection, owner: RunOwner | None) -> None:
+    """直连也要复核当前用户和部署，委托还需核验执行身份。"""
+    async with pg_manager.get_async_session_context() as db:
+        if owner:
+            await _require_run(db, scope, owner.run_id, owner.worker_id, settings)
+        else:
+            await _authorized_settings(db, scope, settings)
+
+
+async def _require_run(db, scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> None:
+    """核对发起人的权限和当前执行身份，租约核验放在最后。"""
     await _authorized_settings(db, scope, settings)
     run = await AgentRunRepository(db).get_run_for_user(run_id, scope.uid)
     if (
-        not scope.app_id
-        or scope.api_key_id is None
-        or run is None
+        run is None
         or (run.app_id, run.api_key_id) != (scope.app_id, scope.api_key_id)
         or run.status != "running"
         or run.runtime_cleanup_pending
@@ -211,24 +284,25 @@ async def _require_same_instance(uid: str, instance: BrowserInstance) -> None:
 
 
 async def _require_actor(db, scope: ActorScope) -> User:
-    """复核登录用户，或有效的 APP 所属用户及当前 Key。"""
+    """复核个人或 APP 终端用户，以及发起本次运行的 Key 和所属用户。"""
     users = UserRepository(db)
     actor = await users.get_by_uid(scope.uid)
     if actor is None or actor.is_deleted or actor.is_login_locked():
         raise PermissionDeniedError("托管浏览器用户不可用")
-    if actor.user_kind == "human" and scope.app_id is None and scope.api_key_id is None:
-        return actor
-    if actor.user_kind != "end_user" or actor.app_id != scope.app_id:
+    if actor.user_kind == "human" and scope.app_id is None:
+        if scope.api_key_id is None:
+            return actor
+        owner = actor
+    elif actor.user_kind == "end_user" and scope.app_id and actor.app_id == scope.app_id and scope.api_key_id:
+        owner = await users.get_by_id(actor.owner_user_id)
+    else:
         raise PermissionDeniedError("托管浏览器用户不可用")
-    if not scope.app_id or not scope.api_key_id:
-        raise PermissionDeniedError("托管浏览器需要当前 APP 凭据")
-    owner = await users.get_by_id(actor.owner_user_id)
     if owner is None or owner.user_kind != "human" or owner.is_deleted or owner.is_login_locked():
         raise PermissionDeniedError("托管浏览器 APP 所有者不可用")
     access = await APIKeyRepository(db).get_accessible(api_key_id=scope.api_key_id, requester_user_id=owner.id, is_superadmin=False)
     key = access.api_key
     if key is None or not key.is_valid() or key.app_id != scope.app_id or key.access_level not in {"agents", "full"}:
-        raise PermissionDeniedError("托管浏览器 APP Key 不可用")
+        raise PermissionDeniedError("托管浏览器 API Key 不可用")
     return actor
 
 
