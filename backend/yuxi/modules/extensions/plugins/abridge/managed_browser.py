@@ -76,9 +76,11 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
         raise
     if binding is None or instance is None or instance.state == "failed":
         return PersonalBrowserStatus(status="not_connected")
+    if binding.installation_id != hashlib.sha256(instance.sandbox_id.encode()).hexdigest():
+        return PersonalBrowserStatus(status="not_connected")
     if binding.status == "revoked" or binding.status == "paused":
         return PersonalBrowserStatus(status=binding.status)
-    if not binding.key_issued or binding.installation_id != hashlib.sha256(instance.sandbox_id.encode()).hexdigest():
+    if not binding.key_issued:
         return PersonalBrowserStatus(status="not_connected")
     if instance.state == "running" and binding.status == "online":
         return PersonalBrowserStatus(status="ready")
@@ -128,7 +130,8 @@ async def wake_registered_browser(context, device_id: str, *, settings: AbridgeC
     if provider.backend != "cube":
         return False
     # 先无副作用地确认目标就是本人登记的浏览器，普通设备与其他会话不触达锁与 VM。
-    if await _read_target_binding(scope, settings, device_id) is None:
+    target = await _read_target_binding(scope, settings, device_id)
+    if target is None:
         return False
     async with pg_manager.get_async_session_context() as db:
         # APP 与委托签发同源：Run 租约或授权已失效时在加锁和 VM 副作用之前拒绝。
@@ -141,7 +144,7 @@ async def wake_registered_browser(context, device_id: str, *, settings: AbridgeC
             raise StateConflictError("另一唤醒正在进行，请稍后重试 session_open", code="abridge_browser_wake_busy")
         # 入锁后复读绑定与 VM，避免与并发唤醒或换绑重复启动来宾浏览器。
         binding = await _read_target_binding(scope, settings, device_id)
-        if binding is None:
+        if binding is None or binding.identity != target.identity:
             raise StateConflictError("沙盒浏览器绑定已丢失，请重新连接后再打开会话", code="abridge_managed_browser_binding_missing")
         sandbox = await _registered(scope)
         if sandbox is None:
@@ -162,6 +165,7 @@ async def wake_registered_browser(context, device_id: str, *, settings: AbridgeC
             guest = await browser_status(provider, scope.uid, sandbox.generation)
             if not guest.matches(binding, settings):
                 raise PermissionDeniedError("沙盒浏览器绑定已丢失，请重新连接", code="abridge_managed_browser_binding_missing")
+            guest.require_unpaused()
             if guest.status != "running" or not guest.connected:
                 await _installation_access(scope, settings, instance=sandbox.identity)
                 await start_browser(provider, scope.uid, sandbox.generation, settings, binding, token=None)
@@ -221,6 +225,7 @@ async def _wake_needed(
         guest = await browser_status(provider, scope.uid, sandbox.generation)
     except StateConflictError:
         return True
+    guest.require_unpaused()
     return not guest.ready(binding, settings)
 
 
@@ -271,6 +276,18 @@ async def _provision(scope: ActorScope) -> ManagedBrowserStatus:
     # 登记接口按预检版本比较并交换，准备 VM 期间发生换绑会返回冲突。
     await require_browser_client(provider, scope.uid, generation)
     guest = await browser_status(provider, scope.uid, generation)
+    guest.require_unpaused()
+    if (
+        scope.app_id is None
+        and binding is not None
+        and binding.key_issued
+        and binding.installation_id == installation
+        and not guest.matches(binding, settings)
+    ):
+        raise StateConflictError(
+            "当前实例与个人登记不一致。请核对设备归属，确认绑定丢失后在 aBridge 重新生成该设备凭据再连接",
+            code="abridge_managed_browser_binding_changed",
+        )
     if guest.status != "unbound" and (
         guest.browser_origin != settings.public_origin
         or binding is None
@@ -286,7 +303,7 @@ async def _provision(scope: ActorScope) -> ManagedBrowserStatus:
         _, username = await _installation_access(scope, settings, instance=instance)
         binding = await register_browser(scope, settings, installation, binding, replace=replace, username=username)
 
-    if guest.status != "running" or not guest.matches(binding, settings):
+    if guest.status != "running" or not guest.connected or not guest.matches(binding, settings):
         await _installation_access(scope, settings, instance=instance)
         await start_browser(provider, scope.uid, generation, settings, binding, token=binding.bootstrap_token)
     ready = await _wait_browser_online(provider, scope, instance, settings, binding)
@@ -302,11 +319,12 @@ async def _wait_browser_online(
     deadline = loop.time() + timeout
     while True:
         current = await read_binding(scope, settings)
-        if current is None or current.device_id != binding.device_id or current.revision != binding.revision:
+        if current is None or current.identity != binding.identity:
             raise StateConflictError("aBridge 托管浏览器登记已改变，请重试", code="abridge_managed_browser_stale")
         current.require_available()
-        if current.status == "online":
+        if current.key_issued and current.status == "online":
             guest = await browser_status(provider, scope.uid, instance[0])
+            guest.require_unpaused()
             if guest.ready(current, settings):
                 return True
         if loop.time() >= deadline:

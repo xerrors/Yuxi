@@ -22,6 +22,11 @@ class BrowserBinding(BaseModel):
     key_issued: bool = Field(strict=True)
     bootstrap_token: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$", repr=False)
 
+    @property
+    def identity(self) -> tuple[str, str, int]:
+        """同一台设备换绑或迁移到新实例后，旧登记不得继续生效。"""
+        return self.installation_id, self.device_id, self.revision
+
     def require_available(self) -> None:
         """设备暂停或撤权后，重复登记不得重新启用它。"""
         if self.status == "revoked":

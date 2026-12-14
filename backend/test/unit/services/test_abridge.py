@@ -19,6 +19,7 @@ from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.mcp.service import runtime_mcp_failure
 from yuxi.modules.extensions.plugins.abridge import browser_enrollment, client, managed_browser
+from yuxi.modules.extensions.plugins.abridge.browser_guest import BrowserGuestStatus
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, abridge_options
 from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox
 from yuxi.shared.datetime import utc_now
@@ -672,3 +673,70 @@ async def test_session_open_reports_wake_conflict_without_sending_tool_call(monk
         await anext(auth.async_auth_flow(request))
     assert runtime_mcp_failure(failure.value) == ("另一唤醒正在进行", False)
     sign.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_paused_guest_does_not_reactivate_even_if_server_is_online(monkeypatch):
+    """暂停尚未同步到远端时，在线与占用都不能恢复控制。"""
+    actions, binding = _wake_fixtures(monkeypatch, sandbox_state="running", remote_state="online")
+    guest = BrowserGuestStatus(
+        status="running",
+        connected=True,
+        active=True,
+        paused=True,
+        device_id=binding.device_id,
+        revision=binding.revision,
+        browser_origin=_WAKE_CONNECTION.public_origin,
+    )
+    monkeypatch.setattr(managed_browser, "browser_status", AsyncMock(return_value=guest))
+    context = SimpleNamespace(actor_scope=ActorScope(uid="owner", app_id=None))
+    assert not guest.ready(binding, _WAKE_CONNECTION)
+    with pytest.raises(StateConflictError, match="已暂停"):
+        await managed_browser.wake_registered_browser(context, binding.device_id, settings=_WAKE_CONNECTION)
+    assert actions == ["lock"]
+
+
+@pytest.mark.asyncio
+async def test_wake_rechecks_revision_before_resuming_vm(monkeypatch):
+    """等待锁期间同一设备换绑，不能用新版本继续旧请求。"""
+    actions, binding = _wake_fixtures(monkeypatch, sandbox_state="paused", remote_state="offline")
+    changed = binding.model_copy(update={"revision": binding.revision + 1})
+    monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(side_effect=[binding, changed]))
+    with pytest.raises(StateConflictError, match="重新连接"):
+        await managed_browser.wake_registered_browser(
+            SimpleNamespace(actor_scope=ActorScope(uid="owner", app_id=None)), binding.device_id, settings=_WAKE_CONNECTION
+        )
+    assert actions == ["lock"]
+
+
+@pytest.mark.asyncio
+async def test_wait_rejects_moved_installation_even_with_same_device_revision(monkeypatch):
+    """等待上线时登记迁到另一实例，不能把它的心跳当作原实例就绪。"""
+    actions, binding = _wake_fixtures(monkeypatch, sandbox_state="running", remote_state="online")
+    changed = binding.model_copy(update={"installation_id": "another-vm"})
+    monkeypatch.setattr(managed_browser, "read_binding", AsyncMock(return_value=changed))
+    with pytest.raises(StateConflictError, match="登记已改变"):
+        await managed_browser._wait_browser_online(
+            managed_browser.get_sandbox_provider(), ActorScope(uid="owner", app_id=None), (3, "existing-vm"), _WAKE_CONNECTION, binding
+        )
+    assert not actions
+
+
+@pytest.mark.asyncio
+async def test_personal_reconnect_does_not_replace_issued_registration_on_guest_mismatch(monkeypatch):
+    """同一实例上旧 Profile 的版本落后时，重连不得静默签发替代凭据。"""
+    _, binding = _wake_fixtures(monkeypatch, sandbox_state="running", remote_state="online")
+    provider = managed_browser.get_sandbox_provider()
+    provider.prepare_instance = Mock(return_value=(3, "existing-vm"))
+    guest = BrowserGuestStatus(
+        status="bound", device_id=binding.device_id, revision=binding.revision - 1, browser_origin=_WAKE_CONNECTION.public_origin
+    )
+    monkeypatch.setattr(managed_browser, "_installation_access", AsyncMock(return_value=(_WAKE_CONNECTION, "owner")))
+    monkeypatch.setattr(managed_browser, "require_browser_client", AsyncMock())
+    monkeypatch.setattr(managed_browser, "browser_status", AsyncMock(return_value=guest))
+    register = AsyncMock()
+    monkeypatch.setattr(managed_browser, "register_browser", register)
+    with pytest.raises(StateConflictError) as refused:
+        await managed_browser.provision_personal_browser("owner")
+    assert refused.value.code == "abridge_managed_browser_binding_changed"
+    register.assert_not_awaited()

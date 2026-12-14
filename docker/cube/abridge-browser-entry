@@ -1,0 +1,9 @@
+#!/usr/local/bin/python3 -I
+"""仅向持有 Profile 锁的 Cube 进程转发托管命令。"""
+
+import os
+import sys
+
+if sys.argv[1:] not in (["start"], ["status"], ["stop"]):
+    sys.exit(2)
+os.execv(sys.executable, [sys.executable, "-I", "/opt/yuxi-browser/browser_runtime.py", "bridge_" + sys.argv[1]])

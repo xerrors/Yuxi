@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import os
 import pwd
+import runpy
 import shutil
 import stat
 import subprocess
@@ -46,6 +47,8 @@ if legacy.is_dir() and not (state / "profile").exists() and not (state / "bindin
 def install(archive: Path, checksum: str, origin: str) -> None:
     """保持旧安装、浏览器资料与普通用户目录，发布新安装后由既有服务入口启动。"""
     prior = INSTALLATION.with_name(INSTALLATION.name + ".before-upgrade")
+    if Path("/opt/yuxi-browser").exists():
+        raise ValueError("原生浏览器模板请使用匹配的 Cube 镜像，禁止用独立启动器覆盖")
     _check_trusted_installation()
     origin_dir = _origin_key(origin)
     marker = INSTALLATION / "service-v3"
@@ -156,14 +159,8 @@ def _check_trusted_installation() -> None:
 
 def _prepare_dependencies(bundle: Path) -> None:
     """复用旧托管模板的可信 Chromium，普通模板用固定 Playwright 下载同版。"""
-    current = "playwright==" + importlib.metadata.version("playwright")
-    if (bundle / "requirements.txt").read_text().strip() != current:
-        raise ValueError("当前环境的 Playwright 版本与发行物不一致")
-    if (
-        not (bundle / "abridge-client-browser").is_file()
-        or not (bundle / "extension/manifest.json").is_file()
-    ):
-        raise ValueError("浏览器发行物不完整")
+    validator = Path(__file__).with_name("install_abridge_adapter.py")
+    runpy.run_path(str(validator))["validate"](bundle, importlib.metadata.version("playwright"))
     existing = INSTALLATION / "chromium"
     chromium = bundle / "chromium"
     if existing.is_dir():

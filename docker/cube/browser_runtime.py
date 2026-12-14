@@ -21,7 +21,7 @@ from playwright.sync_api import Error, sync_playwright
 
 from browser_view import MAX_REQUEST, RUNTIME_READY, ViewError, json_bytes, managed_home, start_display, unix_json
 
-ADAPTER = Path("/opt/yuxi-managed-browser/adapter.py")
+ADAPTER = Path("/opt/yuxi-managed-browser/release/abridge_browser.py")
 RUNTIME_SOCKET = "runtime.sock"
 BROWSER_BINARIES = Path(__file__).resolve().parent / "chromium"
 
@@ -64,7 +64,7 @@ class BrowserRuntime:
             self.context = None
         arguments = ["--start-maximized", "--restore-last-session"]
         if origin:
-            extension = self.adapter["prepare_extension"](self.home, origin)
+            extension = self.adapter["prepare"](self.home, origin, foreground_tabs=True, allow_http=True)
             arguments.extend([f"--disable-extensions-except={extension}", f"--load-extension={extension}"])
         self.context = self.playwright.chromium.launch_persistent_context(
             self.home / "profile",
@@ -105,23 +105,16 @@ class BrowserRuntime:
                 self.context = None
             return self.adapter["describe"](self.home)
         if action == "bridge_status":
-            return self.adapter["describe"](self.home, self.context if self.ready() and self.origin else None)
+            if self.ready() and self.origin:
+                return self.adapter["status"](self.context, self.home)
+            return self.adapter["describe"](self.home)
         if action != "bridge_start":
             return {"status": "failed"}
         handoff = message["handoff"]
-        binding = self.adapter["platform_binding"](handoff)
-        previous = self.adapter["binding_for"](self.home)
-        if previous and (
-            any(previous[key] != binding[key] for key in ("browser_origin", "device_id"))
-            or previous["revision"] > binding["revision"]
-        ):
-            raise ValueError("binding version or origin changed")
+        binding = self.adapter["validate_handoff"](self.home, handoff)
         if not self.ready() or self.origin != binding["browser_origin"]:
             self.launch(binding["browser_origin"])
-        self.adapter["activate"](
-            self.playwright, self.home, binding, context=self.context, token=handoff.get("bootstrap_token")
-        )
-        return self.adapter["describe"](self.home, self.context)
+        return self.adapter["activate"](self.context, self.home, handoff)
 
 
 @contextlib.contextmanager

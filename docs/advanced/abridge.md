@@ -45,7 +45,7 @@ aBridge 从智能体的直接 MCP 选择和会话连接器提及列表中排除�
 
 ## Cube 托管浏览器
 
-在「个人空间 → 设备与运行环境」的运行环境区点击「连接沙盒浏览器」。首次连接会准备本人的 Cube，并把其中的浏览器登记到本人的 aBridge 账号。在同页的「我的设备」点击「刷新设备」即可在当前授权范围内看到它。启用了 aBridge 插件的智能体通过同一个设备列表使用浏览器。Cube 休眠时，设备发现会列出离线浏览器并保留休眠状态。智能体通过 aBridge 调用 `session_open` 打开本人当前已登记的浏览器设备时，Worker 会唤醒对应 Cube 并确认浏览器已就绪。并发唤醒返回可重试的冲突。在运行环境点击「重新连接」也可唤醒它。在 aBridge 重新生成设备凭据后，也从这里连接原来的浏览器。
+在「个人空间 → 设备与运行环境」的运行环境区点击「连接沙盒浏览器」。首次连接会准备本人的 Cube，并把其中的浏览器登记到本人的 aBridge 账号。在同页的「我的设备」点击「刷新设备」即可在当前授权范围内看到它。启用了 aBridge 插件的智能体通过同一个设备列表使用浏览器。Cube 休眠时，设备发现会列出离线浏览器并保留休眠状态。智能体通过 aBridge 调用 `session_open` 打开本人当前已登记的浏览器设备时，Worker 会唤醒对应 Cube 并确认浏览器已就绪。并发唤醒返回可重试的冲突。在运行环境点击「重新连接」也可唤醒它。若同一实例的本地绑定丢失或版本落后，Yuxi 会停止重连。先核对账号、设备和实例。确认绑定已丢失后，在 aBridge 管理台为原设备重新生成凭据，再回到这里连接。旧凭据随即失效，原设备 ID 和 Profile 保留。
 
 aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记控制会话。浏览器在第一条操作前就开始占用 VM。授权操作、授权结果查询和仍在执行的请求会续期，单独的设备心跳只维持在线状态。控制会话默认空闲五分钟到期，显式关闭、断开连接或撤权也会释放占用。Cube 在空闲巡检时读取 VM 内浏览器客户端的状态。巡检读到有效会话时，VM 保持运行。最后一个会话释放后，已到空闲阈值的 VM 可在下一轮巡检进入休眠。休眠判定见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。
 
@@ -57,7 +57,7 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
 外部 APP 通过 [Agents Public API](agents-public-api.md#启动托管浏览器)启动所属终端用户的浏览器。部署需要以下条件。
 
-1. 用包含[浏览器控制会话占用提交](https://github.com/xerrors/aBridge/commit/8dcac0e5ed439cd9db139c0d6de0ad55b643b029)的同一份 aBridge 源码构建 Server 和来宾客户端。官方 0.5.5 适用于普通设备接入。托管浏览器部署将 `ABRIDGE_IMAGE` 指向自建 Server 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记。
+1. 使用支持 `adapter_api=1` 的同版 aBridge Server 和浏览器发行包。已验证的构建来自 [aBridge #60](https://github.com/xerrors/aBridge/commit/81bfe90e8f6ea99e390695c00861b118584ddf04)。托管浏览器部署将 `ABRIDGE_IMAGE` 指向自建 Server 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记。
 2. 获取同一构建的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。基础镜像使用新建的 Cube 原生浏览器模板，Playwright 与发行物版本需一致。构建使用浏览器专用账号验证客户端的 `status` 返回布尔字段 `active`，再发布 VM 内服务占用入口。
 
    ```bash
@@ -67,7 +67,7 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
      -t yuxi-user-managed-browser:local docker/cube
    ```
 
-   构建入口 `docker/cube/install_abridge_adapter.py` 只改造固定 0.5.5 发行物的 launcher/worker，生成供原生 runtime 使用的 `adapter.py`；写入前通过编译和 AST 形参检查核对运行接口，不执行第三方代码。浏览器查看服务由基础 Cube 模板提供。
+   构建时检查发行包的 `adapter_api`、必需文件和唯一的 Playwright 精确版本声明，允许其他依赖。原包保存在 `/opt/yuxi-managed-browser/release/`。Cube 的固定入口把命令转给原生窗口进程，使用包内的 `prepare`、`activate` 和 `status` 接口。只有 Cube 启用前台任务标签页。
 
    用 [Cube 节点](sandbox-operations.md#原生执行节点)的本地镜像仓库登记新版模板。
 
@@ -82,7 +82,9 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
    按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 API 和 Worker 配置同一 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。Yuxi 通过 `service-v3` 识别已安装的托管浏览器客户端。旧 VM 的原地客户端升级只覆盖 aBridge 登记，观看需要原生浏览器模板。浏览器 Profile 位于当前 VM 的专用账户中。
 3. 从 Cube 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。aBridge 客户端使用该地址兑换票据和建立浏览器连接。Cube 默认拒绝访问私网地址。API 和 Worker 从已配置的内部服务 URL 调用登记和 MCP。隔离测试环境如需使用 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
-4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后通过私有 stdin 将一次性票据交给来宾客户端。就绪要求扩展已经连通，且 aBridge 确认同一设备和登记版本在线。
+4. APP 接入由超级管理员在「个人空间 → 设备与运行环境 → 实例配置」启用 `allow_shadow_managed_browser`。个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。Yuxi 准备 VM 前检查 aBridge 只读协议和来源，准备后通过私有 stdin 将一次性票据交给来宾客户端。重连沿用原 Profile。Yuxi 按本人登记核对安装标识、设备 ID 和版本。扩展连通（`connected`）且同一登记在线才可控制，设备暂停（`paused`）时需先在设备端恢复。
+
+独立 Linux 浏览器通过同版客户端的 `connect` 申请普通设备授权。它与 Cube 各自使用独立的 Profile。列出设备和操作其他设备不会唤醒 Cube。插件打开已登记 Cube 的浏览器会话时，由 Yuxi 恢复原实例。控制会话占用（`active`）期间保留实例，释放后适用原有空闲休眠规则。
 
 关闭开关后，Yuxi 拒绝新的 APP 登记和委托。已经签发的委托最长一分钟到期，设备仍按 aBridge 的登记与授权运行。要立即作废该设备的密钥、一次性票据及受限连接，请在 aBridge 撤权。
 
@@ -94,7 +96,9 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
 需要保留历史设备、密钥或操作记录的部署，应先在备份副本上验证目标 aBridge 版本支持的升级路径，再切换服务。aBridge 的数据库格式和迁移由 aBridge 维护。
 
-旧 VM 保持原工作区和虚拟机身份。将仓库的 `scripts/abridge/upgrade-managed-browser.py` 和 `docker/cube/abridge-vm-service-status` 一起复制到 VM 管理员目录。先停止浏览器专用账号的进程，再通过可信来宾管理通道以 root 执行升级工具。传入受信发行物的 SHA-256 及原浏览器使用的规范公开根地址，省略默认端口和末尾斜杠。普通模板需要能下载固定 Playwright 版本对应的 Chromium。
+原生浏览器模板已由 Cube 管理窗口。升级工具遇到 `/opt/yuxi-browser` 会拒绝覆盖，请为新实例发布匹配的模板，存量实例单独安排迁移。
+
+使用独立启动器的旧 VM 可保留原工作区和虚拟机身份。将仓库的 `scripts/abridge/upgrade-managed-browser.py`、`docker/cube/install_abridge_adapter.py` 和 `docker/cube/abridge-vm-service-status` 一起复制到 VM 管理员目录。先停止浏览器专用账号的进程，再通过可信来宾管理通道以 root 执行升级工具。传入受信发行物的 SHA-256 及原浏览器使用的规范公开根地址，省略默认端口和末尾斜杠。普通模板需要能下载固定 Playwright 版本对应的 Chromium。
 
 ```bash
 /usr/local/bin/python3 -I upgrade-managed-browser.py "/path/to/abridge-client-browser-${BROWSER_VERSION}-linux.tar.gz" \

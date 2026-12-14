@@ -22,6 +22,13 @@ class BrowserGuestStatus(BaseModel):
     device_id: str | None = Field(default=None, min_length=1)
     revision: int | None = Field(default=None, strict=True, ge=1)
     connected: bool = Field(default=False, strict=True)
+    active: bool = Field(default=False, strict=True)
+    paused: bool = Field(default=False, strict=True)
+
+    def require_unpaused(self) -> None:
+        """扩展本地暂停早于服务端同步时，也禁止自动恢复控制。"""
+        if self.paused:
+            raise StateConflictError("aBridge 托管浏览器已暂停，请在设备端恢复", code="abridge_managed_browser_paused")
 
     def matches(self, binding: BrowserBinding, settings: AbridgeConnection) -> bool:
         """核对客户端绑定的来源、设备及授权版本。"""
@@ -33,7 +40,13 @@ class BrowserGuestStatus(BaseModel):
 
     def ready(self, binding: BrowserBinding, settings: AbridgeConnection) -> bool:
         """同一登记同时获得本地握手确认与远端在线状态。"""
-        return self.status == "running" and self.connected and binding.status == "online" and self.matches(binding, settings)
+        return (
+            self.status == "running"
+            and self.connected
+            and not self.paused
+            and binding.status == "online"
+            and self.matches(binding, settings)
+        )
 
 
 async def require_browser_client(provider, uid: str, generation: int) -> None:
