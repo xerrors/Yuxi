@@ -1,4 +1,19 @@
+# env_file 还承载用户自定义的模型配置，显式阻断沙盒连接信息向其他服务透传。
+x-no-sandbox-access: &no-sandbox-access
+  SANDBOX_BACKEND: ""
+  SANDBOX_POSTGRES_PASSWORD: ""
+  SANDBOX_POSTGRES_URL: ""
+  SANDBOX_RUNNER_TOKEN: ""
+  CUBE_ENDPOINT: ""
+  CUBE_API_KEY: ""
+  CUBE_PROXY_NODE_IP: ""
+  CUBE_PROXY_PORT_HTTP: ""
+  CUBE_TEMPLATE_ID: ""
+  CUBE_NODE_USER_DATA_DIR: ""
+  CUBE_NODE_SKILL_PROJECTION_DIR: ""
+
 x-api-worker-env: &api-worker-env
+  <<: *no-sandbox-access
   HOST_IP: ${HOST_IP:-}
   YUXI_KNOWLEDGE_ENABLED: ${YUXI_KNOWLEDGE_ENABLED:-true}
   RUNNING_IN_DOCKER: "true"
@@ -24,21 +39,9 @@ x-api-worker-env: &api-worker-env
   MILVUS_DB: ${MILVUS_DB:-yuxi}
   MINERU_API_URI: ${MINERU_API_URI:-http://mineru-api:30001}
   MINIO_URI: ${MINIO_URI:-http://minio:9000}
-  # 沙盒后端：cube 使用执行节点 VM，container 使用独立 runner 的临时容器
-  SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
   SANDBOX_RUNNER_URL: ${SANDBOX_RUNNER_URL:-http://sandbox-runner:8090}
   SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
-  # 固定用户 Cube 环境，文件与 Skills 共享节点本地目录
-  CUBE_API_URL: ${CUBE_API_URL:-}
-  CUBE_API_KEY: ${CUBE_API_KEY:-}
-  CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}
-  CUBE_PROXY_PORT_HTTP: ${CUBE_PROXY_PORT_HTTP:-80}
-  CUBE_TEMPLATE_ID: ${CUBE_TEMPLATE_ID:-yuxi-user}
-  CUBE_NODE_USER_DATA_DIR: ${CUBE_NODE_USER_DATA_DIR:-/data/shared/yuxi/threads}
-  CUBE_NODE_SKILL_PROJECTION_DIR: ${CUBE_NODE_SKILL_PROJECTION_DIR:-/data/shared/yuxi/skill-projections}
-  SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
   SANDBOX_EXEC_TIMEOUT_SECONDS: ${SANDBOX_EXEC_TIMEOUT_SECONDS:-180}
-  SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
   BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS: ${BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS:-86400}
   WORKSPACE_QUOTA_BYTES: ${WORKSPACE_QUOTA_BYTES-10737418240}
   YUXI_DATASET_PERSIST_BATCH_SIZE: ${YUXI_DATASET_PERSIST_BATCH_SIZE:-1}
@@ -171,6 +174,7 @@ services:
       - ${YUXI_ENV_FILE:-.env.prod}
     environment:
       <<: *api-worker-env
+      SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
       SANDBOX_POSTGRES_PASSWORD: ${SANDBOX_POSTGRES_PASSWORD:-}
       SANDBOX_POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-}
     command: uv run --no-sync --no-dev python -m yuxi.bootstrap.app
@@ -181,22 +185,16 @@ services:
       postgres:
         condition: service_healthy
 
-
-  # Container 沙盒后端：镜像必须已预拉取或由部署流水线构建；runner 独占 Docker socket。
   sandbox-image:
-    image: &sandbox-image ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.8.1.beta2}}
-    command: ["true"]
-    network_mode: none
-    profiles:
-      - container
-    restart: "no"
+    extends:
+      file: ./docker/sandbox-runner.yml
+      service: ${SANDBOX_BACKEND:-container}-image
 
   sandbox-runner:
     build:
       context: .
       dockerfile: docker/api.Dockerfile
     image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.8.1.beta2}
-    working_dir: /app
     extends:
       file: ./docker/sandbox-runner.yml
       service: ${SANDBOX_BACKEND:-container}
@@ -208,34 +206,13 @@ services:
         source: ${YUXI_STATE_DIR:-./docker/volumes}/yuxi/skill-projections
         target: /sandbox-skill-projections
         read_only: true
-    networks:
-      - app-network
-      - queue-network
     environment:
-      POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-postgresql://yuxi_sandbox:${SANDBOX_POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-yuxi}}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      SANDBOX_CONTAINER_IMAGE: *sandbox-image
-      SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
-      SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
-      SANDBOX_COMMAND_MAX_JOBS: ${SANDBOX_COMMAND_MAX_JOBS:-16}
       YUXI_ENV: ${YUXI_ENV:-production}
-    command: uv run --no-sync --no-dev uvicorn yuxi.sandbox_runner.main:app --host 0.0.0.0 --port 8090 --no-access-log
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8090/ready || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
     depends_on:
       storage-init:
         condition: service_completed_successfully
       app-init:
         condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    profiles:
-      - ${SANDBOX_BACKEND:-container}
 
   frontend:
     build:
@@ -433,6 +410,7 @@ services:
     env_file:
       - ${YUXI_ENV_FILE:-.env.prod}
     environment:
+      <<: *no-sandbox-access
       MINERU_MODEL_SOURCE: local
     entrypoint: ["mineru-kit"]
     command:

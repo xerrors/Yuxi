@@ -10,9 +10,10 @@ import pytest
 from yuxi.modules.extensions.skills import remote
 from yuxi.modules.extensions.skills.install_draft import create_remote_skill_draft, load_skill_draft
 from yuxi.modules.extensions.skills.personal import confirm_personal_skill_install_draft
+from yuxi.modules.sandbox import skills as sandbox_skills
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.paths import user_workspace_dir
-from yuxi.modules.workspace.runtime_paths import workspace_scope_from_runtime_path
 
 UID = "remote-skill-test"
 SOURCE_DIR = "/outputs/demo"
@@ -40,10 +41,24 @@ def install_draft(monkeypatch, workspace_root):
 
     async def prepare(fetch_skills, skills):
         """通过指定的 CLI 实现准备远程条目。"""
-        monkeypatch.setattr(remote, "get_sandbox_provider", lambda: SimpleNamespace(fetch_skills=fetch_skills))
+
+        async def cli(uid, request_id, operation):
+            return await fetch_skills(uid, request_id, operation["source"], operation["names"])
+
+        client = SandboxClient()
+        monkeypatch.setattr(client, "_skills", cli)
+        monkeypatch.setattr(remote, "SandboxClient", lambda: client)
         return await create_remote_skill_draft(source="owner/repo", skills=skills, operator=SimpleNamespace(uid=UID))
 
     return prepare
+
+
+@pytest.mark.parametrize("query", ["--help", "a" * 4097], ids=["cli-option", "oversized"])
+async def test_invalid_search_is_rejected_before_creating_workspace(workspace_root, query):
+    """非法关键字不触发远端请求，也不创建临时目录。"""
+    with pytest.raises(ValueError, match="搜索关键字"):
+        await remote.search_remote_skills(query, uid=UID)
+    assert not (workspace_root / ".remote-skills").exists()
 
 
 async def test_remote_draft_stages_workspace_files_directly(workspace_root, install_draft, monkeypatch, tmp_path):
@@ -63,10 +78,10 @@ async def test_remote_draft_stages_workspace_files_directly(workspace_root, inst
 
     monkeypatch.setattr(Workspace, "download_authorized_file_to_path", record_copy)
 
-    async def fetch_skills(uid, home, args):
+    async def fetch_skills(uid, request_id, source_url, names):
         """交付一个有效包、同标识包和无效包。"""
-        assert args.count("demo") == 1
-        request_dir = user_workspace_dir(uid) / workspace_scope_from_runtime_path(home).lstrip("/")
+        assert source_url == "https://github.com/owner/repo" and names == ["demo", "missing", "alias", "invalid"]
+        request_dir = user_workspace_dir(uid) / ".remote-skills" / request_id
         source = request_dir / ".agents/skills/demo"
         (source / "assets").mkdir(parents=True)
         (source / "SKILL.md").write_bytes(skill_md)
@@ -80,7 +95,7 @@ async def test_remote_draft_stages_workspace_files_directly(workspace_root, inst
         (invalid / "asset.txt").write_text("missing metadata", encoding="utf-8")
         return ""
 
-    draft = await install_draft(fetch_skills, ["demo", "missing", "demo", "alias", "invalid"])
+    draft = await install_draft(fetch_skills, ["demo", "missing", "demo", "alias", "invalid", "a" * 256])
     draft_dir, stored = load_skill_draft(draft["draft_id"])
     [item] = stored["items"]
     assert item["slug"] == "demo"
@@ -89,6 +104,7 @@ async def test_remote_draft_stages_workspace_files_directly(workspace_root, inst
         {"slug": "demo", "error": "Skill slug 重复: demo"},
         {"slug": "alias", "error": "Skill slug 重复: demo"},
         {"slug": "invalid", "error": "技能目录缺少根级 SKILL.md"},
+        {"slug": "a" * 256, "error": "skill 名称不合法"},
     ]
     target = draft_dir / item["source_dir"]
     assert set(copied_paths) == {target / "SKILL.md", target / "assets/icon.bin"}
@@ -121,9 +137,9 @@ async def test_cancelled_remote_fetch_removes_request_and_unpublished_draft(work
         assert release_cleanup.wait(timeout=10)
         return delete_path(workspace, path, **kwargs)
 
-    async def fetch_skills(uid, home, _args):
+    async def fetch_skills(uid, request_id, source_url, names):
         """写入可暂存的远程包。"""
-        request_dir = user_workspace_dir(uid) / workspace_scope_from_runtime_path(home).lstrip("/")
+        request_dir = user_workspace_dir(uid) / ".remote-skills" / request_id
         source = request_dir / ".agents/skills/demo"
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text("---\nname: demo\ndescription: Test\n---\n", encoding="utf-8")
@@ -183,11 +199,11 @@ def test_remote_skill_copy_rejects_oversized_trees(workspace_root, monkeypatch, 
     (source / "nested").mkdir(parents=True)
     (source / "SKILL.md").write_bytes(b"one")
     (source / "nested/asset.txt").write_bytes(b"two")
-    monkeypatch.setattr(remote, limit, maximum)
+    monkeypatch.setattr(sandbox_skills, limit, maximum)
     target = tmp_path / "skill"
 
     with pytest.raises(ValueError, match=error):
-        remote._copy_skill_from_workspace(Workspace(UID), SOURCE_DIR, target)
+        sandbox_skills._copy_skill_from_workspace(Workspace(UID), SOURCE_DIR, target)
 
     assert not target.exists()
 
@@ -209,11 +225,11 @@ def test_remote_skill_copy_limits_bytes_after_listing(workspace_root, monkeypatc
         return entries
 
     monkeypatch.setattr(workspace, "list_authorized_directory", list_then_grow)
-    monkeypatch.setattr(remote, "_MAX_REMOTE_SKILL_BYTES", 5)
+    monkeypatch.setattr(sandbox_skills, "_MAX_REMOTE_SKILL_BYTES", 5)
     target = tmp_path / "skill"
 
     with pytest.raises(ValueError, match="总大小超过限制"):
-        remote._copy_skill_from_workspace(workspace, SOURCE_DIR, target)
+        sandbox_skills._copy_skill_from_workspace(workspace, SOURCE_DIR, target)
 
     assert not target.exists()
 
@@ -226,6 +242,32 @@ def test_remote_skill_copy_preserves_preexisting_target(workspace_root, tmp_path
     marker.write_text("keep", encoding="utf-8")
 
     with pytest.raises(FileExistsError):
-        remote._copy_skill_from_workspace(Workspace(UID), SOURCE_DIR, target)
+        sandbox_skills._copy_skill_from_workspace(Workspace(UID), SOURCE_DIR, target)
 
     assert marker.read_text(encoding="utf-8") == "keep"
+
+
+async def test_unavailable_remote_file_only_retries_missing_packages(workspace_root, monkeypatch, tmp_path):
+    """新版 CLI 可能在落盘前因单包文件不可读而整批退出，已复制的包和单包失败都不重试。"""
+    batches = []
+
+    async def run(uid, path, *, payload, timeout):
+        names = payload["operation"]["names"]
+        batches.append(names)
+        if names != ["missing"]:
+            folder = workspace_root / ".remote-skills" / path.rsplit("/", 1)[-1] / ".agents/skills" / names[0]
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(names[0])
+        if "missing" in names:
+            return {"exit_code": 1, "truncated": False, "output": "[SKILLS_WELLKNOWN_FILE_FETCH_FAILED]"}
+        return {"exit_code": 0, "truncated": False, "output": ""}
+
+    client = SandboxClient()
+    monkeypatch.setattr(client, "_submit", run)
+    targets = {name: tmp_path / name for name in ["ready", "missing", "other"]}
+    errors = await client.download_skills(UID, "https://example.com/collection", targets)
+    assert list(errors) == ["missing"]
+    assert batches == [["ready", "missing", "other"], ["missing"], ["other"]]
+    for name in ("ready", "other"):
+        assert (targets[name] / "SKILL.md").read_text() == name
+    assert not list((workspace_root / ".remote-skills").iterdir())

@@ -16,7 +16,7 @@
 先按[快速开始](../docs/intro/quick-start.md)初始化本地 Container 沙盒环境，再用 Docker Compose 启动开发环境：
 
 ```bash
-docker compose --profile container up --build -d
+docker compose up --build -d
 docker compose ps
 docker compose logs --tail=100 api
 ```

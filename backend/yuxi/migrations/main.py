@@ -14,6 +14,7 @@ from yuxi.infrastructure.postgres.schema import (
     get_schema_versions,
     require_workspace_schema,
 )
+from yuxi.migrations.business_v4 import upgrade_sandbox_executions
 from yuxi.migrations.schema import (
     create_business_tables,
     create_knowledge_tables,
@@ -26,7 +27,7 @@ from yuxi.migrations.schema import (
 
 
 async def initialize_schema(manager: PostgresManager) -> None:
-    """在调用方持有初始化锁时建立空库基线，失败只清理本次半成品。"""
+    """在初始化锁内建立空库基线或事务升级已排空的旧版执行表。"""
     versions = await get_schema_versions(manager)
     current = {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
     if versions.get("initializing") == 1:
@@ -35,6 +36,11 @@ async def initialize_schema(manager: PostgresManager) -> None:
         versions = {}
     if versions == current:
         await require_workspace_schema(manager)
+        return
+    if versions == {"business": 3, "knowledge": 2}:
+        await require_workspace_schema(manager)
+        async with manager.async_engine.begin() as conn:
+            await upgrade_sandbox_executions(conn)
         return
     if versions:
         raise RuntimeError(f"Unsupported Yuxi schema versions: {versions}; required {current}")
@@ -65,6 +71,7 @@ async def _require_empty_database(manager: PostgresManager) -> None:
         set(BusinessBase.metadata.tables)
         | set(KnowledgeBase.metadata.tables)
         | {
+            "sandbox_commands",  # 旧版同步操作可能仍有待清理的进程。
             "tasks",  # 已退役的后台作业表仍属于旧库。
             "conversations",  # 已退役的业务表仍属于旧库，禁止被当作空库。
             "agent_input_messages",

@@ -4,6 +4,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from yuxi.modules.agents.models.session_commands import SessionCommand
+from yuxi.modules.sandbox.models import SandboxExecution
 from yuxi.modules.workspace.models import WorkspaceRecentFiles, WorkspaceUsage
 
 
@@ -13,6 +14,9 @@ async def upgrade_business_schema(conn: AsyncConnection) -> None:
     await remove_session_paths(conn)
     await conn.run_sync(WorkspaceRecentFiles.__table__.create)
     await conn.run_sync(WorkspaceUsage.__table__.create)
+    # v2 没有历史对话命令，插件迁移已在锁内确认旧同步操作排空。
+    await conn.execute(text("DROP TABLE sandbox_commands"))
+    await conn.run_sync(SandboxExecution.__table__.create)
     await conn.run_sync(SessionCommand.__table__.create)
     await _upgrade_schedules(conn)
 

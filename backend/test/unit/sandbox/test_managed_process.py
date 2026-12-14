@@ -13,15 +13,36 @@ from uuid import uuid4
 from yuxi.modules.sandbox.managed_process import (
     GUEST_COMMAND,
     GUEST_ENV_PREFIX,
+    CommandIdentity,
+    CommandRequest,
+    Operation,
     ProcessProbeResult,
     confirm_command_exit,
     guest_probe_command,
     guest_run_command,
     parse_command_probe,
 )
+from yuxi.modules.sandbox.provider import ProcessSpec
 
 # 本机虚拟环境可能由缺少 pidfd 的解释器构建，来宾使用系统 Python。
 GUEST_PYTHON = sys.executable if hasattr(os, "pidfd_open") else "/usr/bin/python3"
+
+
+def test_session_and_request_share_launch_contract():
+    """对话工作目录映射一次，同步操作保留原始参数、专用限额和环境变量。"""
+    envs = {"NOTE": "sensitive-env"}
+    command = CommandRequest(CommandIdentity("c" * 32, "user", "thread"), "projects/demo", 9, "echo sensitive-command", envs)
+    process = ProcessSpec.from_request(command, command_output_budget=789)
+    assert (process.cwd, process.mount) == ("/home/user/workspace/projects/demo", "projects/demo")
+    assert process.argv == ["/bin/bash", "-lc", command.command]
+    assert (process.timeout, process.output_budget, process.envs) == (9, 789, envs)
+
+    argv = ["/bin/echo", "sensitive-command with spaces"]
+    request = Operation(CommandIdentity("d" * 32, "user", None, kind="request"), argv, "/tmp", 5, 123, envs)
+    probe = ProcessSpec.from_request(request, command_output_budget=789)
+    assert (probe.cwd, probe.mount, probe.argv) == ("/tmp", None, argv)
+    assert (probe.timeout, probe.output_budget, probe.envs) == (5, 123, envs)
+    assert "sensitive-" not in repr((process, probe))
 
 
 def test_guest_start_can_only_be_claimed_once(tmp_path):

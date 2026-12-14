@@ -1,6 +1,45 @@
 # Compose 在创建容器前根据 SANDBOX_BACKEND 选择一组权限和连接参数。
+x-runner: &runner
+  working_dir: /app
+  networks:
+    - app-network
+  command: uv run --no-sync --no-dev uvicorn yuxi.sandbox_runner.main:app --host 0.0.0.0 --port 8090 --no-access-log
+  restart: unless-stopped
+  # 令牌仅在容器内从环境读取，经标准输入交给 curl；检查命令和健康日志不含凭据。
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >-
+        printf 'Authorization: Bearer %s\n' "$$SANDBOX_RUNNER_TOKEN" |
+        curl -fs -o /dev/null --noproxy '*' -H @- http://127.0.0.1:8090/v1/ready
+    interval: 30s
+    timeout: 10s
+    retries: 5
+    start_period: 30s
+
+x-runner-env: &runner-env
+  POSTGRES_URL: ${SANDBOX_POSTGRES_URL:-postgresql://yuxi_sandbox:${SANDBOX_POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-yuxi}}
+  SANDBOX_BACKEND: ${SANDBOX_BACKEND:-container}
+  SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
+  SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-262144}
+  SANDBOX_COMMAND_MAX_JOBS: ${SANDBOX_COMMAND_MAX_JOBS:-16}
+  SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
+  YUXI_USER_DATA_DIR: /sandbox-data
+
 services:
+  container-image: &container-image
+    image: &image ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.8.1.beta2}}
+    command: ["true"]
+    network_mode: none
+    restart: "no"
+
+  # Cube 不启动或构建容器沙盒镜像。离线打包脚本可显式选取该服务。
+  cube-image:
+    <<: *container-image
+    profiles: [offline-export]
+
   container:
+    <<: *runner
     # Docker socket 等价于宿主 root，只有 Container 后端可以持有。
     user: "0:0"
     volumes:
@@ -9,7 +48,8 @@ services:
       sandbox-image:
         condition: service_completed_successfully
     environment:
-      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-}
+      <<: *runner-env
+      SANDBOX_CONTAINER_IMAGE: *image
       SANDBOX_CONTAINER_SOCKET: /var/run/docker.sock
       SANDBOX_CONTAINER_IMAGE_DIGEST: ${SANDBOX_CONTAINER_IMAGE_DIGEST:-}
       SANDBOX_CONTAINER_NETWORK: ${SANDBOX_CONTAINER_NETWORK:-none}
@@ -20,19 +60,18 @@ services:
       SANDBOX_CONTAINER_TMP_BYTES: ${SANDBOX_CONTAINER_TMP_BYTES:-268435456}
       SANDBOX_CONTAINER_MAX_CONTAINERS: ${SANDBOX_CONTAINER_MAX_CONTAINERS:-32}
       SANDBOX_CONTAINER_MAX_EXECS: ${SANDBOX_CONTAINER_MAX_EXECS:-8}
-      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
       SANDBOX_CONTAINER_UID: ${SANDBOX_CONTAINER_UID:-1000}
       SANDBOX_CONTAINER_GID: ${SANDBOX_CONTAINER_GID:-1000}
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
 
   cube:
+    <<: *runner
     user: "1000:1000"
     environment:
-      YUXI_USER_DATA_DIR: /sandbox-data
+      <<: *runner-env
       YUXI_SKILL_PROJECTION_DIR: /sandbox-skill-projections
-      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-300}
-      CUBE_API_URL: ${CUBE_API_URL:-}
+      CUBE_ENDPOINT: ${CUBE_ENDPOINT:-http://host.docker.internal:3000}
       CUBE_API_KEY: ${CUBE_API_KEY:-}
       CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}
       CUBE_PROXY_PORT_HTTP: ${CUBE_PROXY_PORT_HTTP:-80}

@@ -54,7 +54,7 @@ class HostedProbeTests(unittest.TestCase):
                         env={
                             **os.environ, "GITHUB_ACTIONS": github, "RUNNER_ENVIRONMENT": runner,
                             "PATH": f"{root}:{os.environ['PATH']}",
-                            "CUBE_API_URL": "http://127.0.0.1:1", "CUBE_PROXY_NODE_IP": "127.0.0.1",
+                            "CUBE_ENDPOINT": "http://127.0.0.1:1", "CUBE_PROXY_NODE_IP": "127.0.0.1",
                         },
                         capture_output=True, text=True, timeout=5,
                     )
@@ -103,7 +103,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             uv.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os\n"
-                "keys = ('SANDBOX_BACKEND', 'SANDBOX_RUNNER_URL', 'SANDBOX_RUNNER_TOKEN', 'CUBE_API_URL', 'TEST_BASE_URL')\n"
+                "keys = ('SANDBOX_BACKEND', 'SANDBOX_RUNNER_URL', 'SANDBOX_RUNNER_TOKEN', 'CUBE_ENDPOINT', 'TEST_BASE_URL')\n"
                 "with open(os.environ['ENV_LOG'], 'a') as log:\n"
                 "    log.write(json.dumps({key: os.environ.get(key) for key in keys}) + '\\n')\n"
             )
@@ -122,7 +122,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.assertEqual(len(environments), 2)
             for env in environments:
                 self.assertEqual(env["SANDBOX_BACKEND"], "container")
-                for key in ("SANDBOX_RUNNER_URL", "CUBE_API_URL", "TEST_BASE_URL"):
+                for key in ("SANDBOX_RUNNER_URL", "CUBE_ENDPOINT", "TEST_BASE_URL"):
                     self.assertEqual(env[key], "http://127.0.0.1:1")
                 self.assertGreaterEqual(len(env["SANDBOX_RUNNER_TOKEN"]), 16)
 
@@ -409,16 +409,20 @@ class RuntimeTopologyTests(unittest.TestCase):
         """API、worker 和 runner 共享认证与物理数据，socket 只归 runner。"""
         services = config["services"]
         runner = services["sandbox-runner"]
+        self.assertEqual(runner["environment"]["SANDBOX_BACKEND"], "container")
+        self.assertEqual(services["app-init"]["environment"]["SANDBOX_BACKEND"], "container")
         token = runner["environment"]["SANDBOX_RUNNER_TOKEN"]
         self.assertNotIn("YUXI_ENCRYPTION_KEY", runner["environment"])
         self.assertGreaterEqual(len(token), 16)
         self.assertEqual(runner["environment"]["SANDBOX_CONTAINER_IMAGE"], services["sandbox-image"]["image"])
         for name in ("api", "worker"):
             service = services[name]
-            self.assertEqual(service["environment"]["SANDBOX_BACKEND"], "container")
+            self.assertFalse(service["environment"].get("SANDBOX_BACKEND"))
             self.assertEqual(service["environment"]["SANDBOX_RUNNER_URL"], "http://sandbox-runner:8090")
             self.assertEqual(service["environment"]["SANDBOX_RUNNER_TOKEN"], token)
-            self.assertEqual(service["environment"]["CUBE_API_URL"], "")
+            self.assertFalse(any(value for key, value in service["environment"].items() if key.startswith("CUBE_")))
+            self.assertFalse(service["environment"].get("SANDBOX_POSTGRES_PASSWORD"))
+            self.assertFalse(service["environment"].get("SANDBOX_POSTGRES_URL"))
             for target, runner_target in (("/app/user-data", "/sandbox-data"), ("/app/skill-projections", "/sandbox-skill-projections")):
                 mount = next(m for m in service["volumes"] if m["target"] == target)
                 runner_mount = next(m for m in runner["volumes"] if m["target"] == runner_target)

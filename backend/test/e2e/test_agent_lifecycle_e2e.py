@@ -1527,7 +1527,8 @@ async def test_large_tool_approval_resume_keeps_original_audit(e2e_client, e2e_h
                 LARGE_TOOL_CALL_ID,
             )
             commands = await conn.fetch(
-                "SELECT id, run_id, status, output, output_position, exit_code, truncated FROM session_commands WHERE thread_id = $1",
+                "SELECT id, run_id, status, output, output_position, exit_code, truncated "
+                "FROM session_commands JOIN sandbox_executions USING (id) WHERE thread_id = $1",
                 thread_id,
             )
         finally:

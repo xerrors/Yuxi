@@ -239,15 +239,29 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
     )
     launched = []
 
-    async def sandbox(*, uid, argv, before_start, **_):
-        """复用实际启动许可，只重放来宾程序的输出。"""
-        before_start()
-        assert (uid, argv[-2]) == ("script-owner", "# fixture script\n")
-        launched.append(argv[-1])
+    async def sandbox(*, script, scheduled_for, **_):
+        """重放来宾程序的输出。"""
+        assert script == "# fixture script\n"
+        launched.append(scheduled_for)
         return next(replies)
 
-    provider = SimpleNamespace(backend="cube", run_isolated_command=sandbox)
-    monkeypatch.setattr(script_checks, "get_sandbox_provider", lambda: provider)
+    provider = SimpleNamespace(schedule_check=sandbox)
+
+    async def schedule_check(*, uid, check_job_id, worker_id, script, scheduled_for):
+        """按 Runner 调用前的数据库授权核对脚本及归属。"""
+        import hashlib
+
+        assert uid == "script-owner"
+        if (
+            script_check_authorization.resolve_runner_authorized_check_uid(
+                check_job_id, worker_id, hashlib.sha256(script.encode()).hexdigest()
+            )
+            != "script-owner"
+        ):
+            raise ValueError("计划许可已失效")
+        return await provider.schedule_check(script=script, scheduled_for=scheduled_for)
+
+    monkeypatch.setattr(script_checks, "SandboxClient", lambda: SimpleNamespace(schedule_check=schedule_check))
 
     try:
         await create_business_tables(manager)
@@ -300,13 +314,24 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
             """用真实同步连接读取隔离的计划和作业租约。"""
             return psycopg.connect(postgres_conninfo(os.environ["POSTGRES_URL"]), row_factory=dict_row, options=f"-csearch_path={schema}")
 
+        from yuxi.migrations.sandbox_role import sync_schedule_check_authorization
+
+        async with await psycopg.AsyncConnection.connect(
+            postgres_conninfo(os.environ["POSTGRES_URL"]), options=f"-csearch_path={schema}"
+        ) as conn:
+            await sync_schedule_check_authorization(conn, runner_role=None)
         monkeypatch.setattr(script_check_authorization, "connect_postgres", connect)
-        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"]) == user.uid
-        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", "0" * 64) is None
+        assert (
+            script_check_authorization.resolve_runner_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"])
+            == user.uid
+        )
+        assert script_check_authorization.resolve_runner_authorized_check_uid(check_id, "fixture-owner", "0" * 64) is None
         async with sessions.begin() as db:
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": False})
             await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": True})
-        assert script_check_authorization.resolve_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"]) is None
+        assert (
+            script_check_authorization.resolve_runner_authorized_check_uid(check_id, "fixture-owner", background.payload["digest"]) is None
+        )
         async with sessions.begin() as db:
             assert not await service.ScheduledAgentRepository(db).has_active_run(job["id"])
             background = await db.get(BackgroundJobRecord, check_id)
@@ -317,11 +342,10 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
             assert (await db.get(ScheduledAgentJob, job["id"])).trigger_count == 0
             assert not launched
 
-        async def change_script_during_check(*, argv, before_start, **_):
+        async def change_script_during_check(*, script, **_):
             """保存期间换掉脚本再换回，旧检查的结果仍应作废。"""
-            before_start()
             path = workspace / "check.sh"
-            for source in ("# replacement script\n", argv[-2]):
+            for source in ("# replacement script\n", script):
                 path.write_text(source)
                 async with sessions.begin() as db:
                     await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"check_script_path": "check.sh"})
@@ -330,7 +354,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
         async with sessions() as db:
             stale_check = await service.run_scheduled_job_now(job_id=job["id"], request_id="stale-check", user=user, db=db)
         with monkeypatch.context() as during_check:
-            during_check.setattr(provider, "run_isolated_command", change_script_during_check)
+            during_check.setattr(provider, "schedule_check", change_script_during_check)
             await worker.process_background_job({"worker_id": "script-test"}, published[-1])
         async with sessions() as db:
             occurrence = await db.get(ScheduledAgentRun, stale_check["id"])
@@ -339,9 +363,8 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
             assert occurrence.error_message == "检查脚本已更改"
             assert stored.trigger_count == 0 and occurrence.script_output is None
 
-        async def pause_during_check(*, before_start, **_):
+        async def pause_during_check(**_):
             """已开始的自动检查在暂停和恢复之后不得提交旧结果。"""
-            before_start()
             async with sessions.begin() as db:
                 await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": False})
                 await service.update_scheduled_job(job_id=job["id"], user=user, db=db, data={"enabled": True})
@@ -351,7 +374,7 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
         async with sessions() as db:
             paused_check = await service._claim_due_run(db=db, now=now)
         with monkeypatch.context() as during_check:
-            during_check.setattr(provider, "run_isolated_command", pause_during_check)
+            during_check.setattr(provider, "schedule_check", pause_during_check)
             await worker.process_background_job({"worker_id": "script-test"}, published[-1])
         async with sessions() as db:
             occurrence = await db.get(ScheduledAgentRun, paused_check.id)
@@ -372,14 +395,13 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
         now += timedelta(seconds=2)
         late_starts = []
 
-        async def check_after_deadline(*, before_start, **_):
+        async def check_after_deadline(**_):
             """复用实际启动许可，模拟脚本成功返回正文。"""
-            before_start()
             late_starts.append(True)
             return "截止后的输出", 0, False
 
         with monkeypatch.context() as during_check:
-            during_check.setattr(provider, "run_isolated_command", check_after_deadline)
+            during_check.setattr(provider, "schedule_check", check_after_deadline)
             await worker.process_background_job({"worker_id": "script-test"}, published[-1])
         assert late_starts == [True]
         async with sessions.begin() as db:

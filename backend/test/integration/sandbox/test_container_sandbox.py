@@ -16,15 +16,17 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from yuxi.modules.agents.repositories.session_commands import RunnerCommandRepository
+from test.support.sandbox import run_request
 from yuxi.modules.sandbox.command_result import CommandOutput
-from yuxi.modules.sandbox.container.client import ContainerSandboxClient, SandboxRunnerClient
-from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, SandboxConflictError
-from yuxi.modules.sandbox.container.settings import ContainerSettings
-from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider
+from yuxi.modules.sandbox.container.settings import DEFAULT_IMAGE, ContainerSettings
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, Operation, ProcessProbeResult
+from yuxi.modules.sandbox.provider import ProcessSpec
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
+from yuxi.modules.sandbox.repositories.executions import ExecutionRepository
 from yuxi.sandbox_runner.commands import SandboxCommandRunner
 from yuxi.shared.datetime import utc_now
+from yuxi.shared.errors import StateConflictError
 
 pytestmark = [
     pytest.mark.integration,
@@ -60,7 +62,7 @@ def manager(tmp_path_factory):
     other.write_text("other-user-secret\n", encoding="utf-8")
     (root / "skills" / "one" / "demo").mkdir(parents=True)
     (root / "skills" / "one" / "demo" / "SKILL.md").write_text("shared-skill\n", encoding="utf-8")
-    image = os.environ.get("SANDBOX_CONTAINER_IMAGE", "yuxi-sandbox:0.8.1.beta2")
+    image = os.environ.get("SANDBOX_CONTAINER_IMAGE", DEFAULT_IMAGE)
     digest = os.environ.get("SANDBOX_CONTAINER_IMAGE_DIGEST", "")
     run_uid = os.getuid() or 65534
     run_gid = os.getgid() or 65534
@@ -69,7 +71,6 @@ def manager(tmp_path_factory):
             os.chown(path, run_uid, run_gid)
     value = ContainerSandboxProvider(
         ContainerSettings(
-            token="integration-token-1234567890",
             socket_path=os.environ.get("SANDBOX_CONTAINER_SOCKET", "/var/run/docker.sock"),
             image=image,
             image_digest=digest,
@@ -110,8 +111,9 @@ def managed(manager, run_id, command, *, timeout=30, budget=65536, workdir="proj
     """准备真实 Docker exec，使用 Runner 约定的输出与资源句柄。"""
     identity = CommandIdentity(uuid.uuid4().hex, "one", run_id)
     request = CommandRequest(identity, workdir, timeout, command, {"TEST_ENV": "value"})
-    resource = manager.prepare_managed(request, uuid.uuid4().hex)
-    return request, resource, CommandOutput(budget)
+    process = ProcessSpec.from_request(request, command_output_budget=budget)
+    resource = manager.prepare_managed(process, uuid.uuid4().hex)
+    return process, resource, CommandOutput(process.output_budget)
 
 
 def remove_environment(manager, environment_key):
@@ -128,7 +130,7 @@ async def test_failed_exit_code_read_keeps_sibling_command(manager, monkeypatch)
     started = directory / f"{run_id}-started"
     done = directory / f"{run_id}-finished"
     release = directory / f"{run_id}-release"
-    runner = SandboxCommandRunner(value, RunnerCommandRepository(), max_jobs=1)
+    runner = SandboxCommandRunner(value, ExecutionRepository(), max_jobs=1)
     try:
         sibling, sibling_resource, sibling_output = managed(
             value, run_id, f"touch {started.name}; while [ ! -f {release.name} ]; do sleep .1; done; printf done > {done.name}"
@@ -207,7 +209,6 @@ ps -eo pid,user,args
 
 def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkeypatch):
     """保温容器仍持有工作区挂载，删除容器后再确认用量标记。"""
-    from types import SimpleNamespace
 
     from yuxi.modules.workspace.usage_changes import acknowledge_workspace_change, pending_workspace_changes
 
@@ -217,13 +218,12 @@ def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkey
         acknowledge_workspace_change(previous)
     assert pending_workspace_changes() == []
 
-    provider = ContainerSandboxClient(client=SimpleNamespace(workspace_mount_owners=value.workspace_mount_owners))
     run_id = str(uuid.uuid4())
     try:
         container = managed(value, run_id, "true")[1]
         (change,) = pending_workspace_changes()
         assert change.uid == "one" and change.generation
-        assert provider.active_workspace_uids(["one", "two"]) == {"one"}
+        assert value.active_workspace_uids(["one", "two"]) == {"one"}
         assert run(value, run_id, "printf sandbox > usage-proof.txt")["exit_code"] == 0
         assert (workdir / "usage-proof.txt").read_bytes() == b"sandbox"
         docker = ["docker", "--host", f"unix://{value.settings.socket_path}"]
@@ -232,11 +232,11 @@ def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkey
         subprocess.run([*docker, "wait", container["container_id"]], check=True, capture_output=True, timeout=10)
         stopped = value.engine.inspect_container(container["container_id"])
         assert stopped["State"]["Status"] == "exited"
-        assert provider.active_workspace_uids(["one", "two"]) == {"one"}
+        assert value.active_workspace_uids(["one", "two"]) == {"one"}
     finally:
         remove_environment(value, run_id)
 
-    assert provider.active_workspace_uids(["one", "two"]) == set()
+    assert value.active_workspace_uids(["one", "two"]) == set()
     (latest,) = pending_workspace_changes()
     assert latest.uid == "one" and latest.generation != change.generation
     acknowledge_workspace_change(latest)
@@ -475,9 +475,9 @@ def test_deployments_with_same_run_id_are_isolated(manager, tmp_path):
         first = managed(value, run_id, "true")[1]
         second = managed(other, run_id, "true")[1]
         assert first["container_id"] != second["container_id"]
-        assert {item["id"] for item in other.list_containers()["containers"]} == {second["container_id"]}
-        assert first["container_id"] in {item["id"] for item in value.list_containers()["containers"]}
-        assert second["container_id"] not in {item["id"] for item in value.list_containers()["containers"]}
+        assert {item["Id"] for item in other.engine.list_containers(scope=other.scope)} == {second["container_id"]}
+        assert first["container_id"] in {item["Id"] for item in value.engine.list_containers(scope=value.scope)}
+        assert second["container_id"] not in {item["Id"] for item in value.engine.list_containers(scope=value.scope)}
         # 让两个容器都到期，验证批量回收仍只触达自己的部署范围。
         with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + other.settings.idle_seconds + 1):
             assert other.sweep_containers() == 1
@@ -610,25 +610,23 @@ def test_runner_http_queries_respect_auth_and_workspace_mounts(manager, monkeypa
 
     runner, root, _ = manager
     monkeypatch.setattr(runner_main.app.state, "provider", runner, raising=False)
+    token = "integration-token-1234567890"
+    monkeypatch.setattr(runner_main.app.state, "token", token, raising=False)
     client = TestClient(runner_main.app)
-    headers = {"Authorization": f"Bearer {runner.settings.token}"}
-    assert client.get("/v1/workspace-mount-owners").status_code == 401
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.post("/v1/workspace-mount-owners", json={"uids": ["one"]}).status_code == 401
 
     run_id = str(uuid.uuid4())
     _, resource, _ = managed(runner, run_id, "true")
-    listing = client.get("/v1/containers", headers=headers)
-    (container,) = listing.json()["containers"]
-    assert container["id"] == resource["container_id"] and container["active"] is False
+    (container,) = runner.engine.list_containers(scope=runner.scope)
+    assert container["Id"] == resource["container_id"]
+    assert not runner._container_activity(container["Id"], container["Labels"])[0]
     assert client.post(f"/v1/runs/{run_id}/exec", headers=headers).status_code == 404
 
     def unavailable_command_table(*args, **kwargs):
         raise AssertionError("挂载归属不读取命令台账")
 
     monkeypatch.setattr(SandboxRepository, "container_activity", unavailable_command_table)
-    runner_client = SandboxRunnerClient()
-    monkeypatch.setattr(runner_client, "_request", lambda method, path, **_: client.request(method, path, headers=headers))
-    provider = ContainerSandboxClient(client=runner_client)
-
     for purpose, mounts, expected in (
         ("env-verify", [], {"one"}),
         (
@@ -646,7 +644,7 @@ def test_runner_http_queries_respect_auth_and_workspace_mounts(manager, monkeypa
             },
         )
         try:
-            assert provider.active_workspace_uids(["one", "two"]) == expected
+            assert set(client.post("/v1/workspace-mount-owners", headers=headers, json={"uids": ["one", "two"]}).json()["uids"]) == expected
         finally:
             runner.engine.remove_container(isolated["Id"])
     remove_environment(runner, run_id)
@@ -665,7 +663,7 @@ def test_matches_plain_docker_exit_code_and_output(manager):
             "--rm",
             "--network",
             "none",
-            os.environ.get("SANDBOX_CONTAINER_IMAGE", "yuxi-sandbox:0.8.1.beta2"),
+            value.image_id,
             "bash",
             "-lc",
             command,
@@ -747,7 +745,8 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         remove_environment(cli, run_id)
 
 
-def test_isolated_command_preserves_argv_and_cleans_up(manager):
+@pytest.mark.asyncio
+async def test_isolated_command_preserves_argv_and_cleans_up(manager):
     """真实一次性容器原样接收参数，报告退出码，完成后回收。"""
     value, _, _ = manager
     argument = "a 'quoted' $(exit 7) value\nsecond line"
@@ -758,17 +757,18 @@ print(sys.argv[1], end='')
 sys.exit(7)
 """
     fields = {
-        "operation_id": uuid.uuid4().hex,
+        "identity": CommandIdentity(uuid.uuid4().hex, "one", None, kind="request"),
+        "cwd": "/tmp",
         "argv": ["/usr/bin/python3", "-I", "-c", program, argument],
         "timeout": 20,
         "output_budget": 4096,
     }
-    before = {container["id"] for container in value.list_containers()["containers"]}
-    with pytest.raises(SandboxConflictError, match="许可已失效"):
-        value.run_isolated_command(before_start=lambda: None, **fields)
-    assert value.run_isolated_command(before_start=lambda: "one", **fields) == {
+    before = {container["Id"] for container in value.engine.list_containers(scope=value.scope)}
+    with pytest.raises(StateConflictError, match="许可已失效"):
+        await run_request(value, Operation(authorize=lambda: None, **fields))
+    assert await run_request(value, Operation(authorize=lambda: "one", **fields)) == {
         "output": argument,
         "exit_code": 7,
         "truncated": False,
     }
-    assert {container["id"] for container in value.list_containers()["containers"]} == before
+    assert {container["Id"] for container in value.engine.list_containers(scope=value.scope)} == before

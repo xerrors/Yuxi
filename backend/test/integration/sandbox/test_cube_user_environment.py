@@ -1,5 +1,6 @@
 """真实 PostgreSQL、Cube 和 HTTP 的用户环境接入验收。"""
 
+import asyncio
 import hashlib
 import os
 import shlex
@@ -7,13 +8,17 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
+from psycopg.types.json import Json
 
+from test.integration.sandbox.cube_requests import ensure_environment, execute_request, recover_request
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir
+from yuxi.modules.sandbox.managed_process import CommandIdentity, CommandRequest, ProcessProbeResult
+from yuxi.modules.sandbox.provider import ProcessSpec
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir, workspace_uid_dirname
 from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -23,11 +28,13 @@ pytestmark = [pytest.mark.integration, pytest.mark.self_managed_resources]
 
 def _internal_operations(connection, uid: str) -> list[dict]:
     """回读当前测试用户尚未清理的来宾操作。"""
-    return connection.execute("SELECT * FROM sandbox_commands WHERE uid=%s", (uid,)).fetchall()
+    return connection.execute(
+        "SELECT *, process_ref->>'pgid' AS pgid FROM sandbox_executions WHERE kind='request' AND uid=%s", (uid,)
+    ).fetchall()
 
 
 def run(backend, command, timeout=60):
-    """命令必须返回真实退出码，而不是仅 SDK 请求成功。"""
+    """命令必须返回真实退出码。"""
     response = backend.execute(command, timeout=timeout)
     assert response.exit_code == 0, response.output
     return response.output.strip()
@@ -39,7 +46,11 @@ def test_concurrent_first_use_and_home_files_wake_original_vm(resources, monkeyp
     import subprocess
     import sys
 
-    code = f"from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider; print(CubeSandboxProvider().get({uid!r}).sandbox_id)"
+    code = (
+        "from test.integration.sandbox.cube_requests import ensure_environment; "
+        "from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider; "
+        f"print(ensure_environment(CubeSandboxProvider(), {uid!r}).sandbox_id)"
+    )
     processes = [
         subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)
     ]
@@ -55,9 +66,10 @@ def test_concurrent_first_use_and_home_files_wake_original_vm(resources, monkeyp
             if process.poll() is None:
                 process.kill()
                 process.wait(5)
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     assert reference.sandbox_id == identities[0]
     assert run(backend, "id -u") == str(os.getuid())
+    run(backend, "test ~/.agents/skills -ef ~/workspace/agents/skills && test -w ~/.agents/skills")
     assert backend.execute("sudo -n id").exit_code != 0
     denied = run(
         backend,
@@ -80,6 +92,26 @@ def test_concurrent_first_use_and_home_files_wake_original_vm(resources, monkeyp
     assert provider.status(uid)["active_operations"] == 0
 
 
+def test_managed_command_keeps_workdir_exit_receipt_and_original_identity(resources):
+    """验证会话命令在授权工作目录启动，结束回执和进程身份一致。"""
+    uid, _, provider, _ = resources
+    identity = CommandIdentity(uuid.uuid4().hex, uid, "thread")
+    request = CommandRequest(identity, "agents", 10, 'printf "%s:%s" "$PWD" "$CHECK"; exit 7', {"CHECK": "ok"})
+    process = ProcessSpec.from_request(request, command_output_budget=65536)
+    resource = provider.prepare_managed(process, uuid.uuid4().hex)
+    output = bytearray()
+    started = []
+    try:
+        assert provider.execute_managed(process, resource, output.extend, lambda: False, started.append) is None
+        assert not started and not output
+        assert provider.execute_managed(process, resource, output.extend, lambda: True, started.append) == 7
+        (resource["pgid"],) = started
+        assert output.decode() == f"{WORKSPACE_PATH}/agents:ok"
+        assert provider.probe_managed(identity, resource, "status") == ProcessProbeResult("exited", 7)
+    finally:
+        provider.release_managed(identity, resource)
+
+
 def test_shared_workspace_skills_pause_and_rebuild(resources, monkeypatch):
     """宿主字节、软件持久化与显式重建通过同一真实实例验证。"""
     uid, _, provider, backend = resources
@@ -95,7 +127,7 @@ def test_shared_workspace_skills_pause_and_rebuild(resources, monkeypatch):
     run(backend, "python3 -m venv ~/.venv && ~/.venv/bin/pip -q install six==1.17.0", timeout=180)
     assert run(backend, f"cat {SHARED_SKILLS_PATH}/shared/SKILL.md") == "before-sleep"
     assert backend.execute(f"printf forbidden > {SHARED_SKILLS_PATH}/shared/SKILL.md").exit_code != 0
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     provider.adapter.pause(reference)
     assert files.edit(path, "first", "latest").error is None
     (shared / "SKILL.md").write_text("after-sleep")
@@ -107,7 +139,10 @@ def test_shared_workspace_skills_pause_and_rebuild(resources, monkeypatch):
         "1.17.0",
     ]
     before = provider.status(uid)["generation"]
-    rebuilt = provider.rebuild(uid)
+    confirmation = provider.status(uid)["actions"]["rebuild"]["token"]
+    rebuilt = provider.rebuild(uid, rebuild_token=confirmation)
+    with pytest.raises(StateConflictError, match="运行环境已改变"):
+        provider.rebuild(uid, rebuild_token=confirmation)
     assert rebuilt["generation"] == before + 1
     assert run(backend, "test ! -e ~/.venv; cat ~/workspace/latest.txt") == "latest"
     assert run(backend, f"cat {SHARED_SKILLS_PATH}/shared/SKILL.md") == "after-sleep"
@@ -122,18 +157,15 @@ def test_concurrent_cancel_and_idle_rebuild_guards(resources, monkeypatch):
     b = "for i in $(seq 1 35); do printf b >> survivor.txt; sleep .1; done"
     with ThreadPoolExecutor(2) as executor:
         first = executor.submit(
-            provider._run_internal_operation,
+            execute_request,
+            provider,
             uid,
             ["/bin/bash", "-lc", a],
             WORKSPACE_PATH,
             60,
             cancelled,
-            kind="process",
-            load_user_env=True,
         )
-        second = executor.submit(
-            provider._run_internal_operation, uid, ["/bin/bash", "-lc", b], WORKSPACE_PATH, 60, kind="process", load_user_env=True
-        )
+        second = executor.submit(execute_request, provider, uid, ["/bin/bash", "-lc", b], WORKSPACE_PATH, 60)
         deadline = time.monotonic() + 30
         with provider.repository.connect() as conn:
             while time.monotonic() < deadline:
@@ -142,15 +174,18 @@ def test_concurrent_cancel_and_idle_rebuild_guards(resources, monkeypatch):
                     break
                 time.sleep(0.1)
         assert len(commands) == 2 and all(command["pgid"] for command in commands)
-        with pytest.raises(StateConflictError):
-            provider.rebuild(uid)
+        assert not provider.status(uid)["actions"]["rebuild"]["enabled"]
+        with pytest.raises(StateConflictError) as rejected:
+            provider.rebuild(uid, rebuild_token="0" * 64)
+        assert rejected.value.code == "sandbox_busy"
         monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "1")
         with provider.repository.connect() as conn:
             conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
         provider.maintain_environments()
         assert provider.status(uid)["state"] == "running"
         cancelled.set()
-        assert first.result(timeout=15)[1] != 0
+        with pytest.raises(asyncio.CancelledError):
+            first.result(timeout=15)
         after = (user_workspace_dir(uid) / "cancelled.txt").read_bytes()
         time.sleep(0.3)
         assert (user_workspace_dir(uid) / "cancelled.txt").read_bytes() == after
@@ -165,7 +200,7 @@ def test_concurrent_cancel_and_idle_rebuild_guards(resources, monkeypatch):
 def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, monkeypatch):
     """有租约的聊天 Run 仍在运行时，空闲 VM 可以休眠。"""
     uid, _, provider, _ = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     thread_id, turn_id, run_id, project_id = (uuid.uuid4().hex for _ in range(4))
     with provider.repository.connect() as conn, conn.transaction():
         conn.execute(
@@ -189,15 +224,20 @@ def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, mon
         )
         conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
         candidate = provider.repository.environment(conn, uid)
-    monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
-    monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
+    cutoff = candidate["last_active_at"]
+    expected = {"uid": uid, "generation": candidate["generation"]}
+    candidates = provider.repository.idle_candidates
+    monkeypatch.setattr(provider.repository, "idle_candidates", lambda _before: [candidate])
     monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
     try:
+        assert expected in candidates(cutoff)
+        assert expected not in candidates(cutoff - timedelta(seconds=1))
         initial = provider.status(uid)
-        assert [run["id"] for run in initial["active_runs"]] == [run_id]
+        assert "active_runs" not in initial and initial["actions"]["rebuild"]["enabled"]
         assert not initial["busy"]
         provider.maintain_environments()
         assert provider.adapter.state(reference).lower() == "paused"
+        assert expected not in candidates(cutoff)
         with provider.repository.connect() as conn:
             assert conn.execute("SELECT status FROM agent_runs WHERE id=%s", (run_id,)).fetchone()["status"] == "running"
     finally:
@@ -211,7 +251,7 @@ def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, mon
 def test_vm_service_occupancy_keeps_original_vm_running_until_released(resources, monkeypatch):
     """通过真实 envd 读取镜像发布的忙闲状态，并保持原空闲时钟。"""
     uid, _, provider, _ = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     status_path = "/usr/local/libexec/yuxi/vm-service-status"
     state_path = "/usr/local/libexec/yuxi/test-state"
     program = f'#!/bin/sh\n[ "$(id -u)" = 0 ] || exit 2\ncat {state_path}\n'
@@ -242,8 +282,7 @@ def test_vm_service_occupancy_keeps_original_vm_running_until_released(resources
     with provider.repository.connect() as conn:
         conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
         candidate = provider.repository.environment(conn, uid)
-    monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
-    monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
+    monkeypatch.setattr(provider.repository, "idle_candidates", lambda _before: [candidate])
     monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
 
     code, _ = provider.adapter.run_guest_program(
@@ -262,6 +301,17 @@ def test_vm_service_occupancy_keeps_original_vm_running_until_released(resources
         provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "running"
 
+    code, _ = provider.adapter.run_guest_program(
+        reference, user="root", command="/bin/mv", arguments=[status_path, status_path + ".bak"], timeout=5
+    )
+    assert code == 0
+    with pytest.raises(UpstreamError, match="环境维护未完成"):
+        provider.maintain_environments()
+    assert provider.adapter.state(reference) == "running"
+    code, _ = provider.adapter.run_guest_program(
+        reference, user="root", command="/bin/mv", arguments=[status_path + ".bak", status_path], timeout=5
+    )
+    assert code == 0
     write_status("idle")
     provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "paused"
@@ -281,26 +331,41 @@ def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resource
         assert response.json()["state"] == "not_created"
         assert response.json()["paused_at"] is None
         assert response.json()["idle_deadline_at"] is None
-        assert "token" not in response.text
-        reference = provider.get(uid)
+        assert not any("token" in key for key in response.json())
+        assert response.json()["actions"] == {"browser": {"enabled": True}}
+        assert client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": "0" * 64}).status_code == 409
+        assert client.get("/api/user/sandbox", headers=headers).json()["state"] == "not_created"
+        assert client.post("/api/user/sandbox/rebuild", headers=headers).status_code == 422
+        # 尚未对话的新用户没有投影目录。实际部署只允许 API/Worker 准备它。
+        projection = get_user_skills_root_dir(uid)
+        projection.rmdir()
+        assert client.put("/api/user/agent-env", headers=headers, json={"env": {"CHECK": "yes"}}).status_code == 200
+        verified = client.post("/api/user/agent-env/verify", headers=headers)
+        assert verified.status_code == 200 and projection.is_dir()
+        token = client.get("/api/user/sandbox", headers=headers).json()["actions"]["rebuild"]["token"]
+        rebuilt = client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": token})
+        assert rebuilt.status_code == 200, rebuilt.text
+        token = rebuilt.json()["actions"]["rebuild"]["token"]
+        reference = ensure_environment(provider, uid)
         with ThreadPoolExecutor(1) as executor:
             future = executor.submit(
-                provider._run_internal_operation,
+                execute_request,
+                provider,
                 uid,
                 ["/bin/bash", "-lc", "sleep 2"],
                 WORKSPACE_PATH,
                 10,
-                kind="process",
-                load_user_env=True,
             )
             deadline = time.monotonic() + 10
             while not provider.status(uid)["active_operations"] and time.monotonic() < deadline:
                 time.sleep(0.05)
-            busy = client.post("/api/user/sandbox/rebuild", headers=headers)
+            busy = client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": token})
             assert busy.status_code == 409, busy.text
             active = client.get("/api/user/sandbox", headers=headers).json()
             assert active["busy"] and active["idle_deadline_at"] is None
-            assert provider.get(uid).sandbox_id == reference.sandbox_id
+            action = active["actions"]["rebuild"]
+            assert not action["enabled"] and action["reason"] and "token" not in action
+            assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
             assert future.result(timeout=10)[1] == 0
         assert client.delete("/api/user/sandbox", headers=headers).status_code == 405
 
@@ -309,7 +374,7 @@ def test_http_sleep_timestamps_follow_confirmed_pause_and_original_resume(resour
     """Web 时间来自数据库确认，旧时间未知，状态查询不唤醒，恢复清除旧时间。"""
     uid, password, provider, backend = resources
     base = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:5050")
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     with httpx.Client(base_url=base, timeout=120, trust_env=False) as client:
         login = client.post("/api/auth/token", data={"username": uid, "password": password})
         assert login.status_code == 200
@@ -331,8 +396,7 @@ def test_http_sleep_timestamps_follow_confirmed_pause_and_original_resume(resour
             conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
             candidate = provider.repository.environment(conn, uid)
         # 两个维护阶段都只处理本测试资源，不接管其他用户的残留命令。
-        monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
-        monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
+        monkeypatch.setattr(provider.repository, "idle_candidates", lambda _before: [candidate])
         provider.maintain_environments()
         unknown = status()
         assert unknown["state"] == "paused" and unknown["paused_at"] is None
@@ -363,7 +427,7 @@ def test_http_sleep_timestamps_follow_confirmed_pause_and_original_resume(resour
         assert run(backend, "printf resumed-original") == "resumed-original"
         resumed = status()
         assert resumed["state"] == "running" and resumed["paused_at"] is None
-        assert provider.get(uid).sandbox_id == reference.sandbox_id
+        assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
         assert resumed["generation"] == running["generation"]
 
 
@@ -371,7 +435,7 @@ def test_http_disk_usage_wakes_original_vm_and_matches_filesystem(resources):
     """手动查询读取真实文件系统，自动状态查询不恢复，命令句柄清理。"""
     uid, password, provider, backend = resources
     base = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:5050")
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     generation = provider.status(uid)["generation"]
     with httpx.Client(base_url=base, timeout=120, trust_env=False) as client:
         path = "/api/user/sandbox/disk-usage"
@@ -396,7 +460,7 @@ def test_http_disk_usage_wakes_original_vm_and_matches_filesystem(resources):
         assert provider.status(uid)["state"] == "running"
         assert provider.status(uid)["active_operations"] == 0
         assert provider.status(uid)["generation"] == generation
-        assert provider.get(uid).sandbox_id == reference.sandbox_id
+        assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
 
 
 def test_http_env_verification_uses_new_values_preserves_existing_process_and_wakes_vm(resources):
@@ -412,7 +476,8 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
         assert client.put(path, headers=headers, json={"env": {"LAB_ENV": first}}).status_code == 200
         with ThreadPoolExecutor(1) as executor:
             future = executor.submit(
-                provider._run_internal_operation,
+                execute_request,
+                provider,
                 uid,
                 [
                     "/bin/bash",
@@ -424,8 +489,6 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
                 ],
                 WORKSPACE_PATH,
                 30,
-                kind="process",
-                load_user_env=True,
             )
             workspace = user_workspace_dir(uid)
             try:
@@ -452,12 +515,12 @@ def test_http_env_verification_uses_new_values_preserves_existing_process_and_wa
             assert future.result(timeout=10)[1] == 0
             assert (workspace / "after-env.txt").read_text() == first
         assert run(backend, 'printf %s "$LAB_ENV"') == latest
-        reference = provider.get(uid)
+        reference = ensure_environment(provider, uid)
         provider.adapter.pause(reference)
         assert provider.status(uid)["state"] == "paused"
         assert client.post(path + "/verify", headers=headers).json()["variables"][0]["matches"]
         assert provider.status(uid)["state"] == "running"
-        assert provider.get(uid).sandbox_id == reference.sandbox_id
+        assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
         run(backend, "echo export LAB_ENV=overridden > ~/.bash_profile")
         mismatch = client.post(path + "/verify", headers=headers)
         assert mismatch.status_code == 200, mismatch.text
@@ -504,40 +567,30 @@ def test_http_env_verification_rejects_configuration_changed_during_probe(resour
 def test_cancel_ignores_blocking_user_shell_startup(resources):
     """阻塞的用户 profile 不能阻断目标进程组取消。"""
     uid, _, provider, backend = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     cancelled = threading.Event()
     workspace = user_workspace_dir(uid)
     with ThreadPoolExecutor(1) as executor:
         future = executor.submit(
-            provider._run_internal_operation,
+            execute_request,
+            provider,
             uid,
             ["/bin/bash", "-lc", "while :; do printf x >> blocked-profile.txt; sleep .05; done"],
             WORKSPACE_PATH,
             30,
             cancelled,
-            kind="process",
-            load_user_env=True,
         )
         deadline = time.monotonic() + 10
         while not (workspace / "blocked-profile.txt").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert (workspace / "blocked-profile.txt").exists()
-        events = list(
-            provider.adapter.stream_internal_command(
-                reference,
-                [
-                    "/usr/bin/python3",
-                    "-c",
-                    "from pathlib import Path; Path('/home/user/.bash_profile').write_text('sleep 60\\n')",
-                ],
-                "/home/user",
-                uuid.uuid4().hex,
-                timeout=5,
-            )
+        code, _ = provider.adapter.run_guest_program(
+            reference, user="user", command="/bin/sh", arguments=["-c", "echo 'sleep 60' > ~/.bash_profile"], timeout=5
         )
-        assert next(event["end"]["exitCode"] for event in events if "end" in event) == 0
+        assert code == 0
         cancelled.set()
-        assert future.result(timeout=10)[1] == 143
+        with pytest.raises(asyncio.CancelledError):
+            future.result(timeout=10)
     before = (workspace / "blocked-profile.txt").read_bytes()
     time.sleep(0.3)
     assert (workspace / "blocked-profile.txt").read_bytes() == before
@@ -556,7 +609,7 @@ def test_timeout_and_crashed_executor_cleanup_preserve_other_commands(resources)
     import sys
 
     uid, _, provider, backend = resources
-    provider.get(uid)
+    ensure_environment(provider, uid)
     deadline_response = backend.execute("(while :; do printf t >> timeout.txt; sleep .1; done) & wait", timeout=1)
     assert deadline_response.exit_code != 0
     path = user_workspace_dir(uid) / "timeout.txt"
@@ -565,9 +618,9 @@ def test_timeout_and_crashed_executor_cleanup_preserve_other_commands(resources)
     assert path.read_bytes() == before
     code = (
         "from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider; "
-        "CubeSandboxProvider()._run_internal_operation("
+        "from test.integration.sandbox.cube_requests import execute_request; execute_request(CubeSandboxProvider(),"
         f"{uid!r}, ['/bin/bash', '-lc', 'while :; do printf c >> crashed.txt; sleep .1; done'], "
-        f"{WORKSPACE_PATH!r}, 120, kind='process', load_user_env=True)"
+        f"{WORKSPACE_PATH!r}, 120)"
     )
     process = subprocess.Popen([sys.executable, "-c", code])
     with provider.repository.connect() as conn:
@@ -580,9 +633,7 @@ def test_timeout_and_crashed_executor_cleanup_preserve_other_commands(resources)
         assert len(commands) == 1 and commands[0]["pgid"]
         os.kill(process.pid, signal.SIGKILL)
         assert process.wait(timeout=5) == -signal.SIGKILL
-        # 控制侧执行者死亡；用过去的 deadline 加速等价的超时恢复边界。
-        conn.execute("UPDATE sandbox_commands SET deadline=now()-interval '1 second' WHERE uid=%s", (uid,))
-    provider.maintain_environments()
+    recover_request(provider, uid)
     with provider.repository.connect() as conn:
         assert not _internal_operations(conn, uid)
     path = user_workspace_dir(uid) / "crashed.txt"
@@ -599,7 +650,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
     path = "/api/user/sandbox"
     workspace_file = f"{WORKSPACE_PATH}/rebuild-persisted.txt"
     home_file = "/home/user/replacement.txt"
-    original = provider.get(uid)
+    original = ensure_environment(provider, uid)
     assert WorkspaceFileBackend(uid=uid).write(workspace_file, "workspace-persisted").error is None
     with provider.repository.user_lock(uid) as conn:
         row = provider.repository.environment(conn, uid)
@@ -614,23 +665,23 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
         response = client.get(path, headers=headers)
         assert response.status_code == 200
         failed = response.json()
-        assert failed["state"] == "failed" and failed["rebuild_required"] and not failed["busy"]
+        assert failed["state"] == "failed" and failed["actions"]["rebuild"]["enabled"] and not failed["busy"]
         assert failed["generation"] == generation
 
-        wrong_generation = client.post(f"{path}/rebuild", headers=headers, params={"failed_generation": generation + 1})
+        wrong_generation = client.post(f"{path}/rebuild", headers=headers, json={"rebuild_token": "0" * 64})
         assert wrong_generation.status_code == 409
         assert wrong_generation.json()["detail"]["code"] == "sandbox_changed"
-        rebuilt = client.post(f"{path}/rebuild", headers=headers, params={"failed_generation": generation})
+        rebuilt = client.post(f"{path}/rebuild", headers=headers, json={"rebuild_token": failed["actions"]["rebuild"]["token"]})
         assert rebuilt.status_code == 200, rebuilt.text
         assert rebuilt.json()["generation"] == generation + 1
-        assert not rebuilt.json()["rebuild_required"]
-        replacement = provider.get(uid)
+        assert rebuilt.json()["state"] == "running"
+        replacement = ensure_environment(provider, uid)
         assert replacement.sandbox_id != original.sandbox_id
         run(backend, f"printf replacement-persisted > {home_file}")
         provider.adapter.pause(replacement)
 
-        for rejected_generation in (generation, generation + 1):
-            rejected = client.post(f"{path}/rebuild", headers=headers, params={"failed_generation": rejected_generation})
+        for rejected_token in (failed["actions"]["rebuild"]["token"], "0" * 64):
+            rejected = client.post(f"{path}/rebuild", headers=headers, json={"rebuild_token": rejected_token})
             assert rejected.status_code == 409
             assert rejected.json()["detail"]["code"] == "sandbox_changed"
 
@@ -649,11 +700,12 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
         row = provider.repository.environment(conn, uid)
         assert (row["generation"], row["sandbox_id"]) == (generation + 1, replacement.sandbox_id)
         conn.execute(
-            "INSERT INTO sandbox_commands(id,uid,generation,kind,phase,deadline) VALUES (%s,%s,%s,'process','cleanup',now())",
-            (command_id, uid, generation),
+            "INSERT INTO sandbox_executions(id,uid,kind,status,started_at,observed_at,"
+            "timeout_seconds,executor_id,process_ref,cleanup_pending)"
+            " VALUES (%s,%s,'request','unknown',now(),now(),10,'old',%s,true)",
+            (command_id, uid, Json({"backend": "cube", "generation": generation, "cube_id": original.sandbox_id, "ref": command_id})),
         )
-        command = _internal_operations(conn, uid)[0]
-    provider._cleanup_command(uid, command["id"])
+    recover_request(provider, uid)
     with provider.repository.connect() as conn:
         assert not _internal_operations(conn, uid)
     assert provider.adapter.state(replacement).lower() == "paused"
@@ -702,16 +754,16 @@ def test_guest_program_receives_stdin_eof(resources):
     assert (code, output) == (24, b"000102\n")
 
     fixed_length_reader = f"import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read({len(multi_chunk_input)})).hexdigest())"
-    output, code, truncated = provider._run_internal_operation(
+    code, output = provider.run_guest_program(
         uid,
-        ["/usr/bin/python3", "-c", fixed_length_reader],
-        WORKSPACE_PATH,
-        5,
-        kind="file",
-        load_user_env=False,
+        generation,
+        user="user",
+        command="/usr/bin/python3",
+        arguments=["-I", "-c", fixed_length_reader],
+        timeout=5,
         stdin_data=multi_chunk_input,
     )
-    assert (output, code, truncated) == (hashlib.sha256(multi_chunk_input).hexdigest() + "\n", 0, False)
+    assert (code, output) == (0, hashlib.sha256(multi_chunk_input).hexdigest().encode() + b"\n")
 
 
 def test_vm_cannot_read_other_user_or_control_credentials(resources):
@@ -722,7 +774,7 @@ def test_vm_cannot_read_other_user_or_control_credentials(resources):
     secret_path = user_workspace_dir(other_uid) / "secret.txt"
     secret_path.write_bytes(b"another-user-secret")
     try:
-        reference = provider.get(uid)
+        reference = ensure_environment(provider, uid)
         roots = (os.environ["CUBE_NODE_USER_DATA_DIR"], os.environ["CUBE_NODE_SKILL_PROJECTION_DIR"])
         for path in (
             str(secret_path),
@@ -747,19 +799,18 @@ def test_vm_cannot_read_other_user_or_control_credentials(resources):
 def test_disconnected_control_keeps_cleanup_and_never_recreates_environment(resources):
     """控制面失败不能假装停止；恢复后核对原实例清理且继续可用。"""
     uid, _, provider, backend = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     cancelled = threading.Event()
     api_url = provider.adapter.config.api_url
     with ThreadPoolExecutor(1) as executor:
         future = executor.submit(
-            provider._run_internal_operation,
+            execute_request,
+            provider,
             uid,
             ["/bin/bash", "-lc", "while :; do printf x >> pending.txt; printf .; sleep .1; done"],
             WORKSPACE_PATH,
-            15,
+            120,  # 长于接管等待时间，避免把命令自身超时误判为 Runner 主动停止。
             cancelled,
-            kind="process",
-            load_user_env=True,
         )
         try:
             deadline = time.monotonic() + 15
@@ -772,25 +823,28 @@ def test_disconnected_control_keeps_cleanup_and_never_recreates_environment(reso
             assert commands and commands[0]["pgid"]
             provider.adapter.config.api_url = "http://127.0.0.1:1"
             cancelled.set()
-            assert future.result(timeout=10)[1] != 0
+            with pytest.raises(asyncio.CancelledError):
+                future.result(timeout=10)
             with provider.repository.connect() as conn:
                 row = provider.repository.environment(conn, uid)
                 assert row["sandbox_id"] == reference.sandbox_id
-                assert _internal_operations(conn, uid)[0]["phase"] == "cleanup"
-            assert provider.status(uid)["busy"]
+                assert _internal_operations(conn, uid)[0]["cleanup_pending"]
+                assert provider.repository.active_operation_count(conn, uid) == 1
+            with pytest.raises(UpstreamError):
+                provider.status(uid)
             with pytest.raises(StateConflictError):
-                provider.rebuild(uid)
+                provider.rebuild(uid, rebuild_token="0" * 64)
         finally:
             provider.adapter.config.api_url = api_url
             cancelled.set()
-    provider.maintain_environments()
+    recover_request(provider, uid)
     with provider.repository.connect() as conn:
         assert not _internal_operations(conn, uid)
     path = user_workspace_dir(uid) / "pending.txt"
     before = path.read_bytes()
     time.sleep(0.3)
     assert path.read_bytes() == before
-    assert provider.get(uid).sandbox_id == reference.sandbox_id
+    assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
     assert run(backend, "printf original-restored") == "original-restored"
 
 
@@ -821,47 +875,40 @@ def test_confirmed_end_removes_marker_but_uncertain_launch_stays_cancelled(resou
     uid, _, provider, backend = resources
     execution = run(backend, 'printf %s "$YUXI_EXECUTION_ID"')
     assert len(execution) == 32
-    assert run(backend, "test ! -e /tmp/.yuxi-cancel-" + execution) == ""
-    reference = provider.get(uid)
+    assert run(backend, "test ! -e /tmp/.yuxi-command-" + execution) == ""
+    reference = ensure_environment(provider, uid)
     pending = []
-    original_stream = provider.adapter.stream_internal_command
+    original_stream = provider.adapter.stream_guest_program
 
-    def disconnected_start(environment, child, cwd, execution_id, *args, **kwargs):
+    def disconnected_start(environment, **kwargs):
         """模拟请求已发出但未收到启动或终态响应。"""
-        if child[0] == "/usr/bin/python3":
-            return original_stream(environment, child, cwd, execution_id, *args, **kwargs)
-        pending.append(execution_id)
+        if kwargs["arguments"][4] != "run-session":
+            return original_stream(environment, **kwargs)
+        kwargs.pop("before_start")()
+        pending.append(kwargs)
         raise ConnectionError("启动响应断连，远端仍可能迟到执行")
 
     with monkeypatch.context() as patch:
-        patch.setattr(provider.adapter, "stream_internal_command", disconnected_start)
+        patch.setattr(provider.adapter, "stream_guest_program", disconnected_start)
         with pytest.raises(ConnectionError, match="启动响应断连"):
-            provider._run_internal_operation(
+            execute_request(
+                provider,
                 uid,
                 ["/bin/bash", "-lc", "printf forbidden > late-start.txt"],
                 WORKSPACE_PATH,
                 5,
-                kind="process",
-                load_user_env=True,
             )
-    uncertain = pending[0]
-    events = list(
-        provider.adapter.stream_internal_command(
-            reference,
-            ["/bin/bash", "-lc", "printf forbidden > late-start.txt"],
-            WORKSPACE_PATH,
-            uncertain,
-            timeout=5,
-        )
-    )
-    assert next(event["end"]["exitCode"] for event in events if "end" in event) == 143
+    events = list(original_stream(reference, **pending[0]))
+    assert next(event["end"]["exitCode"] for event in events if "end" in event) == 0
+    ref = pending[0]["arguments"][3]
+    assert provider._probe(reference, ref, "purge", None).status == "unknown"
     assert not (user_workspace_dir(uid) / "late-start.txt").exists()
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("service_postgres")
 async def test_workspace_usage_follows_real_cube_lifecycle(resources, tmp_path, monkeypatch):
     """空闲且无人读取的 Cube 用户经过最后一次成功计量后退出巡检。"""
-    import asyncio
 
     from yuxi.modules.workspace import usage_changes
     from yuxi.modules.workspace.services import quota
@@ -869,8 +916,6 @@ async def test_workspace_usage_follows_real_cube_lifecycle(resources, tmp_path, 
     uid, _, provider, backend = resources
     # 标记索引独立于其他用户，真实目录与 Cube 挂载仍用测试部署的数据卷。
     monkeypatch.setattr(usage_changes, "get_user_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(quota, "get_sandbox_provider", lambda: provider)
-    monkeypatch.setattr(provider.repository, "stale_commands", lambda: [])
 
     def snapshot():
         """从独立连接回读已经提交的成功测量。"""
@@ -878,7 +923,7 @@ async def test_workspace_usage_follows_real_cube_lifecycle(resources, tmp_path, 
             return conn.execute("SELECT used_bytes, measured_at, last_attempt_at FROM workspace_usage WHERE uid=%s", (uid,)).fetchone()
 
     assert usage_changes.pending_workspace_changes() == []
-    reference = await asyncio.to_thread(provider.get, uid)
+    reference = await asyncio.to_thread(ensure_environment, provider, uid)
     await quota.scan_workspace_usage()
     first = snapshot()
     assert first["measured_at"] is not None
@@ -894,8 +939,8 @@ async def test_workspace_usage_follows_real_cube_lifecycle(resources, tmp_path, 
     with provider.repository.connect() as conn:
         conn.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
         candidate = provider.repository.environment(conn, uid)
-    monkeypatch.setattr(provider.repository, "environments", lambda: [candidate])
-    await asyncio.to_thread(provider.maintain)
+    monkeypatch.setattr(provider.repository, "idle_candidates", lambda _before: [candidate])
+    await asyncio.to_thread(provider.maintain_environments)
     assert provider.adapter.state(reference).lower() == "paused"
 
     async def unavailable(_uid):
@@ -917,7 +962,7 @@ async def test_workspace_usage_follows_real_cube_lifecycle(resources, tmp_path, 
     await quota.scan_workspace_usage()
     assert snapshot() == final
 
-    resumed = await asyncio.to_thread(provider.get, uid)
+    resumed = await asyncio.to_thread(ensure_environment, provider, uid)
     assert resumed.sandbox_id == reference.sandbox_id
     assert provider.adapter.state(resumed).lower() == "running"
     assert [change.uid for change in usage_changes.pending_workspace_changes()] == [uid]

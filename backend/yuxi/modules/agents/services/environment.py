@@ -1,14 +1,12 @@
 """用户 Agent 环境配置的校验、读取、提交与生效验证。"""
 
-import asyncio
 import re
 from typing import Any
 
-from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.agents.repositories.environment import AgentEnvRepository, AgentEnvWriteResult
-from yuxi.modules.sandbox.environment import get_sandbox_provider
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.shared.datetime import format_utc_datetime, utc_now
-from yuxi.shared.errors import InvalidOperationError, StateConflictError, UpstreamError
+from yuxi.shared.errors import InvalidOperationError, StateConflictError
 
 ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_ENV_COUNT = 200
@@ -42,16 +40,7 @@ async def write_agent_env(db, *, uid: str, env: dict[str, Any]) -> AgentEnvWrite
 async def verify_agent_env(db, *, uid: str) -> dict:
     """以真实新命令核对已保存变量，只返回键名与匹配结果。"""
     saved = await read_agent_env(db, uid=uid)
-    matches = {}
-    if saved.env:
-        try:
-            matches = await await_io(asyncio.to_thread(get_sandbox_provider().verify_env, uid, saved.env))
-            if not isinstance(matches, dict):
-                raise ValueError("验证结果无效")
-            if matches.keys() != saved.env.keys() or any(type(value) is not bool for value in matches.values()):
-                raise ValueError("验证结果无效")
-        except Exception as exc:
-            raise UpstreamError("环境变量验证失败，请检查环境状态和 shell 启动配置后重试") from exc
+    matches = await SandboxClient().verify_env(uid, saved.env) if saved.env else {}
     current = await read_agent_env(db, uid=uid)
     if current.updated_at != saved.updated_at or current.env != saved.env:
         raise StateConflictError("验证期间环境变量已修改，请刷新配置后重新验证")

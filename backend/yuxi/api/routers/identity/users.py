@@ -2,12 +2,13 @@
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_current_user, get_db, get_required_user
 from yuxi.api.uploads import read_upload_with_limit
+from yuxi.infrastructure.http_disconnect import until_disconnected
 from yuxi.infrastructure.minio import upload_image_to_minio
 from yuxi.modules.agents.repositories.messages import MessageRepository
 from yuxi.modules.agents.services.environment import read_agent_env, verify_agent_env, write_agent_env
@@ -221,11 +222,12 @@ async def update_agent_env(
 
 @user_router.post("/agent-env/verify")
 async def verify_saved_agent_env(
+    request: Request,
     current_user: User = Depends(get_required_user),
     db: AsyncSession = Depends(get_db),
 ):
     """仅验证当前认证用户已保存的配置。"""
-    return await verify_agent_env(db, uid=str(current_user.uid))
+    return await until_disconnected(request, verify_agent_env(db, uid=str(current_user.uid)))
 
 
 @user_router.get("/message-activity", response_model=MessageActivityResponse)

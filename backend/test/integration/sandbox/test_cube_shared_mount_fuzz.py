@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from test.integration.sandbox.cube_requests import ensure_environment
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 pytestmark = [pytest.mark.integration, pytest.mark.self_managed_resources, pytest.mark.timeout(300)]
@@ -46,7 +47,7 @@ print(json.dumps({'files':len(job['files']),'writes':3*len(job['files'])}))
 def test_seeded_shared_io_survives_pause_resume(resources, seed, workers, size, record_property):
     """并发写读和原子替换跨休眠继续，身份和宿主字节保持一致。"""
     uid, _, provider, backend = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     generation = provider.status(uid)["generation"]
     root = user_workspace_dir(uid)
     names = [
@@ -107,7 +108,7 @@ def test_seeded_shared_io_survives_pause_resume(resources, seed, workers, size, 
                     item["name"],
                 )
         assert provider.status(uid)["active_operations"] == 0
-        assert provider.get(uid).sandbox_id == reference.sandbox_id
+        assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
         assert provider.status(uid)["generation"] == generation
         phases.append(
             {
@@ -147,7 +148,7 @@ def test_resume_oracle_rejects_missing_previous_file(resources):
 def test_seeded_command_output_and_exit_codes(resources, seed, record_property):
     """并发混合正常与非零退出，不遗留句柄且不混淆输出归属。"""
     uid, _, provider, backend = resources
-    reference = provider.get(uid)
+    reference = ensure_environment(provider, uid)
     rng = random.Random(seed)
     jobs = [(f"case {index}: 资料 ' \" ; $ {rng.getrandbits(64)}\n", rng.choice([0, 1, 7, 31, 143])) for index in range(32)]
 
@@ -163,7 +164,7 @@ def test_seeded_command_output_and_exit_codes(resources, seed, record_property):
     with ThreadPoolExecutor(4) as pool:
         latencies = list(pool.map(execute, jobs))
     assert provider.status(uid)["active_operations"] == 0
-    assert provider.get(uid).sandbox_id == reference.sandbox_id
+    assert ensure_environment(provider, uid).sandbox_id == reference.sandbox_id
     result = {
         "seed": seed,
         "commands": len(jobs),

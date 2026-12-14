@@ -10,8 +10,8 @@ import pytest
 
 from test.support.postgres import postgres_dsn
 from yuxi.modules.identity.security import AuthUtils
-from yuxi.modules.sandbox.container.client import SandboxRunnerClient
-from yuxi.modules.workspace.paths import user_workspace_dir, workspace_uid_dirname
+from yuxi.modules.sandbox.client import SandboxClient
+from yuxi.modules.workspace.paths import get_user_skills_root_dir, user_workspace_dir
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources]
 
@@ -37,6 +37,7 @@ def remote_skill_user():
             conn.execute("DELETE FROM users WHERE uid=%s", (uid,))
             conn.execute("DELETE FROM departments WHERE id=%s", (department_id,))
         shutil.rmtree(user_workspace_dir(uid).parent, ignore_errors=True)
+        shutil.rmtree(get_user_skills_root_dir(uid), ignore_errors=True)
 
 
 @pytest.mark.parametrize(
@@ -51,7 +52,10 @@ def remote_skill_user():
 )
 async def test_remote_skill_install_without_chat_run(e2e_client: httpx.AsyncClient, remote_skill_user, source, names):
     """真实来源经 HTTP 安装后，列表、预览和个人文件字节一致。"""
+    sandbox = SandboxClient()
     uid, password = remote_skill_user
+    if (await sandbox.status(uid))["scope"] != "session":
+        pytest.skip("一次性容器挂载清理仅适用于 Container")
     login = await e2e_client.post("/api/auth/token", data={"username": uid, "password": password})
     assert login.status_code == 200, login.text
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -85,11 +89,8 @@ async def test_remote_skill_install_without_chat_run(e2e_client: httpx.AsyncClie
             assert installed.read_text(encoding="utf-8") == content
             assert f"name: {name}" in content
         assert list((user_workspace_dir(uid) / ".remote-skills").iterdir()) == []
-        containers = SandboxRunnerClient().list()
-        assert not any(
-            item.get("labels", {}).get("yuxi.purpose") == "skill-fetch" and item["labels"].get("yuxi.uid") == workspace_uid_dirname(uid)
-            for item in containers
-        )
+        assert not await sandbox.active_workspace_uids([uid])
+        assert (await sandbox.status(uid))["active_operations"] == 0
     finally:
         response = await e2e_client.delete(f"/api/skills/install-drafts/{draft['draft_id']}", headers=headers)
         assert response.status_code in {200, 404}, response.text

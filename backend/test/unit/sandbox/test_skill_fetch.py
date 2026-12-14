@@ -2,40 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
+from test.support.sandbox import RequestRepository, run_request
 from test.unit.sandbox.test_sandbox_runner_manager import FakeEngine, settings
+from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider
+from yuxi.modules.sandbox.managed_process import ProcessProbeResult
+from yuxi.modules.sandbox.provider import SandboxValidationError
 from yuxi.modules.sandbox.repositories.environments import SandboxRepository
-from yuxi.modules.extensions.skills import remote
-from yuxi.modules.sandbox.container.client import ContainerSandboxClient
-from yuxi.modules.sandbox.container.provider import ContainerSandboxProvider, SandboxValidationError
+from yuxi.modules.sandbox.skills import cleanup_request_workspace
 from yuxi.modules.workspace.usage_changes import pending_workspace_changes
+from yuxi.sandbox_runner.operations import DownloadSkills, ListSkills, SearchSkills, SkillOperation, fetch_skills
+from yuxi.shared.errors import UpstreamError
 
 REQUEST_ID = "remote-skill-" + "a" * 32
-
-
-@pytest.mark.parametrize("truncated", [False, True])
-async def test_remote_skill_request_uses_selected_environment(monkeypatch, truncated):
-    """业务侧统一调用环境入口，容器回执必须包含完整输出。"""
-    args = ["npx", "-y", "skills", "find", "demo"]
-
-    def fetch_skills(*, uid, request_id, args):
-        """核对请求只携带当前可信用户、本次目录标识和固定参数。"""
-        assert (uid, request_id, args[-2:]) == ("one", REQUEST_ID, ["find", "demo"])
-        return {"output": "demo", "exit_code": 0, "truncated": truncated}
-
-    provider = ContainerSandboxClient(client=SimpleNamespace(fetch_skills=fetch_skills))
-    monkeypatch.setattr(remote, "get_sandbox_provider", lambda: provider)
-    request = remote._RemoteSkillRequest(uid="one", home=f"/home/user/workspace/.remote-skills/{REQUEST_ID}")
-    if truncated:
-        with pytest.raises(ValueError, match="skills CLI 执行失败"):
-            await request.run(args)
-    else:
-        assert await request.run(args) == "demo"
 
 
 class SkillEngine(FakeEngine):
@@ -49,6 +36,8 @@ class SkillEngine(FakeEngine):
 
     def create_exec(self, container_id, **kwargs):
         """保留协议参数，模拟获取进程创建失败。"""
+        if self.execution is not None:
+            return "probe-exec"
         self.execution = kwargs
         if self.fail_at == "create":
             raise RuntimeError("create failed")
@@ -56,15 +45,18 @@ class SkillEngine(FakeEngine):
 
     def start_exec(self, exec_id, **kwargs):
         """返回固定的 CLI 输出或模拟读取超时。"""
+        if exec_id == "probe-exec":
+            return b'["exited",0]', False
         if self.fail_at == "read":
             raise TimeoutError("read failed")
-        return b"Available Skills\n\ndemo\n", False
+        kwargs["observe"](b"Available Skills\n\ndemo\n")
+        return b"", False
 
-    def inspect_exec(self, exec_id):
+    def exec_status(self, exec_id):
         """只有可靠的进程终态才能成为获取结果。"""
         if self.fail_at == "inspect":
             raise RuntimeError("inspect failed")
-        return 0
+        return {"ContainerID": "cid1", "Running": False, "ExitCode": 0}
 
 
 @pytest.fixture
@@ -86,17 +78,20 @@ def fetch_manager(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    "operation,arguments",
     [
-        ["add", "https://github.com/owner/repo", "--list"],
-        ["add", "https://modelscope.cn/skills/demo", "--skill", "demo", "-g", "-y", "--copy"],
-        ["find", "web; touch /tmp/injected"],
+        (ListSkills(action="list", source="https://github.com/owner/repo"), ["add", "https://github.com/owner/repo", "--list"]),
+        (
+            DownloadSkills(action="download", source="https://modelscope.cn/skills/demo", names=["demo"]),
+            ["add", "https://modelscope.cn/skills/demo", "--skill", "demo", "-g", "-y", "--copy", "-a", "universal"],
+        ),
+        (SearchSkills(action="search", query="web; touch /tmp/injected"), ["find", "web; touch /tmp/injected"]),
     ],
 )
-def test_fetch_uses_one_request_mount_and_fixed_cli_without_run(fetch_manager, arguments):
+async def test_fetch_uses_one_request_mount_and_fixed_cli_without_run(fetch_manager, operation, arguments):
     """可联网的获取进程看不到工作区、共享 Skill 或应用环境。"""
     manager, engine, request = fetch_manager
-    result = manager.fetch_skills(uid="one", request_id=REQUEST_ID, args=["npx", "-y", "skills", *arguments])
+    result = await run_request(manager, fetch_skills("one", REQUEST_ID, operation))
     assert result == {"output": "Available Skills\n\ndemo\n", "exit_code": 0, "truncated": False}
     config = engine.configs[0]
     mounts = config["HostConfig"]["Mounts"]
@@ -107,9 +102,9 @@ def test_fetch_uses_one_request_mount_and_fixed_cli_without_run(fetch_manager, a
     assert config["HostConfig"]["ReadonlyRootfs"] is True
     assert config["HostConfig"]["CapDrop"] == ["ALL"]
     assert "yuxi.run_id" not in config["Labels"]
-    assert config["Labels"]["yuxi.purpose"] == "skill-fetch"
+    assert config["Labels"]["yuxi.purpose"] == "request"
     assert time.time() < float(config["Labels"]["yuxi.expires_at"]) <= time.time() + 360
-    assert engine.execution["cmd"][3:] == ["300", "/usr/local/bin/skills", *arguments]
+    assert engine.execution["cmd"][5:] == ["run", "300", "/usr/local/bin/skills", *arguments]
     assert not any(key.startswith(("POSTGRES_", "SANDBOX_RUNNER_TOKEN=", "OPENAI_")) for key in engine.execution["env"])
     assert not (request.parents[1] / "agents").exists()
     assert "TMPDIR=/tmp" in config["Env"]
@@ -119,37 +114,38 @@ def test_fetch_uses_one_request_mount_and_fixed_cli_without_run(fetch_manager, a
 
 
 @pytest.mark.parametrize("failure", ["create", "read", "inspect"])
-def test_fetch_failure_removes_container_before_return(fetch_manager, failure):
+async def test_fetch_failure_removes_container_before_return(fetch_manager, failure):
     """启动、输出读取和终态失败均不能遗留联网容器。"""
     manager, engine, _ = fetch_manager
     engine.fail_at = failure
-    with pytest.raises((RuntimeError, TimeoutError), match="failed"):
-        manager.fetch_skills(uid="one", request_id=REQUEST_ID, args=["npx", "-y", "skills", "find", "demo"])
+    with pytest.raises((RuntimeError, TimeoutError, UpstreamError), match="failed|可靠结果"):
+        await run_request(
+            manager,
+            fetch_skills(uid="one", request_id=REQUEST_ID, operation=SearchSkills(action="search", query="demo")),
+        )
     assert engine.container is None
     assert engine.removed == ["cid1"]
 
 
 @pytest.mark.parametrize(
-    "args",
+    "payload",
     [
-        ["bash", "-c", "echo", "arbitrary", "command"],
-        ["npx", "-y", "skills", "remove", "demo"],
-        ["npx", "-y", "skills", "find", "--help"],
-        ["npx", "-y", "skills", "add", "file:///app", "--list"],
-        ["npx", "-y", "skills", "add", "https://[", "--list"],
-        ["npx", "-y", "skills", "find", "\0"],
-        ["npx", "-y", "skills", "find", "x" * 4097],
-        ["npx", "-y", "skills", "add", "https://user:pass@example.com/repo", "--list"],
-        ["npx", "-y", "skills", "add", "https://github.com/owner/repo", "--all"],
-        ["npx", "-y", "skills", "add", "https://github.com/owner/repo", "--skill", "../escape", "-g", "-y", "--copy"],
+        {"args": ["bash", "-c", "echo arbitrary"]},
+        {"action": "remove", "names": ["demo"]},
+        {"action": "search", "query": "--help"},
+        {"action": "list", "source": "file:///app"},
+        {"action": "list", "source": "https://["},
+        {"action": "search", "query": "\0"},
+        {"action": "search", "query": "x" * 4097},
+        {"action": "list", "source": "https://user:pass@example.com/repo"},
+        {"action": "list", "source": "https://github.com/owner/repo", "args": ["--all"]},
+        {"action": "download", "source": "https://github.com/owner/repo", "names": ["../escape"]},
     ],
 )
-def test_fetch_rejects_arbitrary_commands_and_options(fetch_manager, args):
+def test_fetch_rejects_arbitrary_commands_and_options(payload):
     """认证后的替代调用路径也只能使用固定获取协议。"""
-    manager, engine, _ = fetch_manager
-    with pytest.raises(SandboxValidationError):
-        manager.fetch_skills(uid="one", request_id=REQUEST_ID, args=args)
-    assert engine.configs == []
+    with pytest.raises(ValidationError):
+        TypeAdapter(SkillOperation).validate_python(payload)
 
 
 @pytest.mark.parametrize("expires_at", [str(time.time() - 1), "invalid"])
@@ -166,9 +162,50 @@ def test_expired_fetch_is_removed_without_run_lookup(fetch_manager, expires_at):
     assert engine.container is None
 
 
-def test_fetch_rejects_request_path_traversal_before_creating_container(fetch_manager):
+async def test_fetch_rejects_request_path_traversal_before_creating_container(fetch_manager):
     """请求标识不能选择另一目录或扩展挂载范围。"""
     manager, engine, _ = fetch_manager
     with pytest.raises(SandboxValidationError, match="请求标识非法"):
-        manager.fetch_skills(uid="one", request_id="../other-request", args=["npx", "-y", "skills", "find", "demo"])
+        await run_request(
+            manager,
+            fetch_skills(uid="one", request_id="../other-request", operation=SearchSkills(action="search", query="demo")),
+        )
     assert engine.configs == []
+
+
+async def test_cancelled_download_removes_late_writes_only_after_exit(fetch_manager):
+    """API 删除临时目录后，模拟仍未停止的 CLI 最后一次写入。"""
+    _, _, directory = fetch_manager
+    started = threading.Event()
+    stopped = threading.Event()
+    repository = RequestRepository()
+    operation = fetch_skills("one", REQUEST_ID, SearchSkills(action="search", query="example"))
+
+    def execute(request, resource, observe, claim, process_started):
+        assert claim()
+        started.set()
+        assert stopped.wait(5)
+        return 0
+
+    def stop(identity, resource, mode):
+        assert mode == "cancelled" and repository.pending
+        directory.mkdir()
+        (directory / "late-write").write_text("late")
+        stopped.set()
+        return ProcessProbeResult("cancelled")
+
+    provider = SimpleNamespace(prepare_managed=lambda *_: {}, execute_managed=execute, probe_managed=stop, release_managed=lambda *_: None)
+    task = asyncio.create_task(run_request(provider, operation, repository))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        (directory / "workspace").rmdir()
+        directory.rmdir()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set() and not directory.exists() and not repository.pending
+        cleanup_request_workspace("one", REQUEST_ID)
+        cleanup_request_workspace("one", "../private.txt")
+        assert (directory.parents[1] / "private.txt").read_text() == "PRIVATE_WORKSPACE_MARKER"
+    finally:
+        stopped.set()

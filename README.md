@@ -42,6 +42,8 @@ cd Yuxi
 docker compose --profile container up --build -d
 ```
 
+以上命令对应稳定版标签。使用当前开发源码时，在 `.env` 中选择 `SANDBOX_BACKEND`，执行 `docker compose up -d` 即可。
+
 Windows PowerShell 用户将 `./scripts/init.sh` 换成 `.\scripts\init.ps1`。
 
 试用 [v0.8.1.beta2](https://github.com/xerrors/Yuxi/releases/tag/v0.8.1.beta2) 时，将克隆命令中的标签改为 `v0.8.1.beta2`。[完整安装指南](https://xerrors.github.io/Yuxi/intro/quick-start) · [生产部署与隔离](docs/advanced/deployment.md)

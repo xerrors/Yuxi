@@ -31,7 +31,7 @@ from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.background_jobs.dispatch import BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS, dispatch_job, register_job_in_session
 from yuxi.modules.identity.models import User
-from yuxi.modules.schedules.check_transport import SCRIPT_TIMEOUT_SECONDS
+from yuxi.modules.sandbox.timeouts import SCHEDULE_CHECK
 from yuxi.modules.schedules.models import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.modules.schedules.script_checks import read_check_script
@@ -774,7 +774,7 @@ async def _register_script_check(db, job: ScheduledAgentJob, run: ScheduledAgent
             "digest": job.check_script_digest,
             "scheduled_for": format_utc_datetime(run.scheduled_for),
         },
-        timeout_seconds=min(SCRIPT_TIMEOUT_SECONDS + 25, BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS),
+        timeout_seconds=min(SCHEDULE_CHECK.http + 5, BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS),
     )
     return check.id
 

@@ -19,9 +19,9 @@
 
 ## 1. 准备生产配置
 
-稳定版首次部署按[下载代码](../intro/quick-start.md#_1-下载代码)获取 `v0.8.0`。试用 0.8.1 候选时使用相应候选源码和同版本镜像。已有正式版部署先阅读[数据库与文件目录](#_3-数据库与文件目录)。后续命令在仓库根目录执行。
+本文适用于[当前源码](../intro/quick-start.md#_1-下载代码)。部署稳定版请按[对应版本指南](https://github.com/xerrors/Yuxi/blob/v0.8.0/docs/advanced/deployment.md)使用配套的 Compose 和镜像。已有正式版部署先阅读[数据库与文件目录](#_3-数据库与文件目录)。后续命令在仓库根目录执行。
 
-Linux/macOS 可以使用初始化脚本准备 `.env.prod`。默认使用 Container；先构建固定的沙盒镜像，再通过安全环境注入模型 Key。首次部署使用空状态目录和独立项目名。示例使用稳定版镜像标签，试用候选时将沙盒镜像标签设为对应版本。
+Linux/macOS 可以使用初始化脚本准备 `.env.prod`。默认使用 Container；先构建固定的沙盒镜像，再通过安全环境注入模型 Key。首次部署使用空状态目录和独立项目名。沙盒镜像标签应与当前源码版本一致。
 
 ```bash
 export YUXI_ENV_FILE=.env.prod
@@ -31,7 +31,7 @@ export YUXI_STATE_DIR=./.yuxi/production/state
 export YUXI_INSTANCE_ID=Production
 export SILICONFLOW_API_KEY='<siliconflow-api-key>'
 export SANDBOX_BACKEND=container
-export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.8.0
+export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.8.1.beta2
 docker build -f docker/sandbox.Dockerfile -t "$SANDBOX_CONTAINER_IMAGE" .
 export SANDBOX_CONTAINER_IMAGE_DIGEST="$(docker image inspect "$SANDBOX_CONTAINER_IMAGE" --format '{{.Id}}')"
 YUXI_INIT_NON_INTERACTIVE=1 ./scripts/init.sh
@@ -39,7 +39,7 @@ YUXI_INIT_NON_INTERACTIVE=1 ./scripts/init.sh
 
 初始化脚本当前无条件要求 `SILICONFLOW_API_KEY`；即使生产使用其他供应商，也需提供该变量完成初始化，其他供应商在启动后于「系统管理 → 模型供应商」接入。
 
-Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，并配置 `CUBE_*` 连接与路径；Cube 启动命令将 `--profile container` 换为 `--profile cube`。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
+Container 共享宿主内核，适用于单租户可信代码；生产必须固定镜像 digest。需要强隔离时显式设置 `SANDBOX_BACKEND=cube`，按[沙盒配置与运维](./sandbox-operations.md#原生执行节点)准备节点、模板和共享挂载，按需设置 `CUBE_ENDPOINT` 和 `CUBE_API_KEY`。两种后端使用相同的启动命令。Docker 项目名只接受小写字母、数字、连字符和下划线，因此显示名称 `Production` 对应项目名 `production`。
 
 脚本接受环境变量覆盖，并生成缺失的 PostgreSQL、Neo4j、MinIO 凭据、两个独立应用安全密钥及 runner 认证密钥；已有非空安全密钥无效时明确失败，不自动轮换。重建时保留配置文件及原有密钥，避免用临时环境变量覆盖已有生产凭据。开关、优先级和模型 Key 输入见[常见配置](../intro/quick-start.md#常见配置)。
 
@@ -83,8 +83,8 @@ openssl rand -hex 32
 开发配置的容器环境文件默认为 `.env`，生产配置默认为 `.env.prod`。使用其他文件时，同时指定 `YUXI_ENV_FILE` 和 `--env-file`，让容器注入与 Compose 插值读取同一份配置：
 
 ```bash
-YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-compose.prod.yml --profile container config --quiet
-YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-compose.prod.yml --profile container up -d --build
+YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-compose.prod.yml config --quiet
+YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-compose.prod.yml up -d --build
 ```
 
 同机并行部署时，在各自的环境文件中设置不同的 `COMPOSE_PROJECT_NAME` 和 `YUXI_STATE_DIR`；项目名隔离应用容器、镜像与 Compose 网络，数据目录隔离持久文件。Cube 用户 VM 的引用保存在各自 PostgreSQL，节点共享路径需要另行隔离；Compose 项目名不会创建隔离的执行节点或共享挂载。默认数据目录为 `./docker/volumes`，同一目录只允许一套运行中的环境写入。已有部署更换项目名前，先停止接收任务、等待 Run 和命令清理并核对原执行环境，再用旧配置执行 `docker compose down`（保留数据，不加 `-v`），用新配置启动；复用数据时保持状态目录、节点挂载、实例身份和密钥不变。
@@ -98,8 +98,8 @@ MinIO 将同一宿主数据目录挂载到容器 `/data`，Neo4j 将日志目录
 构建应用与存储初始化镜像，再启动完整拓扑：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container build api frontend minio storage-init
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --no-build
+docker compose --env-file .env.prod -f docker-compose.prod.yml build api frontend minio storage-init
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build
 ```
 
 Compose 自动创建缺失的挂载目录，`storage-init` 在无网络、无平台凭据的轻量容器中设置以下挂载根的权限。API、worker 与 Milvus 必须等待其退出码为 0 才启动；初始化失败时，先检查目录是否只读、宿主文件系统是否允许修改属主，以及部署使用的 UID 映射。
@@ -116,27 +116,27 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 需要自托管 MinerU 时，再启用 `all` profile；云端与自托管服务配置见[文档处理与 OCR](./document-processing.md)：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container --profile all up -d --build
+docker compose --env-file .env.prod -f docker-compose.prod.yml --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 3 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表，版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 4 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表。business 3 / knowledge 2 在排空旧命令后自动升级，其他版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
 知识库默认开启。需要停用知识库时，在同一项目叠加关闭配置；PostgreSQL、Redis、MinIO、代码和数据保持原位：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container -f docker-compose.no-knowledge.yml up -d --no-build
+docker compose --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.no-knowledge.yml up -d --no-build
 ```
 
-开发环境使用 `docker compose --profile container -f docker-compose.yml -f docker-compose.no-knowledge.yml up -d`。关闭配置将 Milvus、etcd、Neo4j 的副本数设为 0，并为 API、worker 和初始化器设置 `YUXI_KNOWLEDGE_ENABLED=false`。同项目已有的三个容器也会停止，无需删除数据卷。切换前停止提交知识库任务，并等待正在执行的任务结束；意外中断的任务仍按已有租约恢复规则收敛，尚未执行的知识库任务和投影清理意图保留，重新开启后继续处理。
+开发环境使用 `docker compose -f docker-compose.yml -f docker-compose.no-knowledge.yml up -d`。关闭配置将 Milvus、etcd、Neo4j 的副本数设为 0，并为 API、worker 和初始化器设置 `YUXI_KNOWLEDGE_ENABLED=false`。同项目已有的三个容器也会停止，无需删除数据卷。切换前停止提交知识库任务，并等待正在执行的任务结束；意外中断的任务仍按已有租约恢复规则收敛，尚未执行的知识库任务和投影清理意图保留，重新开启后继续处理。
 
 关闭时，API 不初始化知识库执行器，不注册知识库管理、图谱、评估、公开知识库与 `/api/mcp` 路由；这些路径返回 404。系统能力发现报告知识库不可用。智能体配置和会话提及中隐藏知识库插件，Agent 的既有选择、MCP 配置和 Skill 定义仍保留。运行时不向 Agent 提供知识库工具，普通对话不依赖知识库后端。初始化器仍建立、校验原有两域 Schema 并同步内置内容，不清理知识库记录。
 
 重新开启时使用原有完整命令，不叠加关闭配置：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --no-build
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build
 ```
 
 确认环境文件中的 `YUXI_KNOWLEDGE_ENABLED` 为 `true` 或未设置，然后检查就绪状态并检索已有文档。该开关不是热切换；修改后需要重新创建 API 和 worker。仅设置环境开关不会停止存储容器，停启本地容器应使用上面的 Compose 叠加配置。
@@ -147,45 +147,57 @@ API 与 worker 必须共享持久化的 `JWT_SECRET_KEY` 和 `YUXI_INSTANCE_ID`�
 
 应用初始化每次部署都需要执行；当前 Schema 不变也会同步内置内容。系统配置值、Agent 名称与配置、供应商凭据与地址、MCP 和 Skill 启用状态按各业务域规则保留；代码拥有的定义和内置 Skill 文件按当前镜像刷新。初始化只挂载 Skill 来源目录，不访问用户工作区或 Milvus 数据。
 
-更新镜像或开发环境的内置定义后，在没有活动任务时停止 API 和 worker，再重新运行应用初始化并启动消费者：
+涉及数据库版本变化时，先按[数据库升级步骤](#_3-数据库与文件目录)排空命令并备份。更新镜像或内置定义后，在没有活动任务时停止 API、worker 和 Runner，再运行应用初始化并启动消费者。
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container stop api worker
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up --no-deps --force-recreate --exit-code-from app-init app-init
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --no-build
+docker compose --env-file .env.prod -f docker-compose.prod.yml stop api worker sandbox-runner
+docker compose --env-file .env.prod -f docker-compose.prod.yml up --no-deps --force-recreate --exit-code-from app-init app-init
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build
 ```
 
-上述更新步骤要求 PostgreSQL 已健康、`storage-init` 已成功且目标镜像已构建或拉取。每条命令成功后再执行下一条。初始化失败时查看 `docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container logs app-init`，修正问题后重跑；不要直接启动消费者绕过失败。新空库建表失败会清理该初始化器的半成品；共享内容同步失败保留已完成步骤和已有数据，通过幂等重跑完成剩余内容。多个阶段包含独立事务和文件操作，不承诺整体原子回滚。
+上述更新步骤要求 PostgreSQL 已健康、`storage-init` 已成功且目标镜像已构建或拉取。每条命令成功后再执行下一条。初始化失败时查看 `docker compose --env-file .env.prod -f docker-compose.prod.yml logs app-init`，修正问题后重跑；不要直接启动消费者绕过失败。新空库建表失败会清理该初始化器的半成品；共享内容同步失败保留已完成步骤和已有数据，通过幂等重跑完成剩余内容。多个阶段包含独立事务和文件操作，不承诺整体原子回滚。
 
 API 和 worker 在各自进程内继续校验密钥及 Schema，创建连接、缓存并检查运行依赖。外部模型 Token 与可选集成按实际启用和使用验证，不要求所有供应商配置齐全。职责与验证见[应用初始化决策](../develop-guides/decisions/implemented/2026-10-18-app-initialization.md)。
 
 ## 3. 数据库与文件目录
 
-正式 `v0.8.0` 的数据库从 business 2 / knowledge 2 升至 business 3 / knowledge 2。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
+当前基线为 business 4 / knowledge 2。已有部署需要短暂停机。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
 
 ```sql
 SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 ```
 
-停止接收新请求和定时触发，用旧版完成或取消未结束的任务和[旧协作工具调用](#切换会话协作插件)，排空待消费的 Input 和沙盒命令。Cube 部署须确认旧进程已清理并让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。停止写入并执行[冷备规程](#停机备份与恢复演练)的第 1 至 3 步。备份完成后保持 Web、API、worker 和 Runner 停机，单独启动原 PostgreSQL 并等待健康。Compose 命令沿用该实例的环境文件、项目名、profile 和叠加配置。
+停止接收新请求和定时触发，用旧版完成或取消未结束的任务和[旧协作工具调用](#切换会话协作插件)，排空待消费的 Input 和沙盒命令。等待旧 Runner 完成清理。Cube 部署还须让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。
 
-```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --wait postgres
+若当前是 business 3，在旧版数据库检查这两项计数。两者都为零才可以停止旧版。应用初始化会在同一事务内再次检查，仍有占用则中止升级。请让旧版完成清理后重试，不要删除记录或手工更改状态。
+
+```sql
+SELECT count(*) FROM session_commands WHERE status IN ('starting', 'running') OR cleanup_pending;
+SELECT count(*) FROM sandbox_commands;
 ```
 
-保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 一次完成插件配置转换和业务表结构升级。回读 business 3 / knowledge 2 后，按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。
+停止写入并执行[冷备规程](#停机备份与恢复演练)的第 1 至 3 步。备份完成后保持 Web、API、worker 和 Runner 停机，单独启动原 PostgreSQL 并等待健康。Compose 命令沿用该实例的环境文件、项目名和叠加配置。
 
-空库直接运行目标版本的 `app-init`。候选版或开发版的库按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres
+```
+
+根据停机前的版本选择升级入口。新旧版本的 API、Worker 和 Runner 不能混跑。
+
+- **business 2 / knowledge 2（正式 v0.8.0）** 保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 一次完成插件配置转换和业务表结构升级。
+- **business 3 / knowledge 2** 由新版 `app-init` 将对话命令的执行状态转入 `sandbox_executions`，沿用原命令编号。原命令和输出继续保存在 `session_commands`。确认旧的 `sandbox_commands` 已排空后移除该表。
+
+按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 4 / knowledge 2，并在原对话查阅历史命令。空库直接运行目标版本的 `app-init`。其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
 
 应用不写入身份操作日志，初始 Schema 不创建 `operation_logs` 表。
 
-默认执行环境由 Container runner 提供，Run 结束后清理容器并保留工作文件。选择 Cube 时，节点准备与 Workspace、Skills 共享目录要求见[沙盒配置与运维](./sandbox-operations.md)。
+默认执行环境由 Container runner 提供，会话容器空闲到期后回收并保留工作文件。选择 Cube 时，节点准备与 Workspace、Skills 共享目录要求见[沙盒配置与运维](./sandbox-operations.md)。
 
 ### 切换会话协作插件
 
 用旧版完成或取消仍有旧协作工具调用的轮次。检查停在 `wait_inputs`、`wait_sessions` 或旧版 `wait(target=...)` 的轮次，以及同一批工具里还有旧协作调用待执行的轮次。旧收件箱中仍有需要处理的定向消息时，请在旧版运行收件会话并确认已处理。新版保留旧收件箱表，停止读取和写入，不会把旧消息重新排队。
 
-业务库 2 升 3 会删除协作名称和路径列。协作会话缺少标题时沿用原名称。自定义提示词中的 `create_session(name=...)` 请改用 `title`，发送、等待和取消请使用 `thread_id`，移除路径参数。已有会话沿用保存的协作插件选择。需要主动协作时，请按[会话协作说明](../agents/session-cooperation.md#启用会话协作)选择插件并新建会话。
+业务库 2 升 4 会删除协作名称和路径列。协作会话缺少标题时沿用原名称。自定义提示词中的 `create_session(name=...)` 请改用 `title`，发送、等待和取消请使用 `thread_id`，移除路径参数。已有会话沿用保存的协作插件选择。需要主动协作时，请按[会话协作说明](../agents/session-cooperation.md#启用会话协作)选择插件并新建会话。
 
 ### 切换 MCP 工具命名版本
 
@@ -201,20 +213,31 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 
 ### 沙盒数据库与密钥
 
-两种后端都需要独立的 Runner 从 PostgreSQL 读取待接手命令。重新运行初始化脚本可补齐内置数据库的 `SANDBOX_POSTGRES_PASSWORD`。手动配置时可用 `openssl rand -hex 32` 生成密码。保留原 `YUXI_ENCRYPTION_KEY` 供 API 与 Worker 读取已有 OAuth 凭据。
+每套部署运行一个 `sandbox-runner`。API 和 Worker 通过 `SANDBOX_RUNNER_URL` 访问它，默认地址为 `http://sandbox-runner:8090`。两种后端都需要独立的随机 `SANDBOX_RUNNER_TOKEN`，由 API、Worker 和 Runner 共享。Runner 只在受信内网提供服务，令牌泄露会允许调用内部沙盒操作。
 
-内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，由管理员按 [Runner 权限](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py)为专用账号授权。Runner 从命令登记读取已授权的 Workdir，并查询 `agent_envs` 的 `uid` 和 `env` 列。Cube Runner 清理失联的来宾操作需要 `sandbox_commands` 的 `SELECT` 和 `DELETE` 权限。内置库在重新执行 `app-init` 时按所选后端更新权限，切换到 Container 时撤销 Cube 专用授权。内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。Runner 使用 Redis 发布就绪心跳。每套部署运行一个 Runner，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。
+升级时重新运行初始化脚本，补齐令牌和内置 PostgreSQL 所需的 `SANDBOX_POSTGRES_PASSWORD`。手动配置可分别用 `openssl rand -hex 32` 生成。保留原 `YUXI_ENCRYPTION_KEY` 供 API 和 Worker 读取已有 OAuth 凭据。
+
+内置 PostgreSQL 的 `app-init` 创建专用登录角色 `yuxi_sandbox` 并根据所选后端更新权限。切换到 Container 时撤销 Cube 专用授权。更换已有密码时同步轮换数据库角色密码。外部库请设置 `SANDBOX_POSTGRES_URL`，按下节授权。
+
+Runner 从 PostgreSQL 接手已提交的对话命令，`SANDBOX_COMMAND_MAX_JOBS` 默认 16。Compose 容器健康检查、API 沙盒就绪检查和 Worker 登记新命令前的检查都通过认证的 `GET /v1/ready`。Runner 依据本进程最近的命令轮询、数据库授权和执行后端检查返回就绪状态。通过 `docker compose ps sandbox-runner` 查看结果，无需复制令牌。Runner 不连接 Redis。
+
+内置 Redis 使用单独的 Compose 网络，只向可信应用服务和宿主回环开放。外部 Redis 需限制网络访问和写入权限，仅允许可信应用连接。
 
 ### 迁移后恢复服务
 
-1. 构建或拉取新版镜像，保持 API、worker 和 Runner 停机。先运行 `storage-init`，再按[共享内容更新](#共享内容更新与失败重试)运行 `app-init`。Container 部署的 `app-init` 安装或更新计划检查授权函数，并为内置 PostgreSQL 的 `yuxi_sandbox` 授权。
-2. Container 部署使用外部 PostgreSQL 时，`SANDBOX_POSTGRES_URL` 与应用连接须指向同一数据库和业务 Schema。`app-init` 的应用角色需要该 Schema 的 `CREATE`，以及 `background_jobs` 和 `scheduled_agent_runs` 的 `SELECT`。重跑 `app-init` 时，该角色须拥有已安装的授权函数。数据库管理员在 `app-init` 完成后为 Runner 角色授予函数的 `EXECUTE` 和 Schema 的 `USAGE`。示例使用默认业务 Schema `public` 和角色 `yuxi_runner`。
+1. 构建或拉取新版镜像，保持 API、Worker 和 Runner 停机。先运行 `storage-init`，再按[共享内容更新](#共享内容更新与失败重试)运行 `app-init`。两种后端的初始化都会安装或更新计划检查授权函数。
+2. 仅使用外部 PostgreSQL 时，请管理员按下表更新专用角色。Runner 与应用须连接同一数据库和业务 Schema。应用角色需要更新业务表结构、在该 Schema 创建函数、读取 `background_jobs` 和 `scheduled_agent_runs`，重跑时须拥有已安装的授权函数。使用内置库可直接进行第 3 步。
+3. Container 部署按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。Cube 部署按[节点配置](./sandbox-operations.md#原生执行节点)核对节点地址和模板。启动 API、Worker 和 Runner。核对 Runner 的容器健康状态、API 的 `/api/system/ready`、已有会话和知识访问后接流量。
 
-   ```sql
-   GRANT EXECUTE ON FUNCTION public.yuxi_schedule_check_owner(text, text, text) TO yuxi_runner;
-   ```
+外部数据库的授权范围以 [Runner 授权脚本](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/migrations/sandbox_role.py) 中的 `GRANT` 和 `REVOKE` 为准。按部署替换角色名，并撤销旧版多余的整表权限。
 
-3. Container 部署按[远程 Skill 获取](./container-sandbox.md#远程-skill-获取)核对沙盒镜像及其 digest。Cube 部署选用 `--profile cube`。启动所选 profile 的 API、worker 和 Runner。Container Runner 使用自己的数据库角色检查计划授权函数。核对 Runner 的 `/ready`、API 的 `/api/system/ready`、已有会话和知识访问后接流量。
+| 对象 | Runner 权限 |
+|---|---|
+| 业务 Schema 和 `yuxi_schedule_check_owner(text, text, text)` | Schema 的 `USAGE` 和函数的 `EXECUTE` |
+| `agent_envs`、`agent_runs` | 读取用户运行环境和活动 Run 的指定列 |
+| `sandbox_executions` | 查询、删除和按列插入、更新执行记录 |
+| `session_commands` | 按列读取命令和 Workdir，更新输出及游标，撤销旧版整表读取 |
+| 仅 Cube | 对 `user_sandboxes` 执行查询、插入和更新，额外读取 `agent_runs` 的 `worker_id` 和 `lease_expires_at` |
 
 ### 检查 PostgreSQL 会话时区
 
@@ -223,7 +246,7 @@ Compose 自带的 PostgreSQL 默认使用 UTC，包括数据库日志。用新 C
 使用应用实际连接的角色、数据库和连接参数检查会话时区。下面的命令在生产 Compose 的 API 容器中使用现有 `POSTGRES_URL`，不打印连接串，也不修改数据库。若某个使用方在连接后另设时区，也要在其实际会话中执行 `SHOW TimeZone`。
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container \
+docker compose --env-file .env.prod -f docker-compose.prod.yml \
   exec -T api uv run --no-sync --no-dev python - <<'PYTHON'
 import asyncio
 import os
@@ -262,7 +285,7 @@ PYTHON
 先看容器状态：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container ps
+docker compose --env-file .env.prod -f docker-compose.prod.yml ps
 ```
 
 生产 Web 入口默认是 `http://<host>/`。部署在反向代理后并配置 TLS 后，应使用 HTTPS。
@@ -273,7 +296,7 @@ curl --fail http://localhost/api/system/ready
 ```
 
 - `/api/system/health` 只表示 API 进程存活；
-- `/api/system/ready` 表示启动完成、PostgreSQL/Redis 可用，并且兼容 worker 正在提供健康租约。
+- `/api/system/ready` 表示启动完成、PostgreSQL/Redis 可用，并且兼容 worker 正在提供健康租约。沙盒不可用时，API 仍可就绪，并在 `components.sandbox` 中报告降级。
 
 worker 的 Compose 健康检查通过 `python -m yuxi.workers.health` 轻量读取 `REDIS_URL` 中的 ARQ 心跳，不加载业务执行依赖。心跳缺失、过期、没有 TTL、TTL 超过约定上界或 Redis 连接失败时检查失败。该心跳表达共享队列的消费健康，多副本部署不能用它判断单个 worker 进程是否失活。
 
@@ -289,7 +312,7 @@ worker 的 Compose 健康检查通过 `python -m yuxi.workers.health` 轻量读�
 | --- | --- | --- |
 | 5173 | Web | 开发 Web 界面 |
 | 5050 | API | API 和 Swagger 文档 |
-| runner 8090（容器内网） | sandbox-runner | 默认 Container 执行，仅 API/worker 访问 |
+| runner 8090（容器内网） | sandbox-runner | 两种沙盒共用的内部接口，仅 API 和 Worker 访问 |
 | Cube 私网控制面/代理 | 专用 Linux/KVM 节点 | 显式选择 Cube 时由部署提供 |
 | 7474 / 7687 | Neo4j | HTTP 管理界面 / Bolt |
 | 9000 / 9001 | MinIO | 对象 API / 管理控制台 |
@@ -324,8 +347,8 @@ YUXI_CORS_ORIGINS=https://a.example.com,https://b.example.com
 ### 查看日志
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container logs --tail=200 api worker
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container logs -f api worker
+docker compose --env-file .env.prod -f docker-compose.prod.yml logs --tail=200 api worker
+docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f api worker
 ```
 
 ### PostgreSQL 共享内存配额
@@ -335,8 +358,8 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 已有部署修改该配置后需要重建 PostgreSQL 容器，`restart` 不会更新配额。重建会中断 API 与 worker 的数据库连接；在维护窗口停止接收任务、等待活动 Run 和后台作业收敛后执行：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d --no-deps --force-recreate postgres
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container exec postgres df -h /dev/shm
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-deps --force-recreate postgres
+docker compose --env-file .env.prod -f docker-compose.prod.yml exec postgres df -h /dev/shm
 ```
 
 确认 `/dev/shm` 容量为 1.0G、PostgreSQL 健康且 `/api/system/ready` 恢复后，再开放入口。开发环境使用同样的服务命令并去掉生产配置参数。
@@ -346,21 +369,21 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 ARQ worker 不会在 Redis 容器重建后自动恢复连接。重建 Redis 后重启 worker：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container up -d redis
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container restart worker
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d redis
+docker compose --env-file .env.prod -f docker-compose.prod.yml restart worker
 ```
 
 再次检查 `/api/system/ready`，确认 worker 健康租约恢复。
 
 ### 停机备份与恢复演练
 
-本节适用于同一版本、同一组组件版本的整套状态恢复。备份必须同时包含 PostgreSQL、MinIO、Milvus/etcd、Neo4j、Redis、用户 Workspace、Skills 来源及投影，并单独安全保存环境文件、两个应用安全密钥和镜像版本或 digest。Container 的 Home 与临时软件不跨 Run 保留。显式选择 Cube 时，应用目录不包含节点磁盘和 VM Home；需要保留用户安装的软件与配置时，按[沙盒运维](./sandbox-operations.md#运维与验证)另行备份节点，保留实例身份与原挂载路径。
+本节适用于同一版本、同一组组件版本的整套状态恢复。备份必须同时包含 PostgreSQL、MinIO、Milvus/etcd、Neo4j、Redis、用户 Workspace、Skills 来源及投影，并单独安全保存环境文件、两个应用安全密钥和镜像版本或 digest。Container 的 Home 与临时软件在容器回收后清除。显式选择 Cube 时，应用目录不包含节点磁盘和 VM Home；需要保留用户安装的软件与配置时，按[沙盒运维](./sandbox-operations.md#运维与验证)另行备份节点，保留实例身份与原挂载路径。
 
 1. 关闭外部入口，等待正在执行的 Run、待派发 Input、后台作业和沙盒命令收敛；暂停定时任务的触发来源。确认用户 VM 已空闲，按执行节点的停机规程保存节点状态。
-2. 停止 Web、API 和 worker，再停止全部本次部署的存储服务。不要复制仍在写入的 PostgreSQL、etcd、Neo4j 或对象目录。
+2. 停止 Web、API、worker 和 Runner，再停止全部本次部署的存储服务。不要复制仍在写入的 PostgreSQL、etcd、Neo4j 或对象目录。
 3. 对配置中的实际状态目录执行冷备份，保留数字属主、文件模式、符号链接和必要的扩展属性；外置共享目录或符号链接目标必须独立纳入同一批备份。保留原数据与原环境文件。
 4. 把备份解到新的空目录，核对文件摘要与数字属主。恢复环境使用同一组安全密钥；所有 bind mount、节点共享路径和实例身份必须与恢复方案一致，不能让新旧实例同时写同一目录。
-5. 用相同镜像启动存储、`app-init`、API、worker 和 Web。核对 Schema、readiness、原用户登录、会话最终结果、反馈、知识文件正文与检索、原始对象字节、图谱及用户文件；再提交一条新对话，确认恢复后的写入链路可用。
+5. 用相同镜像启动存储、`app-init`、Runner、API、worker 和 Web。核对 Schema、readiness、原用户登录、会话最终结果、反馈、知识文件正文与检索、原始对象字节、图谱及用户文件；再提交一条新对话，确认恢复后的写入链路可用。
 
 以下示例要求 `STATE_DIR` 是实际本地状态根，且其内部数据都已纳入备份。按现场环境设置绝对路径；环境文件含凭据，备份目录只允许运维身份读取。
 
@@ -369,8 +392,8 @@ STATE_DIR=/absolute/path/to/yuxi-state
 BACKUP_DIR=/absolute/path/to/backup
 RESTORE_DIR=/absolute/path/to/empty-restore-state
 
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container stop frontend api worker
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container stop
+docker compose --env-file .env.prod -f docker-compose.prod.yml stop frontend api worker sandbox-runner
+docker compose --env-file .env.prod -f docker-compose.prod.yml stop
 sudo install -d -m 0700 "$BACKUP_DIR"
 sudo tar --numeric-owner --acls --xattrs -cpf "$BACKUP_DIR/state.tar" -C "$STATE_DIR" .
 sudo install -m 0600 .env.prod "$BACKUP_DIR/env.prod"
@@ -389,14 +412,14 @@ sudo tar --numeric-owner --acls --xattrs -xpf "$BACKUP_DIR/state.tar" -C "$RESTO
 PostgreSQL 可以在数据库容器内使用交互式命令修改，避免新密码出现在 shell 历史和进程参数中：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container \
+docker compose --env-file .env.prod -f docker-compose.prod.yml \
   exec postgres psql -U postgres -d yuxi -c '\password postgres'
 ```
 
 Neo4j 使用 `cypher-shell` 的当前用户密码修改流程。MinIO 从 Compose 注入的 `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY` 读取根凭据。轮换时停止 Milvus，把新值写入 `.env.prod`，再重建 MinIO、Milvus、API 和 worker。下面的命令适用于三类凭据同时轮换。[MinIO 根凭据配置](https://github.com/minio/minio/blob/RELEASE.2024-12-18T13-15-44Z/docs/config/README.md#credentials)
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container \
+docker compose --env-file .env.prod -f docker-compose.prod.yml \
   up -d --force-recreate postgres graph minio milvus api worker
 ```
 
@@ -455,9 +478,9 @@ services:
 启动或重建图谱服务时合并该文件，并先验证合并后的配置可解析：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container -f docker-compose.enterprise.yml config --quiet
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container -f docker-compose.enterprise.yml up -d graph
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container -f docker-compose.enterprise.yml logs --tail=100 graph
+docker compose --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.enterprise.yml config --quiet
+docker compose --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.enterprise.yml up -d graph
+docker compose --env-file .env.prod -f docker-compose.prod.yml -f docker-compose.enterprise.yml logs --tail=100 graph
 ```
 
 同时按 Neo4j 官方订阅协议确认许可范围；设置该变量表示部署方接受 Neo4j 商业许可，许可获取与合规由部署方负责。替换镜像不会自动迁移或改变现有数据卷。以上是工程侧边界，不构成法律意见；再分发、修改组件或对外托管前请让法务按具体版本和交付方式确认。

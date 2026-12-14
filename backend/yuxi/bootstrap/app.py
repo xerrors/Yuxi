@@ -19,12 +19,12 @@ from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.builtin.sync import init_builtin_skills
 from yuxi.modules.models.providers.service import ensure_builtin_model_providers_in_db
-from yuxi.modules.sandbox.environment import validate_sandbox_configuration
+from yuxi.sandbox_runner.settings import runner_backend
 
 
 async def main() -> None:
     """串行准备共享内容；部分阶段失败保留已提交数据，修正后幂等重跑。"""
-    backend = validate_sandbox_configuration()
+    backend = runner_backend()
     get_plugins()
     load_models()
     pg_manager.initialize()

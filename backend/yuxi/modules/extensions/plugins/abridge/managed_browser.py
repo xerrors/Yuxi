@@ -1,7 +1,6 @@
-"""个人及 APP 的 Cube 浏览器登记与 APP 运行委托。"""
+"""个人及 APP 的托管浏览器登记与 APP 运行委托。"""
 
 import asyncio
-import hashlib
 import os
 from typing import Literal
 
@@ -16,14 +15,13 @@ from yuxi.modules.extensions.plugins.abridge.browser_enrollment import (
     register_browser,
     sign_browser_request,
 )
-from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, require_browser_client, start_browser
+from yuxi.modules.extensions.plugins.abridge.browser_guest import browser_status, prepare_browser, start_browser
 from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection, connection_settings
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
-from yuxi.modules.sandbox.context import sandbox_run_owner
-from yuxi.modules.sandbox.environment import get_sandbox_provider
-from yuxi.modules.sandbox.repositories.environments import RegisteredSandbox, registered_sandbox
+from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 
@@ -60,21 +58,20 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
     async with pg_manager.get_async_session_context() as db:
         await _require_actor(db, scope)
         settings = await connection_settings(db)
-        instance = await registered_sandbox(db, uid)
-    provider = get_sandbox_provider()
-    if provider.backend != "cube" or not _managed_origin_allowed(settings):
+    if not _managed_origin_allowed(settings):
         return PersonalBrowserStatus(status="unavailable")
     try:
+        instance = await SandboxClient().inspect_browser(uid)
         binding = await read_binding(scope, settings)
     except StateConflictError as exc:
-        if exc.code == "abridge_managed_browser_upstream_disabled":
+        if exc.code in {"abridge_managed_browser_requires_cube", "abridge_managed_browser_upstream_disabled"}:
             return PersonalBrowserStatus(status="unavailable")
         raise
     if binding is None or instance is None or instance.state == "failed":
         return PersonalBrowserStatus(status="not_connected")
     if binding.status == "revoked" or binding.status == "paused":
         return PersonalBrowserStatus(status=binding.status)
-    if not binding.key_issued or binding.installation_id != hashlib.sha256(instance.sandbox_id.encode()).hexdigest():
+    if not binding.key_issued or binding.installation_id != instance.installation_id:
         return PersonalBrowserStatus(status="not_connected")
     if instance.state == "running" and binding.status == "online":
         return PersonalBrowserStatus(status="ready")
@@ -83,67 +80,67 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
 
 async def managed_run_delegation(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> str:
     """只为 APP 的当前执行者签发已登记设备的受限委托。"""
-    sandbox = await _app_run_sandbox(scope, run_id, worker_id, settings)
-    instance = sandbox.identity
-    provider = get_sandbox_provider()
-    if sandbox.state == "failed":
+    async with pg_manager.get_async_session_context() as db:
+        await _require_app_run(db, scope, run_id, worker_id, settings)
+    client = SandboxClient()
+    instance = await client.inspect_browser(scope.uid)
+    if instance is None:
+        raise StateConflictError("请先登记当前用户的托管浏览器", code="abridge_managed_browser_binding_missing")
+    if instance.state == "failed":
         raise PermissionDeniedError("沙盒运行环境异常，请联系部署管理员恢复", code="sandbox_unavailable")
     binding = await read_binding(scope, settings)
     if binding is not None:
         binding.require_available()
-    if binding is None or binding.installation_id != hashlib.sha256(instance[1].encode()).hexdigest() or not binding.key_issued:
+    if binding is None or binding.installation_id != instance.installation_id or not binding.key_issued:
         raise StateConflictError("请先登记当前用户的托管浏览器", code="abridge_managed_browser_binding_missing")
-    if sandbox.state != "running" or binding.status != "online":
+    if instance.state != "running" or binding.status != "online":
         # 排队和审批期间可能休眠。Worker 仅恢复当前安装已经确认的绑定，无权登记或换钥。
-        owner = sandbox_run_owner.set((run_id, worker_id))
+        target = BrowserRequest(uid=scope.uid, identity=instance.identity, owner=RunOwner(run_id=run_id, worker_id=worker_id))
         try:
-            await asyncio.to_thread(provider.prepare_instance, scope.uid, expected=instance)
-            guest = await browser_status(provider, scope.uid, instance[0])
+            _, guest = await prepare_browser(client, target)
             if not guest.matches(binding, settings):
                 raise PermissionDeniedError("沙盒浏览器绑定已丢失，请通过 APP 接口重新连接", code="abridge_managed_browser_binding_missing")
             if guest.status != "running":
                 await _installation_access(scope, settings, instance=instance)
-                await start_browser(provider, scope.uid, instance[0], settings, binding, token=None)
-            online = await _wait_browser_online(provider, scope, instance, settings, binding)
+                await start_browser(client, target, settings, binding, token=None)
+            online = await _wait_browser_online(client, scope, target, settings, binding)
         except StateConflictError as exc:
             if exc.code == "lease_lost":
                 raise PermissionDeniedError("托管浏览器执行租约已失效") from exc
             raise
-        finally:
-            sandbox_run_owner.reset(owner)
         if not online:
             raise StateConflictError("沙盒浏览器已离线，请通过 APP 接口重新连接", code="abridge_managed_browser_offline")
-    current = await _app_run_sandbox(scope, run_id, worker_id, settings)
-    if current.identity != instance:
-        raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
-    return sign_browser_request(
-        scope.uid, settings, "/mcp", "abridge-delegation", installation_id=binding.installation_id, revision=binding.revision
-    )
+    await _require_same_instance(scope.uid, instance)
+    # 外部请求可能跨越一次租约切换，最后一次数据库复核后立即签发。
+    async with pg_manager.get_async_session_context() as db:
+        await _require_app_run(db, scope, run_id, worker_id, settings)
+        return sign_browser_request(
+            scope.uid, settings, "/mcp", "abridge-delegation", installation_id=binding.installation_id, revision=binding.revision
+        )
 
 
 async def _provision(scope: ActorScope) -> ManagedBrowserStatus:
     """使用 aBridge 登记当前来宾，并核对同一绑定的本地和远端状态。"""
     settings, _ = await _installation_access(scope)
 
-    provider = get_sandbox_provider()
-    if provider.backend != "cube":
-        raise StateConflictError("aBridge 托管浏览器需要 Cube 沙盒", code="abridge_managed_browser_requires_cube")
+    client = SandboxClient()
+    existing = await client.inspect_browser(scope.uid)
     binding = await read_binding(scope, settings)
     if binding is not None:
         binding.require_available()
     await _installation_access(scope, settings)
     try:
-        instance = await asyncio.to_thread(provider.prepare_instance, scope.uid)
+        instance, guest = await prepare_browser(
+            client, BrowserRequest(uid=scope.uid, identity=existing.identity if existing else None, owner=None)
+        )
     except StateConflictError as exc:
         if scope.app_id and exc.code == "sandbox_unavailable":
             raise StateConflictError("当前 APP 终端用户的运行环境异常，请联系部署管理员恢复", code=exc.code) from None
         raise
-    generation, sandbox_id = instance
-    installation = hashlib.sha256(sandbox_id.encode()).hexdigest()
+    target = BrowserRequest(uid=scope.uid, identity=instance.identity, owner=None)
+    installation = instance.installation_id
 
     # 登记接口按预检版本比较并交换，准备 VM 期间发生换绑会返回冲突。
-    await require_browser_client(provider, scope.uid, generation)
-    guest = await browser_status(provider, scope.uid, generation)
     if guest.status != "unbound" and (
         guest.browser_origin != settings.public_origin
         or binding is None
@@ -161,14 +158,14 @@ async def _provision(scope: ActorScope) -> ManagedBrowserStatus:
 
     if guest.status != "running" or not guest.matches(binding, settings):
         await _installation_access(scope, settings, instance=instance)
-        await start_browser(provider, scope.uid, generation, settings, binding, token=binding.bootstrap_token)
-    ready = await _wait_browser_online(provider, scope, instance, settings, binding)
+        await start_browser(client, target, settings, binding, token=binding.bootstrap_token)
+    ready = await _wait_browser_online(client, scope, target, settings, binding)
     await _installation_access(scope, settings, instance=instance)
     return ManagedBrowserStatus(device_id=binding.device_id, status="ready" if ready else "connecting")
 
 
 async def _wait_browser_online(
-    provider, scope: ActorScope, instance: tuple[int, str], settings: AbridgeConnection, binding: BrowserBinding
+    client: SandboxClient, scope: ActorScope, target: BrowserRequest, settings: AbridgeConnection, binding: BrowserBinding
 ) -> bool:
     """以内外两端对同一设备和版本的确认判定就绪。"""
     loop = asyncio.get_running_loop()
@@ -179,7 +176,7 @@ async def _wait_browser_online(
             raise StateConflictError("aBridge 托管浏览器登记已改变，请重试", code="abridge_managed_browser_stale")
         current.require_available()
         if current.status == "online":
-            guest = await browser_status(provider, scope.uid, instance[0])
+            guest = await browser_status(client, target)
             if guest.ready(current, settings):
                 return True
         if loop.time() >= deadline:
@@ -187,29 +184,30 @@ async def _wait_browser_online(
         await asyncio.sleep(0.5)
 
 
-async def _app_run_sandbox(scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> RegisteredSandbox:
-    """从当前 Run 复核执行身份、APP 权限及绑定的 VM，在签发前再次读取。"""
-    async with pg_manager.get_async_session_context() as db:
-        run = await AgentRunRepository(db).get_run_for_user(run_id, scope.uid)
-        if (
-            not scope.app_id
-            or scope.api_key_id is None
-            or run is None
-            or (run.app_id, run.api_key_id) != (scope.app_id, scope.api_key_id)
-            or run.status != "running"
-            or not worker_id
-            or run.worker_id != worker_id
-            or run.lease_expires_at is None
-            or run.lease_expires_at <= utc_now()
-        ):
-            raise PermissionDeniedError("托管浏览器需要当前执行身份和有效运行租约")
-        await _authorized_settings(db, scope, settings)
-        if get_sandbox_provider().backend != "cube":
-            raise PermissionDeniedError("当前运行环境不支持 Cube 托管浏览器", code="abridge_managed_browser_requires_cube")
-        sandbox = await registered_sandbox(db, scope.uid)
-        if sandbox is None:
-            raise StateConflictError("请先登记当前用户的托管浏览器", code="abridge_managed_browser_binding_missing")
-        return sandbox
+async def _require_app_run(db, scope: ActorScope, run_id: str, worker_id: str, settings: AbridgeConnection) -> None:
+    """核对 APP 权限和当前执行身份，租约核验放在最后。"""
+    await _authorized_settings(db, scope, settings)
+    run = await AgentRunRepository(db).get_run_for_user(run_id, scope.uid)
+    if (
+        not scope.app_id
+        or scope.api_key_id is None
+        or run is None
+        or (run.app_id, run.api_key_id) != (scope.app_id, scope.api_key_id)
+        or run.status != "running"
+        or run.runtime_cleanup_pending
+        or not worker_id
+        or run.worker_id != worker_id
+        or run.lease_expires_at is None
+        or run.lease_expires_at <= utc_now()
+    ):
+        raise PermissionDeniedError("托管浏览器需要当前执行身份和有效运行租约")
+
+
+async def _require_same_instance(uid: str, instance: BrowserInstance) -> None:
+    """已鉴权的请求在登记、启动和签发前确认仍是原安装。"""
+    current = await SandboxClient().inspect_browser(uid)
+    if current is None or current.identity != instance.identity:
+        raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
 
 
 async def _require_actor(db, scope: ActorScope) -> User:
@@ -235,16 +233,13 @@ async def _require_actor(db, scope: ActorScope) -> User:
 
 
 async def _installation_access(
-    scope: ActorScope, expected: AbridgeConnection | None = None, *, instance: tuple[int, str] | None = None
+    scope: ActorScope, expected: AbridgeConnection | None = None, *, instance: BrowserInstance | None = None
 ) -> tuple[AbridgeConnection, str]:
-    """读取当前授权和部署配置，后续调用可同时核对已选配置及 VM。"""
+    """首次访问先鉴权。后续写入前先等 Runner 核实安装，再核对当前授权。"""
+    if instance is not None:
+        await _require_same_instance(scope.uid, instance)
     async with pg_manager.get_async_session_context() as db:
-        current, username = await _authorized_settings(db, scope, expected)
-        if instance is not None:
-            sandbox = await registered_sandbox(db, scope.uid)
-            if sandbox is None or sandbox.identity != instance:
-                raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
-        return current, username
+        return await _authorized_settings(db, scope, expected)
 
 
 async def _authorized_settings(db, scope: ActorScope, expected: AbridgeConnection | None) -> tuple[AbridgeConnection, str]:

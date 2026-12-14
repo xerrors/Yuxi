@@ -42,6 +42,8 @@ cd Yuxi
 docker compose --profile container up --build -d
 ```
 
+The commands above use the stable release. On the current development branch, set `SANDBOX_BACKEND` in `.env` and run `docker compose up -d`.
+
 In Windows PowerShell, use `.\scripts\init.ps1` in place of `./scripts/init.sh`.
 
 To try the [v0.8.1.beta2 prerelease](https://github.com/xerrors/Yuxi/releases/tag/v0.8.1.beta2), use `v0.8.1.beta2` as the clone tag. [Full installation guide](https://xerrors.github.io/Yuxi/intro/quick-start) · [Production deployment and isolation](docs/advanced/deployment.md)

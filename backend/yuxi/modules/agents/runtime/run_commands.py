@@ -7,10 +7,12 @@ import json
 from uuid import NAMESPACE_URL, uuid5
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.infrastructure.worker_health import require_sandbox_consumer
-from yuxi.modules.agents.repositories.session_commands import COMMAND_CLAIM_WINDOW_SECONDS, SessionCommandRepository
+from yuxi.modules.agents.repositories.session_commands import SessionCommandRepository
 from yuxi.modules.agents.runtime.context import BaseContext
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.sandbox.command_result import ACTIVE_COMMAND_STATES, CommandReceipt
+from yuxi.modules.sandbox.models import COMMAND_CLAIM_WINDOW_SECONDS
+from yuxi.shared.errors import UpstreamError
 
 EXECUTE_TOOL_NAME = "execute"
 _DATABASE_TIMEOUT_SECONDS = 3
@@ -67,8 +69,8 @@ class RunCommands:
         """仅新登记依赖消费者就绪，已有许可仍可重放原结果。"""
         try:
             async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS):
-                await require_sandbox_consumer()
-        except (RuntimeError, TimeoutError) as exc:
+                await SandboxClient().prepare_command(self.scope[0])
+        except (UpstreamError, TimeoutError) as exc:
             async with asyncio.timeout(_DATABASE_TIMEOUT_SECONDS), pg_manager.get_async_session_context() as db:
                 if await SessionCommandRepository(db).registered_run_id(*self.scope, command_id) is not None:
                     return

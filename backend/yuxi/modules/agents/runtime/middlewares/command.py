@@ -11,8 +11,8 @@ from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
-from yuxi.modules.agents.repositories.session_commands import COMMAND_CLAIM_WINDOW_SECONDS
 from yuxi.modules.agents.runtime.run_commands import EXECUTE_TOOL_NAME, RunCommands, SandboxConsumerUnavailable
+from yuxi.modules.sandbox.models import COMMAND_CLAIM_WINDOW_SECONDS
 from yuxi.shared.errors import ResourceNotFoundError
 
 DEFAULT_EXECUTE_WAIT_SECONDS = 10

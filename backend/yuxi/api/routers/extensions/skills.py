@@ -1,14 +1,16 @@
 """Skills 管理路由"""
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_admin_user, get_db, get_required_user, get_superadmin_user
+from yuxi.infrastructure.http_disconnect import until_disconnected
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.extensions.skills.access import (
     get_allowed_skill_access_levels,
@@ -61,6 +63,7 @@ from yuxi.modules.extensions.skills.versions import (
 )
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions import normalize_permission_config, resolve_skill_permission
+from yuxi.shared.errors import StateConflictError, UpstreamError
 
 skills = APIRouter(prefix="/system/skills", tags=["skills"])
 user_skills = APIRouter(prefix="/skills", tags=["skills"])
@@ -192,57 +195,55 @@ async def create_uploaded_skill_draft_route(
         raise HTTPException(status_code=500, detail="解析上传 Skill 失败")
 
 
+@contextmanager
+def _remote_skill_errors(message: str):
+    """保留业务错误与断开信号，其他异常只记录类型，避免暴露远端输出。"""
+    try:
+        yield
+    except ValueError as exc:
+        _raise_from_value_error(exc)
+    except (HTTPException, StateConflictError, UpstreamError):
+        raise
+    except Exception as exc:
+        logger.error("{}，错误类型为 {}", message, type(exc).__name__)
+        raise HTTPException(status_code=500, detail=message) from None
+
+
 @user_skills.post("/remote/list")
 async def list_remote_skills_route(
+    request: Request,
     payload: RemoteSkillSourceRequest,
-    _current_user: User = Depends(get_required_user),
+    current_user: User = Depends(get_required_user),
 ):
-    try:
-        return {"success": True, "data": await list_remote_skills(payload.source, uid=str(_current_user.uid))}
-    except ValueError as e:
-        _raise_from_value_error(e)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to list remote skills from '{payload.source}': {e}")
-        raise HTTPException(status_code=500, detail="获取远程 skills 列表失败")
+    with _remote_skill_errors("获取远程 skills 列表失败"):
+        data = await until_disconnected(request, list_remote_skills(payload.source, uid=str(current_user.uid)))
+        return {"success": True, "data": data}
 
 
 @user_skills.post("/remote/search")
-async def search_remote_skills_route(payload: RemoteSkillSearchRequest, _current_user: User = Depends(get_required_user)):
-    try:
-        return {"success": True, "data": await search_remote_skills(payload.query, uid=str(_current_user.uid))}
-    except ValueError as e:
-        _raise_from_value_error(e)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to search remote skills with query '{payload.query}': {e}")
-        raise HTTPException(status_code=500, detail="搜索远程 skills 失败")
+async def search_remote_skills_route(
+    request: Request,
+    payload: RemoteSkillSearchRequest,
+    current_user: User = Depends(get_required_user),
+):
+    with _remote_skill_errors("搜索远程 skills 失败"):
+        data = await until_disconnected(request, search_remote_skills(payload.query, uid=str(current_user.uid)))
+        return {"success": True, "data": data}
 
 
 @user_skills.post("/remote/prepare")
 async def prepare_remote_skills_route(
+    request: Request,
     payload: RemoteSkillPrepareRequest,
     current_user: User = Depends(get_required_user),
 ):
-    try:
-        data = await create_remote_skill_draft(
-            source=payload.source,
-            skills=payload.skills,
-            operator=current_user,
-        )
+    with _remote_skill_errors("解析远程 Skills 失败"):
+        draft = create_remote_skill_draft(source=payload.source, skills=payload.skills, operator=current_user)
+        data = await until_disconnected(request, draft)
         allowed = get_allowed_skill_access_levels(current_user)
         data["allowed_access_levels"] = allowed
         data["default_share_config"] = normalize_skill_share_config(None, operator_uid=current_user.uid, allowed_access_levels=set(allowed))
         return {"success": True, "data": data}
-    except ValueError as e:
-        _raise_from_value_error(e)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to prepare remote skills from '{payload.source}': {e}")
-        raise HTTPException(status_code=500, detail="解析远程 Skills 失败")
 
 
 @user_skills.post("/install-drafts/{draft_id}/confirm")

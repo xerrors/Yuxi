@@ -63,7 +63,7 @@ PostgreSQL 保存状态，前端通过 SSE 获取过程
 
 ## 部署与沙盒
 
-开发环境和单机部署使用 Docker Compose，默认启动知识库、图谱和评估所需的完整拓扑。应用默认通过 Container runner 为每个 Run 提供临时执行容器。需要持久用户 VM 和强隔离时显式选择 Cube，执行节点要求 Linux/KVM。部署边界见[生产部署](../advanced/deployment.md)与[Container 沙盒](../advanced/container-sandbox.md)。
+开发环境和单机部署使用 Docker Compose，默认启动知识库、图谱和评估所需的完整拓扑。应用默认通过 Container runner 为每个会话提供临时执行容器。需要持久用户 VM 和强隔离时显式选择 Cube，执行节点要求 Linux/KVM。部署边界见[生产部署](../advanced/deployment.md)与[Container 沙盒](../advanced/container-sandbox.md)。
 
 开发环境和默认服务拓扑以仓库根目录的 [ARCHITECTURE.md](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md) 与 [docker-compose.yml](https://github.com/xerrors/Yuxi/blob/main/docker-compose.yml) 为准。
 

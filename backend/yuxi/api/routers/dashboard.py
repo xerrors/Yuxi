@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db, get_superadmin_user
 from yuxi.modules.identity.models import User
-from yuxi.modules.sandbox.services.environment import get_vm_stats
+from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.system.services.dashboard import DashboardService
 
 dashboard = APIRouter(prefix="/dashboard", tags=["Dashboard"])
@@ -24,8 +24,9 @@ class UserActivityStats(BaseModel):
 
 
 class VmStats(BaseModel):
-    """执行节点实时 VM 数量。"""
+    """运行环境实时计数，保留已发布的计数字段名。"""
 
+    scope: Literal["node", "deployment"]
     active_vms: int
     total_vms: int
 
@@ -234,8 +235,8 @@ async def get_user_activity_stats(
 
 @dashboard.get("/stats/vms", response_model=VmStats)
 async def get_dashboard_vm_stats(current_user: User = Depends(get_superadmin_user)):
-    """只向超级管理员返回实时计数，不触发 VM 生命周期动作。"""
-    return await get_vm_stats()
+    """只向超级管理员返回统计范围与实时计数，不触发环境生命周期动作。"""
+    return await SandboxClient().vm_stats()
 
 
 @dashboard.get("/stats/tools", response_model=ToolCallStats)

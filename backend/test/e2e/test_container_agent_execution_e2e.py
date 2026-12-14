@@ -72,10 +72,11 @@ OFFLINE_CHAT_REPLIES = {
 }
 
 
-@pytest.mark.skipif(os.getenv("SANDBOX_BACKEND") == "cube", reason="临时容器身份只适用于 Container")
 async def test_agent_execute_reuses_session_container(container_agent):
     """真实 Agent 跨 Run 保留会话容器内的临时文件。"""
     client, headers, slug, replay = container_agent
+    if replay.backend == "cube":
+        pytest.skip("临时容器身份只适用于 Container")
     consumed = await start_turn(client, headers, slug, f"Use the terminal to run exactly this command: `{COMMAND}`. Then reply {DONE}.")
     thread_id = consumed["thread_id"]
     assert await asyncio.to_thread(replay.started.wait, 60), "旧 Run 未执行命令并到达模型安全点"
@@ -100,7 +101,7 @@ async def test_agent_execute_reuses_session_container(container_agent):
     file_response = await viewer_file(client, headers, thread_id, "e2e.txt")
     assert file_response.status_code == 200, file_response.text
     assert file_response.json()["content"] == MARKER
-    await wait_sandbox_idle(client, headers)
+    await wait_sandbox_idle(client, headers, expected_backend="container")
     containers = await viewer_file(client, headers, thread_id, "containers.txt")
     assert containers.status_code == 200, containers.text
     identities = containers.json()["content"].splitlines()
@@ -123,7 +124,7 @@ async def test_agent_execute_reuses_session_container(container_agent):
 
 
 @pytest.mark.skipif(
-    os.getenv("CONTAINER_E2E_RUNNER_OFFLINE") != "1" or os.getenv("SANDBOX_BACKEND", "container") != "container",
+    os.getenv("CONTAINER_E2E_RUNNER_OFFLINE") != "1",
     reason="需要显式配置 Runner 离线的 Container E2E 部署",
 )
 async def test_pure_chat_dispatches_with_container_runner_offline(container_agent):
@@ -133,7 +134,7 @@ async def test_pure_chat_dispatches_with_container_runner_offline(container_agen
     assert ready.status_code == 200, ready.text
     assert ready.json()["degraded"] and ready.json()["components"]["sandbox"]["status"] == "error", ready.text
     sandbox = await client.get("/api/user/sandbox", headers=headers)
-    assert sandbox.status_code == 200 and sandbox.json()["error"] == "容器执行服务不可用，无法读取任务环境", sandbox.text
+    assert sandbox.status_code == 502 and sandbox.json()["detail"] == "沙盒服务暂不可用，请稍后重试", sandbox.text
 
     first = await start_turn(client, headers, slug, OFFLINE_CHAT_FIRST)
     thread_id, turn_id = first["thread_id"], first["turn_id"]
@@ -242,7 +243,10 @@ async def test_background_command_continues_after_turn_and_is_read_next_turn(con
         assert output_text(answered["yuxi"]["output"]) == f"测试失败，退出码 7，{FAILURE}"
         connection = await asyncpg.connect(postgres_dsn())
         try:
-            saved = await connection.fetchrow("SELECT output, truncated, exit_code FROM session_commands WHERE id=$1", replay.command_id)
+            saved = await connection.fetchrow(
+                "SELECT output, truncated, exit_code FROM session_commands JOIN sandbox_executions USING (id) WHERE id=$1",
+                replay.command_id,
+            )
         finally:
             await connection.close()
         assert saved["exit_code"] == 7 and not saved["truncated"] and len(saved["output"]) > 18000
@@ -426,7 +430,8 @@ async def test_sandbox_commands_in_parallel(container_agent, scenario, expected)
         connection = await asyncpg.connect(postgres_dsn())
         try:
             rows = await connection.fetch(
-                "SELECT status,output_position,claimed_at,executor_id,cleanup_pending FROM session_commands WHERE run_id=$1",
+                "SELECT status,output_position,claimed_at,executor_id,cleanup_pending "
+                "FROM session_commands JOIN sandbox_executions USING (id) WHERE run_id=$1",
                 consumed["run_id"],
             )
         finally:
@@ -737,16 +742,19 @@ def replay_server():
         thread.join(timeout=5)
 
 
-async def wait_sandbox_idle(client: httpx.AsyncClient, headers: dict) -> dict:
+async def wait_sandbox_idle(client: httpx.AsyncClient, headers: dict, *, expected_backend: str | None = None) -> dict:
     """确认命令已经收尾，允许沙盒继续保温。"""
     async with asyncio.timeout(60):
         while True:
             response = await client.get("/api/user/sandbox", headers=headers)
             assert response.status_code == 200, response.text
             value = response.json()
-            assert value.get("backend") == os.getenv("SANDBOX_BACKEND", "container"), value
+            assert value.get("backend") in {"container", "cube"}, value
+            if expected_backend is not None:
+                assert value["backend"] == expected_backend, value
+            assert value.get("error") is None, value
             expected = {"not_created", "running"} if value["backend"] == "container" else {"running", "paused"}
-            if not value.get("active_runs") and not value.get("busy") and value.get("state") in expected:
+            if not value.get("busy") and value.get("state") in expected:
                 return value
             await asyncio.sleep(0.25)
 
@@ -765,9 +773,11 @@ async def container_agent(replay_server):
         assert login.status_code == 200, login.text
         headers = {"Authorization": "Bearer " + login.json()["access_token"]}
         try:
-            status = await client.get("/api/user/sandbox", headers=headers)
-            assert status.status_code == 200, status.text
-            assert status.json().get("backend") == os.getenv("SANDBOX_BACKEND", "container"), status.text
+            if os.getenv("CONTAINER_E2E_RUNNER_OFFLINE") != "1":
+                status = await client.get("/api/user/sandbox", headers=headers)
+                assert status.status_code == 200, status.text
+                replay.backend = status.json().get("backend")
+                assert replay.backend in {"container", "cube"}, status.text
 
             provider = await client.post(
                 "/api/system/model-providers",

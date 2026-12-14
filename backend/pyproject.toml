@@ -13,7 +13,6 @@ dependencies = [
     "uvicorn[standard]>=0.34.2",
     "arq>=0.26.3",
     "croniter>=6.0.0",
-    "cubesandbox==0.7.3",
     "aiofiles>=24.1.0",
     "aiohttp>=3.14.4",
     "argon2-cffi>=25.1.0",

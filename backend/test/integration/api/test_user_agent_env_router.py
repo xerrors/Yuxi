@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-
 import pytest
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -49,10 +47,13 @@ async def test_agent_env_rejects_invalid_keys(test_client, standard_user):
 
 
 @pytest.mark.self_managed_resources
-@pytest.mark.skipif(os.getenv("SANDBOX_BACKEND", "container").strip().lower() != "container", reason="requires Container backend")
 async def test_container_agent_env_verifies_actual_shell_and_returns_only_matches(test_client, standard_user):
     """执行新 Shell，实际执行标识覆盖同名用户变量。"""
     headers = standard_user["headers"]
+    status = await test_client.get("/api/user/sandbox", headers=headers)
+    assert status.status_code == 200, status.text
+    if status.json()["backend"] != "container":
+        pytest.skip("只有 Container 会注入容器执行标识")
     secret = "verify-密钥 '$HOME'\nsecond line"
     saved = await test_client.put(
         AGENT_ENV_PATH,

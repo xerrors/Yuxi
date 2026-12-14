@@ -40,3 +40,17 @@ async def drop_isolated_schema(schema: str, admin_engine, scoped_engine) -> None
     async with admin_engine.begin() as connection:
         await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
     await admin_engine.dispose()
+
+
+async def create_legacy_sandbox_commands(conn):
+    """用 v2/v3 的旧同步操作表替换空执行表，调用前需移除对话命令的外键。"""
+    await conn.execute(text("DROP TABLE sandbox_executions"))
+    await conn.execute(
+        text("""
+            CREATE TABLE sandbox_commands (
+                id VARCHAR(64) PRIMARY KEY, uid VARCHAR(128) NOT NULL REFERENCES user_sandboxes(uid),
+                generation INTEGER NOT NULL, run_id VARCHAR(64), owner VARCHAR(128), kind VARCHAR(16) NOT NULL,
+                pgid INTEGER, phase VARCHAR(16) NOT NULL, deadline TIMESTAMPTZ NOT NULL
+            )
+        """)
+    )

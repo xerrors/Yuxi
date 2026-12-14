@@ -56,7 +56,8 @@ def test_env_overrides_create_selected_file_and_preserve_secrets_on_rerun(tmp_pa
     assert values["TAVILY_API_KEY"] == "test-search-key"
     assert values["SANDBOX_BACKEND"] == "container"
     assert len(values["SANDBOX_RUNNER_TOKEN"]) >= 32
-    assert "--profile container" in result.stdout
+    assert "--profile" not in result.stdout
+    assert "docker compose --env-file .env.prod -f docker-compose.yml up -d" in result.stdout
     assert len(values["JWT_SECRET_KEY"]) >= 32
     assert values["JWT_SECRET_KEY"] != values["API_KEY_DERIVATION_SECRET"]
     assert not (tmp_path / ".env").exists()
@@ -99,26 +100,16 @@ def test_invalid_existing_secret_is_not_rotated(tmp_path):
     assert read_env(tmp_path)["JWT_SECRET_KEY"] == "short"
 
 
-def test_production_generates_credentials_and_requires_cube_address(tmp_path):
-    """生产初始化生成服务凭据并要求执行节点地址。"""
+def test_production_generates_credentials_for_same_host_cube(tmp_path):
+    """生产初始化默认连接同机节点，两种后端使用同一认证流程。"""
     result = run_init(tmp_path, YUXI_ENV="production", SANDBOX_BACKEND="cube", SILICONFLOW_API_KEY="test-key")
-    assert result.returncode != 0
-    assert "CUBE_API_URL" in result.stderr
-    result = run_init(
-        tmp_path,
-        YUXI_ENV="production",
-        CUBE_API_URL="http://node:3000",
-        CUBE_PROXY_NODE_IP="node",
-        CUBE_NODE_USER_DATA_DIR="/data/shared/production/threads",
-        CUBE_NODE_SKILL_PROJECTION_DIR="/data/shared/production/skills",
-    )
     assert result.returncode == 0, result.stdout + result.stderr
     values = read_env(tmp_path)
     for name in ["POSTGRES_PASSWORD", "NEO4J_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY"]:
         assert len(values[name]) >= 32
     assert values["YUXI_ENV"] == "production"
     assert values["SANDBOX_BACKEND"] == "cube"
-    assert "SANDBOX_RUNNER_TOKEN" not in values
+    assert len(values["SANDBOX_RUNNER_TOKEN"]) >= 32
 
 
 @pytest.mark.parametrize("filename", ["docker-compose.yml", "docker-compose.prod.yml"])
@@ -141,8 +132,9 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
         YUXI_ENV="production" if ".prod." in filename else "development",
         SANDBOX_BACKEND="cube",
         SILICONFLOW_API_KEY="test-key",
-        CUBE_API_URL="http://node:3000",
-        CUBE_PROXY_NODE_IP="node",
+        CUBE_ENDPOINT="http://node:3000" if paths else "",
+        CUBE_PROXY_NODE_IP="proxy" if paths else "",
+        CUBE_API_KEY="test-cube-key",
         **overrides,
     )
     assert result.returncode == 0, result.stderr
@@ -155,8 +147,6 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
             str(env_file),
             "-f",
             str(project_root() / filename),
-            "--profile",
-            "cube",
             "config",
             "--format",
             "json",
@@ -178,17 +168,30 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
     mounts = {volume["target"]: volume for volume in runner["volumes"]}
     assert runner["environment"]["YUXI_USER_DATA_DIR"] in mounts
     assert mounts[runner["environment"]["YUXI_SKILL_PROJECTION_DIR"]]["read_only"]
-    assert "queue-network" in runner["networks"]
+    assert "SANDBOX_CONTAINER_IMAGE" not in runner["environment"]
+    assert_runner_readiness(services)
     assert all("docker.sock" not in volume["target"] for volume in runner["volumes"])
     assert "yuxi_sandbox:" in runner["environment"]["POSTGRES_URL"]
-    assert "SANDBOX_RUNNER_TOKEN" not in runner["environment"]
     assert "YUXI_ENCRYPTION_KEY" not in runner["environment"]
-    for name in ("api", "worker", "app-init", "sandbox-runner"):
-        env = services[name]["environment"]
-        assert env["CUBE_NODE_USER_DATA_DIR"] == (f"{paths}/threads" if paths else "/data/shared/yuxi/threads")
-        assert env["CUBE_NODE_SKILL_PROJECTION_DIR"] == (f"{paths}/skills" if paths else "/data/shared/yuxi/skill-projections")
-        assert env["CUBE_PROXY_PORT_HTTP"] == "80"
-        assert env["CUBE_TEMPLATE_ID"] == "yuxi-user"
+    env = runner["environment"]
+    assert env["CUBE_ENDPOINT"] == ("http://node:3000" if paths else "http://host.docker.internal:3000")
+    assert env["CUBE_PROXY_NODE_IP"] == ("proxy" if paths else "")
+    assert env["CUBE_API_KEY"] == "test-cube-key"
+    assert env["CUBE_NODE_USER_DATA_DIR"] == (f"{paths}/threads" if paths else "/data/shared/yuxi/threads")
+    assert env["CUBE_NODE_SKILL_PROJECTION_DIR"] == (f"{paths}/skills" if paths else "/data/shared/yuxi/skill-projections")
+    assert env["CUBE_PROXY_PORT_HTTP"] == "80"
+    assert env["CUBE_TEMPLATE_ID"] == "yuxi-user"
+    token = env["SANDBOX_RUNNER_TOKEN"]
+    assert len(token) >= 32
+    assert services["app-init"]["environment"]["SANDBOX_BACKEND"] == "cube"
+    for name in ("api", "worker", "app-init"):
+        app = services[name]["environment"]
+        assert not any(value for key, value in app.items() if key.startswith("CUBE_"))
+        if name != "app-init":
+            assert not app.get("SANDBOX_BACKEND")
+            assert not app.get("SANDBOX_POSTGRES_PASSWORD")
+            assert not app.get("SANDBOX_POSTGRES_URL")
+            assert app["SANDBOX_RUNNER_TOKEN"] == token
 
 
 def test_container_backend_generates_runner_token_in_development(tmp_path):
@@ -198,14 +201,41 @@ def test_container_backend_generates_runner_token_in_development(tmp_path):
     assert len(read_env(tmp_path)["SANDBOX_RUNNER_TOKEN"]) >= 32
 
 
-def test_default_container_initialization_renders_complete_compose(tmp_path):
-    """默认初始化配合文档启动参数，为应用和 runner 注入同一认证与后端。"""
+def assert_runner_readiness(services):
+    """就绪探针在容器内读取令牌，Runner 仅需与应用和数据库互通。"""
+    runner = services["sandbox-runner"]
+    for name in ("postgres", "api", "worker"):
+        assert set(runner["networks"]) & set(services[name]["networks"])
+    assert not runner.get("profiles")
+    assert "queue-network" not in runner["networks"]
+    assert "redis" not in runner["depends_on"]
+    assert "REDIS_URL" not in runner["environment"]
+    kind, command = runner["healthcheck"]["test"]
+    assert kind == "CMD-SHELL"
+    assert "/v1/ready" in command and "SANDBOX_RUNNER_TOKEN" in command
+    assert "-H @-" in command
+    assert runner["environment"]["SANDBOX_RUNNER_TOKEN"] not in command
+
+
+@pytest.mark.parametrize("filename", ["docker-compose.yml", "docker-compose.prod.yml"])
+def test_default_container_initialization_renders_complete_compose(tmp_path, filename):
+    """默认初始化配合文档启动参数，为应用和 runner 注入同一认证。"""
     import json
     import shutil
 
     if not shutil.which("docker"):
         pytest.skip("需要 Docker Compose 命令验证默认部署")
-    result = run_init(tmp_path, SILICONFLOW_API_KEY="test-key")
+    production = ".prod." in filename
+    overrides = (
+        {
+            "YUXI_ENV": "production",
+            "SANDBOX_CONTAINER_IMAGE": "registry.example/yuxi-sandbox:0.8.0",
+            "SANDBOX_CONTAINER_IMAGE_DIGEST": "sha256:" + "a" * 64,
+        }
+        if production
+        else {}
+    )
+    result = run_init(tmp_path, SILICONFLOW_API_KEY="test-key", **overrides)
     assert result.returncode == 0, result.stderr
     env_file = tmp_path / ".env.prod"
     rendered = subprocess.run(
@@ -215,9 +245,7 @@ def test_default_container_initialization_renders_complete_compose(tmp_path):
             "--env-file",
             str(env_file),
             "-f",
-            str(project_root() / "docker-compose.yml"),
-            "--profile",
-            "container",
+            str(project_root() / filename),
             "config",
             "--format",
             "json",
@@ -233,6 +261,8 @@ def test_default_container_initialization_renders_complete_compose(tmp_path):
     Fernet(values["YUXI_ENCRYPTION_KEY"].encode())
     assert len(values["SANDBOX_POSTGRES_PASSWORD"]) == 64
     runner = services["sandbox-runner"]
+    assert_runner_readiness(services)
+    assert ("build" in services["sandbox-image"]) is not production
     assert runner["user"] == "0:0"
     assert "sandbox-image" in runner["depends_on"]
     assert any(volume["target"] == "/var/run/docker.sock" for volume in runner["volumes"])
@@ -242,7 +272,8 @@ def test_default_container_initialization_renders_complete_compose(tmp_path):
     for name in ("api", "worker", "sandbox-runner"):
         assert services[name]["environment"]["SANDBOX_RUNNER_TOKEN"] == token
     for name in ("api", "worker"):
-        assert services[name]["environment"]["SANDBOX_BACKEND"] == "container"
+        assert not services[name]["environment"].get("SANDBOX_BACKEND")
+    assert runner["environment"]["SANDBOX_BACKEND"] == "container"
     assert services["sandbox-image"]["image"] == services["sandbox-runner"]["environment"]["SANDBOX_CONTAINER_IMAGE"]
 
 

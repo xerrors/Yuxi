@@ -44,7 +44,7 @@ $Images = @(
 # MinIO 的官方镜像已不再公开分发，改为按仓库内 Dockerfile 构建后再导出。
 # 镜像名从 Compose 解析而不是拼装：它跟随 .env 里的 COMPOSE_PROJECT_NAME，与 docker compose up 实际
 # 使用的名字一致；硬编码会在用户改过项目名时导出另一个 tag，目标机器上只能现场构建，离线环境直接失败。
-docker compose --profile container build minio storage-init sandbox-image
+docker compose --profile offline-export build minio storage-init sandbox-image
 if ($LASTEXITCODE -ne 0) {
     Write-Host "❌ 镜像构建失败" -ForegroundColor Red
     exit 1
@@ -60,7 +60,7 @@ if ($LASTEXITCODE -ne 0 -or -not $StorageImage) {
     Write-Host "❌ 未能从 Compose 配置解析出 storage-init 镜像名" -ForegroundColor Red
     exit 1
 }
-$SandboxImage = docker compose --profile container config --images sandbox-image
+$SandboxImage = docker compose --profile offline-export config --images sandbox-image
 if ($LASTEXITCODE -ne 0 -or -not $SandboxImage) {
     Write-Host "❌ 未能从 Compose 配置解析出 sandbox 镜像名" -ForegroundColor Red
     exit 1

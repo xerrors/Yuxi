@@ -83,7 +83,7 @@ Skill 不接受 `tool_dependencies`、`mcp_dependencies`、`skill_dependencies` 
 
 ```bash
 install -d -m 700 ./migration
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps \
   -v "$PWD/migration:/migration" api uv run --no-sync --no-dev python -m yuxi.migrations.agent_plugins \
   export /migration/agent-plugins --legacy-builtin deepwiki-official
 ```
@@ -102,14 +102,14 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml --profile contain
 ### 应用与回读
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run --rm --no-deps \
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps \
   -v "$PWD/migration:/migration" api uv run --no-sync --no-dev python -m yuxi.migrations.agent_plugins \
   apply /migration/agent-plugins
 ```
 
-应用命令在锁内复核源数据、Skill 内容、部署声明与审阅计划。命令转换受影响的 Skill、智能体和会话配置，完成目标版本需要的业务表结构升级，并在同一数据库事务登记 business 3。历史 Input、Run manifest、Skill 历史版本及个人 MCP 凭证保留。会话协作插件沿用原有选择。
+应用命令在锁内复核源数据、Skill 内容、部署声明与审阅计划。命令转换受影响的 Skill、智能体和会话配置，完成目标版本需要的业务表结构升级，并在同一数据库事务登记 business 4。历史 Input、Run manifest、Skill 历史版本及个人 MCP 凭证保留。会话协作插件沿用原有选择。
 
-回读域版本应为 business 3 / knowledge 2。该版本可重复执行 `apply`。按[迁移后恢复服务](../advanced/deployment.md#迁移后恢复服务)启动目标版本，用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前成套备份及旧代码。
+回读域版本应为 business 4 / knowledge 2。该版本可重复执行 `apply`。按[迁移后恢复服务](../advanced/deployment.md#迁移后恢复服务)启动目标版本，用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前成套备份及旧代码。
 
 ## 安装方式
 

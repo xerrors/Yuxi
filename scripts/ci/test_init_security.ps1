@@ -64,7 +64,10 @@ function Invoke-SandboxInitialization([string]$ExtraEnv = "") {
         Set-Content -Path (Join-Path $caseDirectory ".env") -Value $content -Encoding utf8NoBOM
         Push-Location $caseDirectory
         try {
-            & $InitScript *> $null
+            $output = & $InitScript *>&1
+            if (($output -join " ") -notmatch "docker compose up -d" -or ($output -join " ") -match "--profile") {
+                throw "Startup should use only SANDBOX_BACKEND"
+            }
             $first = Get-Content .env -Raw
             & $InitScript *> $null
             if ((Get-Content .env -Raw) -ne $first) { throw "Repeated initialization changed existing configuration" }
@@ -82,10 +85,10 @@ if ($containerEnv -notmatch '(?m)^SANDBOX_BACKEND=container\r?$' -or $containerE
     throw "Default initialization must select container and persist a runner token"
 }
 $cubeEnv = Invoke-SandboxInitialization "SANDBOX_BACKEND=cube"
-if ($cubeEnv -notmatch '(?m)^SANDBOX_BACKEND=cube\r?$' -or $cubeEnv -match 'SANDBOX_RUNNER_TOKEN=') {
-    throw "Explicit Cube selection must be preserved without a container token"
+if ($cubeEnv -notmatch '(?m)^SANDBOX_BACKEND=cube\r?$' -or $cubeEnv -notmatch '(?m)^SANDBOX_RUNNER_TOKEN=[a-f0-9]{64}\r?$') {
+    throw "Explicit Cube selection must persist a runner token"
 }
-foreach ($invalid in @("SANDBOX_BACKEND=invalid", "SANDBOX_BACKEND=container`nSANDBOX_RUNNER_TOKEN=short")) {
+foreach ($invalid in @("SANDBOX_BACKEND=invalid", "SANDBOX_BACKEND=container`nSANDBOX_RUNNER_TOKEN=short", "SANDBOX_BACKEND=cube`nSANDBOX_RUNNER_TOKEN=short")) {
     $rejected = $false
     try { Invoke-SandboxInitialization $invalid | Out-Null } catch {
         if ($_.Exception.Message -notmatch 'SANDBOX_BACKEND|SANDBOX_RUNNER_TOKEN') { throw }
