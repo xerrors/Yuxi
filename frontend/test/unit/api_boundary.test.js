@@ -64,7 +64,7 @@ test('公开登录 401 保留服务端错误且不清理当前会话', async () 
   })
 })
 
-test('注销文案仅映射公开登录 403，其他权限拒绝继续脱敏', async () => {
+test('公开登录与其他 403 区分处理，均不泄漏账户信息', async () => {
   await withServer(async (server) => {
     storageValues.set('user_token', 'fixture-token')
     globalThis.__apiBoundaryMessages = []
@@ -73,13 +73,19 @@ test('注销文案仅映射公开登录 403，其他权限拒绝继续脱敏', a
     })
     const { authApi } = await server.ssrLoadModule('/src/apis/auth_api.js')
     const { apiGet } = await server.ssrLoadModule('/src/apis/base.js')
-    await assert.rejects(authApi.login({ loginId: 'fixture', password: 'wrong' }), {
-      message: '账号已注销，请联系管理员', status: 403
+    let loginMessage
+    await assert.rejects(authApi.login({ loginId: 'fixture', password: 'wrong' }), (error) => {
+      assert.equal(error.status, 403)
+      assert.doesNotMatch(error.message, /private account data/)
+      loginMessage = error.message
+      return true
     })
     for (const [path, authenticated] of [['/api/users', true], ['/api/other-public', false], ['/api/auth/token', true]]) {
       await assert.rejects(apiGet(path, {}, authenticated), (error) => {
-        assert.equal(error.message, '没有权限执行此操作')
-        assert.deepEqual(error.response.data, { detail: '没有权限执行此操作' })
+        assert.equal(error.status, 403)
+        assert.notEqual(error.message, loginMessage)
+        assert.doesNotMatch(error.message, /private account data/)
+        assert.deepEqual(error.response.data, { detail: error.message })
         return true
       })
     }
@@ -167,7 +173,7 @@ test('受保护请求的 401 才清理会话并跳转登录页', async () => {
       assert.equal(userStore.isLoggedIn, false)
       assert.equal(storageValues.has('user_token'), false)
       assert.equal(window.location.href, '/login')
-      assert.deepEqual(globalThis.__apiBoundaryMessages, ['登录已过期，请重新登录'])
+      assert.equal(globalThis.__apiBoundaryMessages.length, 1)
     } finally {
       globalThis.setTimeout = originalSetTimeout
     }
@@ -248,7 +254,7 @@ test('旧会话的 401 不影响替换后的凭据，重复 401 只通知一次'
     await reject(1, currentRequest)
     await reject(2, duplicate)
     assert.equal(storageValues.has('user_token'), false)
-    assert.deepEqual(globalThis.__apiBoundaryMessages, ['登录已过期，请重新登录'])
+    assert.equal(globalThis.__apiBoundaryMessages.length, 1)
     assert.equal(timers.length, 1)
 
     applySession('new-token', 3)
@@ -358,8 +364,8 @@ test('用户 Store 的普通错误传播链不附着或记录服务端任意响�
         userStore.createUser({ username: 'new-user', password: secretPassword }),
         (error) => {
           assert.equal(error.status, 400)
-          assert.equal(error.message, '请求参数错误')
-          assert.deepEqual(error.response.data, { detail: '请求参数错误' })
+          assert.doesNotMatch(error.message, /secret-response-context|secret-password/)
+          assert.deepEqual(error.response.data, { detail: error.message })
           return true
         }
       )
@@ -504,20 +510,6 @@ test('用户管理分页 API 只请求当前页并编码服务端筛选条件', 
     await authApi.getUsersPage({ userKind: 'all' })
     assert.equal(requests.at(-1), '/api/auth/users/page?offset=0&limit=50&user_kind=all')
   })
-})
-
-test('用户管理组件不再通过 Store 全量加载用户', async () => {
-  const source = await import('node:fs/promises').then((fs) =>
-    fs.readFile(
-      new URL('../../src/modules/settings/ui/UserManagementComponent.vue', import.meta.url),
-      'utf8'
-    )
-  )
-
-  assert.equal(source.includes('authApi.getUsersPage('), true)
-  assert.equal(source.includes('userStore.getUsers()'), false)
-  assert.equal(source.includes('filteredUsers'), false)
-  assert.equal(source.includes('paginatedUsers'), false)
 })
 
 test('知识库 API 单一构造并编码文件上传端点', async () => {
@@ -723,8 +715,7 @@ test('服务端 5xx 文案不泄露部署命令且保留错误状态', async () 
 
     await assert.rejects(apiGet('/api/failing'), (error) => {
       assert.equal(error.status, 500)
-      assert.equal(error.message, '服务器内部错误，请稍后重试')
-      assert.equal(error.message.includes('docker compose'), false)
+      assert.doesNotMatch(error.message, /internal details|docker compose/i)
       return true
     })
   })

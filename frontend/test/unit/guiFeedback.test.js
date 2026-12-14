@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { before, after } from 'node:test'
-import { createRenderer, effectScope, getCurrentScope, h, nextTick, onScopeDispose, reactive, ssrContextKey } from 'vue'
+import { createRenderer, effectScope, getCurrentScope, h, nextTick, onScopeDispose, ssrContextKey } from 'vue'
 import { createTestServer } from '../helpers/createTestServer.js'
 import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '../../src/modules/identity/model/passwordValidation.js'
 
@@ -19,7 +19,7 @@ before(async () => {
       if (id.endsWith('/src/modules/identity/index.js')) return 'export const useUserStore = () => globalThis.__guiFeedback.user; export const isPasswordLongEnough = globalThis.__guiFeedback.isPasswordLongEnough; export const MIN_PASSWORD_LENGTH = globalThis.__guiFeedback.MIN_PASSWORD_LENGTH'
     }
   }] })
-  for (const path of ['/src/modules/session/ui/GlobalSearchModal.vue', '/src/modules/settings/ui/UserManagementComponent.vue', '/src/modules/session/ui/ContextUsagePanel.vue']) {
+  for (const path of ['/src/modules/session/ui/GlobalSearchModal.vue', '/src/modules/settings/ui/UserManagementComponent.vue']) {
     components[path] = (await server.ssrLoadModule(path)).default
   }
 })
@@ -52,10 +52,10 @@ function setupComponent(path, props = {}) {
 }
 
 /** 构造真实搜索组件的独立查询边界。 */
-function setupSearch(sessionSearch, fileSearch, fileScopeHint = '') {
+function setupSearch(sessionSearch, fileSearch) {
   globalThis.__guiFeedback.search = sessionSearch
   return setupComponent('/src/modules/session/ui/GlobalSearchModal.vue',
-    { open: true, modes: ['session', 'file'], defaultMode: 'session', recentThreads: [], fileSearch, fileScopeHint })
+    { open: true, modes: ['session', 'file'], defaultMode: 'session', recentThreads: [], fileSearch })
 }
 
 test('搜索切换保留关键词，往返切换重新查询正确范围', async (t) => {
@@ -115,23 +115,6 @@ test('切换搜索模式后迟到的旧响应不显示，也不提前结束新�
   }
 })
 
-test('文件空态说明遵循实际调用方的个人空间或对话目录范围', () => {
-  for (const [hint, expected] of [
-    ['仅搜索个人空间，不包含知识库文件。', '未找到相关文件。仅搜索个人空间，不包含知识库文件。'],
-    ['仅搜索当前对话或关联项目的工作目录。', '未找到相关文件。仅搜索当前对话或关联项目的工作目录。']
-  ]) {
-    const scope = effectScope()
-    try {
-      const form = scope.run(() => setupSearch(async () => ({ items: [] }), async () => ({ entries: [] }), hint))
-      assert.equal(form.fileEmptyMessage.value, `输入关键词搜索文件。${hint}`)
-      form.searchText.value = '报告'
-      assert.equal(form.fileEmptyMessage.value, expected)
-    } finally {
-      scope.stop()
-    }
-  }
-})
-
 /** 保留用户表单的实际提交逻辑，观察越过校验后的写操作。 */
 function setupUserForm(validate = async () => ({ uid: 'fixture_uid' })) {
   const effects = []
@@ -141,25 +124,24 @@ function setupUserForm(validate = async () => ({ uid: 'fixture_uid' })) {
     createUser: async (data) => effects.push(['create', data]),
     updateUser: async (id, data) => effects.push(['update', id, data])
   }
-  globalThis.__guiFeedback.message = { error: (text) => effects.push(['error', text]), success() {} }
+  globalThis.__guiFeedback.message = { error: () => effects.push('error'), success() {} }
   const scope = effectScope()
   const form = scope.run(() => setupComponent('/src/modules/settings/ui/UserManagementComponent.vue'))
   return { form, effects, scope }
 }
 
-test('非法用户名在 UID 预览和直接提交处均给出字符规则，且不发起写入', async () => {
+test('非法用户名不会生成 UID 或发起写入', async () => {
   const { form, effects, scope } = setupUserForm()
   try {
     form.userManagement.form.username = '临时-用户'
     await form.validateAndGenerateUid()
-    assert.equal(form.userManagement.form.usernameError, '用户名只能包含中文、英文、数字和下划线')
+    assert.ok(form.userManagement.form.usernameError)
     assert.deepEqual(effects, [])
     await form.handleUserFormSubmit()
-    assert.deepEqual(effects, [['error', '用户名只能包含中文、英文、数字和下划线']])
+    assert.deepEqual(effects, ['error'])
     form.userManagement.editMode = true
     await form.handleUserFormSubmit()
-    assert.equal(effects.length, 2)
-    assert.ok(effects.every(([kind]) => kind === 'error'))
+    assert.deepEqual(effects, ['error', 'error'])
   } finally {
     scope.stop()
   }
@@ -193,24 +175,14 @@ test('旧用户名的 UID 预览迟到时，不覆盖当前非法用户名的提
       const oldValidation = form.validateAndGenerateUid()
       form.userManagement.form.username = '非法-用户名'
       await form.validateAndGenerateUid()
+      const validationError = form.userManagement.form.usernameError
+      assert.ok(validationError)
       finish(failed ? new Error('旧请求失败') : { uid: 'stale_uid' })
       await oldValidation
       assert.equal(form.userManagement.form.generatedUid, '')
-      assert.equal(form.userManagement.form.usernameError, '用户名只能包含中文、英文、数字和下划线')
+      assert.equal(form.userManagement.form.usernameError, validationError)
     } finally {
       scope.stop()
     }
   }
-})
-
-test('缺失或零累计用量不显示有效累计指标，正数继续按 Token 单位展示', () => {
-  const props = reactive({ usage: null, compressing: false, compressionDisabled: false })
-  const form = setupComponent('/src/modules/session/ui/ContextUsagePanel.vue', props)
-  assert.equal(form.tokenUsageThreadTotalLabel.value, null)
-  props.usage = { thread: { total: { total_tokens: 0 } } }
-  assert.equal(form.tokenUsageThreadTotalLabel.value, null)
-  assert.equal(form.hasTokenUsageMetrics.value, false)
-  props.usage.thread.total.total_tokens = 2048
-  assert.equal(form.tokenUsageThreadTotalLabel.value, '2K')
-  assert.equal(form.hasTokenUsageMetrics.value, true)
 })

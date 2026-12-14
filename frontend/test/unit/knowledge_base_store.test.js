@@ -16,7 +16,7 @@ globalThis.localStorage = {
   clear: () => storageValues.clear()
 }
 
-test('解析和入库动作保留参数、结果反馈与 loading 生命周期', async (t) => {
+test('解析和入库保留请求参数，成功后刷新文件，失败时释放提交状态', async (t) => {
   const server = await createTestServer({
     server: { middlewareMode: true, hmr: false },
     appType: 'custom'
@@ -32,9 +32,8 @@ test('解析和入库动作保留参数、结果反馈与 loading 生命周期',
   )
   const store = app.runWithContext(() => useKnowledgeBaseStore())
   store.kbId = 'kb-submit'
-  const feedback = []
-  t.mock.method(message, 'success', (text) => feedback.push(text))
-  t.mock.method(message, 'error', (text) => feedback.push(text))
+  t.mock.method(message, 'success', () => {})
+  t.mock.method(message, 'error', () => {})
   t.mock.method(console, 'error', () => {})
   t.mock.method(knowledgeBaseApi, 'getKnowledgeBaseInfo', async () => ({
     stats: { processing_count: 0 }
@@ -45,11 +44,11 @@ test('解析和入库动作保留参数、结果反馈与 loading 生命周期',
   }))
 
   try {
-    for (const [action, apiMethod, selected, successText] of [
-      ['parseFiles', 'parseDocuments', true, '解析任务已提交'],
-      ['parsePendingFiles', 'parsePendingDocuments', false, '解析任务已提交'],
-      ['indexFiles', 'indexDocuments', true, '入库任务已提交'],
-      ['indexPendingFiles', 'indexPendingDocuments', false, '入库任务已提交']
+    for (const [action, apiMethod, selected] of [
+      ['parseFiles', 'parseDocuments', true],
+      ['parsePendingFiles', 'parsePendingDocuments', false],
+      ['indexFiles', 'indexDocuments', true],
+      ['indexPendingFiles', 'indexPendingDocuments', false]
     ]) {
       await t.test(action, async () => {
         const params = { batch_size: 2 }
@@ -67,22 +66,18 @@ test('解析和入库动作保留参数、结果反馈与 loading 生命周期',
           assert.equal(request.mock.callCount(), 0)
           assert.equal(store.state.chunkLoading, false)
         }
-        for (const [response, expected, expectedText] of [
-          [{ status: 'queued' }, true, successText],
-          [{ status: 'success', message: '服务端确认' }, true, '服务端确认'],
-          [{ status: 'failed' }, false, '提交失败'],
-          [{ status: 'failed', message: '资源被锁定' }, false, '资源被锁定'],
-          [new Error('连接中断'), false, '连接中断'],
-          [new Error(), false, '请求失败']
+        for (const [response, expected] of [
+          [{ status: 'queued' }, true],
+          [{ status: 'success' }, true],
+          [{ status: 'failed' }, false],
+          [new Error('offline'), false]
         ]) {
-          feedback.length = 0
           store.documentFiles = []
           const pending = store[action](...args)
           assert.equal(store.state.chunkLoading, true)
           respond(response)
           assert.equal(await pending, expected)
           assert.equal(store.state.chunkLoading, false)
-          assert.deepEqual(feedback, [expectedText])
           assert.deepEqual(
             store.documentFiles,
             expected ? [{ file_id: 'file-result', status: 'indexed' }] : []

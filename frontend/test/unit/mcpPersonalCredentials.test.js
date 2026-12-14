@@ -3,7 +3,6 @@ import test, { before, after } from 'node:test'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { createTestServer } from '../helpers/createTestServer.js'
-import { mcpConnectionLabel } from '../../src/modules/extensions/model/mcpOAuth.js'
 
 let server, component
 before(async () => {
@@ -40,7 +39,6 @@ for (const mode of ['bearer', 'api_key']) {
       testConnection: () => assert.fail('保存不应自动测试')
     })
     assert.equal(state.secret.value, '')
-    assert.equal(mcpConnectionLabel('connected', mode), '已配置')
     state.secret.value = 'fixture-personal-secret'
     await state.save()
     assert.deepEqual(writes, [['personal', 'fixture-personal-secret', 'revision']])

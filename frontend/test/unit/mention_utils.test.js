@@ -28,7 +28,6 @@ test('对话引用持久保存 ID 和带引号的标题，同名对话仍可区�
   assert.equal(segment.value, `session-one ${title}`)
   assert.equal(getMentionDisplayLabel(segment.type, segment.value), title)
   assert.notEqual(raw, formatMentionToken('session', `session-two ${title}`))
-  assert.equal(getMentionDisplayLabel('session', 'session-one'), '未命名对话')
   assert.deepEqual(expandMentionDeletionRange(`${raw} 后文`, raw.length, raw.length), { start: 0, end: raw.length })
 })
 

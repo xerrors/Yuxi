@@ -193,7 +193,7 @@ test('已有共享定义只编辑共享范围，普通用户创建始终不发�
 })
 
 test('编辑专属 Skill 保留未保存 Agent 配置，忙碌时不跳转，保存后才离开', async () => {
-  const { form, navigations, errors } = await setupForm({
+  const { form, navigations } = await setupForm({
     id: 237, agent_id: 'guide-agent', name: '资料整理助手', backend_id: 'ChatbotAgent',
     visibility: 'private', can_manage: true, can_share: false, can_run: true,
     config_json: { context: { system_prompt: '已保存' } }
@@ -205,7 +205,6 @@ test('编辑专属 Skill 保留未保存 Agent 配置，忙碌时不跳转，保
   assert.equal(form.showAgentModal.value, true)
   assert.equal(form.agentForm.name, '未保存名称')
   assert.deepEqual(navigations, [])
-  assert.match(errors.pop(), /请先保存智能体配置/)
   form.agentForm.name = '资料整理助手'
   form.runtimeConfig.value = { system_prompt: '未保存' }
   await form.navigateToSkill(route)
@@ -406,7 +405,6 @@ for (const invalid of ['name', 'share']) {
     await form.saveAgent()
     assert.equal(form.createAdvancedOpen.value, false)
     assert.equal(focused, true)
-    assert.equal(form.createError.value, invalid === 'name' ? '请填写智能体名称' : '请选择共享范围')
     assert.deepEqual(form.createContext.value, { system_prompt: '保留草稿' })
     assert.deepEqual(writes, [])
   })

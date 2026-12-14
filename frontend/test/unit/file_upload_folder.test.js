@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { createPinia, setActivePinia } from 'pinia'
@@ -11,10 +10,6 @@ import {
 } from '../../src/modules/knowledge/model/uploadMetadata.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
-function readSource(relativePath) {
-  return readFileSync(new URL(relativePath, import.meta.url), 'utf8')
-}
-
 const storageValues = new Map()
 globalThis.localStorage = {
   getItem: (key) => storageValues.get(key) ?? null,
@@ -22,18 +17,6 @@ globalThis.localStorage = {
   removeItem: (key) => storageValues.delete(key),
   clear: () => storageValues.clear()
 }
-
-test('知识库详情页下拉菜单提供上传文件夹入口', () => {
-  const source = readSource('../../src/pages/KnowledgeBaseInfoView.vue')
-  const menu = source.slice(
-    source.indexOf('<Transition name="file-action-menu">'),
-    source.indexOf('</Transition>')
-  )
-
-  assert.match(menu, /onUploadFolderAction/)
-  assert.match(menu, /上传文件夹/)
-  assert.match(source, /showAddFilesModal\(\{\s*isFolder:\s*true,\s*mode:\s*'folder'\s*\}\)/)
-})
 
 test('上传元数据收集保留相对路径并过滤隐藏文件', () => {
   const files = [

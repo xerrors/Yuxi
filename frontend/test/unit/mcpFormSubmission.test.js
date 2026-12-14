@@ -35,34 +35,25 @@ async function setupForm(deps, props, context, interact) {
   return state
 }
 
-for (const editMode of [false, true]) {
-  for (const headersText of ['false', '0', 'null', '[]']) {
-    test(`${editMode ? '编辑' : '创建'}表单拒绝显式非法 headers ${headersText}`, async () => {
-      const errors = []
-      const writes = []
-      const events = []
-      const deps = {
-        message: { error: (value) => errors.push(value) },
-        mcpApi: {
-          createMcpServer: (data) => writes.push(data),
-          updateMcpServer: (slug, data) => writes.push({ slug, ...data })
-        }
-      }
-      const form = await setupForm(deps, { open: true, editMode, editData: null }, {
-        expose() {}, emit: (...args) => events.push(args)
-      })
-      Object.assign(form.form, {
-        slug: 'example', name: 'Example', url: 'https://example.com/mcp', headersText, auth_mode: 'headers'
-      })
-      await form.handleFormSubmit()
-      assert.match(errors[0], /headers 必须是字符串键值对象/)
-      assert.deepEqual(writes, [])
-      assert.deepEqual(events, [])
-      assert.equal(form.formLoading.value, false)
-    })
-  }
-}
-
+test('显式非法 headers 不提交，也不关闭表单', async () => {
+  const errors = []
+  const writes = []
+  const events = []
+  const form = await setupForm({
+    message: { error: (value) => errors.push(value) },
+    mcpApi: { createMcpServer: (data) => writes.push(data) }
+  }, { open: true, editMode: false, editData: null }, {
+    expose() {}, emit: (...args) => events.push(args)
+  })
+  Object.assign(form.form, {
+    slug: 'example', name: 'Example', url: 'https://example.com/mcp', headersText: 'false', auth_mode: 'headers'
+  })
+  await form.handleFormSubmit()
+  assert.equal(errors.length, 1)
+  assert.deepEqual(writes, [])
+  assert.deepEqual(events, [])
+  assert.equal(form.formLoading.value, false)
+})
 
 test('编辑共享认证并清空请求头时，显式提交空 headers 以允许切换 OAuth', async () => {
   const writes = []

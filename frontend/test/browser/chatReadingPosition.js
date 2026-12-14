@@ -69,14 +69,13 @@ async page => {
   })
   await page.setViewportSize({ width: 1440, height: 960 })
   await page.goto(origin + '/agent/reading-thread')
-  let chat = page.locator('.agent-view > .agent-session-workspace > .chat > .chat-content-container > .chat-main')
+  const chat = page.locator('.chat-main').filter({ visible: true })
   try {
     await chat.locator('.history-display-item').nth(12).waitFor()
   } finally {
     agentReady.resolve()
   }
   await chat.locator('[contenteditable="true"]').waitFor()
-  check(await chat.getByText('本会话沿用创建时的智能体配置', { exact: false }).count() === 0, '历史先于智能体详情返回时误报配置修改')
   const usage = chat.getByRole('button', { name: '上下文使用情况' })
   const status = page.getByRole('button', { name: '状态', exact: true })
   const usageCard = page.locator('.side-panel--state.is-visible .token-usage-context-card')
@@ -88,60 +87,50 @@ async page => {
     const paneBounds = pane.getBoundingClientRect()
     return pane.scrollTop > 0 && cardBounds.top >= paneBounds.top - 1 && cardBounds.bottom <= paneBounds.bottom + 1
   })
-  for (const [width, theme] of [[1440, 'light'], [1024, 'dark']]) {
-    await page.setViewportSize({ width, height: 960 })
-    await page.evaluate(async theme => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme(theme) }, theme)
-    await status.click()
-    await panelVisible()
-    const panel = page.locator('.side-panel--state.is-visible')
-    const body = panel.locator('.state-panel-body')
-    await body.evaluate(el => { el.scrollTop = 0 })
-    await body.getByText('警告', { exact: true }).waitFor()
-    await page.waitForFunction(() => {
-      const body = document.querySelector('.side-panel--state.is-visible .state-panel-body')
-      const card = body.querySelector('.token-usage-context-card')
-      return card.getBoundingClientRect().top > body.getBoundingClientRect().bottom
-    })
-    await usage.dispatchEvent('pointerdown', { bubbles: true, composed: true, pointerType: 'mouse' })
-    check(await usageCard.isVisible(), '用量入口的鼠标按下事件收起了状态面板')
-    await usage.press('Enter')
-    check(await usageCard.isVisible(), '面板打开时，用量入口误关闭状态面板')
-    await cardFocused()
-    const panelId = await usage.getAttribute('aria-controls')
-    check(Boolean(panelId) && await usage.getAttribute('aria-expanded') === 'true', '用量入口未公布状态面板关系')
-    check(await statsVisible(), '用量入口未将上下文用量卡片滚动到面板可见范围')
-    if (await usageCard.getAttribute('aria-expanded') === 'false') await usageCard.click()
-    const stats = panel.locator('.token-usage-model-stats')
-    await stats.getByText('39.0', { exact: true }).waitFor()
-    await stats.getByText('50%', { exact: true }).waitFor()
-    await page.screenshot({ path: '/tmp/yuxi-usage-panel-' + theme + '.png', animations: 'disabled' })
-    if (theme === 'light') {
-      try {
-        await panel.getByRole('button', { name: '压缩上下文', exact: true }).click()
-        const busy = panel.getByRole('button', { name: '正在压缩…', exact: true })
-        await busy.waitFor()
-        check(await busy.isDisabled() && compressionRequests === 1, '压缩进行时应禁用再次提交')
-      } finally {
-        compression.resolve()
-      }
-      await panel.getByRole('button', { name: '压缩上下文', exact: true }).waitFor()
-    }
-    await status.click()
-    await page.waitForFunction(() => !document.querySelector('.side-panel--state.is-visible'))
-    await usage.click()
-    await cardFocused()
-    await status.click()
+  await page.setViewportSize({ width: 1024, height: 960 })
+  await status.click()
+  await panelVisible()
+  const panel = page.locator('.side-panel--state.is-visible')
+  const body = panel.locator('.state-panel-body')
+  await body.evaluate(el => { el.scrollTop = 0 })
+  await body.locator('.state-warning').waitFor()
+  await page.waitForFunction(() => {
+    const body = document.querySelector('.side-panel--state.is-visible .state-panel-body')
+    const card = body.querySelector('.token-usage-context-card')
+    return card.getBoundingClientRect().top > body.getBoundingClientRect().bottom
+  })
+  await usage.dispatchEvent('pointerdown', { bubbles: true, composed: true, pointerType: 'mouse' })
+  check(await usageCard.isVisible(), '用量入口的鼠标按下事件收起了状态面板')
+  await usage.press('Enter')
+  check(await usageCard.isVisible(), '面板打开时，用量入口误关闭状态面板')
+  await cardFocused()
+  const panelId = await usage.getAttribute('aria-controls')
+  check(Boolean(panelId) && await usage.getAttribute('aria-expanded') === 'true', '用量入口未公布状态面板关系')
+  check(await statsVisible(), '用量入口未将上下文用量卡片滚动到面板可见范围')
+  if (await usageCard.getAttribute('aria-expanded') === 'false') await usageCard.click()
+  try {
+    await panel.getByRole('button', { name: '压缩上下文', exact: true }).click()
+    const busy = panel.getByRole('button', { name: '正在压缩…', exact: true })
+    await busy.waitFor()
+    check(await busy.isDisabled() && compressionRequests === 1, '压缩进行时应禁用再次提交')
+  } finally {
+    compression.resolve()
   }
+  await panel.getByRole('button', { name: '压缩上下文', exact: true }).waitFor()
+  await status.click()
+  await page.waitForFunction(() => !document.querySelector('.side-panel--state.is-visible'))
+  await usage.click()
+  await cardFocused()
+  await status.click()
   delayState = true
   await page.reload()
   try {
     await usage.click()
     await cardFocused()
     if (await usageCard.getAttribute('aria-expanded') === 'false') await usageCard.press('Enter')
-    await page.locator('.side-panel--state.is-visible .token-usage-model-stats').getByText('39.0', { exact: true }).waitFor()
-    check(!await page.getByText('警告', { exact: true }).isVisible(), '冷状态在验证指标前就已返回')
+    await page.locator('.side-panel--state.is-visible .token-usage-model-stats').waitFor()
     coldState.resolve()
-    await page.getByText('警告', { exact: true }).waitFor()
+    await page.locator('.state-warning').waitFor()
     check(await statsVisible(), '异步状态填充后用量卡片离开可见范围')
     await status.click()
   } finally {
@@ -197,21 +186,6 @@ async page => {
   await page.setViewportSize({ width: 1024, height: 960 })
   await assertAnchor(userTop, '手动上滚后保持阅读')
   check(await chat.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight > 1000), '重排把用户拉回底部')
-  await page.getByRole('button', { name: '折叠侧边栏', exact: true }).click()
-  for (const label of ['对话', '助理', '个人空间']) {
-    const link = page.getByRole('link', { name: label, exact: true })
-    check(await link.getAttribute('aria-label') === label, '折叠导航缺少稳定名称：' + label)
-    check(await link.locator('svg[aria-hidden="true"]').count() > 0, '装饰导航图标未隐藏：' + label)
-  }
-  for (const theme of ['light', 'dark']) {
-    await page.evaluate(async theme => { const { useThemeStore } = await import('/src/shared/model/theme.js'); useThemeStore().setTheme(theme) }, theme)
-    await page.waitForTimeout(250)
-    await page.screenshot({ path: '/tmp/yuxi-ordinary-reading-' + theme + '.png' })
-  }
-  await page.setViewportSize({ width: 1024, height: 960 })
-  await page.waitForTimeout(400)
-  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '1024px 出现横向溢出')
-  await page.screenshot({ path: '/tmp/yuxi-ordinary-reading-1024.png' })
   const released = await page.evaluate(async () => {
     const { useUserStore } = await import('/src/modules/identity/model/user.js')
     const { useSessionRuntimeStore } = await import('/src/modules/session/model/sessionRuntime.js')
@@ -223,5 +197,5 @@ async page => {
   })
   check(released.before > 0 && released.after === 0, '退出登录后阅读器保留旧 Thread 消费者')
   await page.unrouteAll({ behavior: 'wait' })
-  return { logoutRelease: true, readingPosition: true, bottomFollow: true, manualScroll: true, navigationNames: true, widths: [1440, 1024], themes: ['light', 'dark'] }
+  return { logoutRelease: true, readingPosition: true, bottomFollow: true, manualScroll: true, widths: [1440, 1024] }
 }

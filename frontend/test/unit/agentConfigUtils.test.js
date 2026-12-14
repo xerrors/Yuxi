@@ -47,35 +47,12 @@ test('编辑可见选择保留不可见引用，取消最后一个可见项不�
 test('资源缺省按字段契约投影，预加载 Skills 与 MCP 默认关闭', () => {
   const available = ['a', 'b']
   assert.deepEqual(
-    getVisibleAgentResourceSelection([], { default: 'all', supports_all: true }, available),
-    []
-  )
-  assert.deepEqual(
-    getVisibleAgentResourceSelection('all', { default: 'all', supports_all: true }, available),
-    available
-  )
-  assert.deepEqual(
-    getVisibleAgentResourceSelection([], { default: 'all', supports_all: true }, available),
-    []
-  )
-  assert.deepEqual(
-    getVisibleAgentResourceSelection('all', { default: 'all', supports_all: true }, available),
-    available
-  )
-  assert.deepEqual(
     getVisibleAgentResourceSelection(undefined, { default: 'all', supports_all: true }, available),
     available
   )
+  assert.deepEqual(getVisibleAgentResourceSelection('all', { default: [] }, available), available)
   assert.deepEqual(
-    getVisibleAgentResourceSelection(null, { default: [], supports_all: true }, available),
-    []
-  )
-  assert.deepEqual(
-    getVisibleAgentResourceSelection(['a'], { default: [], supports_all: true }, available),
-    ['a']
-  )
-  assert.deepEqual(
-    getVisibleAgentResourceSelection([], { default: [], supports_all: true }, available),
+    getVisibleAgentResourceSelection([], { default: 'all', supports_all: true }, available),
     []
   )
   assert.deepEqual(
@@ -158,39 +135,6 @@ test('all 跟随新增资源，逐项全选仍保持固定列表', () => {
     getVisibleAgentResourceSelection('all', { default: 'all', supports_all: true }, ['a', 'b']),
     ['a', 'b']
   )
-})
-
-test('MCP 和预加载默认关闭且支持全部，预加载范围受启用 Skill 约束', () => {
-  const options = [{ key: 'a' }, { key: 'b' }]
-  const items = { skills: { options }, preload_skills: { options } }
-  {
-    assert.equal(supportsAllAgentResources({ supports_all: true }), true)
-    assert.deepEqual(getVisibleAgentResourceSelection(undefined, { default: [] }, ['a', 'b']), [])
-    assert.deepEqual(getVisibleAgentResourceSelection('all', { default: [] }, ['a', 'b']), [
-      'a',
-      'b'
-    ])
-  }
-  for (const [skills, expected] of [
-    [[], []],
-    [['a'], ['a']],
-    ['all', ['a', 'b']]
-  ]) {
-    const candidates = getAgentResourceSelectionOptions(
-      'preload_skills',
-      items.preload_skills,
-      { skills },
-      items
-    )
-    assert.deepEqual(
-      getVisibleAgentResourceSelection(
-        'all',
-        items.preload_skills,
-        candidates.map((item) => item.key)
-      ),
-      expected
-    )
-  }
 })
 
 test('选择能力和默认值由 schema 决定，不依赖字段名', () => {

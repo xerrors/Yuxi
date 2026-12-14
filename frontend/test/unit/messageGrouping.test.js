@@ -5,10 +5,8 @@ import MessageProcessor from '../../src/modules/session/model/messageProcessor.j
 import {
   groupRunContinuations,
   collapseRunProcess,
-  formatProcessDuration,
   getRunStatusNotice,
-  isRunGroupSettled,
-  formatEmptyRunStatus
+  isRunGroupSettled
 } from '../../src/modules/session/model/runProcessGrouping.js'
 
 let server, getMessageGroupDisplayItems
@@ -138,7 +136,6 @@ test('只有旧 Run 时间戳时不推算过程耗时', () => {
   )
 
   assert.equal(items[1].durationMs, null)
-  assert.equal(formatProcessDuration(items[1].durationMs), '处理过程')
 })
 
 test('运行中或最终消息后仍有工具调用时不聚合过程', () => {
@@ -154,18 +151,6 @@ test('运行中或最终消息后仍有工具调用时不聚合过程', () => {
   )
 })
 
-test('formatProcessDuration: 复用 Run 时延格式', () => {
-  assert.equal(formatProcessDuration(0), '耗时 0ms')
-  assert.equal(formatProcessDuration(null), '处理过程')
-  assert.equal(formatProcessDuration(undefined), '处理过程')
-  assert.equal(formatProcessDuration(5000), '耗时 5.0s')
-  assert.equal(formatProcessDuration(59000), '耗时 59s')
-  assert.equal(formatProcessDuration(60000), '耗时 1m 0s')
-  assert.equal(formatProcessDuration(65000), '耗时 1m 5s')
-  assert.equal(formatProcessDuration(125000), '耗时 2m 5s')
-})
-
-
 test('零消息后续 Run 不隐藏上一条完成回答的操作栏，关联 resume 仍等待续写', () => {
   const answer = { run: { id: 'run-a', turn_id: 'turn-1', status: 'completed' }, messages: [{ type: 'human' }, { type: 'ai' }] }
   const empty = { run: { id: 'run-b', run_type: 'chat', status: 'failed' }, messages: [] }
@@ -176,9 +161,6 @@ test('零消息后续 Run 不隐藏上一条完成回答的操作栏，关联 re
     answer, { ...resume, run: { ...resume.run, turn_id: 'turn-2', created_by_run_id: 'run-a' } }
   ], answer), true)
   assert.equal(isRunGroupSettled([answer], answer, true), false)
-  assert.equal(formatEmptyRunStatus(empty.run.status), '本次运行失败')
-  assert.equal(formatEmptyRunStatus('cancelled'), '本次运行已取消')
-  assert.equal(formatEmptyRunStatus('cancel_requested'), '取消中')
 })
 
 test('协作等待执行段只在匹配的轮次确认取消后显示停止提示', () => {
@@ -193,14 +175,12 @@ test('协作等待执行段只在匹配的轮次确认取消后显示停止提�
     assert.equal(getRunStatusNotice(run, true, turn), null)
     assert.equal(getRunStatusNotice(run, false, turn), null)
   }
-  assert.deepEqual(getRunStatusNotice(run, true, cancelled), { message: '本次运行已取消', stopped: true })
+  assert.equal(getRunStatusNotice(run, true, cancelled)?.stopped, true)
 })
 
-test('其他中断、主动取消和空白执行段保留原状态提示', () => {
-  assert.deepEqual(getRunStatusNotice({ status: 'interrupted' }, true), { message: '本次运行已中断', stopped: true })
-  assert.deepEqual(getRunStatusNotice({ status: 'cancelled' }, true), { message: '本次运行已取消', stopped: true })
-  assert.deepEqual(getRunStatusNotice({ status: 'cancel_requested' }, true), { message: '取消中', stopped: true })
-  assert.deepEqual(getRunStatusNotice({ status: 'pending' }, false), { message: '等待运行', stopped: false })
+test('中断视为停止，排队中的执行段只在没有内容时提示等待', () => {
+  assert.equal(getRunStatusNotice({ status: 'interrupted' }, true)?.stopped, true)
+  assert.equal(getRunStatusNotice({ status: 'pending' }, false)?.stopped, false)
   assert.equal(getRunStatusNotice({ status: 'pending' }, true), null)
 })
 

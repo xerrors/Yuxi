@@ -47,7 +47,7 @@ async function setupModal(file, props, dependencies) {
   return { modal, events }
 }
 
-test('固定共享入口发布到共享 API，完成返回实际安装 slug，默认入口仍是个人', async () => {
+test('允许全局共享时按全局发布，返回实际安装 slug 并保留原草稿权限', async () => {
   const calls = []
   const dependencies = {
     skillApi: {
@@ -60,7 +60,7 @@ test('固定共享入口发布到共享 API，完成返回实际安装 slug，�
     },
   }
   const flow = { kind: 'draft', drafts: [{ draft_id: 'draft', items: [{ slug: 'guide', success: true }],
-    default_share_config: { version: 2, read_scope: { access_level: 'global' } }, allowed_access_levels: ['global'] }] }
+    default_share_config: { version: 2, read_scope: { access_level: 'user', user_uids: ['owner'] } }, allowed_access_levels: ['global', 'user'] }] }
   const { modal, events } = await setupModal('SkillInstallFlowModal', { open: true, flow, target: 'shared' }, dependencies)
   assert.equal(modal.installTarget.value, 'shared')
   await modal.installDrafts()
@@ -69,9 +69,63 @@ test('固定共享入口发布到共享 API，完成返回实际安装 slug，�
   assert.equal(calls[0].draftId, 'draft')
   assert.deepEqual(calls[0].slugs, ['guide'])
   assert.equal(calls[0].share.read_scope.access_level, 'global')
+  assert.deepEqual(calls[0].share.read_scope.user_uids, [])
+  assert.equal(flow.drafts[0].default_share_config.read_scope.access_level, 'user')
   assert.deepEqual(events, [['completed', { success: 1, failed: 0, slugs: ['installed-guide'] }], ['close']])
-  const { modal: defaultModal } = await setupModal('SkillInstallFlowModal', { open: true, flow, target: '' }, dependencies)
-  assert.equal(defaultModal.installTarget.value, 'personal')
+})
+
+test('没有全局权限时，发布范围沿用草稿中的指定用户', async () => {
+  const scope = { access_level: 'user', department_ids: [], user_uids: ['owner'] }
+  const flow = { kind: 'draft', drafts: [{
+    draft_id: 'draft', items: [{ slug: 'guide' }], allowed_access_levels: ['user', 'department'],
+    default_share_config: { version: 2, read_scope: scope, manage_scope: null }
+  }] }
+  const { modal } = await setupModal('SkillInstallFlowModal', { open: true, flow, target: 'shared' }, {})
+  assert.deepEqual(modal.shareConfig.value.read_scope, scope)
+})
+
+test('个人安装重试只提交失败项，保留解析失败记录，不恢复已移除的条目', async () => {
+  const calls = []
+  const flow = { kind: 'draft', drafts: [{
+    draft_id: 'draft', source_type: 'upload', items: [{ slug: 'failed' }, { slug: 'removed' }],
+    failures: [{ slug: 'invalid', error: 'invalid format' }]
+  }] }
+  const { modal } = await setupModal('SkillInstallFlowModal', { open: true, flow }, {
+    skillApi: { confirmPersonalSkillInstallDraft: async (id, slugs) => {
+      calls.push([id, slugs])
+      return { data: [{ success: calls.length > 1, slug: 'failed' }] }
+    } }
+  })
+  modal.removeReviewItem(modal.reviewItems.value.find(item => item.slug === 'removed'))
+  await modal.installDrafts()
+  await modal.retryFailedItems()
+  assert.deepEqual(modal.readyItems.value.map(item => item.slug), ['failed'])
+  await modal.installDrafts()
+  assert.deepEqual(calls, [['draft', ['failed']], ['draft', ['failed']]])
+  assert.deepEqual(modal.failedInstallItems.value.map(item => item.slug), ['invalid'])
+  assert.equal(modal.successfulInstallCount.value, 1)
+})
+
+test('远程失败项无法复用草稿时，丢弃旧草稿并只请求失败项', async () => {
+  const calls = []
+  const flow = { kind: 'draft', drafts: [{
+    draft_id: 'old', items: [{ slug: 'removed' }], source_type: 'remote', source: 'owner/repo'
+  }] }
+  const { modal } = await setupModal('SkillInstallFlowModal', { open: true, flow }, {
+    skillApi: {
+      discardSkillInstallDraft: async id => calls.push(id),
+      prepareRemoteSkills: async request => {
+        calls.push(request)
+        return { data: { draft_id: 'new', items: [{ slug: 'failed' }] } }
+      }
+    }
+  })
+  modal.installItems.value = [{
+    status: 'failed', slug: 'failed', draft_id: 'old', source_type: 'remote', source: 'owner/repo'
+  }]
+  await modal.retryFailedItems()
+  assert.deepEqual(calls, ['old', { source: 'owner/repo', skills: ['failed'] }])
+  assert.deepEqual(modal.readyItems.value.map(item => item.slug), ['failed'])
 })
 
 test('独立 MCP 发布等待时禁止重复提交与关闭，成功才返回资源标识', async () => {

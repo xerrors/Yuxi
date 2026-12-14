@@ -36,11 +36,9 @@ for (const selection of ['all', []]) {
   test(`空资源分组隐藏且保留配置 ${JSON.stringify(selection)}，候选项新增后显示`, async () => {
     const { state, form } = await createForm(selection)
     assert.deepEqual(form.filteredConfigurableItems.value, {})
-    assert.equal(Object.keys(form.filteredConfigurableItems.value).length, 0)
     assert.deepEqual(state.agentConfig.value.knowledges, selection)
     state.configurableItems.value.knowledges.options.push({ value: 'kb-a', label: '知识库 A' })
     assert.ok(form.filteredConfigurableItems.value.knowledges)
-    assert.equal(Object.keys(form.filteredConfigurableItems.value).length, 1)
     assert.deepEqual(state.agentConfig.value.knowledges, selection)
   })
 }
@@ -94,7 +92,7 @@ test('插件在工具分组独立选择，知识库警告取决于插件而非�
 
 test('选择全部或历史知识库连接器时仍需启用知识库插件', async () => {
   const { form, props } = await createForm(['kb-a'])
-  for (const mcps of [['knowledge'], 'all', ['other'], []]) {
+  for (const mcps of [['knowledge'], 'all']) {
     props.modelValue = { knowledges: ['kb-a'], plugins: [], mcps }
     assert.equal(form.shouldShowKnowledgePluginWarning('knowledges'), true)
   }

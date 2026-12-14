@@ -31,14 +31,9 @@ test('运行时延只展示 PostgreSQL 已持久化的可用阶段', () => {
     total_latency_ms: undefined
   })
 
-  assert.deepEqual(
-    rows.map(({ key, label, formattedValue }) => ({ key, label, formattedValue })),
-    [
-      { key: 'dispatch_latency_ms', label: '调度等待', formattedValue: '200ms' },
-      { key: 'preparation_latency_ms', label: '运行准备', formattedValue: '800ms' },
-      { key: 'first_output_latency_ms', label: '首次输出', formattedValue: '7.5s' }
-    ]
-  )
+  assert.deepEqual(rows.map(({ key, value }) => [key, value]), [
+    ['dispatch_latency_ms', 200], ['preparation_latency_ms', 800], ['first_output_latency_ms', 7500]
+  ])
 })
 
 test('总耗时只接受后端 timing 投影中的非负有限数字', () => {

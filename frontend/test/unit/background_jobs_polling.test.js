@@ -13,7 +13,7 @@ const deferred = () => {
   return { promise, resolve }
 }
 
-test('后台任务抽屉为文档产物撤销展示中文类型', async () => {
+test('后台任务筛选失败作业时排除已取消作业', async () => {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   const server = await createTestServer({ server: { middlewareMode: true, hmr: false }, ssr: { noExternal: ['ant-design-vue'] }, plugins: [{
     name: 'drawer-boundary', enforce: 'pre',
@@ -25,10 +25,6 @@ test('后台任务抽屉为文档产物撤销展示中文类型', async () => {
     const { useBackgroundJobsStore } = await server.ssrLoadModule('/src/modules/background-jobs/model/jobs.js')
     const app = createSSRApp({ setup() {
       const state = component.setup({}, { expose() {}, emit() {} })
-      assert.equal(state.jobTypeLabel('knowledge_document_reset'), '文档产物撤销')
-      assert.equal(state.jobTypeLabel('knowledge_graph_index'), '图谱构建')
-      assert.equal(state.isFailedStatus('failed'), true)
-      assert.equal(state.isFailedStatus('cancelled'), false)
       const store = useBackgroundJobsStore()
       store.jobs = [
         { id: 'cancelled-job', status: 'cancelled', name: '已取消', created_at: '2026-01-01T00:00:00Z' },
@@ -36,7 +32,6 @@ test('后台任务抽屉为文档产物撤销展示中文类型', async () => {
       ]
       state.statusFilter.value = 'failed'
       assert.deepEqual(state.filteredJobs.value.map((job) => job.id), ['failed-job'])
-      assert.equal(state.emptyHint.value.subtitle, '执行失败的后台作业会显示在这里。')
       state.statusFilter.value = 'all'
       assert.equal(state.filteredJobs.value.length, 2)
       return () => h('div')

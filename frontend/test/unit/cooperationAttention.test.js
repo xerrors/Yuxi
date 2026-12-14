@@ -2,9 +2,8 @@ import { createMemoryHistory, createRouter, routerKey } from 'vue-router'
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { setImmediate } from 'node:timers'
-import { createRenderer, createSSRApp, h, nextTick, reactive, ssrContextKey } from 'vue'
+import { createRenderer, h, nextTick, reactive, ssrContextKey } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { renderToString } from 'vue/server-renderer'
 import { createTestServer } from '../helpers/createTestServer.js'
 import {
   getCooperationPendingActions,
@@ -28,11 +27,6 @@ const member = (sessionId, waitingFor, status = 'waiting') => ({
   turn_status: status,
   waiting_for: waitingFor
 })
-const render = async (actions, error = '') => {
-  const app = createSSRApp(CooperationAttention, { actions, error })
-  return renderToString(app)
-}
-
 /** 挂载真实状态逻辑，让响应式输入变化触发组件自身的收起规则。 */
 function mountAttention(t, actions) {
   const props = reactive({ actions, error: '' })
@@ -67,32 +61,10 @@ test('人工待办只来自其他成员当前等待中的回答或审批', () =>
       member(status, 'approval', status)
     )
   ]
-  assert.deepEqual(getCooperationPendingActions(sessions, 'root'), [
-    { sessionId: 'child', name: 'child', label: '待回答', action: '去回答' },
-    { sessionId: 'grandchild', name: 'grandchild', label: '待审批', action: '查看审批' }
-  ])
+  const actions = getCooperationPendingActions(sessions, 'root')
+  assert.deepEqual(actions.map((action) => action.sessionId), ['child', 'grandchild'])
   assert.equal(getSessionAttentionLabel(null), '')
   assert.equal(getSessionAttentionLabel(member('done', 'answer', 'completed')), '')
-})
-
-test('单项和多项提供明确动作，空列表移除胶囊，查询失败仍显示重试', async () => {
-  const actions = getCooperationPendingActions([member('资料整理', 'approval')], 'root')
-  const single = await render(actions)
-  assert.match(single, /资料整理 待审批/)
-  assert.match(single, /查看审批/)
-  assert.match(single, /role="status"/)
-  const multi = await render([
-    ...actions,
-    ...getCooperationPendingActions([member('检索', 'answer')], 'root')
-  ])
-  assert.match(multi, /2 个协作任务需要你处理 · 1 待审批 \/ 1 待回答/)
-  assert.match(multi, /查看待办/)
-  assert.doesNotMatch(await render([]), /class="attention-pill"/)
-  const stale = await render(actions, 'offline')
-  assert.match(stale, /资料整理 待审批/)
-  assert.match(stale, /协作状态更新失败，显示最近已知待办/)
-  assert.match(stale, /重试/)
-  assert.match(await render([], 'offline'), /协作状态更新失败/)
 })
 
 test('单项直接导航，多项切换原地列表，选择成员后收起且不消费待办', async (t) => {

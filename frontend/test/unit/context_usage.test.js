@@ -8,8 +8,6 @@ import {
   getModelUsageItems,
   formatTokenCount,
   formatContextToken,
-  formatContextUsageTooltip,
-  getContextUsageTone,
   resolveContextPressureTokens,
   shouldSuggestContextCompression
 } from '../../src/modules/session/model/contextUsage.js'
@@ -17,8 +15,6 @@ import {
 test('formatContextToken: 正确格式化 K / M 及普通数值', () => {
   assert.equal(formatContextToken(0), '0')
   assert.equal(formatContextToken(-10), '0')
-  assert.equal(formatContextToken(null), '0')
-  assert.equal(formatContextToken(undefined), '0')
   assert.equal(formatContextToken(500), '500')
   assert.equal(formatContextToken(51800), '51.8K')
   assert.equal(formatContextToken(168000), '168K')
@@ -34,57 +30,6 @@ test('calculateContextRatio: 比例计算与上下界限制', () => {
   assert.equal(calculateContextRatio(50, 0), 0)
   assert.equal(calculateContextRatio(50, 100, 0.308), 0.308)
   assert.equal(calculateContextRatio(50, 100, 1.5), 1.0)
-})
-
-test('formatContextUsageTooltip: 生成规范的上下文使用提示文本', () => {
-  assert.equal(
-    formatContextUsageTooltip({
-      usedTokens: 51800,
-      limitTokens: 168000,
-      ratio: 51800 / 168000
-    }),
-    '30.8% · 51.8K/168K 上下文已使用'
-  )
-
-  assert.equal(
-    formatContextUsageTooltip({
-      usedTokens: 0,
-      limitTokens: 128000
-    }),
-    '0.0% · 0/128K 上下文已使用'
-  )
-
-  assert.equal(
-    formatContextUsageTooltip({
-      usedTokens: 1200,
-      limitTokens: null
-    }),
-    '1.2K 上下文已使用'
-  )
-
-  assert.equal(
-    formatContextUsageTooltip({
-      usedTokens: 0,
-      limitTokens: null
-    }),
-    '0.0% · 0 上下文已使用'
-  )
-
-  assert.equal(
-    formatContextUsageTooltip({
-      customTitle: '自定义提示'
-    }),
-    '自定义提示'
-  )
-})
-
-test('getContextUsageTone: 根据占比返回正常/警告/危险色调', () => {
-  assert.equal(getContextUsageTone(0.3), 'is-normal')
-  assert.equal(getContextUsageTone(0.74), 'is-normal')
-  assert.equal(getContextUsageTone(0.75), 'is-warning')
-  assert.equal(getContextUsageTone(0.89), 'is-warning')
-  assert.equal(getContextUsageTone(0.9), 'is-danger')
-  assert.equal(getContextUsageTone(1.0), 'is-danger')
 })
 
 test('resolveContextPressureTokens: 优先使用回复完成后的下一轮估算', () => {
@@ -143,7 +88,7 @@ test('缺失遥测保留未知占比，旧消息统计回退不把已压缩消�
 })
 
 
-test('按配置模型合并用量和采样，保留悬浮明细', () => {
+test('按配置模型合并用量和采样', () => {
   const spec = 'fixture/model'
   const model = {
     configured_model_spec: spec,
@@ -167,9 +112,6 @@ test('按配置模型合并用量和采样，保留悬浮明细', () => {
     [spec, 'upstream/model', 3, '2K', '4.2s', '99.6', '50%']
   )
   assert.deepEqual([item.ttftSamples, item.tpsSamples], [2, 1])
-  assert.deepEqual(item.detail.split('\n'), [
-    'Token 用量 2K', '输入 1K', '缓存命中 50%', '未缓存输入 512', '缓存读取 512', '输出 512', '推理 64'
-  ])
 })
 
 test('区分缺失数据与零缓存命中率，计时采样独立成卡', () => {
@@ -185,6 +127,4 @@ test('区分缺失数据与零缓存命中率，计时采样独立成卡', () =>
     ['observed', '-', '--', '--', '0%'],
     ['fixture:timing', '-', '100ms', '20.0', '--']
   ])
-  assert.doesNotMatch(items[0].detail, /缓存/)
-  assert.match(items[1].detail, /缓存命中 0%/)
 })

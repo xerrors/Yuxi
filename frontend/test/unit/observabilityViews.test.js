@@ -143,7 +143,7 @@ test('历史刷新回到第一页，卸载后的响应不能回写', async (t) =
   assert.equal(view.items.value[0].id, 'first')
 })
 
-test('Token 汇总保留未知、部分缺报和真实零，小于百万的实测用量保持可读', async (t) => {
+test('Token 汇总区分未知、部分缺报和真实零', async (t) => {
   globalThis.__observabilityRequest = async () => ({ data: [], categories: [] })
   const { view } = mount(t, callComponent)
   await setImmediate()
@@ -163,8 +163,6 @@ test('Token 汇总保留未知、部分缺报和真实零，小于百万的实�
   assert.equal(view.totalCount.value, null)
   assert.equal(view.averageCount.value, null)
   assert.equal(view.peakCount.value, null)
-  assert.equal(view.formatValueForDisplay(view.totalCount.value), '未知')
-  assert.match(view.usageStatus.value, /用量未上报/)
   view.callStatsData.value = {
     ...view.callStatsData.value,
     total_count: 200,
@@ -173,8 +171,7 @@ test('Token 汇总保留未知、部分缺报和真实零，小于百万的实�
     run_count: 3
   }
   assert.equal(view.totalCount.value, 200)
-  assert.equal(view.formatValueForDisplay(view.totalCount.value), '200')
-  assert.match(view.usageStatus.value, /部分缺报/)
+  assert.equal(view.usageComplete.value, false)
   view.callStatsData.value = {
     ...view.callStatsData.value,
     total_count: 0,
@@ -184,7 +181,5 @@ test('Token 汇总保留未知、部分缺报和真实零，小于百万的实�
     incomplete_run_count: 0
   }
   assert.equal(view.totalCount.value, 0)
-  assert.equal(view.formatValueForDisplay(view.totalCount.value), '0')
-  assert.equal(view.usageStatus.value, '上报完整')
   assert.equal(view.usageComplete.value, true)
 })

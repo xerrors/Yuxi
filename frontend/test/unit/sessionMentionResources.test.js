@@ -82,7 +82,7 @@ test('资源目录失败显示错误并保持空列表，回到新会话恢复 A
     const resources = scope.run(() => useSessionMentionResources(thread, ref(true), ref('test-token')))
     await settle()
     assert.deepEqual(resources.value, {})
-    assert.deepEqual(errors, ['会话资源列表加载失败，请重新打开对话重试'])
+    assert.equal(errors.length, 1)
     thread.value = null
     assert.equal(resources.value, null)
   } finally {

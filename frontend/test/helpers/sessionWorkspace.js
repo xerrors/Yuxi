@@ -31,11 +31,9 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
       resolveId(id, importer) {
         if (id === './ThreadTimeline.vue') return
         if (importer?.includes('/session/ui/ThreadTimeline.vue') && id.endsWith('.vue')) return '\0session-workspace-child'
-        if (importer?.includes('/session/ui/SessionThreadView.vue') && id.endsWith('/AgentInputArea.vue')) return '\0session-workspace-input'
         if (importer?.match(/\/session\/ui\/Session(Workspace|ThreadView)\.vue/) && id.endsWith('.vue')) return '\0session-workspace-child'
       },
       load(id) {
-        if (id === '\0session-workspace-input') return "import { h } from 'vue'; export default { setup(_, { attrs }) { return () => h('input', { ...attrs, 'data-session-input': '' }) } }"
         if (id === '\0session-workspace-child') return 'export default { render: () => null }'
       }
     }] : []

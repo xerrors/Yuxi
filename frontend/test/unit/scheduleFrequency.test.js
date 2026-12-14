@@ -4,8 +4,6 @@ import {
   applyFrequencyChange,
   buildCronExpression,
   compareScheduledJobs,
-  describeSchedule,
-  describeScheduledJob,
   oneTimeScheduleAt,
   parseCronExpression,
   scheduleStatus
@@ -54,15 +52,6 @@ assert.equal(
 )
 assert.equal(parseCronExpression('0 */2 * * *').frequency, 'custom')
 assert.equal(parseCronExpression('0 9 * * 5-1').frequency, 'custom')
-assert.equal(
-  describeSchedule({ frequency: 'monthly', time: '10:03', dayOfMonth: 5 }),
-  '每月 5 号 10:03'
-)
-assert.equal(
-  describeSchedule({ frequency: 'weekly', time: '09:00', weekdays: [1, 2, 3, 4, 5] }),
-  '工作日 09:00'
-)
-
 assert.equal(buildCronExpression({ frequency: 'once' }), null)
 assert.equal(oneTimeScheduleAt('2027-01-10T09:30', 'Asia/Shanghai'), '2027-01-10T09:30:00+08:00')
 assert.equal(oneTimeScheduleAt('2027-01-10T09:30', '-03:30'), '2027-01-10T09:30:00-03:30')
@@ -72,7 +61,6 @@ assert.equal(oneTimeScheduleAt('2027-04-04T01:45', 'Australia/Lord_Howe'), null)
 assert.equal(oneTimeScheduleAt('2027-11-07T02:30', 'America/New_York'), '2027-11-07T02:30:00-05:00')
 assert.equal(oneTimeScheduleAt('2027-11-07T02:30', 'Legacy/Removed'), null)
 const endedJob = { status: 'ended', at: '2027-01-10T09:30:00+08:00', timezone: 'Asia/Shanghai' }
-assert.equal(describeScheduledJob(endedJob), '单次 2027-01-10 09:30 · Asia/Shanghai')
 assert.equal(scheduleStatus(endedJob), 'ended')
 assert.equal(scheduleStatus({ enabled: false }), 'paused')
 

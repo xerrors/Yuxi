@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { reactive } from 'vue'
-import { cloneShareConfig, getShareConfigLabel } from '../../src/modules/agents/model/shareConfig.js'
+import { cloneShareConfig } from '../../src/modules/agents/model/shareConfig.js'
 
 for (const broken of [
   { version: 2, read_scope: { access_level: false } },
@@ -13,14 +13,13 @@ for (const broken of [
     const before = JSON.stringify(source)
     const staged = cloneShareConfig(source, true)
     assert.deepEqual(staged, { version: 2, read_scope: null, manage_scope: null })
-    assert.equal(getShareConfigLabel(source, true), '共享配置无效')
     assert.equal(JSON.stringify(source), before)
     staged.read_scope = { access_level: 'global', department_ids: [], user_uids: [] }
     assert.equal(JSON.stringify(source), before)
   })
 }
 
-test('合法共享配置在 Vue 响应式表单中独立复制，保留共享标签', () => {
+test('合法共享配置在 Vue 响应式表单中独立复制', () => {
   const source = reactive({
     version: 2,
     read_scope: { access_level: 'department', department_ids: [1], user_uids: [] },
@@ -30,5 +29,4 @@ test('合法共享配置在 Vue 响应式表单中独立复制，保留共享标
   assert.deepEqual(copy, JSON.parse(JSON.stringify(source)))
   copy.read_scope.department_ids.push(2)
   assert.deepEqual(source.read_scope.department_ids, [1])
-  assert.equal(getShareConfigLabel(source), '只读部门(1)')
 })

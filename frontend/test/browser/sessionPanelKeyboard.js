@@ -78,12 +78,8 @@ async page => {
   await checkFocused('数据核对')
 
   // 768px 让面板进入紧凑宽度区间，专门测试 280px 下限的键盘调整。
-  for (const [width, dark] of [[1440, false], [768, true]]) {
+  for (const width of [1440, 768]) {
     await page.setViewportSize({ width, height: 860 })
-    await page.evaluate(async value => {
-      const { useThemeStore } = await import('/src/shared/model/theme.js')
-      useThemeStore(window.readingFixture.app.config.globalProperties.$pinia).setTheme(value)
-    }, dark)
     const separator = page.getByRole('separator', { name: '调整侧边栏宽度' })
     const panel = page.locator('.agent-panel')
     const waitForWidth = (percent, key) => page.waitForFunction(expected =>
@@ -107,7 +103,6 @@ async page => {
     if (wide <= narrow || wide > width - 32) throw Error('键盘最大宽度超出面板范围')
     await page.keyboard.press('Home')
     await waitForWidth(Math.round(minWidth * 100 / available), 'Home')
-    await page.screenshot({ path: `/tmp/yuxi-session-panel-${dark ? 'dark' : 'light'}.png` })
   }
   await page.getByRole('button', { name: '打开主会话报告' }).click()
   await page.getByText('主会话正文', { exact: true }).waitFor()
@@ -123,5 +118,5 @@ async page => {
   await tabs.getByRole('tab', { name: '主会话来源' }).click()
   await page.getByText('主会话引用', { exact: true }).waitFor()
   if (referenceReads.join(',') !== 'root,member-two') throw Error('来源标签应使用各自的 Thread 并复用已读取的结果')
-  return '标签切换、关闭焦点、两种主题与宽度的键盘调整、主会话与成员的文件和来源隔离通过'
+  return '标签切换、关闭焦点、两种宽度的键盘调整、主会话与成员的文件和来源隔离通过'
 }

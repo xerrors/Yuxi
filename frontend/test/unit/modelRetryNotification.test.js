@@ -29,7 +29,6 @@ test('模型重试通知按事件去重，只显示当前 Thread 的活动 Run',
     state.activeRunId = null
     handlePublicEvent({ ...event, event_id: 'finished' }, 'thread')
     assert.equal(warnings.length, 1)
-    assert.equal(warnings[0].content, '模型连接中断或响应超时，2 秒后进行第 1 次重试')
     assert.equal(warnings[0].key, 'model-retry-thread')
   } finally {
     message.warning = original

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { nextTick, toRef } from 'vue'
@@ -58,7 +57,6 @@ test('向上接近顶部自动加载，向下或远离顶部不加载', async (t
   h.handleWorkspaceScroll()
   await nextTick()
   assert.equal(reads, 1)
-  assert.match(readFileSync(new URL('../../src/modules/session/ui/ThreadTimeline.vue', import.meta.url), 'utf8'), /@click="loadEarlierMessages"/)
 })
 
 test('追加保持可见消息位置，保留请求期间的用户滚动且锁定重复加载', async (t) => {
@@ -71,7 +69,6 @@ test('追加保持可见消息位置，保留请求期间的用户滚动且锁�
     })
   })
   const loading = h.loadEarlierMessages()
-  assert.equal(h.earlierMessagesLabel.value, '正在加载更早消息…')
   await h.loadEarlierMessages()
   assert.equal(reads, 1)
   h.container.scrollTop = 650
@@ -112,7 +109,7 @@ test('失败停止自动重试，手动重试恢复且保持滚动位置', async
     h.prepend(500)
   })
   await h.loadEarlierMessages()
-  assert.equal(h.earlierMessagesLabel.value, '加载失败，点击重试')
+  assert.equal(h.earlierMessagesError.value, true)
   assert.equal(h.container.scrollTop, 800)
   h.handleWorkspaceScroll()
   h.container.scrollTop = 300

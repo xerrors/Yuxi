@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
@@ -11,6 +10,7 @@ import {
   upsertAgentPanelSection
 } from '../../src/modules/session/model/agentPanelSections.js'
 import { normalizePreviewResponse } from '../../src/shared/lib/file_preview.js'
+import { mountSessionWorkspace } from '../helpers/sessionWorkspace.js'
 
 test('同一子线程重复打开时更新已有 Section 而不新增', () => {
   const section = { key: 'session:thread-1', type: 'session', threadId: 'thread-1', title: '研究员' }
@@ -43,7 +43,7 @@ test('关闭最后一个文件标签后回到唯一的开始页', () => {
 test('normalizePreviewResponse 正确解析 JSON 预览结构而不把 raw payload 当纯文本', async () => {
   const jsonResponse = new Response(
     JSON.stringify({
-      content: 'def bubble_sort():\n    pass\n',
+      content: '{"result":42}',
       preview_type: 'text',
       supported: true,
       message: null
@@ -54,36 +54,14 @@ test('normalizePreviewResponse 正确解析 JSON 预览结构而不把 raw paylo
   )
 
   const parsed = await normalizePreviewResponse(jsonResponse, {
-    path: '/outputs/bubble_sort.py',
+    path: '/outputs/result.json',
     loading: true
-  })
-
-  assert.equal(parsed.content, 'def bubble_sort():\n    pass\n')
-  assert.equal(parsed.previewType, 'text')
-  assert.equal(parsed.supported, true)
-  assert.equal(parsed.loading, false)
-  assert.equal(parsed.status, 'ready')
-})
-
-test('normalizePreviewResponse 解包 JSON artifact 的统一预览结构', async () => {
-  const jsonResponse = new Response(
-    JSON.stringify({
-      content: '{"result":42}',
-      preview_type: 'text',
-      supported: true
-    }),
-    {
-      headers: { 'content-type': 'application/json' }
-    }
-  )
-
-  const parsed = await normalizePreviewResponse(jsonResponse, {
-    path: '/home/user/workspace/projects/demo/outputs/result.json'
   })
 
   assert.equal(parsed.content, '{"result":42}')
   assert.equal(parsed.previewType, 'text')
   assert.equal(parsed.supported, true)
+  assert.equal(parsed.loading, false)
   assert.equal(parsed.status, 'ready')
 })
 
@@ -102,28 +80,20 @@ test('normalizePreviewResponse 不支持格式时标记 status 为 unsupported',
   assert.equal(parsed.supported, false)
 })
 
-test('暂停队列仍有请求时禁用上下文压缩', () => {
-  const source = readFileSync(
-    new URL('../../src/modules/session/ui/SessionWorkspace.vue', import.meta.url),
-    'utf8'
-  )
-  const position = source.indexOf('<ContextUsagePanel')
-  const action = source.slice(position, source.indexOf('/>', position))
-  const panel = readFileSync(new URL('../../src/modules/session/ui/ContextUsagePanel.vue', import.meta.url), 'utf8')
-  const threadView = readFileSync(
-    new URL('../../src/modules/session/ui/SessionThreadView.vue', import.meta.url),
-    'utf8'
-  )
-  const handler = threadView.slice(
-    threadView.indexOf('const handleContextCompression'),
-    threadView.indexOf('const handleSendOrStop')
-  )
-
-  assert.match(action, /:compression-disabled="mainThread\?\.compressionDisabled \?\? true"/)
-  assert.match(panel, /:disabled="compressing \|\| compressionDisabled"/)
-  const disabled = threadView.slice(threadView.indexOf('compressionDisabled:'), threadView.indexOf('compressContext:'))
-  assert.match(disabled, /hasQueuedInputs\.value/)
-  assert.match(handler, /hasQueuedInputs\.value/)
+test('暂停队列仍有请求时不提交上下文压缩', async (t) => {
+  const { state, runtime, agentStore, agentApi } = await mountSessionWorkspace(t, undefined, {
+    threadId: 'thread', stubChildren: true
+  })
+  t.mock.method(agentStore, 'fetchAgentDetail', async () => ({ can_run: true }))
+  await state.refreshSessionAgent('thread', 'agent')
+  const thread = runtime.getThreadState('thread')
+  thread.queueSnapshot = { status: 'paused' }
+  thread.queuedInputs = [{ input_id: 'pending', status: 'pending' }]
+  const compress = t.mock.method(agentApi, 'compressThreadContext', async () => ({ status: 'completed' }))
+  assert.equal(state.agentExecutionAvailable.value, true)
+  assert.equal(state.isProcessing.value, false)
+  await state.handleContextCompression()
+  assert.equal(compress.mock.callCount(), 0)
 })
 
 test('文件树仅在页面可见的运行期文件视图中轮询', () => {

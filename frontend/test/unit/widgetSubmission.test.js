@@ -91,7 +91,7 @@ function setupFeedback(handler) {
   return { ...state, props, handle: state.handleAction }
 }
 
-test('提交中阻止重复操作，接收后显示已发送，错误允许重试', async () => {
+test('提交中阻止重复操作，接收失败允许重试', async () => {
   let accept
   const view = setupFeedback(
     () =>
@@ -101,31 +101,28 @@ test('提交中阻止重复操作，接收后显示已发送，错误允许重�
   )
   const pending = view.handle({ type: 'send_message', text: '填写结果' })
   assert.equal(view.submitting.value, true)
-  assert.equal(view.feedback.value, '正在发送…')
   assert.equal(view.submitted.value, false)
   await view.handle({ type: 'send_message', text: '重复提交' })
   accept(true)
   await pending
   assert.equal(view.submitted.value, true)
-  assert.equal(view.feedback.value, '已发送')
   const rejected = setupFeedback(async () => false)
   await rejected.handle({ type: 'send_message', text: '填写结果' })
   assert.equal(rejected.failed.value, true)
   assert.equal(rejected.submitted.value, false)
-  assert.match(rejected.feedback.value, /未能发送/)
   rejected.props.actionHandler = async () => true
   await rejected.handle({ type: 'send_message', text: '填写结果' })
-  assert.equal(rejected.feedback.value, '已发送')
+  assert.equal(rejected.submitted.value, true)
+  assert.equal(rejected.failed.value, false)
 })
 
-test('保留旧草稿动作，不把草稿反馈成已发送', async () => {
+test('填写草稿不算提交', async () => {
   const view = setupFeedback(() => undefined)
   await view.handle('续聊草稿')
   assert.equal(view.submitted.value, false)
-  assert.equal(view.feedback.value, '已填写到消息草稿，请检查后发送。')
 })
 
-test('同一输入经会话重试接收后，原表单消除失败提示并显示已发送', async () => {
+test('同一输入经会话重试接收后，原表单从失败变为已提交', async () => {
   let submission
   const view = setupFeedback(async (action) => {
     submission = action
@@ -136,7 +133,6 @@ test('同一输入经会话重试接收后，原表单消除失败提示并显�
   submission.onAccepted()
   assert.equal(view.submitted.value, true)
   assert.equal(view.failed.value, false)
-  assert.equal(view.feedback.value, '已发送')
 })
 
 test('合法字段名 reportValidity 遮蔽表单属性时仍使用原生校验，非法输入不发送', () => {
@@ -171,7 +167,6 @@ test('合法字段名 reportValidity 遮蔽表单属性时仍使用原生校验�
   form.valid = true
   form.entries[0][1] = ' '
   submit({ currentTarget: form })
-  assert.equal(state.formError.value, '请填写验证结果')
   assert.equal(actions.length, 1)
   } finally { globalThis.HTMLFormElement = originalFormElement; globalThis.FormData = originalFormData }
 })

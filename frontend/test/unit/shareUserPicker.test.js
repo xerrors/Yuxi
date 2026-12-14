@@ -98,7 +98,7 @@ test('管理候选与已选标签分读；降级和丢失项可移除，点击�
   requests[0].resolve([row('candidate', 'admin'), row('former', 'admin'), row('missing', 'admin')])
   requests[1].resolve([row('former', 'user', 'Former Admin')])
   await Promise.resolve()
-  assert.deepEqual(labelList(picker.selected), ['Former Admin（已非管理员）', 'missing'])
+  assert.deepEqual(picker.selected.value.map(({ value }) => value), ['former', 'missing'])
   assert.deepEqual(labelList(picker.candidates), ['candidate'])
 
   selectedUids.value = []

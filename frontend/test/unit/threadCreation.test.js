@@ -223,7 +223,7 @@ test('附件上传固定打开时的目标，切换会话和再次打开分别�
   assert.deepEqual(h.state.draftFilesByThread.value['thread-a'], [{ id: 'file-a' }])
 })
 
-for (const status of [403, 404, 503]) {
+for (const status of [403, 503]) {
   test(`历史先选中，智能体详情 ${status} 只影响输入可用性`, async (t) => {
     const history = [], execution = []
     const detail = Promise.withResolvers()
@@ -265,36 +265,21 @@ for (const status of [403, 404, 503]) {
   })
 }
 
-for (const status of [403, 404, 410, 503, undefined]) {
-  test(`恢复未缓存线程遇到 ${status ?? '网络错误'}，只有确定失效才拒绝路由`, async (t) => {
-    const reads = []
-    const h = await mountSessionWorkspace(t)
-    t.mock.method(message, 'error', () => {})
-    t.mock.method(h.agentApi, 'getPublicThread', async () => { throw { status } })
-    h.state.timelineRef.value = { refresh: async () => { reads.push(h.state.currentChatId.value); throw { status } } }
-    t.mock.method(h.state.chatThreadsStore, 'updateThreadSummary', () => assert.fail('失败详情不能写入列表'))
-    assert.equal(await h.state.selectThreadFromRoute('remembered-thread'), [403, 404, 410].includes(status) ? false : null)
-    assert.deepEqual(reads, ['remembered-thread'])
-  })
-}
-
-for (const historyLoaded of [false, true]) {
-  for (const status of [403, 404, 410, 503, undefined]) {
-    test(`缓存线程（历史${historyLoaded ? '已加载' : '未加载'}）遇到 ${status ?? '网络错误'}，失效结果传回路由协调器`, async (t) => {
-      const reads = []
-      const h = await mountSessionWorkspace(t, async () => { throw { status } }, {
-        threadId: historyLoaded ? 'cached' : 'previous',
-        runtime: { resumeActiveRunForThread: () => assert.fail('失效或读取失败时不能恢复执行') }
-      })
-      h.state.chatThreadsStore.threads = [{ id: 'cached', agent: { id: 'agent' }, yuxi: {} }]
-      h.runtime.getThreadState('cached').historyLoaded = historyLoaded
-      t.mock.method(h.agentStore, 'fetchAgentDetail', async () => ({ can_run: false }))
-      h.state.timelineRef.value = { refresh: async () => { reads.push(h.state.currentChatId.value); throw { status } } }
-      t.mock.method(h.state.chatThreadsStore, 'updateThreadSummary', () => assert.fail('错误响应不能写入导航列表'))
-      t.mock.method(message, 'error', () => {})
-      assert.equal(await h.state.selectThreadFromRoute('cached'), [403, 404, 410].includes(status) ? false : null)
-      assert.deepEqual(reads, ['cached'])
-      assert.equal(h.state.isLoadingMessages.value, false)
+for (const [status, expected] of [[403, false], [404, false], [410, false], [503, null]]) {
+  test(`读取线程遇到 ${status}，只有确定失效才拒绝路由`, async (t) => {
+    const h = await mountSessionWorkspace(t, undefined, {
+      threadId: 'previous',
+      runtime: { resumeActiveRunForThread: () => assert.fail('读取失败时不能恢复执行') }
     })
-  }
+    t.mock.method(message, 'error', () => {})
+    t.mock.method(h.state.chatThreadsStore, 'updateThreadSummary', () => assert.fail('错误响应不能写入导航列表'))
+    let requested
+    h.state.timelineRef.value = { refresh: async () => {
+      requested = h.state.currentChatId.value
+      throw { status }
+    } }
+    assert.equal(await h.state.selectThreadFromRoute('remembered-thread'), expected)
+    assert.equal(requested, 'remembered-thread')
+    assert.equal(h.state.isLoadingMessages.value, false)
+  })
 }

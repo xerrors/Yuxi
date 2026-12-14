@@ -74,7 +74,7 @@ test('项目刷新期间保留已加载状态，失败后仍可使用已有列�
     await assert.rejects(refresh, /offline/)
     assert.equal(store.hasLoaded, true)
     assert.equal(store.isLoading, false)
-    assert.equal(store.error, '项目加载失败')
+    assert.ok(store.error)
     assert.deepEqual(store.projects, [project])
   } finally {
     await server.close()

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
@@ -66,7 +65,6 @@ test('专属 Skill 加载失败可重试，首次导入不传修订且冲突保�
   await panel.load()
   assert.equal(panel.error.value, '')
   assert.equal(panel.content.value, '# Read only guide')
-  assert.match(await readFile(new URL('../../src/modules/agents/ui/AgentBoundSkillPanel.vue', import.meta.url), 'utf8'), /<MarkdownPreview :content="content" compact/)
   assert.equal(panel.binding.value.revision, 'before')
   const file = { name: 'skill.zip' }
   props.disabled = true

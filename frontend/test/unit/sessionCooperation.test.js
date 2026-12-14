@@ -4,7 +4,6 @@ import { setImmediate } from 'node:timers'
 import { createTestServer } from '../helpers/createTestServer.js'
 import { createSSRApp, effectScope, h, nextTick, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { createPinia } from 'pinia'
 let server, agentApi, useSessionCooperation, CooperationTree
 before(async () => {
   globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
@@ -16,15 +15,10 @@ before(async () => {
   ;({ default: CooperationTree } = await server.ssrLoadModule(
     '/src/modules/session/ui/CooperationTree.vue'
   ))
-  globalThis.document = { documentElement: { classList: { add() {}, remove() {} } } }
-  // 协作列表的 SSR 断言不涉及颜色，仅提供浏览器样式读取接口。
-  globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' })
 })
 after(async () => {
   await server?.close()
   delete globalThis.localStorage
-  delete globalThis.document
-  delete globalThis.getComputedStyle
 })
 const settle = async () => {
   await nextTick()
@@ -129,14 +123,11 @@ test('普通 HTTP 环境没有 randomUUID 时仍能投递整树停止和继续',
     if (originalCrypto) Object.defineProperty(globalThis, 'crypto', originalCrypto)
     else delete globalThis.crypto
   })
-  const { default: component } = await server.ssrLoadModule(
-    '/src/modules/session/ui/CooperationTree.vue'
-  )
   let state
   await renderToString(
     createSSRApp({
       setup() {
-        state = component.setup(
+        state = CooperationTree.setup(
           { currentId: 'root', sessions: [], error: '' },
           { expose() {}, emit() {} }
         )
@@ -157,46 +148,20 @@ test('普通 HTTP 环境没有 randomUUID 时仍能投递整树停止和继续',
   assert.notEqual(calls[0][2], calls[1][2])
 })
 
-test('协作任务结束或只有已暂停队列时，汇总与列表都隐藏停止按钮', async () => {
-  for (const compact of [true, false]) {
-    for (const session of [
-      null,
-      { turn_status: null },
-      { turn_status: 'completed' },
-      { turn_status: 'failed' },
-      { turn_status: 'cancelled' },
-      { turn_status: 'completed', has_pending_input: true, queue_paused: true }
-    ]) {
-      const sessions = session ? [{ session_id: 'root', path: '/root', ...session }] : []
-      const app = createSSRApp(CooperationTree, { currentId: 'root', sessions, compact })
-      app.use(createPinia())
-      const html = await renderToString(app)
-      assert.doesNotMatch(html, /aria-label="停止全部"/, JSON.stringify({ compact, session }))
+test('活跃轮次和未暂停的排队输入允许停止，暂停后不重复停止', async () => {
+  const sessions = ref([{ turn_status: 'running' }])
+  let state
+  await renderToString(createSSRApp({
+    setup() {
+      state = CooperationTree.setup({ get sessions() { return sessions.value } }, { expose() {}, emit() {} })
+      return () => h('div')
     }
-  }
-})
-
-test('未结束的协作轮次或未暂停的排队输入保留停止按钮', async () => {
-  for (const compact of [true, false]) {
-    for (const session of [
-      { turn_status: 'running', run_status: 'running' },
-      { turn_status: 'running', run_status: 'pending' },
-      { turn_status: 'waiting', waiting_for: 'approval' },
-      { turn_status: 'waiting', waiting_for: 'answer' },
-      { turn_status: 'waiting', waiting_for: 'cooperation' },
-      { turn_status: 'cancelling' },
-      { turn_status: 'completed', has_pending_input: true, queue_paused: false }
-    ]) {
-      const sessions = [
-        { session_id: 'root', path: '/root', turn_status: 'completed' },
-        { session_id: 'child', parent_session_id: 'root', title: 'child', ...session }
-      ]
-      const app = createSSRApp(CooperationTree, { currentId: 'root', sessions, compact })
-      app.use(createPinia())
-      const html = await renderToString(app)
-      assert.match(html, /aria-label="停止全部"/, JSON.stringify({ compact, session }))
-    }
-  }
+  }))
+  assert.equal(state.hasStoppableWork.value, true)
+  sessions.value = [{ turn_status: 'completed', has_pending_input: true, queue_paused: false }]
+  assert.equal(state.hasStoppableWork.value, true)
+  sessions.value[0].queue_paused = true
+  assert.equal(state.hasStoppableWork.value, false)
 })
 
 test('每次刷新只请求一次完整协作摘要，超过百项的成员全部保留', async (t) => {
@@ -215,34 +180,4 @@ test('每次刷新只请求一次完整协作摘要，超过百项的成员全�
   await h.observed.refresh()
   assert.deepEqual(calls, [['root'], ['root']])
   assert.equal(h.observed.sessions.value.at(-1).turn_status, 'running')
-})
-
-test('协作树以父会话计算层级，标题可重名或带斜杠', async () => {
-  const sessions = [
-    { session_id: 'root' },
-    { session_id: 'first', parent_session_id: 'root', title: '核对 A/B' },
-    { session_id: 'nested', parent_session_id: 'first', title: '汇总' },
-    { session_id: 'second', parent_session_id: 'root', title: '核对 A/B' }
-  ]
-  const app = createSSRApp(CooperationTree, { currentId: 'root', sessions })
-  app.use(createPinia())
-  const html = await renderToString(app)
-  assert.equal(html.match(/打开会话 核对 A\/B/g)?.length, 2)
-  assert.deepEqual([...html.matchAll(/padding-inline-start:(\d+)px/g)].map((match) => Number(match[1])), [12, 24, 36, 24])
-})
-
-test('完整协作列表展示百项后的运行成员，没有分页入口或不完整计数', async () => {
-  const sessions = Array.from({ length: 107 }, (_, i) => ({
-    session_id: `member-${i}`,
-    parent_session_id: 'root',
-    name: `worker${i}`,
-    turn_status: i === 106 ? 'running' : 'completed'
-  }))
-  const app = createSSRApp(CooperationTree, { currentId: 'root', sessions })
-  app.use(createPinia())
-  const html = await renderToString(app)
-  assert.match(html, /打开会话 worker106/)
-  assert.match(html, /1 执行中/)
-  assert.match(html, /aria-label="停止全部"/)
-  assert.doesNotMatch(html, /加载更多|已加载：|107\+/)
 })

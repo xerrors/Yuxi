@@ -104,3 +104,22 @@ test('后台命令回执区分工具返回和进程退出，列表不继承单�
   assert.equal(getToolCallDisplayStatus({ ...wait, result: [failed] }), 'completed')
   assert.equal(getCommandResult({ name: 'execute', result: 'ok' }), null)
 })
+
+test('调用、ToolMessage 或结果本身失败时，有返回内容也不能算成功', () => {
+  assert.equal(getToolCallDisplayStatus({ status: 'failed', result: 'output' }), 'error')
+  assert.equal(getToolCallDisplayStatus({ tool_call_result: { status: 'error', content: 'output' } }), 'error')
+  assert.equal(getToolCallDisplayStatus({
+    tool_call_result: { status: 'success', content: '{"status":"error"}' }
+  }), 'error')
+  assert.equal(getToolCallDisplayStatus({ status: 'incomplete' }), 'incomplete')
+  for (const result of [0, false, { rows: [{ status: 'error' }] }]) {
+    assert.equal(getToolCallDisplayStatus({ result }), 'completed')
+  }
+})
+
+test('搜索额度错误区别于零结果，普通工具的同名字段不影响调用状态', () => {
+  const result = { results: [], error: 'quota exceeded' }
+  assert.equal(getToolCallDisplayStatus({ name: 'web_search', result }), 'error')
+  assert.equal(getToolCallDisplayStatus({ name: 'web_search', result: { results: [] } }), 'completed')
+  assert.equal(getToolCallDisplayStatus({ name: 'unknown_tool', result }), 'completed')
+})
