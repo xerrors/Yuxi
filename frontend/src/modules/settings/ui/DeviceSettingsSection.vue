@@ -63,14 +63,9 @@
             <ul v-else class="device-list" aria-label="我的设备">
               <li v-for="device in devices" :key="device.id">
                 <div class="device-identity">
-                  <img
-                    v-if="device.icon"
-                    :src="device.icon"
-                    class="device-icon"
-                    :alt="device.platformLabel"
-                  />
-                  <Monitor
-                    v-else
+                  <component
+                    :is="device.icon"
+                    :size="20"
                     class="device-icon"
                     role="img"
                     :aria-label="device.platformLabel"
@@ -162,7 +157,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { ArrowUpRight, ChevronDown, Monitor, RefreshCw, Settings2 } from '@lucide/vue'
+import { ArrowUpRight, ChevronDown, RefreshCw, Settings2 } from '@lucide/vue'
 import { deviceAppearance } from '@/shared/lib/deviceAppearance'
 import { devicesApi } from '@/apis/devices_api'
 import { configOptionsApi } from '@/apis/system_api'
@@ -382,10 +377,8 @@ onMounted(loadDevices)
   }
 }
 .device-icon {
-  width: 24px;
-  height: 24px;
   flex-shrink: 0;
-  object-fit: contain;
+  color: var(--gray-700);
 }
 .device-status {
   display: inline-flex;

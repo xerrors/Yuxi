@@ -930,10 +930,6 @@ defineExpose({
 <style lang="less" scoped>
 .create-usage-option { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
 .create-dialog-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.create-dialog-heading :deep(.ant-segmented-item-selected),
-.create-dialog-heading :deep(.ant-segmented-thumb) {
-  box-shadow: none;
-}
 .create-dialog-header-actions { display: flex; align-items: center; gap: 12px; }
 .create-dialog-location { color: var(--gray-700); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .create-dialog-close { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; }

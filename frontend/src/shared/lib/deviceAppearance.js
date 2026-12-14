@@ -1,20 +1,34 @@
-import chromeIcon from '@/assets/icons/devices/chrome.svg'
-import macosIcon from '@/assets/icons/devices/macos.svg'
-import windowsIcon from '@/assets/icons/devices/windows.svg'
-import linuxIcon from '@/assets/icons/devices/linux.svg'
-import androidIcon from '@/assets/icons/devices/android.svg'
+import { Computer, Server, Smartphone, createLucideIcon } from '@lucide/vue'
+
+const Chrome = createLucideIcon('Chrome', [
+  ['circle', { cx: 12, cy: 12, r: 10 }],
+  ['circle', { cx: 12, cy: 12, r: 4 }],
+  ['path', { d: 'M12 8h9.16M8.54 14 3.96 6.07M15.46 14l-4.58 7.93' }]
+])
+
+const IMac = createLucideIcon('IMac', [
+  ['rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }],
+  ['path', { d: 'M2 13h20M12 17v4M8 21h8' }]
+])
+
+const MonitorPc = createLucideIcon('MonitorPc', [
+  ['rect', { x: 2, y: 5, width: 12, height: 11, rx: 2 }],
+  ['path', { d: 'M8 16v4M5 20h6' }],
+  ['rect', { x: 17, y: 4, width: 5, height: 16, rx: 1 }],
+  ['path', { d: 'M19.5 8h.01' }]
+])
 
 /** 浏览器接入为 Chrome 扩展，电脑图标只依据远端平台，不猜测名称。 */
 export function deviceAppearance(device) {
-  if (device.kind === 'browser') return { icon: chromeIcon, platformLabel: 'Chrome · 浏览器' }
+  if (device.kind === 'browser') return { icon: Chrome, platformLabel: 'Chrome · 浏览器' }
   const platform = device.platform?.trim() || ''
   if (/^(macos|mac os(?: x)?|darwin)(\b|$)/i.test(platform))
-    return { icon: macosIcon, platformLabel: 'macOS · 电脑' }
+    return { icon: IMac, platformLabel: 'macOS · 电脑' }
   if (/^(windows|win32|win64)(\b|$)/i.test(platform))
-    return { icon: windowsIcon, platformLabel: 'Windows · 电脑' }
+    return { icon: MonitorPc, platformLabel: 'Windows · 电脑' }
   if (/^linux(\b|$)/i.test(platform))
-    return { icon: linuxIcon, platformLabel: 'Linux · 电脑' }
+    return { icon: Server, platformLabel: 'Linux · 电脑' }
   if (/^android(\b|$)/i.test(platform))
-    return { icon: androidIcon, platformLabel: 'Android · 设备' }
-  return { icon: null, platformLabel: platform ? `${platform} · 电脑` : '电脑' }
+    return { icon: Smartphone, platformLabel: 'Android · 设备' }
+  return { icon: Computer, platformLabel: platform ? `${platform} · 电脑` : '电脑' }
 }

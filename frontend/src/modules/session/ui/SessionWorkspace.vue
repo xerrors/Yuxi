@@ -1151,12 +1151,28 @@ watch(
 
   &:not(.has-file-panel) .chat-header.has-active-thread {
     margin-bottom: calc(-1 * var(--header-height));
-    background: linear-gradient(to bottom, var(--bg-page), transparent);
+    background: linear-gradient(
+      to bottom,
+      var(--bg-page) 5%,
+      color-mix(in srgb, var(--bg-page) 95%, transparent) 19%,
+      color-mix(in srgb, var(--bg-page) 81%, transparent) 32%,
+      color-mix(in srgb, var(--bg-page) 50%, transparent) 52.5%,
+      color-mix(in srgb, var(--bg-page) 19%, transparent) 73%,
+      color-mix(in srgb, var(--bg-page) 5%, transparent) 86%,
+      transparent
+    );
     pointer-events: none;
 
     .header__left,
     .header__right {
       pointer-events: auto;
+    }
+
+    .header__left:not(:empty),
+    .header__right:not(:empty) {
+      background: var(--bg-page);
+      border-radius: 8px;
+      box-shadow: 0 0 8px 4px var(--bg-page);
     }
 
     + .chat-content-container {

@@ -39,6 +39,27 @@ a.ant-btn {
   color: var(--gray-600);
 }
 
+/* 分段控件是普通控件而非浮层：选中项只靠底色区分，不使用阴影和描边。
+   Ant 默认规则形如 `.ant-segmented .ant-segmented-item-selected`，且运行时注入的样式在全局样式之后，
+   这里用 :root 前缀稳定提高优先级；组件内的局部覆盖仍应优先于本规则。 */
+:root .ant-segmented {
+  .ant-segmented-item-selected,
+  .ant-segmented-thumb {
+    box-shadow: none;
+  }
+}
+
+/* 浅色下 token 的轨道与选中底色几乎同色，纯平后无法分辨，改用更深的轨道与纯白选中块；
+   深色沿用 token。轨道用 :where 保持低优先级，避免压过组件内的局部底色。 */
+:where(:root:not(.dark)) .ant-segmented {
+  background-color: var(--gray-100);
+
+  .ant-segmented-item.ant-segmented-item-selected,
+  .ant-segmented-group .ant-segmented-thumb {
+    background-color: var(--gray-0);
+  }
+}
+
 .ant-modal .ant-modal-header {
   margin-bottom: 16px;
 }

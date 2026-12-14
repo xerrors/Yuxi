@@ -16,8 +16,7 @@
         <span v-if="headerDevices.length" class="description device-summary" :title="target">
           <span v-if="toolId === 'devices_list'" class="device-count">{{ headerDevices.length }} 台设备</span>
           <span v-for="device in headerDevices" :key="device.id" class="device-item">
-            <img v-if="device.icon" :src="device.icon" :alt="device.platformLabel" />
-            <Monitor v-else :size="14" aria-label="设备" />
+            <component :is="device.icon" :size="14" role="img" :aria-label="device.platformLabel" />
             <span class="device-name">{{ device.name || '未命名设备' }}</span>
           </span>
           <span v-if="sessionCapabilityText" class="session-capabilities">{{ sessionCapabilityText }}</span>
@@ -98,7 +97,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { Keyboard, Monitor, MousePointerClick } from '@lucide/vue'
+import { Keyboard, MousePointerClick } from '@lucide/vue'
 import { deviceAppearance } from '@/shared/lib/deviceAppearance'
 import { formatFileSize } from '@/shared/lib/file_utils'
 import BaseToolCall from '../BaseToolCall.vue'
@@ -231,7 +230,6 @@ const target = computed(() => {
 .session-capabilities { flex-shrink: 0; }
 .device-item {
   gap: 4px;
-  img,
   svg {
     width: 14px;
     height: 14px;

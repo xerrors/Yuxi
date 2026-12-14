@@ -333,7 +333,7 @@ const parsedData = computed(() => {
   &.sent {
     max-width: 85%;
     color: var(--gray-1000);
-    background-color: var(--main-20);
+    background-color: color-mix(in srgb, var(--main-100) 50%, var(--gray-50));
     align-self: flex-end;
     border-radius: 0.5rem;
     padding: 0.5rem 1rem;
