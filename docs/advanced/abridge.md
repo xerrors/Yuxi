@@ -56,7 +56,7 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 外部 APP 通过 [Agents Public API](agents-public-api.md#启动托管浏览器)启动所属终端用户的浏览器。部署需要以下条件。
 
 1. 用包含[浏览器控制会话占用提交](https://github.com/xerrors/aBridge/commit/8dcac0e5ed439cd9db139c0d6de0ad55b643b029)的同一份 aBridge 源码构建 Server 和来宾客户端。官方 0.5.5 适用于普通设备接入。托管浏览器部署将 `ABRIDGE_IMAGE` 指向自建 Server 镜像，设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，通过上文的 Compose 命令启动。Server 提供 APP 和个人浏览器登记。
-2. 获取同一构建的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。构建使用浏览器专用账号验证客户端的 `status` 返回布尔字段 `active`，再发布 VM 内服务占用入口。
+2. 获取同一构建的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。Cube 使用 Python 3.13，发行包中仅供 Python 3.11 以下版本使用的 `tomli` 无需安装。构建使用浏览器专用账号验证客户端的 `status` 返回布尔字段 `active`，再发布 VM 内服务占用入口。
 
    ```bash
    docker build -f docker/cube/Dockerfile.managed-browser \
@@ -90,7 +90,13 @@ aBridge 在 MCP 调用 `session_open` 通过设备在线和权限检查后登记
 
 需要保留历史设备、密钥或操作记录的部署，应先在备份副本上验证目标 aBridge 版本支持的升级路径，再切换服务。aBridge 的数据库格式和迁移由 aBridge 维护。
 
-旧 VM 保持原工作区和虚拟机身份。将仓库的 `scripts/abridge/upgrade-managed-browser.py` 和 `docker/cube/abridge-vm-service-status` 一起复制到 VM 管理员目录。先停止浏览器专用账号的进程，再通过可信来宾管理通道以 root 执行升级工具。传入受信发行物的 SHA-256 及原浏览器使用的规范公开根地址，省略默认端口和末尾斜杠。普通模板需要能下载固定 Playwright 版本对应的 Chromium。
+旧 VM 保持原工作区和虚拟机身份。将以下三个文件复制到 VM 的同一个管理员目录。
+
+- `scripts/abridge/upgrade-managed-browser.py`
+- `docker/cube/check_abridge_client.py`
+- `docker/cube/abridge-vm-service-status`
+
+先停止浏览器专用账号的进程，再通过可信来宾管理通道以 root 执行升级工具。传入受信发行物的 SHA-256 及原浏览器使用的规范公开根地址，省略默认端口和末尾斜杠。普通模板需要能下载固定 Playwright 版本对应的 Chromium。
 
 ```bash
 /usr/local/bin/python3 -I upgrade-managed-browser.py "/path/to/abridge-client-browser-${BROWSER_VERSION}-linux.tar.gz" \

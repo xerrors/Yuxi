@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import os
 import pwd
+import runpy
 import shutil
 import stat
 import subprocess
@@ -175,14 +176,8 @@ def _check_trusted_installation() -> None:
 
 def _prepare_dependencies(bundle: Path) -> None:
     """复用旧托管模板的可信 Chromium，普通模板用固定 Playwright 下载同版。"""
-    current = "playwright==" + importlib.metadata.version("playwright")
-    if (bundle / "requirements.txt").read_text().strip() != current:
-        raise ValueError("当前环境的 Playwright 版本与发行物不一致")
-    if (
-        not (bundle / "abridge-client-browser").is_file()
-        or not (bundle / "extension/manifest.json").is_file()
-    ):
-        raise ValueError("浏览器发行物不完整")
+    validator = Path(__file__).with_name("check_abridge_client.py")
+    runpy.run_path(str(validator))["validate"](bundle, importlib.metadata.version("playwright"))
     existing = INSTALLATION / "chromium"
     chromium = bundle / "chromium"
     if existing.is_dir():
