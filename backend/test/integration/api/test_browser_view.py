@@ -983,6 +983,71 @@ async def test_app_takeover_link_expires_five_minutes_after_publication(app_take
         assert await db.scalar(select(AgentRun.id).where(AgentRun.resume_from_run_id == app.run_id)) is None
 
 
+@pytest.mark.parametrize("previous", ["returned", "expired"])
+async def test_republish_takeover_never_reactivates_previous_ticket(app_takeover, monkeypatch, previous):
+    """同一 Run 重试保留有效链接，交还或过期后重新申请不得复活旧票据。"""
+    app = app_takeover
+    http = app.gateway.http
+    runtime = SimpleNamespace(context=SimpleNamespace(actor_scope=app.scope, thread_id=app.thread_id, run_id=app.run_id))
+    assert await request_browser_takeover.coroutine(reason="重试", runtime=runtime) == app.link
+    ticket = urlsplit(app.link["url"]).fragment.removeprefix("ticket=")
+    if previous == "returned":
+        target = takeover.TakeoverTarget(app.turn_id, app.waitpoint["id"])
+        token = "1" * 64
+        await takeover.redeem_takeover(target, ticket, token)
+        viewer = await takeover.get_takeover_viewer(target, token)
+        await takeover.bind_takeover_connection(
+            viewer, browser_view.BrowserViewState(instance_id="instance", connection_id="first", mode="agent")
+        )
+        await takeover.commit_takeover_phase(viewer, "instance", "first", "returned")
+    else:
+        monkeypatch.setattr(takeover, "_now", lambda: app.waitpoint["expires_at"])
+
+    link = await request_browser_takeover.coroutine(reason="再次申请", runtime=runtime)
+    body = {"ticket": ticket, "viewer_token": "2" * 64}
+    rejected = await http.post(app.viewer + "/redeem", json=body)
+    assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "browser_takeover_closed"
+    current = urlsplit(link["url"])
+    redeem = "/api/devices" + current.path + "/redeem"
+    assert (await http.post(redeem, json=body)).status_code == 403
+    body["ticket"] = current.fragment.removeprefix("ticket=")
+    assert (await http.post(redeem, json=body)).status_code == 204
+
+
+@pytest.mark.parametrize("change", [{"phase": "returned"}, {"connection": ["instance", "second"]}])
+async def test_takeover_heartbeat_preserves_concurrent_return_or_reconnect(app_takeover, change):
+    """交还或重连持锁时并发续租，心跳必须读取已经提交的新状态。"""
+    app = app_takeover
+    target = takeover.TakeoverTarget(app.turn_id, app.waitpoint["id"])
+    token = "1" * 64
+    await takeover.redeem_takeover(target, urlsplit(app.link["url"]).fragment.removeprefix("ticket="), token)
+    async with app.gateway.sessions() as db:
+        turn = await db.get(AgentTurn, app.turn_id)
+        browser = {
+            **turn.waitpoint["browser"],
+            "connection": ["instance", "first"],
+            "seen_at": takeover._now() - takeover.ACTIVITY_REFRESH_SECONDS,
+        }
+        turn.waitpoint = {**turn.waitpoint, "browser": browser}
+        await db.commit()
+
+    async with asyncio.TaskGroup() as group, app.gateway.sessions() as db, db.begin():
+        turn = await AgentTurnRepository(db).get(app.turn_id, for_update=True)
+        heartbeat = group.create_task(takeover.get_takeover_viewer(target, token))
+        # 等待另一事务真正被本事务阻塞，避免依赖协程调度顺序。
+        blocked = text("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))")
+        async with asyncio.timeout(5):
+            while not await db.scalar(blocked):
+                await asyncio.sleep(0.01)
+        turn.waitpoint = {**turn.waitpoint, "browser": {**browser, **change, "seen_at": takeover._now()}}
+
+    async with app.gateway.sessions() as db:
+        saved = (await db.get(AgentTurn, app.turn_id)).waitpoint["browser"]
+        assert saved["phase"] == change.get("phase", "viewing")
+        assert saved["connection"] == change.get("connection", ["instance", "first"])
+        assert heartbeat.result().browser == saved
+
+
 async def _seed_neighbor_takeover(app, *, seen_at: int | None) -> None:
     """在同一用户下登记相邻 Turn 的接管会话。"""
     browser = {"phase": "viewing", "binding": {"api_key_id": app.app_key_id, "sandbox": [1, "cube-owner"]}}

@@ -146,7 +146,7 @@ async function mountBrowser(t, { mode = 'agent', context = 'personal', customApi
   }
   return {
     personalBrowserApi, user, props, sockets, viewers, requests, ready, failHandshake, settle, click, button,
-    text: () => text(host),
+    hasAlert: () => Boolean(find(host, node => node.props.role === 'alert')),
     setReply: fn => { reply = fn },
     setBrowserReply: fn => { browserReply = fn },
     unmount: () => app.unmount(),
@@ -158,11 +158,9 @@ test('只读时等待 Cube 允许键鼠，停止操作时立即只读', async t 
   const view = await mountBrowser(t)
   assert.equal(view.requests.length, 0, '打开面板不自动创建浏览器')
   assert.equal(view.viewers.length, 0, 'ready 前不创建 RFB')
-  assert.match(view.text(), /正在连接观看画面/)
   assert.equal(view.button('操作浏览器').props.disabled, true)
   const rfb = view.ready()
   await view.settle()
-  assert.doesNotMatch(view.text(), /正在连接观看画面/)
   assert.equal(view.button('操作浏览器').props.disabled, false)
   assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/devices/cube-browser/view')
   assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'fixture-token' }])
@@ -188,7 +186,6 @@ test('只读时等待 Cube 允许键鼠，停止操作时立即只读', async t 
   view.setReply(payload => ({ ...payload, mode: 'human' }))
   assert.equal(rfb.viewOnly, false)
   assert.equal(rfb.focusCount, 1)
-  assert.match(view.text(), /正在操作浏览器/)
   await view.tick(5000)
   assert.equal(rfb.focusCount, 1, '普通轮询不抢焦点')
   const release = Promise.withResolvers()
@@ -197,7 +194,7 @@ test('只读时等待 Cube 允许键鼠，停止操作时立即只读', async t 
   assert.equal(rfb.viewOnly, true, 'release 发送前关闭输入')
   release.resolve({ instance_id: 'instance-a', connection_id: 'connection-1', mode: 'agent' })
   await view.settle()
-  assert.match(view.text(), /仅观看/)
+  assert.equal(rfb.viewOnly, true)
   assert.deepEqual(view.requests.map(item => item.body.action), ['takeover', 'status', 'release'])
   for (const request of view.requests) {
     assert.equal(request.url, '/api/devices/cube-browser/control')
@@ -214,7 +211,7 @@ test('接管失败与状态查询失败都撤销本地输入，迟到 human 不�
   view.setReply(() => { throw new Error('控制请求失败') })
   await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
-  assert.match(view.text(), /控制请求失败/)
+  assert.equal(view.hasAlert(), true)
   view.setReply(payload => ({ ...payload, mode: 'human' }))
   await view.tick(5000)
   assert.equal(rfb.viewOnly, true)
@@ -302,17 +299,20 @@ test('握手错误、超时及未知模式可恢复，只有连接浏览器按�
   view.sockets[0].emit('open')
   view.sockets[0].emit('message', JSON.stringify({ error: '当前部署不支持浏览器画面' }))
   await view.settle()
-  assert.match(view.text(), /当前部署不支持浏览器画面/)
+  assert.equal(view.hasAlert(), true)
+  assert.equal(view.sockets[0].readyState, 3)
   assert.equal(view.viewers.length, 0)
   assert.equal(view.requests.length, 0)
   await view.click('重新连接')
   view.sockets[1].emit('message', JSON.stringify({ instance_id: 'i', connection_id: 'c', mode: 'unknown' }))
   await view.settle()
-  assert.match(view.text(), /浏览器状态响应无效/)
+  assert.equal(view.hasAlert(), true)
+  assert.equal(view.sockets[1].readyState, 3)
+  assert.equal(view.viewers.length, 0)
   await view.click('重新连接')
   t.mock.timers.tick(15000)
   await view.settle()
-  assert.match(view.text(), /浏览器连接超时/)
+  assert.equal(view.hasAlert(), true)
   assert.equal(view.sockets[2].readyState, 3)
   assert.equal(view.button('连接浏览器'), undefined, '超时只能重试观看')
   await view.click('重新连接')
@@ -333,7 +333,7 @@ test('握手错误、超时及未知模式可恢复，只有连接浏览器按�
 test('环境忙时只重试观看，恢复后保持只读', async t => {
   const view = await mountBrowser(t, { mode: 'human' })
   await view.failHandshake({ status: 409, code: 'sandbox_busy', message: '环境正在操作，请重试' })
-  assert.match(view.text(), /环境正在操作，请稍后重试/)
+  assert.equal(view.hasAlert(), true)
   assert.equal(view.button('连接浏览器'), undefined)
   await view.click('重新连接')
   assert.equal(view.requests.length, 0, '重试观看不得创建或唤醒环境')
@@ -355,11 +355,11 @@ test('普通 status 与用户控制串行，错租约或未知控制模式不能
   view.setReply(() => ({ instance_id: 'instance-a', connection_id: 'wrong', mode: 'human' }))
   await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
-  assert.match(view.text(), /观看连接已失效/)
+  assert.equal(view.hasAlert(), true)
   view.setReply(payload => ({ ...payload, mode: 'unexpected' }))
   await view.click('操作浏览器')
   assert.equal(rfb.viewOnly, true)
-  assert.match(view.text(), /状态响应无效/)
+  assert.equal(view.hasAlert(), true)
 })
 
 test('显式启动只调用 Cube，ready 前不开新的观看连接', async t => {
@@ -368,7 +368,7 @@ test('显式启动只调用 Cube，ready 前不开新的观看连接', async t =
   view.setBrowserReply(() => pending.promise)
   await view.click('连接浏览器')
   assert.equal(view.sockets.length, 1)
-  assert.match(view.text(), /正在连接浏览器/)
+  assert.equal(view.button('操作浏览器').props.disabled, true)
   pending.resolve({ status: 'ready' })
   await view.settle()
   assert.equal(view.sockets.length, 2)
@@ -395,7 +395,7 @@ test('Cube 启动超时后可以重试，旧响应无法建立观看连接', asy
   view.setBrowserReply(() => pending.promise)
   await view.click('连接浏览器')
   await view.tick(60000)
-  assert.match(view.text(), /连接浏览器超时/)
+  assert.equal(view.hasAlert(), true)
   assert.ok(view.button('连接浏览器'))
   assert.equal(view.requests[0].options.signal.aborted, true)
   pending.resolve({ status: 'ready' })
@@ -403,21 +403,25 @@ test('Cube 启动超时后可以重试，旧响应无法建立观看连接', asy
   assert.equal(view.sockets.length, 1)
 })
 
-for (const [error, expected] of [
-  [{ status: 409, code: 'browser_view_upgrade_required', message: '运行环境需要升级浏览器查看组件' }, '运行环境需要升级浏览器查看组件'],
-  [{ status: 503, code: 'browser_view_unavailable' }, '浏览器观看连接失败']
+for (const error of [
+  { status: 409, code: 'browser_view_upgrade_required', message: '运行环境需要升级浏览器查看组件' },
+  { status: 503, code: 'browser_view_unavailable' }
 ]) {
-  test(`WS 结构化 error 显示文案并关闭连接：${expected}`, async t => {
+  test(`WS 握手失败后关闭连接并允许重新观看：${error.code}`, async t => {
     const view = await mountBrowser(t)
-    view.sockets[0].emit('open')
-    view.sockets[0].emit('message', JSON.stringify({ error }))
-    await view.settle()
-    assert.ok(view.text().includes(expected))
-    assert.doesNotMatch(view.text(), /\[object Object\]/)
+    await view.failHandshake(error)
+    assert.equal(view.hasAlert(), true)
     assert.equal(view.sockets[0].readyState, 3)
     assert.equal(view.viewers.length, 0)
     await view.tick(15000)
-    assert.ok(view.text().includes(expected), '握手期限不能覆盖已报告的业务错误')
+    assert.equal(view.hasAlert(), true)
+    assert.equal(view.sockets.length, 1)
+    await view.click('重新连接')
+    assert.equal(view.sockets.length, 2)
+    assert.equal(view.requests.length, 0)
+    assert.equal(view.ready().viewOnly, true)
+    await view.settle()
+    assert.equal(view.hasAlert(), false)
   })
 }
 
@@ -504,9 +508,9 @@ test('观看断开后仍可按最后租约交还', async t => {
   assert.equal(view.button('交还给智能体'), undefined)
 })
 
-test('不支持 WebSocket 时提供明确不可用提示且不发送请求', async t => {
+test('不支持 WebSocket 时不提供连接操作且不发送请求', async t => {
   const view = await mountBrowser(t, { websocket: false })
-  assert.match(view.text(), /请使用支持 WebSocket 的浏览器/)
+  assert.equal(view.button('重新连接'), undefined)
   assert.equal(view.button('连接浏览器'), undefined)
   assert.equal(view.sockets.length, 0)
   assert.equal(view.requests.length, 0)

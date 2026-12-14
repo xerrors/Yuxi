@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -28,7 +29,6 @@ from yuxi.modules.identity.security import require_configured_jwt_secret
 from yuxi.modules.identity.services.public_auth import require_live_takeover_actor
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, ResourceNotFoundError, StateConflictError
-from yuxi.shared.hashing import hash_id
 
 REDEMPTION_SECONDS = 300
 ACTIVITY_SECONDS = 90
@@ -55,10 +55,10 @@ class TakeoverViewer:
 
 
 def takeover_waitpoint(interrupt: BrowserTakeoverInterrupt, run_id: str, turn_id: str | None) -> BrowserTakeoverWaitpoint:
-    """在 Run 终态事务发布可访问的操作链接和五分钟兑换窗口。"""
+    """每次新发布独立分配等待点，避免同一 Run 交还或过期后复活旧票据。"""
     if turn_id is None:
         raise ValueError("浏览器接管缺少 Turn")
-    waitpoint_id = hash_id("wait_", run_id, length=64)
+    waitpoint_id = f"wait_{uuid.uuid4().hex}"
     return {
         "id": waitpoint_id,
         "run_id": run_id,
@@ -165,7 +165,8 @@ async def get_takeover_viewer(target: TakeoverTarget, token: str, *, connection:
     """每次观看续租与控制前复核原 Key、当前等待点和浏览器会话。"""
     async with pg_manager.get_async_session_context() as db:
         repo = AgentTurnRepository(db)
-        turn = await repo.get(target.turn_id)
+        # 续租与交还、重连共用同一行锁，避免用旧快照覆盖已提交的阶段或连接。
+        turn = await repo.get(target.turn_id, for_update=True)
         viewer = _viewer_from_turn(turn, target, token)
         if connection:
             _require_connection(viewer, connection.instance_id, connection.connection_id)
