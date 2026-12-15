@@ -146,6 +146,33 @@ def token_form(scenario, code, verifier):
     }
 
 
+async def test_delegation_binds_identity_audience_and_expiry(scenario, monkeypatch):
+    """委托扩展字段不能替换签发方、当前用户、受众或有效期。"""
+    monkeypatch.setattr(provider.pg_manager, "get_async_session_context", scenario["db"].begin)
+    token = await provider.ProviderService.issue_delegation(
+        "stable-person",
+        audience="https://service.example/devices",
+        purpose="fixture-read",
+        include_name=True,
+        name_limit=3,
+        iss="other",
+        sub="another-user",
+        aud="other",
+        iat=1,
+        exp=2,
+    )
+    claims = jwt.decode(
+        token,
+        scenario["key"].public_key(),
+        algorithms=["RS256"],
+        audience="https://service.example/devices",
+        issuer=scenario["origin"] + "/api/auth/provider",
+    )
+    assert claims["sub"] == "stable-person" and claims["name"] == "Per"
+    assert claims["purpose"] == "fixture-read" and claims["client_id"] == "test-client"
+    assert claims["exp"] - claims["iat"] == 60
+
+
 async def test_real_protocol_claims_and_code_single_consumption(scenario):
     """公开公钥独立验证身份，重复与并发兑换只发布一份结果。"""
     http = scenario["http"]

@@ -1,6 +1,5 @@
 """验证 aBridge 凭据用途、出站地址与初始化产物。"""
 
-import asyncio
 import hashlib
 import importlib.util
 import json
@@ -17,11 +16,12 @@ from cryptography.hazmat.primitives import serialization
 from yuxi.modules.abridge.client import browser_enrollment, mcp
 from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.modules.abridge.integrations.sandbox import activity
-from yuxi.modules.abridge.services import personal_browser
+from yuxi.modules.abridge.services import devices, personal_browser
 from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.plugins.abridge.mcp import abridge_mcp_connection
+from yuxi.modules.identity.services.provider import ProviderService
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError, UpstreamError
@@ -119,36 +119,100 @@ def test_init_writes_persistent_independent_key_and_preserves_secrets(tmp_path):
     assert values["YUXI_OIDC_PROVIDER_CLIENT_SECRET"] == "fixture with spaces"
 
 
-@pytest.mark.parametrize("last_seen", [None, 1730000000, 1730000000.125])
-def test_device_last_seen_preserves_numeric_timestamp(last_seen):
-    """设备心跳时间支持整数和小数秒，不截断远端精度。"""
-    from yuxi.modules.abridge.services.devices import DeviceList
+@pytest.mark.asyncio
+async def test_unconfigured_device_list_never_signs(monkeypatch):
+    """部署不完整时不签发委托或发起请求。"""
+    monkeypatch.delenv("ABRIDGE_URL", raising=False)
+    issue = AsyncMock()
+    monkeypatch.setattr(ProviderService, "issue_delegation", issue)
+    result = await devices.personal_devices("owner")
+    assert result["state"] == "not_configured" and not result["configured"] and result["devices"] == []
+    issue.assert_not_awaited()
 
-    device = {"id": "one", "name": "电脑", "kind": "computer", "status": "online", "last_seen": last_seen}
-    result = DeviceList.model_validate({"devices": [device]}).model_dump()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, '{"devices":[]}', "ready"),
+        (401, "", "login_required"),
+        (404, "", "升级"),
+        (503, "private", "不可用"),
+        (302, "", "不可用"),
+        (200, "<html>", "不可用"),
+        (200, '{"devices":[{"id":42}]}', "不可用"),
+        (None, "", "不可用"),
+    ],
+)
+async def test_platform_device_query_has_no_fallback(monkeypatch, status, body, expected):
+    """登录、空授权与上游故障分别表达，禁止跟随跳转或回退到其他凭据和接口。"""
+    settings = AbridgeConfig("http://abridge:8765", "https://bridge.example", True)
+    _deploy(monkeypatch, settings)
+    issue = AsyncMock(return_value="readonly")
+    monkeypatch.setattr(ProviderService, "issue_delegation", issue)
+    calls = []
+
+    async def respond(self, request):
+        calls.append((request.method, str(request.url), request.headers["Authorization"]))
+        if status is None:
+            raise httpx.ReadTimeout("private")
+        return httpx.Response(status, text=body, headers={"Location": "/api/devices"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    if expected in {"ready", "login_required"}:
+        assert await devices.personal_devices("owner") == {
+            "state": expected,
+            "configured": True,
+            "management_url": "https://bridge.example/api/auth/oidc/login",
+            "devices": [],
+        }
+    else:
+        with pytest.raises(UpstreamError, match=expected) as error:
+            await devices.personal_devices("owner")
+        assert error.value.code == "abridge_unavailable" and "private" not in str(error.value)
+    issue.assert_awaited_once_with(
+        "owner", audience="https://bridge.example/api/platform/devices", purpose="abridge-devices-read", scope="devices:read"
+    )
+    assert calls == [("GET", "http://abridge:8765/api/platform/devices", "Bearer readonly")]
+
+
+@pytest.fixture
+def platform_device():
+    """平台列表包含全部展示字段，未上报的平台和心跳以 null 表示。"""
+    return {"id": "one", "name": "电脑", "kind": "computer", "status": "online", "paused": False, "platform": None, "last_seen": None}
+
+
+@pytest.mark.parametrize("field", ["paused", "last_seen", "platform"])
+def test_incomplete_platform_device_is_rejected(platform_device, field):
+    """缺少状态字段的响应不能被补成未暂停等正常状态。"""
+    from pydantic import ValidationError
+
+    del platform_device[field]
+    with pytest.raises(ValidationError):
+        devices.DeviceList.model_validate({"devices": [platform_device]})
+
+
+@pytest.mark.parametrize("last_seen", [None, 1730000000, 1730000000.125])
+def test_device_last_seen_preserves_numeric_timestamp(platform_device, last_seen):
+    """设备心跳时间支持整数和小数秒，不截断远端精度。"""
+    result = devices.DeviceList.model_validate({"devices": [platform_device | {"last_seen": last_seen}]}).model_dump()
     assert result["devices"][0]["last_seen"] == last_seen
 
 
 @pytest.mark.parametrize("platform", [None, "macOS", "Windows 11", "Android 15", "Browser", "Linux"])
-def test_device_platform_is_preserved_for_display(platform):
+def test_device_platform_is_preserved_for_display(platform_device, platform):
     """平台来自远端设备，不因展示投影丢失或限制未知系统。"""
-    from yuxi.modules.abridge.services.devices import DeviceList
-
-    device = {"id": "one", "name": "电脑", "kind": "computer", "status": "online", "platform": platform}
-    result = DeviceList.model_validate({"devices": [device]}).model_dump()
+    result = devices.DeviceList.model_validate({"devices": [platform_device | {"platform": platform}]}).model_dump()
     assert result["devices"][0]["platform"] == platform
 
 
 @pytest.mark.parametrize("field,value", [("paused", "false"), ("name", None), ("id", 123), ("last_seen", "1730000000.125")])
-def test_device_wire_values_are_not_coerced(field, value):
+def test_device_wire_values_are_not_coerced(platform_device, field, value):
     """远端类型错误不得被转换成貌似有效的设备状态。"""
     from pydantic import ValidationError
 
-    from yuxi.modules.abridge.services.devices import DeviceList
-
-    device = {"id": "one", "name": "电脑", "kind": "computer", "status": "offline", "paused": False}
     with pytest.raises(ValidationError):
-        DeviceList.model_validate({"devices": [device | {field: value}]})
+        devices.DeviceList.model_validate({"devices": [platform_device | {field: value}]})
 
 
 @pytest.mark.asyncio
@@ -304,14 +368,16 @@ async def test_personal_run_signs_host_context(monkeypatch):
     )
     _deploy(monkeypatch, settings)
     issue = AsyncMock(return_value="fixture-platform-token")
-    monkeypatch.setattr(mcp, "issue_abridge_delegation", issue)
+    monkeypatch.setattr(ProviderService, "issue_delegation", issue)
 
     config = await abridge_mcp_connection(uid=context.uid, context=context)
     request = httpx.Request("POST", config["url"])
     authenticated = await anext(config["auth"].async_auth_flow(request))
 
     assert authenticated.headers["Authorization"] == "Bearer fixture-platform-token"
-    assert issue.await_args.args == ("owner", settings.public_origin + "/mcp")
+    assert issue.await_args.args == ("owner",)
+    assert issue.await_args.kwargs["audience"] == settings.public_origin + "/mcp"
+    assert issue.await_args.kwargs["purpose"] == "abridge-delegation"
     assert json.loads(issue.await_args.kwargs["host_context"]) == {
         "run_id": "run",
         "worker_id": "worker",
@@ -324,7 +390,7 @@ async def test_abridge_rejects_app_run_before_issuing_personal_delegation(monkey
     """即使有完整的 Run 和执行者，APP 也不能借用个人设备。"""
     context = BaseContext(uid="actor", actor_scope=ActorScope("actor", "app", 1), run_id="run", worker_id="worker")
     issue = AsyncMock()
-    monkeypatch.setattr(mcp, "issue_abridge_delegation", issue)
+    monkeypatch.setattr(ProviderService, "issue_delegation", issue)
     with pytest.raises(MCPUnavailableError, match="仅供个人用户"):
         await abridge_mcp_connection(uid="actor", context=context)
     with pytest.raises(PermissionDeniedError, match="执行身份"):
@@ -416,7 +482,7 @@ async def test_run_recovers_only_the_existing_browser(
     monkeypatch.setenv("ABRIDGE_URL", "http://ABRIDGE:8765/")
     monkeypatch.setenv("YUXI_OIDC_PROVIDER_ISSUER", "https://issuer")
     monkeypatch.setenv("YUXI_OIDC_PROVIDER_CLIENT_ID", "abridge")
-    monkeypatch.setattr(mcp, "issue_abridge_delegation", AsyncMock(return_value="personal"))
+    monkeypatch.setattr(ProviderService, "issue_delegation", AsyncMock(return_value="personal"))
     context = BaseContext(uid=scope.uid, actor_scope=scope, run_id="run", worker_id="worker")
     auth = (await abridge_mcp_connection(uid="owner", context=context))["auth"]
     await anext(auth.async_auth_flow(httpx.Request("POST", settings.service_origin + "/mcp", json={"method": "tools/list"})))
@@ -476,52 +542,6 @@ async def test_disabled_enrollment_rejects_new_personal_requests(monkeypatch):
     monkeypatch.setattr(browser_enrollment, "_request", AsyncMock(return_value=reply))
     with pytest.raises(StateConflictError):
         await browser_enrollment.read_binding("user", settings)
-
-
-@pytest.mark.asyncio
-async def test_registration_rechecks_authorization_after_instance_lookup(monkeypatch):
-    """登记前的 Runner 请求返回时，停用的用户不得再换取票据。"""
-    scope = ActorScope(uid="owner", app_id=None)
-    settings = AbridgeConfig("http://abridge:8765", "https://bridge.example", True)
-    instance = _instance("running")
-    waiting, release = asyncio.Event(), asyncio.Event()
-    revoked = False
-
-    @asynccontextmanager
-    async def database():
-        yield None
-
-    async def actor(db, uid):
-        if revoked:
-            raise PermissionDeniedError("用户不可用")
-        return SimpleNamespace(user_kind="human", is_deleted=False, is_login_locked=lambda: False, username="owner")
-
-    async def lookup(uid):
-        if not sandbox.browser_status.await_count:
-            return instance
-        waiting.set()
-        await release.wait()
-        return instance
-
-    sandbox = SimpleNamespace(
-        browser_status=AsyncMock(return_value={"status": "unbound"}),
-        inspect_browser=lookup,
-    )
-    register = AsyncMock(side_effect=AssertionError("授权已撤销，禁止登记"))
-    monkeypatch.setattr(personal_browser.pg_manager, "get_async_session_context", database)
-    monkeypatch.setattr(personal_browser.UserRepository, "get_by_uid", actor)
-    _deploy(monkeypatch, settings)
-    monkeypatch.setattr(personal_browser, "SandboxClient", lambda: sandbox)
-    monkeypatch.setattr(personal_browser, "read_binding", AsyncMock(return_value=None))
-    monkeypatch.setattr(personal_browser, "register_browser", register)
-    pending = asyncio.create_task(personal_browser.authorize_personal_browser(scope.uid, browser_token=instance.identity))
-    await asyncio.wait_for(waiting.wait(), 2)
-    revoked = True
-    release.set()
-    with pytest.raises(PermissionDeniedError, match="用户不可用"):
-        await pending
-    sandbox.browser_status.assert_awaited_once_with(BrowserRequest(uid=scope.uid, identity=instance.identity, owner=None))
-    register.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
-# 配置：uv run --project backend python scripts/init_abridge.py --yuxi-url ... --abridge-origin ...
-# 启动时与 docker-compose.yml 或 docker-compose.prod.yml 一起使用。
+# aBridge 可选叠加配置：先运行 scripts/init_abridge.py 生成 OIDC 配置。
+# 与 docker-compose.yml 或 docker-compose.prod.yml 一起使用，部署步骤见 docs/advanced/abridge.md。
 x-identity-env: &identity-env
   YUXI_OIDC_PROVIDER_ENABLED: "true"
   YUXI_OIDC_PROVIDER_ISSUER: ${YUXI_OIDC_PROVIDER_ISSUER:?Run scripts/init_abridge.py first}
@@ -31,7 +31,7 @@ services:
     volumes:
       - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:?Run scripts/init_abridge.py first}:/run/yuxi-identity/provider.pem:ro
   abridge:
-    image: ${ABRIDGE_IMAGE:-ghcr.io/xerrors/abridge:0.5.5@sha256:d03437f5eb8affe6c14ccc3760c763680f68c1c0191bc59b5a05cd051af17171}
+    image: ghcr.io/xerrors/abridge:0.5.7@sha256:10c67b08da52127b8ff3f33aadce23ed90b44d986280b2d7be9c7c87029fd563
     restart: unless-stopped
     environment:
       ABRIDGE_DB: /data/server.db
@@ -54,10 +54,18 @@ services:
       - abridge-data:/data
     networks:
       - app-network
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8765/health').then(async r=>{if(!r.ok || ((process.env.ABRIDGE_BROWSER_HOST_TOKEN || process.env.ABRIDGE_MANAGED_BROWSER_ENABLED==='true') && !(await r.json()).browser_host))process.exit(1)}).catch(()=>process.exit(1))"]
+      # 启用宿主回调或托管浏览器时，要求 /health 同时报告 browser_host。
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:8765/health').then(async (response) => {
+          const requiresBrowserHost =
+          process.env.ABRIDGE_BROWSER_HOST_TOKEN || process.env.ABRIDGE_MANAGED_BROWSER_ENABLED === 'true';
+          if (!response.ok || (requiresBrowserHost && !(await response.json()).browser_host)) process.exit(1);
+          }).catch(() => process.exit(1));
       start_period: 10s
       interval: 30s
       timeout: 5s

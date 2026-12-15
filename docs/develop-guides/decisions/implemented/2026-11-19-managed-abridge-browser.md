@@ -4,7 +4,7 @@
 类型：feature
 Owner：backend/yuxi/modules/abridge/services/personal_browser.py
 
-> 后续变更见[插件与设备业务分工](../proposed/2026-12-15-plugin-organization.md)。APP 托管浏览器入口已移除，当前支持[个人沙盒浏览器](../../../advanced/abridge.md#cube-托管浏览器)。
+> 后续变更见[插件与设备业务分工](2026-12-15-plugin-organization.md)。APP 托管浏览器入口已移除，当前支持[个人沙盒浏览器](../../../advanced/abridge.md#cube-托管浏览器)。
 
 ## 问题
 
