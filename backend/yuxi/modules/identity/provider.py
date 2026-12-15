@@ -23,6 +23,11 @@ class ProviderError(Exception):
     status: int = 400
 
 
+def provider_issuer() -> str:
+    """签发和宿主回调使用相同的公开发行者地址。"""
+    return (os.getenv("YUXI_OIDC_PROVIDER_ISSUER") or get_public_url() + "/api/auth/provider").rstrip("/")
+
+
 @dataclass
 class ProviderConfig:
     """启用后只信任静态登记的单个客户端和独立持久签名密钥。"""
@@ -39,7 +44,7 @@ class ProviderConfig:
         prefix = "YUXI_OIDC_PROVIDER_"
         if os.getenv(prefix + "ENABLED", "false").lower() != "true":
             raise ProviderError("access_denied", "身份提供端未启用", 404)
-        issuer = (os.getenv(prefix + "ISSUER") or get_public_url() + "/api/auth/provider").rstrip("/")
+        issuer = provider_issuer()
         redirect = os.getenv(prefix + "REDIRECT_URI", "")
         secret = os.getenv(prefix + "CLIENT_SECRET", "")
         client_id = os.getenv(prefix + "CLIENT_ID", "")

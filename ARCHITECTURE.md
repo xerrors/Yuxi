@@ -30,9 +30,9 @@ API 在 `/api/mcp` 提供只读知识库 MCP，与 HTTP API 共用进程和端�
 
 企业认证中心由部署方现有的 OIDC 服务提供；企业登录和外部工具接入分别消费标准 OIDC/MCP 协议，不保存 Keycloak 部署模板或运行认证数据库。
 
-`modules/identity` 另提供可选的 OIDC 身份签发端，限定显式登记的静态客户端，复用当前有效人类用户完成登录，使用独立持久 RSA 密钥。
+`modules/identity` 另提供可选的 OIDC 身份签发端，限定显式登记的静态客户端，复用当前有效人类用户完成登录，使用独立持久 RSA 密钥。`ProviderService.issue_delegation` 在签发前锁定并复核个人身份，签发后释放锁。业务调用方声明受众、用途和所需字段。
 
-可选 aBridge 集成通过 OIDC 接收 Yuxi 身份。Web 设备管理和个人沙盒浏览器直接使用 `modules/abridge`。API、Worker 和 Runner 仅从部署环境读取 `ABRIDGE_URL`。`modules/extensions/plugins/abridge` 负责智能体提示和专属 MCP 连接装配。设备页独立调用 `devices_list`，与插件共用出站地址校验和委托签发。aBridge 拥有外部身份映射、设备授权和控制会话。授权打开已登记的浏览器时，aBridge 业务模块通过 SandboxClient 请求 Runner 恢复原实例。Runner 在用户锁内标记本轮运行需要休眠检查的实例，暂停前向服务确认会话和操作均已结束。其他实例按普通空闲规则暂停。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
+可选 aBridge 集成通过 OIDC 接收 Yuxi 身份。Web 设备管理和个人沙盒浏览器直接使用 `modules/abridge`。API、Worker 和 Runner 仅从部署环境读取 `ABRIDGE_URL`。`modules/extensions/plugins/abridge` 负责智能体提示和专属 MCP 连接装配。设备页和聊天输入框的 `@` 选择器通过 `GET /api/platform/devices` 只读查询。只读与 MCP 委托分别限定受众、用途和权限，Server 按同一平台连接筛选设备。aBridge 拥有外部身份映射、设备授权和控制会话。授权打开已登记的浏览器时，aBridge 业务模块通过 SandboxClient 请求 Runner 恢复原实例。Runner 在用户锁内标记本轮运行需要休眠检查的实例，暂停前向服务确认会话和操作均已结束。其他实例按普通空闲规则暂停。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
 
 ## 后端代码地图
 
@@ -53,7 +53,7 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 - `modules/agents` 拥有 Input 接收、优先队列调度、Turn/Run、消息、事件、运行租约与 LangGraph Agent runtime。`services/run_lifecycle.py` 拥有终态的 Thread→Turn→Input→Run 锁序、steer 裁决、Run/Turn 投影及提交后清理；checkpoint、runner 与 lease 恢复用例继续拥有各自事务提交。`services` 编排用例，`repositories` 查询持久状态，`models` 定义 ORM；`runtime/agent_backends` 拥有执行图实现与显式注册，`runtime/middlewares` 拥有模型与工具策略，Context 装配留在 runtime，知识库可见范围解析由 knowledge service 拥有。
   `runtime/run_commands.py` 按可信 Run 上下文提交会话命令、读取结果和请求停止。会话侧与执行侧 Repository 共用 `repositories/session_commands.py`，由登记事务提交交接。
 - `modules/schedules` 拥有计划任务的模型、仓储、调度和脚本检查。到期时调度服务先登记时间槽。条件计划使用后台作业检查，命中后与普通计划共享触发登记、计次和 Input 提交。计划域拥有脚本协议、授权和 Runner 内部 HTTP 适配，沙盒提供通用的隔离命令执行。暂停阻止新触发，已登记触发继续投递。HTTP 与 worker 直接调用计划服务。`modules/extensions/plugins/schedules` 提供 Agent 管理计划任务的工具和入口 Skill。
-- `modules/abridge` 的 `services` 处理个人设备查询、沙盒浏览器登记、宿主回调及执行身份复核。`client` 负责 Server 协议和委托签发。`integrations/sandbox` 核对来宾绑定、交接票据并提供 Runner 使用的占用检查器。设备路由、配置和 Runner 独立于智能体插件注册。
+- `modules/abridge` 的 `services` 处理个人设备查询、沙盒浏览器登记、宿主回调及执行身份复核。`client` 负责 MCP 出站认证和浏览器登记协议。`integrations/sandbox` 核对来宾绑定、交接票据并提供 Runner 使用的占用检查器。设备路由、配置和 Runner 独立于智能体插件注册。
 - `modules/sandbox` 提供统一客户端。客户端负责准备挂载并封装远程 Skill 获取。环境查询返回作用范围及各操作的可用性，重建确认令牌随可执行的重建操作返回。普通启动允许创建实例。外部控制会话只能恢复原实例，并在用户锁内开启休眠保护。只有 Runner 装配实现 `provider.py` 的执行后端，负责实例身份、环境锁、唤醒与空闲回收。执行结算与原 VM 活动时间在同一事务更新。设计取舍见[沙盒服务边界](docs/develop-guides/decisions/implemented/2026-12-14-cube-sandbox-09.md)。
 - `modules/knowledge` 拥有知识库、分块、检索、图谱与评估的业务状态；`services/uploads.py` 共用上传、URL 与工作区原件的哈希及独立 MinIO 暂存，路由校验权限并适配响应，`services/bases.py` 拥有库元数据生命周期，`access.py` 拥有可见性与权限筛选，`documents.py` 拥有本地文件读取/列表/搜索，`directories.py` 拥有目录用例；这些入口直接访问知识域 repository。manager 只负责执行器配置与装配、解析、索引、检索、外部阅读和外部资源清理。删除用例由 `services/administration.py` 直接编排能力校验与文件/目录删除，repository 和目录 service 在原事务内登记 tombstone 与清理 outbox。目录与导入 service 在同一 PostgreSQL 事务中发布真实目录、唯一名称、文件、幂等回执及作业，提交后投递；worker 处理已登记文件。`services/graph_build.py` 拥有图谱提交准入与 Job 登记，worker 独立消费 action，图谱执行器拥有配置及投影锁。`modules/documents` 解析配置与 MinIO 输入，并按调用方指定的位置发布资源；`infrastructure/document_parsing` 只生成完整本地 Markdown 目录，`parser.py` 拥有格式转换，`artifacts.py` 拥有产物路径与引用，`engines/` 集中 OCR 契约、注册与实现。
 - `modules/workspace` 拥有 UserWorkspace 的路径映射、no-follow 文件操作、Workdir 和预览；Agent 沙盒与 Viewer 共用的 runtime 虚拟路径映射由 `modules/workspace/runtime_paths.py` 拥有。Workspace 按 UID 合并宿主写入和沙盒启动、恢复的用量标记，worker 周期扫描有标记的目录，并将用量快照保存到 PostgreSQL。达到软配额时拒绝文件上传，调度器保留等待启动的用户输入。用量回落后按原序派发，执行中的任务可以继续。

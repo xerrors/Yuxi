@@ -13,7 +13,7 @@ import psycopg
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from psycopg.rows import dict_row
 from sqlalchemy import func, select, update
 
@@ -34,7 +34,7 @@ from yuxi.modules.extensions.plugins import registry
 from yuxi.modules.extensions.plugins.abridge.mcp import abridge_mcp_connection
 from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.identity.security import AuthUtils
-from yuxi.modules.sandbox.browser import BrowserRequest, RunOwner
+from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
 from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.models import UserSandbox
@@ -67,8 +67,9 @@ def _without_device_plugin(monkeypatch):
             registry.get_plugins.cache_clear()
 
 
-async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, tmp_path):
-    """个人授权、直连和委托保留原实例与租约检查，APP 入口和旧配置均不可用。"""
+@pytest.fixture
+def issuer_key(monkeypatch, tmp_path):
+    """两类个人请求均使用真实身份签发和隔离密钥。"""
     monkeypatch.delenv("ABRIDGE_ALLOW_INSECURE_HTTP", raising=False)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = tmp_path / "issuer.pem"
@@ -83,7 +84,60 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, tmp_p
         "ABRIDGE_PUBLIC_ORIGIN": PUBLIC_ORIGIN,
     }.items():
         monkeypatch.setenv(name, value)
+    return key
 
+
+@pytest.mark.parametrize("lock_on_inspection", [1, 2])
+async def test_browser_delegation_rechecks_account_after_inspection(monkeypatch, issuer_key, lock_on_inspection):
+    """在查状态或登记前的实例核验期间锁定用户，不能再向 aBridge 发送该次请求。"""
+    bridge, app = FastAPI(), FastAPI()
+    app.add_exception_handler(DomainError, domain_error_handler)
+    app.include_router(devices, prefix="/api")
+    calls = []
+
+    @bridge.get("/api/personal-browsers/status")
+    async def status():
+        calls.append("status")
+        return {"version": 2, "enabled": True, "browser_origin": PUBLIC_ORIGIN, "binding": None}
+
+    @bridge.post("/api/personal-browsers/provision")
+    async def provision():
+        calls.append("provision")
+        return {}
+
+    async with isolated_audit_store(monkeypatch) as (_, sessions), serve_http(bridge) as upstream, serve_http(app) as http:
+        monkeypatch.setenv("ABRIDGE_URL", str(upstream.base_url).rstrip("/"))
+        async with sessions.begin() as db:
+            department = Department(name="Signing test")
+            db.add(department)
+            await db.flush()
+            owner = User(uid="owner", username="owner", password_hash="!", department_id=department.id)
+            db.add(owner)
+        header = {"Authorization": "Bearer " + AuthUtils.create_access_token({"sub": str(owner.id), "auth_method": "password"})}
+        instance = BrowserInstance(identity="1" * 64, installation_id="2" * 64, state="running")
+        inspections = 0
+
+        async def inspect(self, uid):
+            nonlocal inspections
+            inspections += 1
+            if inspections == lock_on_inspection:
+                async with sessions.begin() as db:
+                    await db.execute(update(User).where(User.uid == uid).values(login_locked_until=utc_now() + timedelta(minutes=1)))
+            return instance
+
+        async def unbound(self, target):
+            return {"status": "unbound"}
+
+        monkeypatch.setattr(SandboxClient, "inspect_browser", inspect)
+        monkeypatch.setattr(SandboxClient, "browser_status", unbound)
+        result = await http.post("/api/devices/sandbox-browser/authorize", headers=header, json={"browser_token": instance.identity})
+        assert calls == ([] if lock_on_inspection == 1 else ["status"])
+        assert result.status_code == 403
+
+
+async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issuer_key):
+    """个人授权、直连和委托保留原实例与租约检查，APP 入口和旧配置均不可用。"""
+    key = issuer_key
     bridge = FastAPI()
     registration = None
     guest_bound = False
@@ -107,7 +161,7 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, tmp_p
     @bridge.get("/api/personal-browsers/status")
     async def personal_status(request: Request):
         """个人已授权设备由 aBridge 返回。"""
-        assert signed(request, "abridge-personal-browser-status")["sub"] == "owner"
+        assert "name" not in signed(request, "abridge-personal-browser-status")
         return {
             "version": 2,
             "enabled": True,
@@ -132,28 +186,44 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, tmp_p
         assert await request.json() == {"installation_id": personal_installation}
         return {"busy": True}
 
+    @bridge.get("/api/platform/devices")
+    async def platform_devices(request: Request):
+        """列表只接受专用的本人只读委托。"""
+        claims = signed(request, "abridge-devices-read")
+        assert claims["aud"] == PUBLIC_ORIGIN + "/api/platform/devices"
+        assert claims["scope"] == "devices:read"
+        assert not {"host_context", "installation_id", "revision", "name"}.intersection(claims)
+        return {
+            "devices": [
+                {
+                    "id": "personal",
+                    "name": "本人浏览器",
+                    "kind": "browser",
+                    "status": "online",
+                    "paused": False,
+                    "platform": None,
+                    "last_seen": None,
+                    "private": "internal",
+                }
+            ]
+        }
+
+    mcp_calls = []
+
     @bridge.post("/mcp")
     async def mcp(request: Request):
-        """通过原有 MCP 工具协议返回该版本绑定的设备。"""
+        """仅工具加载测试可初始化 MCP，后续通知应被本地权限检查拒绝。"""
+        mcp_calls.append(request.method)
         claims = signed(request, "abridge-delegation")
+        assert claims["name"] == "owner" and claims["scope"] == "devices:read devices:operate"
         assert "host_context" not in claims and "installation_id" not in claims
         body = await request.json()
-        method = body["method"]
-        if method == "initialize":
-            result = {
-                "protocolVersion": body["params"]["protocolVersion"],
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "aBridge fixture", "version": "1"},
-            }
-        elif method == "tools/list":
-            result = {"tools": [{"name": "devices_list", "description": "Devices", "inputSchema": {"type": "object"}}]}
-        elif method == "tools/call":
-            assert body["params"]["name"] == "devices_list"
-            device = {"id": "personal", "name": "本人浏览器", "kind": "browser", "status": "online", "private": "internal"}
-            result = {"content": [], "structuredContent": {"devices": [device]}}
-        else:
-            assert method == "notifications/initialized"
-            return Response(status_code=202)
+        assert body["method"] == "initialize"
+        result = {
+            "protocolVersion": body["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "aBridge fixture", "version": "1"},
+        }
         return {"jsonrpc": "2.0", "id": body["id"], "result": result}
 
     async with isolated_audit_store(monkeypatch) as (_, sessions), serve_http(bridge) as upstream:
@@ -304,6 +374,7 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, tmp_p
                 revoke_on_check = False
                 registration["status"] = "online"
                 listing = await http.get("/api/devices?uid=another", headers=owner_header)
+                assert not mcp_calls
                 assert listing.status_code == 200
                 assert listing.json()["state"] == "ready"
                 assert [device["id"] for device in listing.json()["devices"]] == ["personal"]

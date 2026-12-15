@@ -6,11 +6,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, Json
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.abridge.client.browser_enrollment import read_binding, register_browser
 from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.modules.abridge.integrations.sandbox.browser_guest import browser_status, restore_browser, start_browser
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
+from yuxi.modules.identity.provider import provider_issuer
 from yuxi.modules.identity.repositories.api_keys import APIKeyRepository
 from yuxi.modules.identity.repositories.users import UserRepository
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
@@ -79,7 +79,7 @@ async def prepare_browser_open(request: BrowserOpen) -> None:
     """仅在 Server 已授权的打开请求中恢复原登记，禁止创建 VM、换绑或发放票据。"""
     execution = request.host_context
     if (
-        request.issuer != (os.getenv("YUXI_OIDC_PROVIDER_ISSUER") or get_public_url() + "/api/auth/provider").rstrip("/")
+        request.issuer != provider_issuer()
         or request.client_id != os.getenv("YUXI_OIDC_PROVIDER_CLIENT_ID", "abridge")
         or request.delegated != (execution is not None)
     ):
@@ -125,10 +125,9 @@ async def authorize_personal_browser(uid: str, *, browser_token: str) -> Persona
     guest = await browser_status(client, target)
     replace = guest.requires_replacement(binding, settings, instance.installation_id)
     if binding is None or replace or not binding.key_issued:
-        # 外部读取可能跨过重建或撤权。写入前先等实例核验返回，再复核用户。
+        # 外部读取可能跨过重建或撤权。先核对实例，签发登记委托时再锁定用户。
         await _running_instance(client, target)
-        username = await _require_access(uid)
-        binding = await register_browser(uid, settings, instance.installation_id, binding, replace=replace, username=username)
+        binding = await register_browser(uid, settings, instance.installation_id, binding, replace=replace)
         await _running_instance(client, target)
         await _require_access(uid)
         guest = await start_browser(client, target, settings, binding, token=binding.bootstrap_token)
@@ -158,14 +157,14 @@ async def _running_instance(client: SandboxClient, target: BrowserRequest) -> Br
     return current
 
 
-async def _require_access(uid: str, execution: BrowserExecution | None = None) -> str:
+async def _require_access(uid: str, execution: BrowserExecution | None = None) -> None:
     """登记和直连只校验本人。平台委托还须复核个人 Key 和当前执行租约。"""
     async with pg_manager.get_async_session_context() as db:
         actor = await UserRepository(db).get_by_uid(uid)
         if actor is None or actor.user_kind != "human" or actor.is_deleted or actor.is_login_locked():
             raise PermissionDeniedError("沙盒浏览器仅供有效个人用户使用")
         if execution is None:
-            return actor.username
+            return
         if execution.api_key_id is not None:
             access = await APIKeyRepository(db).get_accessible(
                 api_key_id=execution.api_key_id, requester_user_id=actor.id, is_superadmin=False
@@ -185,4 +184,3 @@ async def _require_access(uid: str, execution: BrowserExecution | None = None) -
             or run.lease_expires_at <= utc_now()
         ):
             raise PermissionDeniedError("托管浏览器需要当前执行身份和有效运行租约")
-        return actor.username

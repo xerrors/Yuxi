@@ -11,9 +11,11 @@ from urllib.parse import urlencode
 import jwt
 from cryptography.hazmat.primitives import serialization
 
+from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.redis import get_async_redis_client
 from yuxi.modules.identity.provider import AuthorizationRequest, ProviderConfig, ProviderError
 from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.shared.errors import PermissionDeniedError
 
 _CONSUME_CODE = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -101,8 +103,8 @@ class ProviderService:
             raise ProviderError("invalid_grant", "回调或 PKCE 不匹配")
         user = await self.active_user(record["uid"])
         profile = {"name": user.username, "preferred_username": user.username} if "profile" in record["scope"].split() else {}
-        access = self.sign(user.uid, self.config.issuer + "/userinfo", "oidc-userinfo", 300, scope=record["scope"])
-        identity = self.sign(user.uid, self.config.client_id, "oidc-id", 300, nonce=record["nonce"], **profile)
+        access = self._sign(user.uid, self.config.issuer + "/userinfo", "oidc-userinfo", 300, scope=record["scope"])
+        identity = self._sign(user.uid, self.config.client_id, "oidc-id", 300, nonce=record["nonce"], **profile)
         if not await redis.eval(_CONSUME_CODE, 1, self.code_key(code), raw):
             raise ProviderError("invalid_grant", "授权码已消费或过期")
         return {"access_token": access, "token_type": "Bearer", "expires_in": 300, "id_token": identity, "scope": record["scope"]}
@@ -135,10 +137,27 @@ class ProviderService:
             raise ProviderError("access_denied", "用户已失效或被锁定", 403)
         return user
 
-    def sign(self, uid: str, audience: str, purpose: str, lifetime: int, **extra):
+    @classmethod
+    async def issue_delegation(
+        cls, uid: str, *, audience: str, purpose: str, include_name: bool = False, name_limit: int | None = None, **claims
+    ) -> str:
+        """仅供可信业务代码调用。锁定当前人类用户至签发完成，出站请求前释放锁。"""
+        async with pg_manager.get_async_session_context() as db:
+            service = cls(db)
+            try:
+                user = await service.active_user(uid)
+            except ProviderError as exc:
+                if exc.status != 403:
+                    raise
+                raise PermissionDeniedError(exc.description) from exc
+            if include_name:
+                claims["name"] = user.username[:name_limit]
+            return service._sign(user.uid, audience, purpose, 60, client_id=service.config.client_id, **claims)
+
+    def _sign(self, uid: str, audience: str, purpose: str, lifetime: int, **extra) -> str:
         """不同用途共享发行者，严格分离受众与 purpose。"""
         now = int(time.time())
-        claims = {"iss": self.config.issuer, "sub": uid, "aud": audience, "iat": now, "exp": now + lifetime, "purpose": purpose, **extra}
+        claims = {**extra, "iss": self.config.issuer, "sub": uid, "aud": audience, "iat": now, "exp": now + lifetime, "purpose": purpose}
         return jwt.encode(claims, self.config.private_key, algorithm="RS256", headers={"kid": self.kid})
 
     def code_key(self, code: str):

@@ -1,10 +1,8 @@
-"""设备查询和智能体共用的 MCP 出站认证和传输。"""
+"""智能体的 MCP 出站认证和传输。"""
 
 import httpx
 
-from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.abridge.config import AbridgeConfig
-from yuxi.modules.identity.provider import ProviderError
 from yuxi.modules.identity.services.provider import ProviderService
 from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 
@@ -29,34 +27,16 @@ class AbridgeAuth(httpx.Auth):
             raise StateConflictError("aBridge 请求目标与配置不一致")
         if self.before_request is not None:
             await self.before_request(request)
-        request.headers["Authorization"] = "Bearer " + await self._issue_token()
-        yield request
-
-    async def _issue_token(self) -> str:
-        """出站时校验有效人类用户，拒绝被停用的账号。"""
-        try:
-            return await issue_abridge_delegation(self.uid, self.settings.public_origin + "/mcp", host_context=self.host_context)
-        except ProviderError as exc:
-            if exc.status != 403:
-                raise
-            raise PermissionDeniedError(exc.description) from exc
-
-
-async def issue_abridge_delegation(uid: str, audience: str, *, host_context: str | None = None) -> str:
-    """只供可信运行上下文调用，短期委托仍由 aBridge 执行本地设备授权。"""
-    async with pg_manager.get_async_session_context() as db:
-        service = ProviderService(db)
-        user = await service.active_user(uid)
-        return service.sign(
-            user.uid,
-            audience,
-            "abridge-delegation",
-            60,
+        token = await ProviderService.issue_delegation(
+            self.uid,
+            audience=self.settings.public_origin + "/mcp",
+            purpose="abridge-delegation",
             scope="devices:read devices:operate",
-            name=user.username,
-            client_id=service.config.client_id,
-            **({"host_context": host_context} if host_context else {}),
+            include_name=True,
+            **({"host_context": self.host_context} if self.host_context else {}),
         )
+        request.headers["Authorization"] = "Bearer " + token
+        yield request
 
 
 class _DelegationHttpClient(httpx.AsyncClient):

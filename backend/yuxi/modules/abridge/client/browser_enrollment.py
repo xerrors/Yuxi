@@ -52,14 +52,20 @@ async def read_binding(uid: str, settings: AbridgeConfig) -> BrowserBinding | No
 
 
 async def register_browser(
-    uid: str, settings: AbridgeConfig, installation: str, previous: BrowserBinding | None, *, replace: bool, username: str
+    uid: str, settings: AbridgeConfig, installation: str, previous: BrowserBinding | None, *, replace: bool
 ) -> BrowserBinding:
     """按已读取的版本登记或换绑；并发变更由 aBridge 拒绝。"""
     revision = previous.revision if previous else 0
-    claims = {"installation_id": installation, "revision": revision, "replace": replace}
-    if previous is None:
-        claims["name"] = username[:120]
-    reply = await _request(uid, settings, "provision", **claims)
+    reply = await _request(
+        uid,
+        settings,
+        "provision",
+        installation_id=installation,
+        revision=revision,
+        replace=replace,
+        include_name=previous is None,
+        name_limit=120,
+    )
     try:
         binding = BrowserBinding.model_validate(reply)
         if (
@@ -75,16 +81,12 @@ async def register_browser(
     return binding
 
 
-def sign_browser_request(uid: str, settings: AbridgeConfig, path: str, purpose: str, **claims) -> str:
-    """仅为指定来源、端点和用途签发短期凭据。"""
-    provider = ProviderService()
-    return provider.sign(uid, settings.public_origin + path, purpose, 60, client_id=provider.config.client_id, **claims)
-
-
 async def _request(uid: str, settings: AbridgeConfig, action: Literal["status", "provision"], **claims) -> dict:
     """发送当前主体的登记请求，只向调用者返回脱敏错误。"""
     path = f"/api/personal-browsers/{action}"
-    token = sign_browser_request(uid, settings, path, f"abridge-personal-browser-{action}", **claims)
+    token = await ProviderService.issue_delegation(
+        uid, audience=settings.public_origin + path, purpose=f"abridge-personal-browser-{action}", **claims
+    )
     try:
         async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
             response = await client.request(
