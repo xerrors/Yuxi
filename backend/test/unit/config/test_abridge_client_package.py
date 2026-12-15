@@ -67,3 +67,45 @@ def test_rejects_non_executable_launcher(validate, bundle):
     (bundle / "abridge-client-browser").chmod(0o644)
     with pytest.raises(ValueError, match="执行"):
         validate(bundle, "1.64.0")
+
+
+def test_consecutive_client_upgrades_keep_each_backup_and_roll_back(tmp_path, monkeypatch):
+    """连续更新和重复执行均不得覆盖回退副本，安装失败要恢复上一次可用版本。"""
+    import hashlib
+    import tarfile
+    from pathlib import Path
+
+    install = runpy.run_path(str(project_root() / "scripts/abridge/upgrade-managed-browser.py"))["install"]
+    current = tmp_path / "client"
+    current.mkdir()
+    (current / "version").write_text("A")
+    monkeypatch.setitem(install.__globals__, "INSTALLATION", current)
+    monkeypatch.setitem(install.__globals__, "_check_trusted_installation", lambda: None)
+    monkeypatch.setitem(install.__globals__, "_prepare_dependencies", lambda _: None)
+    monkeypatch.setitem(install.__globals__, "_prepare_account", lambda: None)
+
+    def upgrade(version):
+        archive = tmp_path / f"{version}.tar.gz"
+        if not archive.exists():
+            source = tmp_path / "version"
+            source.write_text(version)
+            with tarfile.open(archive, "w:gz") as package:
+                package.add(source, arcname="abridge-client-browser/version")
+        install(archive, hashlib.sha256(archive.read_bytes()).hexdigest())
+
+    upgrade("B")
+    upgrade("B")
+    upgrade("C")
+    assert (current / "version").read_text() == "C"
+    assert sorted(p.read_text() for p in tmp_path.glob("client.before-upgrade*/version")) == ["A", "B"]
+    rename = Path.rename
+
+    def fail_swap(path, target):
+        if path.name == "abridge-client-browser":
+            raise OSError("exchange failed")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_swap)
+    with pytest.raises(OSError, match="exchange failed"):
+        upgrade("D")
+    assert (current / "version").read_text() == "C"

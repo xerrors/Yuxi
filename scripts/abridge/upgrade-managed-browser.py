@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,13 +22,10 @@ ACCOUNT_HOME = Path("/var/lib/yuxi-managed-browser")
 
 def install(archive: Path, checksum: str) -> None:
     """仅更新客户端目录，保留原安装，不读写用户的浏览器资料。"""
-    prior = INSTALLATION.with_name(INSTALLATION.name + ".before-upgrade")
     _check_trusted_installation()
     marker = INSTALLATION / ".archive.sha256"
     if marker.is_file() and marker.read_text().strip() == checksum:
         return
-    if prior.exists():
-        raise ValueError("已有升级备份，请先核对当前安装")
 
     with TemporaryDirectory(
         dir=INSTALLATION.parent, prefix=".browser-upgrade-"
@@ -47,13 +45,17 @@ def install(archive: Path, checksum: str) -> None:
         staged_marker = bundle / marker.name
         staged_marker.write_text(checksum + "\n")
         staged_marker.chmod(0o644)
+        if not INSTALLATION.exists():
+            bundle.rename(INSTALLATION)
+            return
+        # 每次升级保留独立的回退目录，不能覆盖管理员尚未核验的旧版本。
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        prior = INSTALLATION.with_name(f"{INSTALLATION.name}.before-upgrade-{stamp}")
+        INSTALLATION.rename(prior)
         try:
-            if INSTALLATION.exists():
-                INSTALLATION.rename(prior)
             bundle.rename(INSTALLATION)
         except OSError:
-            if prior.exists():
-                prior.rename(INSTALLATION)
+            prior.rename(INSTALLATION)
             raise
 
 
