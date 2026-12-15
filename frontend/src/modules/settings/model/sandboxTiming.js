@@ -22,6 +22,6 @@ export function sandboxTimingText(status, now) {
   if (status.busy) return '环境使用中，暂不休眠'
   if (!status.idle_deadline_at) return ''
   const remaining = (Date.parse(status.idle_deadline_at) - now) / 1000
-  if (remaining <= 0) return '已达到空闲时限，等待休眠'
-  return `预计 ${formatSandboxDuration(Math.ceil(remaining))} 后休眠`
+  if (remaining <= 0) return '已达到空闲时限，无占用时休眠'
+  return `${formatSandboxDuration(Math.ceil(remaining))} 后检查休眠条件`
 }

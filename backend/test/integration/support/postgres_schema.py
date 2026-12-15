@@ -43,7 +43,7 @@ async def drop_isolated_schema(schema: str, admin_engine, scoped_engine) -> None
 
 
 async def create_legacy_sandbox_commands(conn):
-    """用 v2/v3 的旧同步操作表替换空执行表，调用前需移除对话命令的外键。"""
+    """用 v2 的旧同步操作表替换空执行表，调用前需移除对话命令的外键。"""
     await conn.execute(text("DROP TABLE sandbox_executions"))
     await conn.execute(
         text("""

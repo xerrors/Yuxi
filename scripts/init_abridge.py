@@ -66,6 +66,9 @@ def initialize(env_file: Path, yuxi_url: str, abridge_origin: str) -> None:
         "ABRIDGE_PUBLIC_ORIGIN": abridge_origin.rstrip("/"),
         "ABRIDGE_ADMIN_TOKEN": current.get("ABRIDGE_ADMIN_TOKEN") or secrets.token_urlsafe(48),
     }
+    # 仅托管部署需要。Runner 只获得专用服务凭据，无需管理员令牌或 OIDC 私钥。
+    if current.get("ABRIDGE_MANAGED_BROWSER_ENABLED") == "true" or current.get("ABRIDGE_BROWSER_HOST_TOKEN"):
+        updates["ABRIDGE_BROWSER_HOST_TOKEN"] = current.get("ABRIDGE_BROWSER_HOST_TOKEN") or secrets.token_urlsafe(48)
     remaining = [line for line in lines if line.split("=", 1)[0].strip() not in updates]
     remaining += [f"{key}={json.dumps(value.replace('$', '$$'))}" for key, value in updates.items()]
     env_file.parent.mkdir(parents=True, exist_ok=True)

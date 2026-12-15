@@ -53,7 +53,7 @@ Yuxi 要求创建与提交携带幂等键，每次仅接收一个事件，图片
 
 ## 启动托管浏览器
 
-部署启用 [aBridge Cube 托管浏览器](abridge.md#cube-托管浏览器)后，使用 APP Key 调用 `POST /api/v1/agents/managed-browser`。有指定终端身份时携带 `X-End-User-Id`，省略时使用该 APP 的默认身份。后续 Agent 调用使用同一 APP 和终端用户。排队或等待审批期间休眠时，Worker 可恢复当前 VM 的既有绑定。首次连接、VM 重建或绑定丢失后需要调用此接口。请求无需 body。
+部署启用 [aBridge Cube 托管浏览器](abridge.md#cube-托管浏览器)后，使用 APP Key 调用 `POST /api/v1/agents/managed-browser`。有指定终端身份时携带 `X-End-User-Id`，省略时使用该 APP 的默认身份。后续 Agent 调用使用同一 APP 和终端用户。排队或等待审批期间 VM 休眠后，aBridge 在授权打开该浏览器控制会话后请求 Yuxi 恢复原 VM。发现工具和查询设备列表不会唤醒它。首次连接、VM 重建或绑定丢失后需要调用此接口。请求无需 body。
 
 `200` 返回 `{"device_id":"<设备 ID>","status":"ready"}`，表示 aBridge 报告浏览器在线可用，且当前 Cube 确认同一设备和绑定版本正在运行。两侧状态尚未收敛时返回 `202`，响应包含 `device_id` 和状态 `connecting`，可用同一请求重试。首次创建或恢复 Cube 的耗时另计。
 

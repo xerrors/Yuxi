@@ -16,7 +16,7 @@ Yuxi 是一个面向 RAG、知识图谱和多智能体工作流的知识库平�
 - `api`：FastAPI API 服务，挂载 `backend/yuxi` 和测试目录；API 与 worker 的源码修改通过显式重启生效。
 - `worker`：ARQ worker，执行已经派发的 AgentRun 与注册的 后台作业，并周期触发用户自建 Agent 定时任务；三者分别使用 PostgreSQL 中的运行租约、任务租约和调度锁闭合并发与恢复。
 - `storage-init`：无网络的一次性进程，准备 API/worker/app-init 与 Milvus 挂载根的属主和模式，不递归修改已有文件；消费进程等待其成功退出。
-- `app-init`：普通用户运行的部署任务，在 PostgreSQL advisory lock 内先建立或校验当前 Schema，再同步系统配置定义、内置供应商、Agent、MCP 与 Skill 来源文件。API 与 worker 等待全部成功。空库基线由 [Schema 版本常量](backend/yuxi/infrastructure/postgres/schema.py)定义。当前版本跳过建表。业务库 v3 在旧命令排空后升级至 v4，其他不匹配版本会中止初始化。存量库先按[部署指南](docs/advanced/deployment.md#_3-数据库与文件目录)离线迁移。共享同步失败保留已提交内容，修正后幂等重跑。
+- `app-init`：普通用户运行的部署任务，在 PostgreSQL advisory lock 内先建立或校验当前 Schema，再同步系统配置定义、内置供应商、Agent、MCP 与 Skill 来源文件。API 与 worker 等待全部成功。空库基线由 [Schema 版本常量](backend/yuxi/infrastructure/postgres/schema.py)定义。当前版本跳过建表。版本不匹配时中止初始化。仅支持正式 v0.8.0 的业务库 v2 按[部署指南](docs/advanced/deployment.md#_3-数据库与文件目录)离线迁移。共享同步失败保留已提交内容，修正后幂等重跑。
 - `sandbox-runner` 统一提供沙盒服务。Compose 按 `SANDBOX_BACKEND` 自动启动 Runner，只有它需要后端访问权限。Container 模式使用 Docker socket 管理会话临时容器，Cube 模式通过 CubeAPI 和 CubeProxy 管理每用户一台的持久 VM。两种后端共享 Workspace 和已授权的 Skills。
 - API 和 Worker 通过认证 HTTP 查询环境和提交同步操作。Worker 另在 PostgreSQL 事务中登记获批的对话命令，Runner 在环境就绪后领取一次启动许可。同步操作和对话命令共用进程监管、停止和失联清理。
 - `postgres`：业务数据、知识库元数据、持久 Input 队列、Turn/Run 与 LangGraph checkpoint。
@@ -32,7 +32,7 @@ API 在 `/api/mcp` 提供只读知识库 MCP，与 HTTP API 共用进程和端�
 
 `modules/identity` 另提供可选的 OIDC 身份签发端，限定显式登记的静态客户端，复用当前有效人类用户完成登录，使用独立持久 RSA 密钥。
 
-可选 aBridge 集成通过 OIDC 接收 Yuxi 身份。Yuxi 的 aBridge 接入位于 `modules/extensions/plugins/abridge`。Web 设备管理、Public API 托管浏览器和系统配置装配直接使用包内对应模块。智能体加载 `abridge` 插件后获得设备提示和 MCP 工具。aBridge 拥有外部身份映射及设备授权。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
+可选 aBridge 集成通过 OIDC 接收 Yuxi 身份。Yuxi 的 aBridge 接入位于 `modules/extensions/plugins/abridge`。Web 设备管理、Public API 托管浏览器和系统配置装配直接使用包内对应模块。智能体加载 `abridge` 插件后获得设备提示和 MCP 工具。aBridge 拥有外部身份映射、设备授权和控制会话。授权打开已登记的浏览器时，插件通过 SandboxClient 请求 Runner 恢复原实例。Runner 在用户锁内标记本轮运行需要休眠检查的实例，暂停前向服务确认会话和操作均已结束。其他实例按普通空闲规则暂停。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
 
 ## 后端代码地图
 

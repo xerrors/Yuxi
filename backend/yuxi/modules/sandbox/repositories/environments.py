@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 from datetime import datetime
 
+from psycopg.errors import LockNotAvailable
+
 from yuxi.infrastructure.postgres.connection import connect_postgres
 from yuxi.modules.sandbox.locks import user_environment_lock_key
 from yuxi.modules.sandbox.models import COMMAND_OBLIGATION
@@ -15,12 +17,17 @@ class SandboxRepository:
     connect = staticmethod(connect_postgres)
 
     @contextmanager
-    def user_lock(self, uid: str, *, wait: bool = True):
+    def user_lock(self, uid: str, *, wait: bool = True, timeout: int | None = None):
         """外部调用期间持 session 锁，提交操作记录后仍保持互斥。"""
         with self.connect() as connection:
             key = user_environment_lock_key(uid)
             function = "pg_advisory_lock" if wait else "pg_try_advisory_lock"
-            locked = connection.execute(f"SELECT {function}(hashtextextended(%s, 0)) AS locked", (key,)).fetchone()
+            if wait and timeout is not None:
+                connection.execute("SELECT set_config('lock_timeout', %s, false)", (f"{timeout}s",))
+            try:
+                locked = connection.execute(f"SELECT {function}(hashtextextended(%s, 0)) AS locked", (key,)).fetchone()
+            except LockNotAvailable as exc:
+                raise StateConflictError("环境正在操作，请重试", code="sandbox_busy") from exc
             if not wait and not locked["locked"]:
                 yield None
                 return
@@ -60,9 +67,18 @@ class SandboxRepository:
             "ON CONFLICT (uid) DO UPDATE SET generation=EXCLUDED.generation,sandbox_id=EXCLUDED.sandbox_id,"
             "traffic_token=EXCLUDED.traffic_token,envd_token=EXCLUDED.envd_token,state=EXCLUDED.state,"
             "operation_id=EXCLUDED.operation_id,paused_at=EXCLUDED.paused_at,error=EXCLUDED.error,"
+            "pause_check_required=user_sandboxes.pause_check_required AND user_sandboxes.generation=EXCLUDED.generation "
+            "AND EXCLUDED.state <> 'paused',"
             "last_active_at=CASE WHEN user_sandboxes.generation=EXCLUDED.generation "
             "THEN greatest(user_sandboxes.last_active_at,EXCLUDED.last_active_at) ELSE EXCLUDED.last_active_at END",
             row,
+        )
+
+    def require_pause_check(self, connection, uid: str) -> None:
+        """调用者持有用户锁并已核对原实例。只在本轮首次出现外部占用时写入。"""
+        connection.execute(
+            "UPDATE user_sandboxes SET pause_check_required=TRUE WHERE uid=%s AND NOT pause_check_required",
+            (uid,),
         )
 
     def active_operation_count(self, connection, uid: str) -> int:
@@ -114,6 +130,6 @@ class SandboxRepository:
         """只返回可能已空闲的运行实例，取得用户锁后再核对活动与代次。"""
         with self.connect() as connection:
             return connection.execute(
-                "SELECT uid,generation FROM user_sandboxes WHERE state='running' AND last_active_at<=%s ORDER BY uid",
+                "SELECT uid,generation FROM user_sandboxes WHERE state='running' AND last_active_at<=%s ORDER BY pause_check_required,uid",
                 (idle_before,),
             ).fetchall()

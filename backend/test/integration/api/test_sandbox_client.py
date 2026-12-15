@@ -119,6 +119,9 @@ async def test_browser_transport_rejects_stale_ids_and_untrusted_actions(monkeyp
         with pytest.raises(UpstreamError) as service_failure:
             await client.browser_status(target)
         assert service_failure.value.code == "sandbox_service_unavailable"
+        # 来宾输出可能附带额外字段，不能原样转发到 API。
+        monkeypatch.setattr(node, "run_guest_program", lambda *args, **kwargs: (0, b'{"status":"unbound","bootstrap_token":"fixture"}'))
+        assert await client.browser_status(target) == {"status": "unbound"}
         row["generation"] += 1
         with pytest.raises(StateConflictError) as changed:
             await client.browser_status(target)

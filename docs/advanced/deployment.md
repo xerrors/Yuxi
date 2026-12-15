@@ -119,7 +119,7 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 4 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表。business 3 / knowledge 2 在排空旧命令后自动升级，其他版本不匹配时初始化失败。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 3 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表。旧库只支持从正式 `v0.8.0` 离线升级，版本不匹配时初始化器拒绝启动。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
 
 ### 可选关闭知识库
 
@@ -161,7 +161,7 @@ API 和 worker 在各自进程内继续校验密钥及 Schema，创建连接、�
 
 ## 3. 数据库与文件目录
 
-当前基线为 business 4 / knowledge 2。已有部署需要短暂停机。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
+当前基线为 business 3 / knowledge 2。已有部署需要短暂停机。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
 
 ```sql
 SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
@@ -169,10 +169,9 @@ SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 
 停止接收新请求和定时触发，用旧版完成或取消未结束的任务和[旧协作工具调用](#切换会话协作插件)，排空待消费的 Input 和沙盒命令。等待旧 Runner 完成清理。Cube 部署还须让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。
 
-若当前是 business 3，在旧版数据库检查这两项计数。两者都为零才可以停止旧版。应用初始化会在同一事务内再次检查，仍有占用则中止升级。请让旧版完成清理后重试，不要删除记录或手工更改状态。
+在旧版数据库确认下面的计数为零，再停止旧版。离线升级时会在事务内再次检查。若仍有占用，请让旧版完成清理后重试，不要删除记录或手工更改状态。
 
 ```sql
-SELECT count(*) FROM session_commands WHERE status IN ('starting', 'running') OR cleanup_pending;
 SELECT count(*) FROM sandbox_commands;
 ```
 
@@ -182,12 +181,9 @@ SELECT count(*) FROM sandbox_commands;
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres
 ```
 
-根据停机前的版本选择升级入口。新旧版本的 API、Worker 和 Runner 不能混跑。
+仅支持从正式 `v0.8.0`（business 2 / knowledge 2）直接升级。保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 在同一事务完成插件配置转换和业务表结构升级。已有 VM 保留原实例与代次，默认无需外部休眠检查。新旧版本的 API、Worker 和 Runner 不能混跑。
 
-- **business 2 / knowledge 2（正式 v0.8.0）** 保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 一次完成插件配置转换和业务表结构升级。
-- **business 3 / knowledge 2** 由新版 `app-init` 将对话命令的执行状态转入 `sandbox_executions`，沿用原命令编号。原命令和输出继续保存在 `session_commands`。确认旧的 `sandbox_commands` 已排空后移除该表。
-
-按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 4 / knowledge 2，并在原对话查阅历史命令。空库直接运行目标版本的 `app-init`。其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
+按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 3 / knowledge 2，确认原会话可访问。使用 Cube 时还要核对已有 VM 的实例标识和代次。空库直接运行目标版本的 `app-init`。其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
 
 应用不写入身份操作日志，初始 Schema 不创建 `operation_logs` 表。
 
@@ -197,7 +193,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait post
 
 用旧版完成或取消仍有旧协作工具调用的轮次。检查停在 `wait_inputs`、`wait_sessions` 或旧版 `wait(target=...)` 的轮次，以及同一批工具里还有旧协作调用待执行的轮次。旧收件箱中仍有需要处理的定向消息时，请在旧版运行收件会话并确认已处理。新版保留旧收件箱表，停止读取和写入，不会把旧消息重新排队。
 
-业务库 2 升 4 会删除协作名称和路径列。协作会话缺少标题时沿用原名称。自定义提示词中的 `create_session(name=...)` 请改用 `title`，发送、等待和取消请使用 `thread_id`，移除路径参数。已有会话沿用保存的协作插件选择。需要主动协作时，请按[会话协作说明](../agents/session-cooperation.md#启用会话协作)选择插件并新建会话。
+从 v0.8.0 升级会删除协作名称和路径列。协作会话缺少标题时沿用原名称。自定义提示词中的 `create_session(name=...)` 请改用 `title`，发送、等待和取消请使用 `thread_id`，移除路径参数。已有会话沿用保存的协作插件选择。需要主动协作时，请按[会话协作说明](../agents/session-cooperation.md#启用会话协作)选择插件并新建会话。
 
 ### 切换 MCP 工具命名版本
 

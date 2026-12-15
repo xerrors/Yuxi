@@ -71,6 +71,9 @@ services:
     environment:
       <<: *runner-env
       YUXI_SKILL_PROJECTION_DIR: /sandbox-skill-projections
+      ABRIDGE_URL: ${ABRIDGE_URL:-http://abridge:8765}
+      ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
+      ABRIDGE_MANAGED_BROWSER_ENABLED: ${ABRIDGE_MANAGED_BROWSER_ENABLED:-false}
       CUBE_ENDPOINT: ${CUBE_ENDPOINT:-http://host.docker.internal:3000}
       CUBE_API_KEY: ${CUBE_API_KEY:-}
       CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}

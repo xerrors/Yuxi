@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
+from yuxi.modules.extensions.plugins.abridge.browser_guest import Handoff, verified_status
 from yuxi.modules.sandbox.browser import BrowserIdentity, BrowserInstance, BrowserRequest
-from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
+from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider, installation_id
 from yuxi.modules.sandbox.timeouts import BROWSER_START, BROWSER_STATUS
 from yuxi.shared.errors import StateConflictError, UpstreamError
 
@@ -15,15 +17,11 @@ router = APIRouter(prefix="/v1/browser")
 _CLIENT = "/opt/yuxi-managed-browser/abridge-client-browser"
 
 
-class Handoff(BaseModel):
-    """只允许浏览器客户端识别的交接字段，票据只进入专用账号的 stdin。"""
+class RestoreBrowser(BrowserRequest):
+    """会话打开只能恢复原实例，即使直连请求没有 Run 身份。"""
 
-    model_config = ConfigDict(extra="forbid")
-    browser_origin: str = Field(min_length=1, max_length=2048)
-    device_id: str = Field(min_length=1, max_length=256)
-    revision: int = Field(strict=True, ge=1)
-    bootstrap_token: str | None = Field(default=None, min_length=1, max_length=8192, repr=False)
-    http_confirmed_origin: str | None = Field(default=None, max_length=2048)
+    identity: BrowserIdentity
+    online: bool = Field(strict=True)
 
 
 class StartBrowser(BrowserRequest):
@@ -45,7 +43,7 @@ def _instance(uid: str, generation: int, sandbox_id: str, state: str) -> Browser
     """保留原安装摘要的兼容性，代次和内部 ID 留在 Runner。"""
     return BrowserInstance(
         identity=hashlib.sha256(json.dumps([uid, generation, sandbox_id]).encode()).hexdigest(),
-        installation_id=hashlib.sha256(sandbox_id.encode()).hexdigest(),
+        installation_id=installation_id(sandbox_id),
         state=state,
     )
 
@@ -77,7 +75,7 @@ def prepare_browser(request: Request, body: BrowserRequest) -> dict:
         owner=body.owner,
         user="user",
         command="/usr/bin/test",
-        arguments=["-r", "/opt/yuxi-managed-browser/service-v3"],
+        arguments=["-x", _CLIENT],
         timeout=5,
     )
     if code == 1:
@@ -87,6 +85,31 @@ def prepare_browser(request: Request, body: BrowserRequest) -> dict:
     instance = _instance(body.uid, generation, sandbox_id, "running")
     target = BrowserRequest(uid=body.uid, identity=instance.identity, owner=body.owner)
     return {"instance": instance, "guest": _client(request, target)}
+
+
+@contextmanager
+def _retry_after_contention(provider: CubeSandboxProvider, uid: str):
+    """锁竞争时只等待，不带着等待前的外部授权执行恢复。"""
+    try:
+        yield
+    except StateConflictError as exc:
+        if exc.code != "sandbox_busy":
+            raise
+        with provider.repository.user_lock(uid, timeout=15):
+            pass
+        raise
+
+
+@router.post("/restore")
+def restore_browser(request: Request, body: RestoreBrowser) -> dict:
+    """在线时也要与暂停互斥。仅冷恢复需要进入原 VM 读取绑定。"""
+    provider = _provider(request)
+    expected = _target(provider, body)
+    with _retry_after_contention(provider, body.uid):
+        prepared = provider.prepare_instance(
+            body.uid, expected=expected, owner=body.owner, skip_if_running=body.online, require_pause_check=True
+        )
+        return {"guest": None if prepared is None else _client(request, body)}
 
 
 @router.post("/status")
@@ -100,7 +123,10 @@ def start_browser(request: Request, body: StartBrowser) -> dict:
     """Worker 只能恢复已有绑定，不能换发或交接密钥。"""
     if body.owner and body.handoff.bootstrap_token:
         raise StateConflictError("运行中不能换绑浏览器", code="sandbox_changed")
-    return _client(request, body, body.handoff)
+    if body.handoff.bootstrap_token:
+        return _client(request, body, body.handoff)
+    with _retry_after_contention(_provider(request), body.uid):
+        return _client(request, body, body.handoff)
 
 
 def _client(request: Request, body: BrowserRequest, handoff: Handoff | None = None) -> dict:
@@ -118,11 +144,6 @@ def _client(request: Request, body: BrowserRequest, handoff: Handoff | None = No
         stdin_data=handoff.model_dump_json(exclude_none=True).encode() + b"\n" if handoff else None,
         touch_idle=handoff is not None,
     )
-    if not code:
-        try:
-            status = json.loads(output)
-            if isinstance(status, dict):
-                return {key: status[key] for key in ("status", "browser_origin", "device_id", "revision", "connected") if key in status}
-        except ValueError:
-            pass
-    raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
+    if code:
+        raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
+    return verified_status(output).model_dump(exclude_unset=True)

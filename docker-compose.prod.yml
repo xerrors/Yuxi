@@ -1,5 +1,6 @@
 # env_file 还承载用户自定义的模型配置，显式阻断沙盒连接信息向其他服务透传。
 x-no-sandbox-access: &no-sandbox-access
+  ABRIDGE_BROWSER_HOST_TOKEN: ""
   SANDBOX_BACKEND: ""
   SANDBOX_POSTGRES_PASSWORD: ""
   SANDBOX_POSTGRES_URL: ""

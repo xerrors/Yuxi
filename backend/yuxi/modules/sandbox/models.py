@@ -19,6 +19,7 @@ class UserSandbox(Base):
     operation_id = Column(String(64), nullable=False)
     last_active_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     paused_at = Column(DateTime(timezone=True), nullable=True)
+    pause_check_required = Column(Boolean, nullable=False, server_default=text("false"))
     error = Column(Text, nullable=True)
 
 

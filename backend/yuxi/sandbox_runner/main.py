@@ -96,7 +96,9 @@ async def lifespan(app: FastAPI):
     app.state.token = runner_token()
     backend = runner_backend()
     if backend == "cube":
-        cube = CubeSandboxProvider()
+        from yuxi.modules.extensions.plugins.abridge.activity import browser_pause_checks
+
+        cube = CubeSandboxProvider(pause_checks=browser_pause_checks())
         provider = cube
         repository = ExecutionRepository(on_released=cube.record_command_release)
     else:

@@ -39,6 +39,11 @@ from yuxi.shared.errors import StateConflictError, UpstreamError
 _TRANSITIONAL_STATES = {"creating", "rebuilding", "resuming", "pausing"}
 
 
+def installation_id(sandbox_id: str) -> str:
+    """登记和休眠检查共享同一安装标识，外部服务不接触 Cube 内部 ID。"""
+    return hashlib.sha256(sandbox_id.encode()).hexdigest()
+
+
 def _rebuild_token(uid: str, row: dict, observed: str | None) -> str | None:
     """仅正常运行与休眠可共用确认。失踪或中断需要重新确认，未知状态禁止删除。"""
     if observed in {"running", "paused"}:
@@ -78,10 +83,17 @@ class CubeSandboxProvider:
     backend = "cube"
     maintenance_interval_seconds = 30
 
-    def __init__(self, adapter: CubeAdapter | None = None, repository: SandboxRepository | None = None):
+    def __init__(
+        self,
+        adapter: CubeAdapter | None = None,
+        repository: SandboxRepository | None = None,
+        *,
+        pause_checks: tuple[Callable[[str], bool], ...] = (),
+    ):
         """装配真实执行与持久边界。"""
         self.adapter = adapter or CubeAdapter()
         self.repository = repository or SandboxRepository()
+        self.pause_checks = pause_checks
 
     def prepare_managed(self, process: ProcessSpec, ref: str) -> dict:
         """按用户准备持久 VM 并绑定代次；此时尚无用户进程。"""
@@ -190,12 +202,28 @@ class CubeSandboxProvider:
         """读取执行节点 VM 计数，Cube 适配器拥有远端查询。"""
         return {**self.adapter.vm_stats(), "scope": "node"}
 
-    def prepare_instance(self, uid: str, *, expected: tuple[int, str] | None = None, owner: RunOwner | None = None) -> tuple[int, str]:
-        """核对预期实例和执行租约后创建或唤醒 VM，只返回代次与实例 ID。"""
+    def prepare_instance(
+        self,
+        uid: str,
+        *,
+        expected: tuple[int, str] | None = None,
+        owner: RunOwner | None = None,
+        skip_if_running: bool = False,
+        require_pause_check: bool = False,
+    ) -> tuple[int, str] | None:
+        """在锁内核验原实例和租约。调用方已确认在线且实例仍运行时返回空，跳过来宾检查。"""
+        if require_pause_check and not self.pause_checks:
+            raise StateConflictError("当前运行环境缺少休眠检查，无法保护外部会话", code="sandbox_service_unsupported")
         with self.repository.user_lock(uid, wait=False) as connection:
             if connection is None:
                 raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
-            generation, environment = self._ensure(connection, uid, expected=expected, owner=owner)
+            prepared = self._ensure(connection, uid, expected=expected, owner=owner, skip_if_running=skip_if_running)
+            # 在线复用也必须在释放用户锁前留下标记，否则下次巡检可能跳过已经建立的会话。
+            if require_pause_check:
+                self.repository.require_pause_check(connection, uid)
+            if prepared is None:
+                return None
+            generation, environment = prepared
             return generation, environment.sandbox_id
 
     def run_guest_program(
@@ -326,14 +354,16 @@ class CubeSandboxProvider:
         return self.status(uid)
 
     def _ensure(
-        self, connection, uid: str, *, expected: tuple[int, str] | None = None, owner: RunOwner | None = None
-    ) -> tuple[int, Environment]:
+        self, connection, uid: str, *, expected: tuple[int, str] | None = None, owner: RunOwner | None = None, skip_if_running: bool = False
+    ) -> tuple[int, Environment] | None:
         """在用户锁内一次读取代次与实例，只有未绑定的首次使用可以创建。"""
         row = self.repository.environment(connection, uid)
         if expected is not None or owner is not None:
             if row is None or (row["generation"], row["sandbox_id"]) != expected:
                 raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
             self._require_run_owner(connection, uid, owner)
+            if skip_if_running and row["state"] == "running" and not row["error"]:
+                return None
         if row is None:
             self._require_projection(uid)
             return 1, self._create(connection, uid, generation=1)
@@ -465,8 +495,13 @@ class CubeSandboxProvider:
                     continue
                 environment = self._reference(row)
                 try:
-                    if self._vm_service_in_use(environment):
-                        continue
+                    # 保持用户锁直到暂停完成，避免新请求使用检查前的在线状态。
+                    if row["pause_check_required"]:
+                        if not self.pause_checks:
+                            raise RuntimeError("外部会话需要的休眠检查未配置")
+                        installation = installation_id(environment.sandbox_id)
+                        if any(not check(installation) for check in self.pause_checks):
+                            continue
                 except (OSError, RuntimeError, ValueError, httpx.HTTPError):
                     failures += 1
                     continue
@@ -481,23 +516,3 @@ class CubeSandboxProvider:
                     failures += 1
         if failures:
             raise UpstreamError(f"环境维护未完成：{failures} 项，请核对执行节点")
-
-    def _vm_service_in_use(self, environment: Environment) -> bool:
-        """查询镜像发布的忙闲入口，探针故障时由巡检保留运行状态。"""
-        status_path = "/usr/local/libexec/yuxi/vm-service-status"
-        try:
-            code, output = self.adapter.run_guest_program(
-                environment,
-                user="root",
-                command=status_path,
-                arguments=[],
-                timeout=5,
-            )
-        except StateConflictError as exc:
-            # 节点已暂停原实例时，继续走现有休眠状态核对。
-            if exc.code == "sandbox_changed":
-                return False
-            raise
-        if code != 0 or output not in (b"busy\n", b"idle\n"):
-            raise ValueError("Cube VM 内服务占用状态无效")
-        return output == b"busy\n"

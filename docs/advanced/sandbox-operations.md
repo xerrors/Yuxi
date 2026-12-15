@@ -14,6 +14,8 @@ sudo bash docker/cube/setup-node.sh
 
 脚本使用官方发行包自带的来宾内核和节点配额，安装后检查本机控制面的 `/health`。默认使用国内镜像，使用上游默认镜像源时执行 `sudo env MIRROR= bash docker/cube/setup-node.sh`。脚本不升级其他版本的节点。安装失败时，管理员可在节点上查看 `/opt/yuxi-cube/install.log`，不要公开安装日志和角色凭据。
 
+在启用 SELinux 的 OpenCloudOS 节点上，若 Cubestor 无法挂载 JuiceFS，或 CubeProxy 无法读取证书，先核对审计日志中的拒绝记录。检查容器挂载的共享目录、缓存、代理证书和日志目录的安全标签。仅修正确认被拒绝的挂载点并重启对应服务，保持 SELinux 强制模式。安装完成后还要验证模板发布、创建实例和执行命令，单独的控制面健康检查无法覆盖这些路径。
+
 将 `docker/cube/Dockerfile.user` 和 `docker/cube/build-template.sh` 复制到 `/opt/yuxi-cube/`，运行 `sudo bash /opt/yuxi-cube/build-template.sh` 注册 `yuxi-user` 模板。模板的普通账号 UID/GID 默认为 1000，与应用文件身份一致，禁用 sudo。
 
 ### 连接应用
@@ -61,7 +63,7 @@ Skills 页的推荐区提供“浏览器与网页自动化”分组，可按需�
 
 按[停机与数据库升级步骤](deployment.md#_3-数据库与文件目录)让旧 Runner 排空命令并确认清理。若旧服务名为 `sandbox-runner-cube`，停机后在旧版目录沿用原 Compose 配置，执行 `docker compose --profile cube rm -sf sandbox-runner-cube`。新旧 Runner 不能同时接手命令。
 
-重新构建并发布模板只影响新建 VM。已有 VM 缺少 Skills CLI 时，管理员可单独更新程序。旧普通模板若缺少 `/usr/local/libexec/yuxi/vm-service-status`，Runner 无法确认服务空闲，会保留 VM 运行并报告巡检失败。此时先备份 Home，再用新模板重建。托管浏览器按[浏览器升级步骤](abridge.md#升级已有登记和-cube)保留实际服务探针，切勿用普通模板的空闲探针覆盖。
+重新构建并发布模板只影响新建 VM。已有 VM 缺少 Skills CLI 时，管理员可单独更新程序。已安装的托管浏览器可以沿用原 VM，见[浏览器升级步骤](abridge.md#升级已有登记和-cube)。
 
 ### 个人 Skill 标准目录
 
@@ -96,7 +98,7 @@ docker compose --env-file .yuxi/cube-node/node.env -f docker/cube/compose.yml up
 
 ## 运维与验证
 
-在个人空间的「设备与运行环境」查看实例状态。页面每 15 秒查询一次状态，每秒更新时长，查询不会唤醒 VM。休眠时可悬停查看确认时间，缺少记录时显示「时间未记录」。运行中有操作占用或等待清理时，页面显示「环境使用中，暂不休眠」。空闲时显示预计休眠倒计时，到期后 Runner 再次核对占用和来宾服务，见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。
+在个人空间的「设备与运行环境」查看实例状态。页面每 15 秒查询一次状态，每秒更新时长，查询不会唤醒 VM。休眠时可悬停查看确认时间，缺少记录时显示「时间未记录」。运行中有操作占用或等待清理时，页面显示「环境使用中，暂不休眠」。空闲倒计时到期后，Runner 再次核对操作和外部服务占用，浏览器控制会话仍有效时会延后休眠，见[沙盒生命周期](../mechanisms/sandbox.md#生命周期与并发)。
 
 在「磁盘」一行点击「查看磁盘用量」读取容量。环境休眠时，按钮显示「唤醒并查询磁盘用量」，查询会恢复环境并重新开始空闲计时。成功后显示上次查询的容量数字和用量条。状态自动刷新独立于磁盘查询。统计系统和主目录所在文件系统，不含共享工作区，也不表示宿主机镜像的物理分摊或独占配额。
 
