@@ -4,9 +4,9 @@
 
 ## 配置、启动与访问
 
-**升级前先准备并验证兼容的 aBridge Server 镜像。** 仅使用普通设备时可以先升级 Server。已有 Cube 登记的部署须在维护窗口[同步切换 Server、API、Worker 和 Runner](#升级已有登记和-cube)。
+**设备页和聊天输入框的 `@` 选择器最低要求 aBridge Server 0.5.7。** 该版本提供 `GET /api/platform/devices`。开发和生产共用的 Compose 文件固定使用官方 0.5.7 镜像，升级前可从环境文件移除旧的 `ABRIDGE_IMAGE`，该变量已不再生效。
 
-设备页和聊天输入框的 `@` 选择器要求 Server 支持 `GET /api/platform/devices`。官方 0.5.5 镜像缺少该接口。配套版本发布前，请从包含该接口的 aBridge 源码构建镜像，在部署环境文件中显式设置 `ABRIDGE_IMAGE`。例如在 aBridge 仓库运行 `docker build -t abridge:local .`，同机部署可设置 `ABRIDGE_IMAGE=abridge:local`。尚未取得兼容镜像的部署请保留当前 Yuxi 版本。
+仅使用普通设备时可以先升级 Server。已有 Cube 登记的部署须在维护窗口[同步切换 Server、API、Worker 和 Runner](#升级已有登记和-cube)。
 
 先按[部署指南](deployment.md)准备 Yuxi 环境文件。生产部署将下面的 `.env` 换成 `.env.prod` 或实际使用的环境文件。生成集成配置：
 
@@ -25,7 +25,7 @@ uv run --project backend python scripts/init_abridge.py \
 docker compose -f docker-compose.yml -f docker-compose.abridge.yml up -d --wait
 ```
 
-生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 使用指定的镜像，沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。再用 `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/api/platform/devices` 检查接口。无凭据时应返回 401，返回 404 表示接口缺失。
+生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。再用 `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/api/platform/devices` 检查接口。无凭据时应返回 401，返回 404 表示接口缺失。
 
 公开来源是浏览器和设备使用的地址。生产 Yuxi 的 OIDC 回调使用 HTTPS。初始化器只接受回环地址上的 HTTP 来源。隔离部署已配置 HTTP 来源时，需在 Yuxi 与 aBridge 显式设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。aBridge 的 OIDC backchannel 在 Compose 中映射到 `http://api:5050`，只改变服务器请求的传输地址，issuer、浏览器跳转和令牌受众仍使用公开来源。使用浏览器可以访问的公开地址。
 
@@ -73,10 +73,10 @@ OIDC ID Token 只完成登录。Yuxi 为当前有效人类用户签发最长一�
 
 ### 托管浏览器部署条件
 
-1. 托管浏览器还需使用支持宿主回调和 `POST /api/browser-host/activity` 的 aBridge Server。将 `ABRIDGE_IMAGE` 设为该镜像，在环境文件里设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，再执行上文的初始化命令。初始化器会生成独立的 `ABRIDGE_BROWSER_HOST_TOKEN`。重复运行会保留原值。
+1. 内置镜像支持宿主回调和 `POST /api/browser-host/activity`。在环境文件里设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，再执行上文的初始化命令。初始化器会生成独立的 `ABRIDGE_BROWSER_HOST_TOKEN`。重复运行会保留原值。
 
    Compose 将宿主回调指向 API 的 `/api/devices/sandbox-browser/prepare`。API、Runner 和 Server 需要同一宿主凭据。Runner 只对本轮运行标记为需要检查的实例通过 `ABRIDGE_URL` 查询占用。服务不可用时这些实例推迟休眠，普通实例不受影响。仅在受信网络中使用 HTTP，跨主机部署请使用 HTTPS。核对 Server 的 `/health` 返回 `browser_host: true`，再开放流量。旧镜像、凭据不匹配或占用查询不可用时，巡检会保留待检查的 VM，修复后下一轮自动重试。
-2. 新建模板时，获取上述版本的 `abridge-client-browser` 发行物，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。Cube 使用 Python 3.13，发行包中仅供 Python 3.11 以下版本使用的 `tomli` 无需安装。
+2. 新建模板时，获取 [aBridge 0.5.7 的 Linux 浏览器客户端](https://github.com/xerrors/aBridge/releases/tag/v0.5.7) `abridge-client-browser-0.5.7-linux.tar.gz`，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。Cube 使用 Python 3.13，发行包中仅供 Python 3.11 以下版本使用的 `tomli` 无需安装。
 
    ```bash
    docker build -f docker/cube/Dockerfile.managed-browser \

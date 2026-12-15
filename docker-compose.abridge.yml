@@ -1,4 +1,4 @@
-# aBridge 可选叠加配置：先运行 scripts/init_abridge.py 生成 OIDC 配置，并设置兼容的 ABRIDGE_IMAGE。
+# aBridge 可选叠加配置：先运行 scripts/init_abridge.py 生成 OIDC 配置。
 # 与 docker-compose.yml 或 docker-compose.prod.yml 一起使用，部署步骤见 docs/advanced/abridge.md。
 x-identity-env: &identity-env
   YUXI_OIDC_PROVIDER_ENABLED: "true"
@@ -31,7 +31,7 @@ services:
     volumes:
       - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:?Run scripts/init_abridge.py first}:/run/yuxi-identity/provider.pem:ro
   abridge:
-    image: ${ABRIDGE_IMAGE:?Set ABRIDGE_IMAGE to a Server build supporting GET /api/platform/devices}
+    image: ghcr.io/xerrors/abridge:0.5.7@sha256:10c67b08da52127b8ff3f33aadce23ed90b44d986280b2d7be9c7c87029fd563
     restart: unless-stopped
     environment:
       ABRIDGE_DB: /data/server.db
