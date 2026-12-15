@@ -1,6 +1,5 @@
 """在 Runner 的休眠检查中只使用专用凭据，不装载身份签名私钥。"""
 
-import hashlib
 import os
 from collections.abc import Callable
 
@@ -26,8 +25,7 @@ def browser_pause_checks() -> tuple[Callable[[str], bool], ...]:
     if len(token) < 32 or not origin:
         raise RuntimeError("请为托管浏览器配置宿主认证和服务地址")
 
-    def can_pause(sandbox_id: str) -> bool:
-        installation = hashlib.sha256(sandbox_id.encode()).hexdigest()
+    def can_pause(installation: str) -> bool:
         response = httpx.post(
             origin + "/api/browser-host/activity",
             headers={"Authorization": "Bearer " + token},

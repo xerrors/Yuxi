@@ -39,6 +39,11 @@ from yuxi.shared.errors import StateConflictError, UpstreamError
 _TRANSITIONAL_STATES = {"creating", "rebuilding", "resuming", "pausing"}
 
 
+def installation_id(sandbox_id: str) -> str:
+    """登记和休眠检查共享同一安装标识，外部服务不接触 Cube 内部 ID。"""
+    return hashlib.sha256(sandbox_id.encode()).hexdigest()
+
+
 def _rebuild_token(uid: str, row: dict, observed: str | None) -> str | None:
     """仅正常运行与休眠可共用确认。失踪或中断需要重新确认，未知状态禁止删除。"""
     if observed in {"running", "paused"}:
@@ -198,13 +203,24 @@ class CubeSandboxProvider:
         return {**self.adapter.vm_stats(), "scope": "node"}
 
     def prepare_instance(
-        self, uid: str, *, expected: tuple[int, str] | None = None, owner: RunOwner | None = None, skip_if_running: bool = False
+        self,
+        uid: str,
+        *,
+        expected: tuple[int, str] | None = None,
+        owner: RunOwner | None = None,
+        skip_if_running: bool = False,
+        require_pause_check: bool = False,
     ) -> tuple[int, str] | None:
         """在锁内核验原实例和租约。调用方已确认在线且实例仍运行时返回空，跳过来宾检查。"""
+        if require_pause_check and not self.pause_checks:
+            raise StateConflictError("当前运行环境缺少休眠检查，无法保护外部会话", code="sandbox_service_unsupported")
         with self.repository.user_lock(uid, wait=False) as connection:
             if connection is None:
                 raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
             prepared = self._ensure(connection, uid, expected=expected, owner=owner, skip_if_running=skip_if_running)
+            # 在线复用也必须在释放用户锁前留下标记，否则下次巡检可能跳过已经建立的会话。
+            if require_pause_check:
+                self.repository.require_pause_check(connection, uid)
             if prepared is None:
                 return None
             generation, environment = prepared
@@ -480,8 +496,12 @@ class CubeSandboxProvider:
                 environment = self._reference(row)
                 try:
                     # 保持用户锁直到暂停完成，避免新请求使用检查前的在线状态。
-                    if any(not check(environment.sandbox_id) for check in self.pause_checks):
-                        continue
+                    if row["pause_check_required"]:
+                        if not self.pause_checks:
+                            raise RuntimeError("外部会话需要的休眠检查未配置")
+                        installation = installation_id(environment.sandbox_id)
+                        if any(not check(installation) for check in self.pause_checks):
+                            continue
                 except (OSError, RuntimeError, ValueError, httpx.HTTPError):
                     failures += 1
                     continue

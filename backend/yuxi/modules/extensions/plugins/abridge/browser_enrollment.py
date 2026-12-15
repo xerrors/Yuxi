@@ -39,7 +39,7 @@ class _EnrollmentStatus(BaseModel):
     binding: BrowserBinding | None
 
 
-async def read_binding(scope: ActorScope, settings: AbridgeConnection, *, existing: bool = False) -> BrowserBinding | None:
+async def read_binding(scope: ActorScope, settings: AbridgeConnection) -> BrowserBinding | None:
     """读取现有登记，不创建账号、设备或票据。"""
     reply = await _request(scope, settings, "status")
     try:
@@ -48,8 +48,7 @@ async def read_binding(scope: ActorScope, settings: AbridgeConnection, *, existi
             raise ValueError
     except ValueError:
         raise UpstreamError("aBridge 登记协议或公开来源未确认", code="abridge_managed_browser_unavailable") from None
-    # 关闭新登记不会撤销现有个人设备，已授权的直连也能恢复它。
-    if not status.enabled and not (existing and scope.app_id is None):
+    if not status.enabled:
         raise StateConflictError("aBridge 未启用托管浏览器", code="abridge_managed_browser_upstream_disabled")
     return status.binding
 

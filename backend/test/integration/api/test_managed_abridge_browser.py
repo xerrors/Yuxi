@@ -33,6 +33,7 @@ from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.models import MCPServer
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools, runtime_mcp_failure
+from yuxi.modules.extensions.plugins.abridge.activity import browser_pause_checks
 from yuxi.modules.extensions.plugins.abridge.client import abridge_mcp_connection, issue_abridge_delegation
 from yuxi.modules.extensions.plugins.abridge.options import abridge_options
 from yuxi.modules.identity.models import APIKey, Department, User
@@ -495,11 +496,23 @@ async def test_provision_and_delegate_current_app_browser(monkeypatch, tmp_path)
                     device_id=registrations[uid]["device_id"],
                     revision=registrations[uid]["revision"],
                     delegated=True,
+                    browser_origin=PUBLIC_ORIGIN,
+                    online=True,
                     host_context=json.dumps(dict(run_id="run", worker_id="managed-worker", app_id="app-one", api_key_id=one.id)),
                 )
                 host = {"Authorization": "Bearer " + "x" * 32}
                 assert (await http.post(callback, json=body)).status_code == 403
+                assert (
+                    await http.post(callback, json={**body, "browser_origin": "https://other.example"}, headers=host)
+                ).status_code == 409
+                # API 与 Server 已开启宿主回调但 Runner 漏配时，不能承诺保活。
+                assert (await http.post(callback, json=body, headers=host)).status_code == 409
+                with provider.repository.connect() as db:
+                    assert not provider.repository.environment(db, uid)["pause_check_required"]
+                provider.pause_checks = browser_pause_checks()
                 assert (await http.post(callback, json=body, headers=host)).status_code == 204
+                with provider.repository.connect() as db:
+                    assert provider.repository.environment(db, uid)["pause_check_required"]
                 # 直连仅限已授权的个人浏览器。不能去掉委托身份冒用 APP，也不能伪造缺少执行者的委托。
                 direct = {**body, "delegated": False}
                 del direct["host_context"]

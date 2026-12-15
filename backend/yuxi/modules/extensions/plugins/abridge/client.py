@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
@@ -16,6 +16,16 @@ from yuxi.shared.errors import PermissionDeniedError, StateConflictError
 
 if TYPE_CHECKING:
     from yuxi.modules.agents.runtime.context import BaseContext
+
+
+class BrowserExecution(BaseModel):
+    """仅由已验证的平台委托携带，来自工具参数的身份无效。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    run_id: str = Field(min_length=1, max_length=128)
+    worker_id: str = Field(min_length=1, max_length=128)
+    app_id: str | None
+    api_key_id: int | None
 
 
 class AbridgeAuth(httpx.Auth):
@@ -51,24 +61,26 @@ class AbridgeAuth(httpx.Auth):
         scope = self.scope
         if scope is not None and scope.uid != self.uid:
             raise PermissionDeniedError("aBridge 缺少匹配的执行身份")
-        host_context = None
+        execution = None
         if scope and self.run_id and self.worker_id:
-            host_context = json.dumps(dict(run_id=self.run_id, worker_id=self.worker_id, app_id=scope.app_id, api_key_id=scope.api_key_id))
+            execution = BrowserExecution(run_id=self.run_id, worker_id=self.worker_id, app_id=scope.app_id, api_key_id=scope.api_key_id)
         if scope is None or scope.app_id is None:
             try:
-                return await issue_abridge_delegation(self.uid, settings.public_origin + "/mcp", host_context=host_context)
+                return await issue_abridge_delegation(
+                    self.uid, settings.public_origin + "/mcp", host_context=execution.model_dump_json() if execution else None
+                )
             except ProviderError as exc:
                 if exc.status != 403:
                     raise
                 raise PermissionDeniedError(exc.description) from exc
 
-        if not self.run_id or not self.worker_id:
+        if execution is None:
             raise PermissionDeniedError("托管浏览器需要当前执行身份和有效运行租约")
 
         from yuxi.modules.extensions.plugins.abridge.managed_browser import managed_run_delegation
 
         try:
-            return await managed_run_delegation(scope, self.run_id, self.worker_id, settings, host_context=host_context)
+            return await managed_run_delegation(self.uid, execution, settings)
         except (PermissionDeniedError, StateConflictError) as exc:
             if exc.code in {
                 "abridge_managed_browser_binding_missing",

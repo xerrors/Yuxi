@@ -26,6 +26,7 @@ async def create_legacy_schema(manager):
     await create_knowledge_tables(manager)
     await create_schema_version_table(manager)
     async with manager.async_engine.begin() as conn:
+        await conn.execute(text("ALTER TABLE user_sandboxes DROP COLUMN pause_check_required"))
         await conn.execute(
             text("""
                 ALTER TABLE scheduled_agent_jobs
@@ -95,8 +96,9 @@ async def assert_legacy_schema(conn):
 @pytest.mark.parametrize(
     "versions,apply_error,apply_message",
     [
+        pytest.param({"business": 4, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="future-business"),
         pytest.param({"business": 1, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="older-business"),
-        pytest.param({"business": 4, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
+        pytest.param({"business": 3, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
     ],
 )
 async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions, apply_error, apply_message):
@@ -208,7 +210,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
     }
     try:
         await create_legacy_schema(manager)
-        with pytest.raises(RuntimeError, match=r"business=2 \(required 4\)"):
+        with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
             await require_current_schema(manager)
         snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
         async with engine.begin() as conn:
@@ -236,6 +238,12 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             """)
             )
             await create_legacy_schedule(conn)
+            await conn.execute(
+                text("""
+                    INSERT INTO user_sandboxes(uid,generation,sandbox_id,traffic_token,envd_token,state,operation_id,last_active_at)
+                    VALUES ('owner',7,'original','','fixture','paused','op',now())
+                """)
+            )
 
         for action, omit_models in (("export", "1"), ("export", "0"), ("apply", "0")):
             result = await asyncio.to_thread(
@@ -261,11 +269,17 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 }
             async with engine.connect() as conn:
                 assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == {
-                    "business": 4 if action == "apply" else 2,
+                    "business": 3 if action == "apply" else 2,
                     "knowledge": 2,
                 }
         await require_current_schema(manager)
         async with engine.begin() as conn:
+            sandbox = await conn.execute(
+                text("SELECT generation,sandbox_id,state,pause_check_required FROM user_sandboxes WHERE uid='owner'")
+            )
+            assert sandbox.one() == (7, "original", "paused", False)
+            assert await conn.scalar(text("SELECT to_regclass('sandbox_commands')")) is None
+            assert await conn.scalar(text("SELECT count(*) FROM sandbox_executions")) == 0
             assert (
                 await conn.scalar(
                     text(

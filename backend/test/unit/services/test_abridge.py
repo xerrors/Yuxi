@@ -228,11 +228,12 @@ def test_browser_pause_check_requires_explicit_idle(monkeypatch):
         return httpx.Response(200, json=next(answers), request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", post)
-    assert not check("instance")
-    assert check("instance")
+    installation = hashlib.sha256(b"instance").hexdigest()
+    assert not check(installation)
+    assert check(installation)
     for _ in range(2):
         with pytest.raises(ValueError):
-            check("instance")
+            check(installation)
 
 
 def test_managed_browser_http_requires_deployment_opt_in(monkeypatch):
@@ -486,31 +487,41 @@ async def test_run_recovers_only_the_existing_browser(
         revision=2,
         device_id="device",
         delegated=True,
+        online=remote_state == "online",
+        browser_origin=settings.public_origin,
         host_context=json.dumps(dict(run_id="run", worker_id="worker", app_id=scope.app_id, api_key_id=scope.api_key_id)),
     )
     for changed in [
         dict(delegated=False),
         dict(host_context=None),
         dict(installation_id="0" * 64),
-        dict(revision=1),
-        dict(device_id="other"),
+        dict(browser_origin="https://other.example"),
     ]:
         with pytest.raises((PermissionDeniedError, StateConflictError)):
             await managed_browser.prepare_browser_open(request.model_copy(update=changed))
     assert not actions
     read_binding.reset_mock()
+    sandbox.inspect_browser.reset_mock()
     if lease_lost or not local_binding_present:
         with pytest.raises((StateConflictError, PermissionDeniedError)):
             await managed_browser.prepare_browser_open(request)
     else:
         await managed_browser.prepare_browser_open(request)
-    read_binding.assert_awaited_once_with(scope, settings, existing=True)
+    # 本阶段只取一次实例。连接确认后，Server 另发只读请求复核。
+    sandbox.inspect_browser.assert_awaited_once_with(scope.uid)
+    read_binding.assert_not_awaited()
     assert actions == expected_actions
+    if local_binding_present and not lease_lost and "status" in actions:
+        for changed in [dict(revision=1), dict(device_id="other")]:
+            actions.clear()
+            with pytest.raises(PermissionDeniedError):
+                await managed_browser.prepare_browser_open(request.model_copy(update=changed))
+            assert actions == ["prepare", "status"]
 
 
 @pytest.mark.asyncio
-async def test_existing_personal_device_survives_disabled_enrollment(monkeypatch):
-    """关闭新登记后，个人已获授权的设备仍能打开，APP 和新登记仍被拒绝。"""
+async def test_disabled_enrollment_rejects_new_personal_and_app_requests(monkeypatch):
+    """关闭新登记后，个人和 APP 的登记预检都必须拒绝。已有会话打开使用受信回调。"""
     origin = "https://bridge.example"
     settings = AbridgeConnection(origin, origin, True)
     reply = dict(
@@ -521,11 +532,10 @@ async def test_existing_personal_device_survives_disabled_enrollment(monkeypatch
     )
     monkeypatch.setattr(browser_enrollment, "_request", AsyncMock(return_value=reply))
     personal = ActorScope("user", None)
-    assert (await browser_enrollment.read_binding(personal, settings, existing=True)).device_id == "browser"
     with pytest.raises(StateConflictError):
         await browser_enrollment.read_binding(personal, settings)
     with pytest.raises(StateConflictError):
-        await browser_enrollment.read_binding(ActorScope("user", "app", 1), settings, existing=True)
+        await browser_enrollment.read_binding(ActorScope("user", "app", 1), settings)
 
 
 @pytest.mark.asyncio

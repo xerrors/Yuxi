@@ -252,6 +252,8 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
     """休眠检查与暂停使用同一用户锁，等待暂停的调用方必须复核授权再恢复。"""
     uid, _, provider, _ = resources
     expected = provider.prepare_instance(uid)
+    provider.pause_checks = (lambda _: True,)
+    assert provider.prepare_instance(uid, expected=expected, skip_if_running=True, require_pause_check=True) is None
     repo = provider.repository
     with repo.connect() as db:
         db.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
@@ -259,7 +261,8 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
     monkeypatch.setattr(repo, "idle_candidates", lambda _: [candidate])
     monkeypatch.setenv("SANDBOX_IDLE_SECONDS", "300")
     reference = provider._reference(candidate)
-    provider.pause_checks = (lambda _: True, lambda instance: instance != expected[1])
+    installation = hashlib.sha256(expected[1].encode()).hexdigest()
+    provider.pause_checks = (lambda _: True, lambda instance: instance != installation)
     provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "running"
 
@@ -269,13 +272,14 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
     def unavailable(_):
         raise httpx.ReadTimeout("offline")
 
-    provider.pause_checks = (unavailable,)
-    with pytest.raises(UpstreamError):
-        provider.maintain_environments()
-    assert provider.adapter.state(reference).lower() == "running"
+    for checks in [(), (unavailable,)]:
+        provider.pause_checks = checks
+        with pytest.raises(UpstreamError):
+            provider.maintain_environments()
+        assert provider.adapter.state(reference).lower() == "running"
 
     def check(instance):
-        assert instance == expected[1]
+        assert instance == installation
         # 巡检拿到空闲结果时若恰有打开请求，不能从旧的在线状态直接返回成功。
         with pytest.raises(StateConflictError) as conflict:
             provider.prepare_instance(uid, expected=expected, skip_if_running=True)
@@ -285,11 +289,19 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
     provider.pause_checks = (check,)
     provider.maintain_environments()
     assert provider.adapter.state(reference).lower() == "paused"
+    with repo.connect() as db:
+        assert not repo.environment(db, uid)["pause_check_required"]
     with pytest.raises(StateConflictError):
         provider.prepare_instance(uid, expected=(expected[0] + 1, expected[1]))
     assert provider.adapter.state(reference).lower() == "paused"
     assert provider.prepare_instance(uid, expected=expected, skip_if_running=True) == expected
     assert provider.adapter.state(reference).lower() == "running"
+    # 新运行周期仅有普通操作，外部服务宕机也要照常休眠。
+    with repo.connect() as db:
+        db.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
+    provider.pause_checks = (unavailable,)
+    provider.maintain_environments()
+    assert provider.adapter.state(reference).lower() == "paused"
 
 
 def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resources):

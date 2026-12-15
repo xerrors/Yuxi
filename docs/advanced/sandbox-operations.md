@@ -14,6 +14,8 @@ sudo bash docker/cube/setup-node.sh
 
 脚本使用官方发行包自带的来宾内核和节点配额，安装后检查本机控制面的 `/health`。默认使用国内镜像，使用上游默认镜像源时执行 `sudo env MIRROR= bash docker/cube/setup-node.sh`。脚本不升级其他版本的节点。安装失败时，管理员可在节点上查看 `/opt/yuxi-cube/install.log`，不要公开安装日志和角色凭据。
 
+在启用 SELinux 的 OpenCloudOS 节点上，若 Cubestor 无法挂载 JuiceFS，或 CubeProxy 无法读取证书，先核对审计日志中的拒绝记录。检查容器挂载的共享目录、缓存、代理证书和日志目录的安全标签。仅修正确认被拒绝的挂载点并重启对应服务，保持 SELinux 强制模式。安装完成后还要验证模板发布、创建实例和执行命令，单独的控制面健康检查无法覆盖这些路径。
+
 将 `docker/cube/Dockerfile.user` 和 `docker/cube/build-template.sh` 复制到 `/opt/yuxi-cube/`，运行 `sudo bash /opt/yuxi-cube/build-template.sh` 注册 `yuxi-user` 模板。模板的普通账号 UID/GID 默认为 1000，与应用文件身份一致，禁用 sudo。
 
 ### 连接应用

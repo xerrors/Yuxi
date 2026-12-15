@@ -39,7 +39,7 @@ from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 SOURCE_SCHEMA_VERSIONS = {"business": 2, "knowledge": 2}
-TARGET_SCHEMA_VERSIONS = {"business": 4, "knowledge": 2}
+TARGET_SCHEMA_VERSIONS = {"business": 3, "knowledge": 2}
 DEPENDENCY_FIELDS = ("tool_dependencies", "mcp_dependencies", "skill_dependencies")
 BUILTIN_DEPENDENT_SKILLS = {"image-gen", "deep-research", "knowledge-base"}
 
