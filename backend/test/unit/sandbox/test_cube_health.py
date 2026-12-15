@@ -163,10 +163,12 @@ def test_interrupted_resume_reconnects_only_on_explicit_prepare(monkeypatch):
     instance = "/sandboxes/original"
     calls = []
     routes = {instance: (503, {"message": "resume has not been confirmed"}), instance + "/connect": (200, {"sandboxID": "original"})}
+    protected = []
     repo = SimpleNamespace(
         user_lock=lambda uid, wait: nullcontext(object()),
         environment=lambda *_: row,
         save_environment=lambda *_: None,
+        require_pause_check=lambda _, uid: protected.append(uid),
     )
     monkeypatch.setattr("yuxi.modules.sandbox.cube.provider.workspace_mutation", lambda _: nullcontext())
     with http_server(routes, calls) as port:
@@ -175,9 +177,16 @@ def test_interrupted_resume_reconnects_only_on_explicit_prepare(monkeypatch):
             provider.adapter.state(provider._reference(row))
         assert [method for method, *_ in calls] == ["GET"]
         routes[instance] = (200, {"sandboxID": "original", "state": "running"})
-        with pytest.raises(StateConflictError):
-            provider.prepare_instance("owner", expected=(1, "original"))
-        assert provider.prepare_instance("owner", expected=(2, "original")) == (2, "original")
+        with pytest.raises(StateConflictError) as disabled:
+            provider.restore_external_session("owner", expected=(2, "original"), owner=None, online=True)
+        assert disabled.value.code == "sandbox_service_unsupported"
+        provider.pause_checks = (lambda _: True,)
+        with pytest.raises(StateConflictError, match="环境状态已改变"):
+            provider.restore_external_session("owner", expected=(1, "original"), owner=None, online=True)
+        assert not protected
+        assert provider.restore_external_session("owner", expected=(2, "original"), owner=None, online=True)
+        assert not provider.restore_external_session("owner", expected=(2, "original"), owner=None, online=True)
+        assert protected == ["owner", "owner"]
     assert row["state"] == "running"
     assert [(method, path) for method, path, _ in calls[1:]] == [("POST", instance + "/connect"), ("GET", instance)]
 
@@ -248,6 +257,27 @@ def test_missing_vm_requires_confirmation_and_recheck_before_rebuild(monkeypatch
         monkeypatch.setattr(provider, "_create", lambda conn, uid, generation: created.append(generation))
         provider.rebuild("one", rebuild_token=failed["actions"]["rebuild"]["token"])
         assert created == [3]
+
+
+def test_start_reconciles_lost_resume_receipt_before_browser_authorization(monkeypatch):
+    """远端已运行但恢复回执丢失，查询不能放行登记或自行写入运行状态。"""
+    row = dict(generation=1, state="paused", sandbox_id="original", traffic_token="", envd_token="", error="timeout", last_active_at=None)
+    repo = SimpleNamespace(
+        connect=nullcontext,
+        user_lock=lambda uid, wait: nullcontext(object()),
+        environment=lambda *_: row,
+        active_operation_count=lambda *_: 0,
+        save_environment=lambda *_: None,
+    )
+    monkeypatch.setattr("yuxi.modules.sandbox.cube.provider.workspace_mutation", lambda _: nullcontext())
+    node = SimpleNamespace(state=lambda env: "running", resume=lambda env: None)
+    provider = CubeSandboxProvider(adapter=node, repository=repo)
+    status = provider.status("owner")
+    assert status["state"] == "running" and row["state"] == "paused"
+    assert status["actions"]["start"]["enabled"] and "token" not in status["actions"]["browser"]
+    assert provider.start_environment("owner") == (1, "original")
+    actions = provider.status("owner")["actions"]
+    assert "start" not in actions and actions["browser"]["token"] and row["error"] is None
 
 
 def test_rebuild_confirmation_tracks_instance_not_sleep_or_activity():

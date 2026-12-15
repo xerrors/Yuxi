@@ -17,6 +17,15 @@
       </div>
       <div class="settings-header-actions">
         <a-button
+          v-if="status?.actions.start"
+          size="small"
+          :loading="starting"
+          :disabled="!status.actions.start.enabled || browserBusy || rebuilding || diskLoading"
+          @click="startSandbox"
+        >
+          {{ startLabel }}
+        </a-button>
+        <a-button
           class="sandbox-icon-button lucide-icon-btn"
           type="text"
           :loading="loading"
@@ -46,6 +55,16 @@
           ></template>
           <div role="menu">
             <button
+              v-if="browser?.authorized"
+              type="button"
+              role="menuitem"
+              class="config-dropdown-item"
+              :disabled="browserBusy || starting || rebuilding || diskLoading"
+              @click="reauthorizeBrowser"
+            >
+              重新授权浏览器
+            </button>
+            <button
               type="button"
               role="menuitem"
               class="config-dropdown-item sandbox-rebuild"
@@ -62,11 +81,16 @@
 
     <div class="sandbox-surface">
       <div class="sandbox-overview">
-        <!-- 首次连接本身会创建第 1 代，保留这次连接的结果。显式重建后刷新组件。 -->
+        <!-- 首次启动与第 1 代共用组件，重建后丢弃旧授权弹窗。 -->
         <SandboxBrowserSettings
+          ref="browser"
           v-if="status"
           :key="status.generation || 1"
           :environment="status"
+          :start-label="startLabel"
+          :refresh-environment="refresh"
+          :disabled="starting || rebuilding || diskLoading"
+          @busy="browserBusy = $event"
           @environment-changed="refresh"
         />
         <div
@@ -84,7 +108,7 @@
               class="sandbox-disk-action"
               type="link"
               :loading="diskLoading"
-              :disabled="!status.actions.disk_usage.enabled"
+              :disabled="!status.actions.disk_usage.enabled || starting || browserBusy"
               :aria-label="diskActionLabel"
               :title="status.actions.disk_usage.reason || diskActionLabel"
               @click="readDiskUsage"
@@ -150,6 +174,9 @@ const status = ref(null)
 const error = ref('')
 const loading = ref(false)
 const rebuilding = ref(false)
+const starting = ref(false)
+const browser = ref(null)
+const browserBusy = ref(false)
 const menuOpen = ref(false)
 const diskUsage = ref(null)
 const diskLoading = ref(false)
@@ -178,7 +205,19 @@ const statePresentation = computed(
 const sessionScoped = computed(() => status.value?.scope === 'session')
 const rebuildToken = computed(() => {
   const action = status.value?.actions.rebuild
-  return action?.enabled && !loading.value && !rebuilding.value ? action.token : null
+  return action?.enabled &&
+    !loading.value &&
+    !rebuilding.value &&
+    !starting.value &&
+    !browserBusy.value
+    ? action.token
+    : null
+})
+const startLabel = computed(() => {
+  if (!status.value?.actions.start) return ''
+  if (status.value.state === 'paused') return '唤醒 VM'
+  if (status.value.state === 'running') return '确认运行状态'
+  return '启动沙盒'
 })
 const diskActionLabel = computed(() => {
   return status.value?.state === 'paused' ? '唤醒并查询磁盘用量' : '查看磁盘用量'
@@ -222,7 +261,10 @@ async function refresh() {
   error.value = ''
   try {
     const value = await sandboxApi.get()
-    if (version === refreshVersion) updateStatus(value)
+    if (version === refreshVersion) {
+      updateStatus(value)
+      return value
+    }
   } catch (failure) {
     if (version === refreshVersion) {
       status.value = null
@@ -231,6 +273,29 @@ async function refresh() {
     }
   } finally {
     if (version === refreshVersion) loading.value = false
+  }
+}
+
+function reauthorizeBrowser() {
+  menuOpen.value = false
+  browser.value?.confirmAuthorization()
+}
+
+async function startSandbox() {
+  if (starting.value || !status.value?.actions.start?.enabled) return
+  starting.value = true
+  try {
+    const value = await sandboxApi.start()
+    if (props.active) {
+      refreshVersion++
+      loading.value = false
+      updateStatus(value)
+    }
+  } catch (failure) {
+    message.error(failure.message || '启动沙盒失败，请重试')
+    await refresh()
+  } finally {
+    starting.value = false
   }
 }
 
@@ -299,7 +364,7 @@ watch(
       clock.value = Date.now()
     }, 1000)
     const refreshTimer = setInterval(() => {
-      if (!loading.value && !rebuilding.value) refresh()
+      if (!loading.value && !rebuilding.value && !starting.value && !browserBusy.value) refresh()
     }, 15000)
     onCleanup(() => {
       clearInterval(clockTimer)

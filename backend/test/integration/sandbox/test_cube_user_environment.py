@@ -251,9 +251,9 @@ def test_idle_vm_pauses_while_a_chat_run_has_no_sandbox_operation(resources, mon
 def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resources, monkeypatch):
     """休眠检查与暂停使用同一用户锁，等待暂停的调用方必须复核授权再恢复。"""
     uid, _, provider, _ = resources
-    expected = provider.prepare_instance(uid)
+    expected = provider.start_environment(uid)
     provider.pause_checks = (lambda _: True,)
-    assert provider.prepare_instance(uid, expected=expected, skip_if_running=True, require_pause_check=True) is None
+    assert not provider.restore_external_session(uid, expected=expected, owner=None, online=True)
     repo = provider.repository
     with repo.connect() as db:
         db.execute("UPDATE user_sandboxes SET last_active_at=now()-interval '10 minutes' WHERE uid=%s", (uid,))
@@ -282,7 +282,7 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
         assert instance == installation
         # 巡检拿到空闲结果时若恰有打开请求，不能从旧的在线状态直接返回成功。
         with pytest.raises(StateConflictError) as conflict:
-            provider.prepare_instance(uid, expected=expected, skip_if_running=True)
+            provider.restore_external_session(uid, expected=expected, owner=None, online=True)
         assert conflict.value.code == "sandbox_busy"
         return True
 
@@ -292,9 +292,9 @@ def test_pause_checks_protect_original_vm_and_serialize_concurrent_resume(resour
     with repo.connect() as db:
         assert not repo.environment(db, uid)["pause_check_required"]
     with pytest.raises(StateConflictError):
-        provider.prepare_instance(uid, expected=(expected[0] + 1, expected[1]))
+        provider.restore_external_session(uid, expected=(expected[0] + 1, expected[1]), owner=None, online=True)
     assert provider.adapter.state(reference).lower() == "paused"
-    assert provider.prepare_instance(uid, expected=expected, skip_if_running=True) == expected
+    assert provider.start_environment(uid) == expected
     assert provider.adapter.state(reference).lower() == "running"
     # 新运行周期仅有普通操作，外部服务宕机也要照常休眠。
     with repo.connect() as db:
@@ -319,13 +319,16 @@ def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resource
         assert response.json()["paused_at"] is None
         assert response.json()["idle_deadline_at"] is None
         assert not any("token" in key for key in response.json())
-        assert response.json()["actions"] == {"browser": {"enabled": True}}
+        assert response.json()["actions"] == {"start": {"enabled": True}, "browser": {"enabled": True}}
         assert client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": "0" * 64}).status_code == 409
         assert client.get("/api/user/sandbox", headers=headers).json()["state"] == "not_created"
         assert client.post("/api/user/sandbox/rebuild", headers=headers).status_code == 422
         # 尚未对话的新用户没有投影目录。实际部署只允许 API/Worker 准备它。
         projection = get_user_skills_root_dir(uid)
         projection.rmdir()
+        started = client.post("/api/user/sandbox/start", headers=headers)
+        assert started.status_code == 200 and started.json()["state"] == "running" and projection.is_dir()
+        assert "start" not in started.json()["actions"]
         assert client.put("/api/user/agent-env", headers=headers, json={"env": {"CHECK": "yes"}}).status_code == 200
         verified = client.post("/api/user/agent-env/verify", headers=headers)
         assert verified.status_code == 200 and projection.is_dir()
@@ -672,8 +675,9 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
             assert rejected.status_code == 409
             assert rejected.json()["detail"]["code"] == "sandbox_changed"
 
+    provider.pause_checks = (lambda _: True,)
     with pytest.raises(StateConflictError) as stale:
-        provider.prepare_instance(uid, expected=(generation, original.sandbox_id))
+        provider.restore_external_session(uid, expected=(generation, original.sandbox_id), owner=None, online=False)
     assert stale.value.code == "sandbox_changed"
     assert provider.adapter.state(replacement).lower() == "paused"
 
@@ -697,7 +701,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
         assert not _internal_operations(conn, uid)
     assert provider.adapter.state(replacement).lower() == "paused"
     expected = generation + 1, replacement.sandbox_id
-    assert provider.prepare_instance(uid, expected=expected) == expected
+    assert provider.restore_external_session(uid, expected=expected, owner=None, online=False)
     code, output = provider.run_guest_program(
         uid,
         generation + 1,
@@ -715,7 +719,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
 def test_guest_program_receives_stdin_eof(resources):
     """在同一真实 VM 核对流末尾、完整数据和提前退出的退出码。"""
     uid, _, provider, _ = resources
-    generation, _ = provider.prepare_instance(uid)
+    generation, _ = provider.start_environment(uid)
     multi_chunk_input = bytes(range(256)) * 520
     for stdin_data in (None, b"", b"binary\0input", multi_chunk_input):
         code, output = provider.run_guest_program(

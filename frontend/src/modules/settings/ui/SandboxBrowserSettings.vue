@@ -1,110 +1,164 @@
 <template>
-  <!-- 首次连接可能触发环境创建，轮询读到创建中时仍须等待本次连接返回。 -->
-  <div
-    v-if="browserAction || connecting"
-    class="sandbox-browser"
-    role="group"
-    aria-label="沙盒浏览器"
-  >
+  <div v-if="browserAction || saving" class="sandbox-browser" role="group" aria-label="沙盒浏览器">
     <div class="sandbox-browser-summary">
       <h3 class="settings-form-label">沙盒浏览器</h3>
       <span class="settings-section-description" role="status">{{ stateLabel }}</span>
-      <p v-if="error" class="sandbox-browser-error" role="alert">{{ error }}</p>
+      <p v-if="readError || error" class="sandbox-browser-error" role="alert">
+        {{ readError || error }}
+      </p>
     </div>
+    <a-button v-if="readError" size="small" :loading="loading" @click="refresh">重试</a-button>
     <a-button
-      v-if="connecting || canConnect"
+      v-else-if="needsApproval || saving"
       size="small"
-      :loading="connecting"
-      :disabled="!canRequest"
-      @click="connect"
+      :loading="saving"
+      :disabled="!canApprove"
+      @click="confirmAuthorization"
     >
-      {{ status === 'offline' ? '重新连接' : '连接沙盒浏览器' }}
+      {{ actionLabel }}
     </a-button>
-    <a-button
-      v-else-if="readError || status === 'connecting'"
-      size="small"
-      :loading="loading"
-      :disabled="!canRequest"
-      @click="refresh"
+    <a-modal
+      v-model:open="confirming"
+      :title="renew ? '重新授权 aBridge 操作沙盒浏览器？' : '授权 aBridge 操作沙盒浏览器？'"
+      :ok-text="startLabel ? actionLabel : '确认授权'"
+      cancel-text="取消"
+      :ok-button-props="{ disabled: !canApprove }"
+      @ok="authorize"
     >
-      检查连接
-    </a-button>
+      <p v-if="startLabel">确认后将先{{ startLabel }}，运行环境就绪后再授权。</p>
+      <p>
+        将此浏览器绑定到你的 aBridge
+        账号。已获访问权限的智能体可以唤醒沙盒、读取页面并操作已登录的网站。
+      </p>
+      <p>
+        首次连接默认允许 Yuxi 访问账号下的全部设备和能力。已有授权范围保持不变，可在 aBridge
+        中调整或撤销。
+      </p>
+    </a-modal>
   </div>
 </template>
 
 <script setup>
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { devicesApi } from '@/apis/devices_api'
+import { sandboxApi } from '@/apis/sandbox_api'
 
 const props = defineProps({
-  environment: { type: Object, required: true }
+  environment: { type: Object, required: true },
+  startLabel: { type: String, required: true },
+  refreshEnvironment: { type: Function, required: true },
+  disabled: Boolean
 })
-const emit = defineEmits(['environment-changed'])
+const emit = defineEmits(['environment-changed', 'busy'])
 const status = ref(null)
 const loading = ref(false)
-const connecting = ref(false)
+const saving = ref(false)
+const confirming = ref(false)
 const readError = ref('')
-const connectError = ref('')
+const error = ref('')
 const controller = new AbortController()
 const request = { signal: controller.signal }
 const browserAction = computed(() => props.environment.actions.browser)
-const canRequest = computed(
-  () => browserAction.value?.enabled && !loading.value && !connecting.value
+const authorized = computed(() => status.value === 'authorized')
+const needsApproval = computed(() => ['not_authorized', 'reauthorize'].includes(status.value))
+const renew = computed(() => authorized.value || status.value === 'reauthorize')
+const canApprove = computed(
+  () =>
+    !props.disabled &&
+    browserAction.value?.enabled &&
+    !loading.value &&
+    !saving.value &&
+    (authorized.value || needsApproval.value)
 )
-const canConnect = computed(() => ['not_connected', 'offline'].includes(status.value))
-const error = computed(() => readError.value || connectError.value)
+const actionLabel = computed(() => {
+  if (!props.startLabel) return renew.value ? '重新授权' : '授权 aBridge 操作浏览器'
+  return (
+    props.startLabel +
+    (props.environment.state === 'paused' ? ' ' : '') +
+    (renew.value ? '并重新授权' : '并授权')
+  )
+})
 const stateLabel = computed(() => {
-  if (connecting.value) return '正在连接…'
+  if (saving.value) return '正在授权…'
   if (browserAction.value?.reason) return browserAction.value.reason
   if (loading.value && status.value == null) return '正在读取状态…'
   const labels = {
-    not_connected: props.environment.state === 'not_created' ? '首次连接会创建运行环境' : '未连接',
-    offline: '已离线',
-    connecting: '正在确认连接',
-    ready: '已连接到 aBridge',
-    paused: '设备授权已暂停',
-    revoked: '设备授权已撤销',
+    not_authorized: '未授权',
+    authorized: props.environment.state === 'paused' ? '已授权，使用时自动唤醒' : '已授权',
+    reauthorize: '需要重新授权',
+    paused: '设备授权已暂停，请在 aBridge 管理',
+    revoked: '设备授权已撤销，请在 aBridge 管理',
     unavailable: '当前部署未启用沙盒浏览器'
   }
   return labels[status.value] || '状态未确认'
 })
 
 async function refresh() {
-  if (!canRequest.value) return
+  if (props.disabled || !browserAction.value?.enabled || loading.value || saving.value) return
   loading.value = true
   readError.value = ''
   try {
     status.value = (await devicesApi.getSandboxBrowser(request)).status
-    if (status.value === 'ready') connectError.value = ''
   } catch (failure) {
     if (controller.signal.aborted) return
     status.value = null
-    readError.value = failure.message || '沙盒浏览器状态读取失败'
+    readError.value = failure.message || '沙盒浏览器授权状态读取失败'
   } finally {
     loading.value = false
   }
 }
 
-async function connect() {
-  if (!canRequest.value || !canConnect.value) return
-  connecting.value = true
-  connectError.value = ''
+async function confirmAuthorization() {
+  if (!canApprove.value) return
+  const vm = await props.refreshEnvironment()
+  await nextTick()
+  if (!controller.signal.aborted && vm?.actions.browser?.enabled) confirming.value = true
+}
+
+async function authorize() {
+  if (!canApprove.value || !confirming.value) return
+  confirming.value = false
+  saving.value = true
+  emit('busy', true)
+  error.value = ''
   try {
-    status.value = (await devicesApi.connectSandboxBrowser(request)).status
+    // 运行中直接提交确认的实例。启动后只接受同代实例，首次创建为第 1 代。
+    const current = props.environment
+    const vm = current.actions.start?.enabled ? await sandboxApi.start(request) : current
+    const token = vm.actions.browser?.token
+    if (
+      vm.state !== 'running' ||
+      !vm.actions.browser?.enabled ||
+      !token ||
+      vm.generation !== (current.generation || 1)
+    ) {
+      throw new Error('原沙盒尚未就绪或已重建，请刷新后重试')
+    }
+    status.value = (await devicesApi.authorizeSandboxBrowser(token, request)).status
   } catch (failure) {
     if (controller.signal.aborted) return
-    connectError.value =
+    error.value =
       failure.response?.data?.detail?.code === 'sandbox_service_unsupported'
         ? '此环境需要升级浏览器客户端，请联系管理员'
-        : failure.message || '连接沙盒浏览器失败'
+        : failure.message || '沙盒浏览器授权失败'
   } finally {
-    connecting.value = false
+    saving.value = false
+    emit('busy', false)
     if (!controller.signal.aborted) emit('environment-changed')
   }
 }
 
 watch(() => props.environment, refresh, { immediate: true })
-onUnmounted(() => controller.abort())
+watch([() => props.environment.state, () => browserAction.value?.token], () => {
+  confirming.value = false
+})
+onUnmounted(() => {
+  controller.abort()
+  emit('busy', false)
+})
+
+// 只读刷新不进入来宾。远端登记仍在但本地绑定丢失时，允许从环境菜单修复。
+defineExpose({ authorized, confirmAuthorization })
 </script>
 
 <style scoped>

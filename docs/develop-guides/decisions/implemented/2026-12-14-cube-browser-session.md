@@ -30,4 +30,4 @@ aBridge 在授权后、首次等待前登记打开请求，再回调宿主准备
 
 类型：architecture
 
-Owner：backend/yuxi/modules/extensions/plugins/abridge/managed_browser.py
+Owner：backend/yuxi/modules/abridge/services/personal_browser.py

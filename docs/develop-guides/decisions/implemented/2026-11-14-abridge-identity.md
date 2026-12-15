@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：backend/yuxi/modules/extensions/plugins/abridge/service.py
+Owner：backend/yuxi/modules/abridge/services/devices.py
 
 ## 问题
 

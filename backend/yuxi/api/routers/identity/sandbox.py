@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Body, Depends, Request
 
-from yuxi.api.dependencies.auth import get_required_user
+from yuxi.api.dependencies.auth import get_required_user, require_product_user
 from yuxi.infrastructure.http_disconnect import until_disconnected
 from yuxi.modules.identity.models import User
 from yuxi.modules.sandbox.client import SandboxClient
@@ -14,6 +14,12 @@ router = APIRouter(prefix="/user/sandbox", tags=["user"])
 async def get_sandbox(current_user: User = Depends(get_required_user)):
     """只返回当前认证用户的环境与占用。"""
     return await SandboxClient().status(str(current_user.uid))
+
+
+@router.post("/start")
+async def start_sandbox(current_user: User = Depends(require_product_user)):
+    """由本人显式创建或恢复持久环境。"""
+    return await SandboxClient().start(str(current_user.uid))
 
 
 @router.post("/rebuild")

@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：simplification
-Owner：backend/yuxi/modules/extensions/plugins/abridge/options.py
+Owner：backend/yuxi/modules/abridge/config.py
 
 ## 问题
 

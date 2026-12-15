@@ -104,7 +104,11 @@ PostgreSQL 的 `user_sandboxes` 保存实例引用、代次、控制凭据和操
 
 用户通过 `GET /api/user/sandbox` 查看运行环境。`scope` 指明按会话隔离（`session`）或按用户共享（`user`）。页面只展示 `actions` 中列出的操作，按 `enabled` 判断是否可用，禁用时用 `reason` 解释原因。环境页只统计实际占用和待清理的操作。纯聊天不会阻止重建，已经结束的对话仍可能有后台命令占用环境。
 
-查看浏览器登记不会创建或唤醒 VM。连接时，Runner 一次返回目标实例和来宾绑定状态。打开控制会话只能恢复原安装。Runner 在用户锁内核对实例代次和委托执行者的 Run 租约，已在线时跳过来宾查询。冷恢复时插件核对本地绑定，aBridge 在建立会话前确认设备连接和授权。
+个人 Cube 尚未创建或已休眠时，`actions.start` 允许用户调用 `POST /api/user/sandbox/start`。该操作只启动本人的环境并返回最新状态，不依赖 aBridge。若唤醒回执丢失，控制面已运行而本地仍记录休眠，页面保留「确认运行状态」操作，通过同一启动接口核对原实例。只有双方都确认运行后才提供 `actions.browser.token`。
+
+查看浏览器登记不会创建或唤醒 VM。前端在授权前复查环境状态，按需先调用启动接口，成功后才将运行中实例的 `browser_token` 提交给 `POST /api/devices/sandbox-browser/authorize`。授权接口拒绝休眠或已替换的实例。只有本人在设备页确认授权后才能登记或换绑。`GET /api/devices/sandbox-browser` 只读登记和实例身份，不进入来宾。设备离线或 VM 休眠均不影响已生效的授权。
+
+Agent 调用 `session_open` 时，aBridge 先核对设备权限，再通过宿主回调触发 Runner 的 `/v1/browser/restore`，只恢复已登记的原安装。Runner 在用户锁内核对实例代次和委托执行者的 Run 租约，已在线时跳过来宾查询。冷恢复时 aBridge 业务模块核对本地绑定，aBridge 在建立会话前确认设备连接和授权。
 
 重建会清除软件和 Home，保留 Workspace 与 Skills。首次使用自动创建环境。已有环境可以重建时，页面在打开确认框时保存 `actions.rebuild.token`，确认后以 `rebuild_token` 字段提交给 `POST /api/user/sandbox/rebuild`。Runner 在用户锁内核对当前实例、故障状态和占用。若实例已替换或故障状态改变，返回 409，要求刷新后重新确认。休眠、唤醒和活动时间更新不改变原确认。已登记命令、待清理资源和当前沙盒操作也会阻止重建。认证上下文决定用户身份，没有删除接口或 Public API。
 

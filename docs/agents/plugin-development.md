@@ -16,7 +16,9 @@ text_metrics/
       SKILL.md
 ```
 
-`plugin.py` 拥有功能实现，`skills/` 保存随功能发布的说明、脚本和参考文件。可参考同级的 `knowledge/` 和 `abridge/` 插件。
+`plugin.py` 声明智能体能力和调用钩子，`skills/` 保存随功能发布的说明、脚本和参考文件。仅供智能体使用的工具可以直接放在插件里。
+
+页面、后台作业或其他进程也需要的业务逻辑放在对应业务模块。以 aBridge 为例，`modules/extensions/plugins/abridge/` 负责提示词和专属 MCP 连接装配，`modules/abridge/` 负责设备查询、委托签发和浏览器登记。插件调用业务模块，设备路由和沙盒直接使用业务模块。
 
 在 `skills/text-metrics/SKILL.md` 写入：
 

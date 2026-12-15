@@ -18,7 +18,7 @@ import httpx
 
 from yuxi.infrastructure.filesystem import open_directory_fd
 from yuxi.infrastructure.runtime_settings import get_int_env, get_user_data_dir
-from yuxi.modules.sandbox.browser import RunOwner
+from yuxi.modules.sandbox.browser import RunOwner, browser_identity
 from yuxi.modules.sandbox.cube.adapter import USER, CubeAdapter, CubeInstanceNotFound, Environment
 from yuxi.modules.sandbox.managed_process import (
     GUEST_ENV_PREFIX,
@@ -59,13 +59,18 @@ def _rebuild_token(uid: str, row: dict, observed: str | None) -> str | None:
 
 
 def _environment_actions(uid: str, row: dict | None, observed: str | None, active_operations: int) -> dict:
-    """首次使用自动创建。只为当前允许重建的目标签发确认令牌。"""
+    """启动和唤醒共用入口。只有运行中的原实例可接受浏览器绑定。"""
     if not row:
-        return {"browser": {"enabled": True}}
+        return {"start": {"enabled": True}, "browser": {"enabled": True}}
     actions = {}
     if observed in {"running", "paused"}:
         actions["disk_usage"] = {"enabled": True}
         actions["browser"] = {"enabled": True}
+        # 恢复回执可能丢失。控制面已运行但本地仍记为休眠时，显式启动可核准原实例。
+        if observed == "paused" or row["state"] == "paused":
+            actions["start"] = {"enabled": True}
+        else:
+            actions["browser"]["token"] = browser_identity(uid, row["generation"], row["sandbox_id"])
     if active_operations:
         actions["rebuild"] = {"enabled": False, "reason": "仍有操作正在使用环境，请等待执行和清理完成"}
     elif observed in _TRANSITIONAL_STATES:
@@ -202,29 +207,31 @@ class CubeSandboxProvider:
         """读取执行节点 VM 计数，Cube 适配器拥有远端查询。"""
         return {**self.adapter.vm_stats(), "scope": "node"}
 
-    def prepare_instance(
-        self,
-        uid: str,
-        *,
-        expected: tuple[int, str] | None = None,
-        owner: RunOwner | None = None,
-        skip_if_running: bool = False,
-        require_pause_check: bool = False,
-    ) -> tuple[int, str] | None:
-        """在锁内核验原实例和租约。调用方已确认在线且实例仍运行时返回空，跳过来宾检查。"""
-        if require_pause_check and not self.pause_checks:
+    def start_environment(self, uid: str) -> tuple[int, str]:
+        """本人显式启动和首次执行共用创建、恢复逻辑，不依赖外部服务。"""
+        with self.repository.user_lock(uid, wait=False) as connection:
+            if connection is None:
+                raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
+            generation, environment = self._ensure(connection, uid)
+            return generation, environment.sandbox_id
+
+    def restore_external_session(self, uid: str, *, expected: tuple[int, str], owner: RunOwner | None, online: bool) -> bool:
+        """只恢复原实例，锁内启用休眠保护。返回是否还需进入来宾核对绑定。"""
+        if not self.pause_checks:
             raise StateConflictError("当前运行环境缺少休眠检查，无法保护外部会话", code="sandbox_service_unsupported")
         with self.repository.user_lock(uid, wait=False) as connection:
             if connection is None:
                 raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
-            prepared = self._ensure(connection, uid, expected=expected, owner=owner, skip_if_running=skip_if_running)
-            # 在线复用也必须在释放用户锁前留下标记，否则下次巡检可能跳过已经建立的会话。
-            if require_pause_check:
-                self.repository.require_pause_check(connection, uid)
-            if prepared is None:
-                return None
-            generation, environment = prepared
-            return generation, environment.sandbox_id
+            row = self.repository.environment(connection, uid)
+            if row is None or (row["generation"], row["sandbox_id"]) != expected:
+                raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
+            self._require_run_owner(connection, uid, owner)
+            reuse = online and row["state"] == "running" and not row["error"]
+            if not reuse:
+                self._resume(connection, uid, row, owner)
+            # 在线复用同样受保护。巡检必须在同一用户锁内确认外部会话已经结束。
+            self.repository.require_pause_check(connection, uid)
+            return not reuse
 
     def run_guest_program(
         self,
@@ -353,20 +360,16 @@ class CubeSandboxProvider:
             self._create(connection, uid, generation=row["generation"] + 1)
         return self.status(uid)
 
-    def _ensure(
-        self, connection, uid: str, *, expected: tuple[int, str] | None = None, owner: RunOwner | None = None, skip_if_running: bool = False
-    ) -> tuple[int, Environment] | None:
-        """在用户锁内一次读取代次与实例，只有未绑定的首次使用可以创建。"""
+    def _ensure(self, connection, uid: str) -> tuple[int, Environment]:
+        """调用方持有用户锁。只有普通启动和命令执行可以创建新实例。"""
         row = self.repository.environment(connection, uid)
-        if expected is not None or owner is not None:
-            if row is None or (row["generation"], row["sandbox_id"]) != expected:
-                raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
-            self._require_run_owner(connection, uid, owner)
-            if skip_if_running and row["state"] == "running" and not row["error"]:
-                return None
         if row is None:
             self._require_projection(uid)
             return 1, self._create(connection, uid, generation=1)
+        return self._resume(connection, uid, row, None)
+
+    def _resume(self, connection, uid: str, row: dict, owner: RunOwner | None) -> tuple[int, Environment]:
+        """复用锁内读取的原实例，控制面查询后、唤醒前再核验执行租约。"""
         if row["state"] not in {"running", "paused"}:
             raise StateConflictError("环境操作未完成或已失败，请核对后在设置中显式重建", code="sandbox_unavailable")
         environment = self._reference(row)

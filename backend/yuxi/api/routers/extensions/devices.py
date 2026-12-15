@@ -3,18 +3,18 @@
 import os
 import secrets
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 
 from yuxi.api.dependencies.auth import get_required_user, require_product_user
 from yuxi.infrastructure.http_disconnect import until_disconnected
-from yuxi.modules.extensions.plugins.abridge.managed_browser import (
+from yuxi.modules.abridge.services.devices import personal_devices
+from yuxi.modules.abridge.services.personal_browser import (
     BrowserOpen,
     PersonalBrowserStatus,
+    authorize_personal_browser,
     personal_browser_status,
     prepare_browser_open,
-    provision_personal_browser,
 )
-from yuxi.modules.extensions.plugins.abridge.service import personal_devices
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import StateConflictError
 
@@ -29,17 +29,17 @@ async def list_devices(user=Depends(get_required_user)):
 
 @devices.get("/sandbox-browser", response_model=PersonalBrowserStatus)
 async def get_sandbox_browser(user: User = Depends(require_product_user)) -> PersonalBrowserStatus:
-    """读取本人沙盒浏览器的连接状态。"""
+    """读取本人沙盒浏览器的授权状态。"""
     return await personal_browser_status(str(user.uid))
 
 
-@devices.post("/sandbox-browser", response_model=PersonalBrowserStatus)
-async def connect_sandbox_browser(response: Response, user: User = Depends(require_product_user)) -> PersonalBrowserStatus:
-    """首次连接可创建本人 Cube，之后复用原实例。"""
-    result = await provision_personal_browser(str(user.uid))
-    if result.status == "connecting":
-        response.status_code = 202
-    return result
+@devices.post("/sandbox-browser/authorize", response_model=PersonalBrowserStatus)
+async def authorize_sandbox_browser(
+    browser_token: str = Body(embed=True, pattern=r"^[0-9a-f]{64}$"),
+    user: User = Depends(require_product_user),
+) -> PersonalBrowserStatus:
+    """仅接受本人对已运行实例的显式授权。"""
+    return await authorize_personal_browser(str(user.uid), browser_token=browser_token)
 
 
 @devices.post("/sandbox-browser/prepare", status_code=204, include_in_schema=False)

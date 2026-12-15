@@ -5,7 +5,7 @@
       <div class="workspace-devices-body">
         <div class="workspace-device-column">
           <UserSandboxSettingsCard ref="runtime" class="settings-surface-card" :active="active" />
-          <DeviceSettingsSection class="settings-surface-card" :active="active" />
+          <DeviceSettingsSection class="settings-surface-card" />
         </div>
         <AgentEnvSettingsCard
           class="settings-surface-card"

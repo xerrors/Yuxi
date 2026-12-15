@@ -14,6 +14,7 @@ from yuxi.modules.knowledge.options import knowledge_url_import_policy
 from yuxi.modules.models.providers.builtin import BUILTIN_PROVIDERS
 from yuxi.modules.system.models import ConfigOption
 from yuxi.modules.system.options import system_options
+from yuxi.modules.system.repositories.options import get_option
 from yuxi.modules.system.services import options
 
 
@@ -131,6 +132,20 @@ async def db_session():
     async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         yield session
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_abridge_is_not_registered_and_upgrade_still_removes_old_credential(db_session):
+    """新库不创建配置，升级旧库只清理历史凭据，其他值留给回退版本。"""
+    await ensure_options_in_db(db_session)
+    assert await get_option(db_session, "abridge_options") is None
+
+    legacy = {"url": "https://retired.example", "allow_shadow_managed_browser": False}
+    db_session.add(ConfigOption(key="abridge_options", name="设备管理", value={**legacy, "admin_token": "fixture"}))
+    await ensure_options_in_db(db_session)
+    await db_session.commit()
+    record = await get_option(db_session, "abridge_options")
+    assert record.value == legacy
 
 
 @pytest.mark.asyncio

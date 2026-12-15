@@ -29,7 +29,7 @@ _SERVICE_ERRORS = {
 
 
 class SandboxClient:
-    """所有操作通过 Runner 执行，除重建外，取消时关闭正在等待的 HTTP 请求。"""
+    """所有操作通过 Runner 执行，除启动和重建外，取消时关闭正在等待的 HTTP 请求。"""
 
     def __init__(self, *, base_url: str | None = None, token: str | None = None):
         """内部令牌与服务地址不可来自用户输入或模型参数。"""
@@ -58,6 +58,10 @@ class SandboxClient:
     async def status(self, uid: str) -> dict:
         """只读取本人环境状态，不唤醒。"""
         return await self._request("GET", "/v1/environment", params={"uid": uid})
+
+    async def start(self, uid: str) -> dict:
+        """在创建或恢复持久环境前准备用户挂载目录。"""
+        return await await_io(self._submit(uid, "/v1/environment/start", payload={"uid": uid}, timeout=180))
 
     async def rebuild(self, uid: str, *, rebuild_token: str) -> dict:
         """重建会替换持久资源，调用方取消时也要等待请求结束。"""
@@ -164,16 +168,6 @@ class SandboxClient:
         if "instance" in result and result["instance"] is None:
             return None
         return _instance(result)
-
-    async def prepare_browser(self, target: BrowserRequest) -> tuple[BrowserInstance, dict]:
-        """登记可首次创建环境，Worker 只允许恢复指定安装。"""
-        result = await self._submit(target.uid, "/v1/browser/prepare", payload=target.model_dump(), timeout=180)
-        instance = _instance(result)
-        if target.identity is not None and instance.identity != target.identity:
-            raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
-        if not isinstance(result.get("guest"), dict):
-            raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
-        return instance, result["guest"]
 
     async def restore_browser(self, target: BrowserRequest, *, online: bool) -> dict | None:
         """只恢复已核对的安装。Runner 在锁内确认仍在线时不读取来宾。"""

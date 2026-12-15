@@ -1,14 +1,12 @@
 """托管浏览器的固定来宾操作。内部令牌由 Runner 统一校验。"""
 
-import hashlib
-import json
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Request
 from pydantic import Field
 
-from yuxi.modules.extensions.plugins.abridge.browser_guest import Handoff, verified_status
-from yuxi.modules.sandbox.browser import BrowserIdentity, BrowserInstance, BrowserRequest
+from yuxi.modules.abridge.integrations.sandbox.browser_guest import Handoff, verified_status
+from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, browser_identity
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider, installation_id
 from yuxi.modules.sandbox.timeouts import BROWSER_START, BROWSER_STATUS
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -20,14 +18,12 @@ _CLIENT = "/opt/yuxi-managed-browser/abridge-client-browser"
 class RestoreBrowser(BrowserRequest):
     """会话打开只能恢复原实例，即使直连请求没有 Run 身份。"""
 
-    identity: BrowserIdentity
     online: bool = Field(strict=True)
 
 
 class StartBrowser(BrowserRequest):
     """启动必须绑定先前确认的同一实例。"""
 
-    identity: BrowserIdentity
     handoff: Handoff
 
 
@@ -42,7 +38,7 @@ def _provider(request: Request) -> CubeSandboxProvider:
 def _instance(uid: str, generation: int, sandbox_id: str, state: str) -> BrowserInstance:
     """保留原安装摘要的兼容性，代次和内部 ID 留在 Runner。"""
     return BrowserInstance(
-        identity=hashlib.sha256(json.dumps([uid, generation, sandbox_id]).encode()).hexdigest(),
+        identity=browser_identity(uid, generation, sandbox_id),
         installation_id=installation_id(sandbox_id),
         state=state,
     )
@@ -61,30 +57,6 @@ def inspect_browser(request: Request, uid: str) -> dict:
     """只读安装快照，不创建、唤醒或执行程序。"""
     row = _provider(request).repository.registered_sandbox(uid)
     return {"instance": _instance(uid, **row) if row and row["sandbox_id"] else None}
-
-
-@router.post("/prepare")
-def prepare_browser(request: Request, body: BrowserRequest) -> dict:
-    """检查既有安装或首次准备并校验镜像中的客户端。"""
-    provider = _provider(request)
-    expected = _target(provider, body) if body.owner or body.identity else None
-    generation, sandbox_id = provider.prepare_instance(body.uid, expected=expected, owner=body.owner)
-    code, _ = provider.run_guest_program(
-        body.uid,
-        generation,
-        owner=body.owner,
-        user="user",
-        command="/usr/bin/test",
-        arguments=["-x", _CLIENT],
-        timeout=5,
-    )
-    if code == 1:
-        raise StateConflictError("运行环境需要升级浏览器客户端", code="sandbox_service_unsupported")
-    if code:
-        raise UpstreamError("无法确认运行环境的浏览器客户端", code="sandbox_service_unavailable")
-    instance = _instance(body.uid, generation, sandbox_id, "running")
-    target = BrowserRequest(uid=body.uid, identity=instance.identity, owner=body.owner)
-    return {"instance": instance, "guest": _client(request, target)}
 
 
 @contextmanager
@@ -106,10 +78,8 @@ def restore_browser(request: Request, body: RestoreBrowser) -> dict:
     provider = _provider(request)
     expected = _target(provider, body)
     with _retry_after_contention(provider, body.uid):
-        prepared = provider.prepare_instance(
-            body.uid, expected=expected, owner=body.owner, skip_if_running=body.online, require_pause_check=True
-        )
-        return {"guest": None if prepared is None else _client(request, body)}
+        check_guest = provider.restore_external_session(body.uid, expected=expected, owner=body.owner, online=body.online)
+        return {"guest": _client(request, body) if check_guest else None}
 
 
 @router.post("/status")
@@ -133,17 +103,28 @@ def _client(request: Request, body: BrowserRequest, handoff: Handoff | None = No
     """只允许镜像发布的固定程序和参数，失败时不返回来宾原始输出。"""
     provider = _provider(request)
     generation, _ = _target(provider, body)
-    code, output = provider.run_guest_program(
-        body.uid,
-        generation,
-        owner=body.owner,
-        user="managed-browser",
-        command="/usr/local/bin/python3",
-        arguments=["-I", _CLIENT, "start" if handoff else "status"],
-        timeout=BROWSER_START.execution if handoff else BROWSER_STATUS.execution,
-        stdin_data=handoff.model_dump_json(exclude_none=True).encode() + b"\n" if handoff else None,
-        touch_idle=handoff is not None,
-    )
-    if code:
-        raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
+    try:
+        code, output = provider.run_guest_program(
+            body.uid,
+            generation,
+            owner=body.owner,
+            user="managed-browser",
+            command="/usr/local/bin/python3",
+            arguments=["-I", _CLIENT, "start" if handoff else "status"],
+            timeout=BROWSER_START.execution if handoff else BROWSER_STATUS.execution,
+            stdin_data=handoff.model_dump_json(exclude_none=True).encode() + b"\n" if handoff else None,
+            touch_idle=handoff is not None,
+        )
+        if code:
+            raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
+    except UpstreamError:
+        if handoff or body.owner:
+            raise
+        # 旧模板可能连专用账号都没有，来宾程序启动前就会失败。
+        missing, _ = provider.run_guest_program(
+            body.uid, generation, user="user", command="/usr/bin/test", arguments=["-x", _CLIENT], timeout=5
+        )
+        if missing == 1:
+            raise StateConflictError("运行环境需要升级浏览器客户端", code="sandbox_service_unsupported")
+        raise
     return verified_status(output).model_dump(exclude_unset=True)

@@ -96,7 +96,7 @@ async def lifespan(app: FastAPI):
     app.state.token = runner_token()
     backend = runner_backend()
     if backend == "cube":
-        from yuxi.modules.extensions.plugins.abridge.activity import browser_pause_checks
+        from yuxi.modules.abridge.integrations.sandbox.activity import browser_pause_checks
 
         cube = CubeSandboxProvider(pause_checks=browser_pause_checks())
         provider = cube
@@ -160,6 +160,16 @@ async def ready(request: Request) -> dict:
 def status(request: Request, uid: str) -> dict:
     """只读检查实际运行状态，不触发唤醒。"""
     return request.app.state.provider.status(uid)
+
+
+@app.post("/v1/environment/start")
+def start_environment(request: Request, body: UserRequest) -> dict:
+    """复用命令执行的准备逻辑，保留已存在的用户环境。"""
+    provider = request.app.state.provider
+    if not isinstance(provider, CubeSandboxProvider):
+        raise StateConflictError("容器沙盒按会话创建，不支持单独启动", code="sandbox_ephemeral")
+    provider.start_environment(body.uid)
+    return provider.status(body.uid)
 
 
 @app.post("/v1/environment/rebuild")

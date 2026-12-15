@@ -1,10 +1,17 @@
 """API、Worker 和 Runner 共享的浏览器安装与执行身份。"""
 
+import hashlib
+import json
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 BrowserIdentity = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+def browser_identity(uid: str, generation: int, sandbox_id: str) -> str:
+    """绑定用户和原实例，界面只取得摘要，不能用旧确认操作重建后的环境。"""
+    return hashlib.sha256(json.dumps([uid, generation, sandbox_id]).encode()).hexdigest()
 
 
 class RunOwner(BaseModel):
@@ -29,5 +36,5 @@ class BrowserRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     uid: str = Field(min_length=1, max_length=128)
-    identity: BrowserIdentity | None
+    identity: BrowserIdentity
     owner: RunOwner | None

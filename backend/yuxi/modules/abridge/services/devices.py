@@ -11,14 +11,14 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from yuxi.modules.extensions.plugins.abridge.client import AbridgeAuth, abridge_http_client
-from yuxi.modules.extensions.plugins.abridge.options import connection_settings
+from yuxi.modules.abridge.client.mcp import AbridgeAuth, abridge_http_client
+from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.shared.errors import UpstreamError
 
 
 async def personal_devices(uid: str) -> dict:
     """通过本人委托读取授权可用设备，登录与服务故障分别表达。"""
-    settings = await connection_settings()
+    settings = AbridgeConfig.from_env()
     result = {"configured": settings.configured, "management_url": settings.public_origin, "devices": []}
     if not settings.configured:
         return result | {"configured": False, "state": "not_configured"}

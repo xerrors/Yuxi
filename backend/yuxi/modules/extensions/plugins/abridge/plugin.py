@@ -37,10 +37,10 @@ class AbridgePlugin(YuxiPlugin):
 
 async def _available(db) -> bool:
     """当前实例须启用设备委托并拥有有效服务地址。"""
-    from yuxi.modules.extensions.plugins.abridge.options import connection_settings
+    from yuxi.modules.abridge.config import AbridgeConfig
 
     try:
-        return (await connection_settings(db)).configured
+        return AbridgeConfig.from_env().configured
     except StateConflictError as exc:
         if exc.code != "abridge_invalid_configuration":
             raise
@@ -50,6 +50,6 @@ async def _available(db) -> bool:
 
 async def _delegation(*, uid, context, management, before_request) -> dict:
     """按当前用户与设备配置装配出站委托。"""
-    from yuxi.modules.extensions.plugins.abridge.client import abridge_mcp_connection
+    from yuxi.modules.extensions.plugins.abridge.mcp import abridge_mcp_connection
 
     return await abridge_mcp_connection(uid=uid, before_request=before_request, context=context)

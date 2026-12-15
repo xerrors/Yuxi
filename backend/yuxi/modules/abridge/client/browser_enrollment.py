@@ -5,9 +5,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.extensions.plugins.abridge.client import abridge_http_client
-from yuxi.modules.extensions.plugins.abridge.options import AbridgeConnection
+from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.modules.identity.services.provider import ProviderService
 from yuxi.shared.errors import DomainError, OperationTimeoutError, PermissionDeniedError, StateConflictError, UpstreamError
 
@@ -39,12 +37,12 @@ class _EnrollmentStatus(BaseModel):
     binding: BrowserBinding | None
 
 
-async def read_binding(scope: ActorScope, settings: AbridgeConnection) -> BrowserBinding | None:
+async def read_binding(uid: str, settings: AbridgeConfig) -> BrowserBinding | None:
     """读取现有登记，不创建账号、设备或票据。"""
-    reply = await _request(scope, settings, "status")
+    reply = await _request(uid, settings, "status")
     try:
         status = _EnrollmentStatus.model_validate(reply)
-        if status.browser_origin != settings.public_origin:
+        if status.browser_origin != settings.public_origin or (status.binding and status.binding.bootstrap_token is not None):
             raise ValueError
     except ValueError:
         raise UpstreamError("aBridge 登记协议或公开来源未确认", code="abridge_managed_browser_unavailable") from None
@@ -54,14 +52,14 @@ async def read_binding(scope: ActorScope, settings: AbridgeConnection) -> Browse
 
 
 async def register_browser(
-    scope: ActorScope, settings: AbridgeConnection, installation: str, previous: BrowserBinding | None, *, replace: bool, username: str
+    uid: str, settings: AbridgeConfig, installation: str, previous: BrowserBinding | None, *, replace: bool, username: str
 ) -> BrowserBinding:
     """按已读取的版本登记或换绑；并发变更由 aBridge 拒绝。"""
     revision = previous.revision if previous else 0
     claims = {"installation_id": installation, "revision": revision, "replace": replace}
-    if scope.app_id is None and previous is None:
+    if previous is None:
         claims["name"] = username[:120]
-    reply = await _request(scope, settings, "provision", **claims)
+    reply = await _request(uid, settings, "provision", **claims)
     try:
         binding = BrowserBinding.model_validate(reply)
         if (
@@ -77,19 +75,18 @@ async def register_browser(
     return binding
 
 
-def sign_browser_request(uid: str, settings: AbridgeConnection, path: str, purpose: str, **claims) -> str:
+def sign_browser_request(uid: str, settings: AbridgeConfig, path: str, purpose: str, **claims) -> str:
     """仅为指定来源、端点和用途签发短期凭据。"""
     provider = ProviderService()
     return provider.sign(uid, settings.public_origin + path, purpose, 60, client_id=provider.config.client_id, **claims)
 
 
-async def _request(scope: ActorScope, settings: AbridgeConnection, action: Literal["status", "provision"], **claims) -> dict:
+async def _request(uid: str, settings: AbridgeConfig, action: Literal["status", "provision"], **claims) -> dict:
     """发送当前主体的登记请求，只向调用者返回脱敏错误。"""
-    mode = "personal" if scope.app_id is None else "managed"
-    path = f"/api/{mode}-browsers/{action}"
-    token = sign_browser_request(scope.uid, settings, path, f"abridge-{mode}-browser-{action}", **claims)
+    path = f"/api/personal-browsers/{action}"
+    token = sign_browser_request(uid, settings, path, f"abridge-personal-browser-{action}", **claims)
     try:
-        async with abridge_http_client(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
             response = await client.request(
                 "GET" if action == "status" else "POST", settings.service_origin + path, headers={"Authorization": "Bearer " + token}
             )

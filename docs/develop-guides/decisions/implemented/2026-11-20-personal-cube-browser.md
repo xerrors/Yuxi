@@ -2,7 +2,7 @@
 
 状态：implemented
 类型：feature
-Owner：backend/yuxi/modules/extensions/plugins/abridge/managed_browser.py
+Owner：backend/yuxi/modules/abridge/services/personal_browser.py
 
 ## 问题
 

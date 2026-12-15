@@ -5,15 +5,7 @@ from collections.abc import Callable
 
 import httpx
 
-from yuxi.modules.system.services.options import normalize_option_value
-
-
-def browser_host_origin() -> str:
-    """API 与 Runner 只信任部署指定的同一个服务根地址。"""
-    try:
-        return normalize_option_value({"key": "ABRIDGE_URL", "type": "origin"}, os.getenv("ABRIDGE_URL", ""))
-    except ValueError:
-        raise RuntimeError("浏览器宿主服务地址无效") from None
+from yuxi.modules.abridge.config import service_origin
 
 
 def browser_pause_checks() -> tuple[Callable[[str], bool], ...]:
@@ -21,7 +13,10 @@ def browser_pause_checks() -> tuple[Callable[[str], bool], ...]:
     token = os.getenv("ABRIDGE_BROWSER_HOST_TOKEN", "")
     if not token and os.getenv("ABRIDGE_MANAGED_BROWSER_ENABLED") != "true":
         return ()
-    origin = browser_host_origin()
+    try:
+        origin = service_origin()
+    except ValueError:
+        raise RuntimeError("浏览器宿主服务地址无效") from None
     if len(token) < 32 or not origin:
         raise RuntimeError("请为托管浏览器配置宿主认证和服务地址")
 

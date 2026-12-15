@@ -16,6 +16,7 @@ from yuxi import get_version
 from yuxi.api.dependencies.auth import get_db, get_required_user, get_superadmin_user
 from yuxi.api.routers.agents.feedback import FeedbackAgentOptions, FeedbackPage
 from yuxi.bootstrap.capabilities import knowledge_enabled
+from yuxi.bootstrap.options import get_option_definitions
 from yuxi.infrastructure.observability.logging import LOG_FILE, logger
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.feedback import list_feedback, list_feedback_agent_options
@@ -273,7 +274,9 @@ async def get_config_options(
     from yuxi.modules.system.repositories.options import list_options
     from yuxi.modules.system.services.options import serialize_option
 
-    return {"options": [serialize_option(record) for record in await list_options(db)]}
+    # 旧部署残留的配置记录不能重新发布成可编辑表单。
+    definitions = get_option_definitions()
+    return {"options": [serialize_option(record) for record in await list_options(db) if record.key in definitions]}
 
 
 @system.put("/config/options/{key}")
@@ -287,7 +290,7 @@ async def put_config_option(
 
     from yuxi.modules.system.services.options import serialize_option
 
-    if key == system_options.key:
+    if key == system_options.key or key not in get_option_definitions():
         raise HTTPException(status_code=404, detail=f"配置项不存在: {key}")
     try:
         record = await save_configuration(db, key, payload.value, current_user.username)

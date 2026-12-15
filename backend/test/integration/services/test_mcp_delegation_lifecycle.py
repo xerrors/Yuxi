@@ -29,7 +29,6 @@ from yuxi.modules.extensions.mcp import service
 from yuxi.modules.extensions.mcp.models import MCPConnection, MCPServer
 from yuxi.modules.identity.models import Department, User
 from yuxi.modules.knowledge.models import KnowledgeBase
-from yuxi.modules.system.models import ConfigOption
 from yuxi.shared.errors import DomainError, PermissionDeniedError, StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -76,7 +75,7 @@ async def isolated_mcp(monkeypatch):
     sock = None
     try:
         async with engine.begin() as connection:
-            for model in [Department, User, MCPServer, MCPConnection, KnowledgeBase, ConfigOption]:
+            for model in [Department, User, MCPServer, MCPConnection, KnowledgeBase]:
                 await connection.run_sync(model.__table__.create)
         async with sessions() as db:
             department = Department(name="isolated-mcp-delegation")
@@ -103,8 +102,6 @@ async def isolated_mcp(monkeypatch):
                     share_config=read_scope(reader.uid),
                 )
             )
-            # 内置 MCP 同步也会登记 aBridge，其可用性从同一数据库读取部署配置。
-            db.add(ConfigOption(key="abridge_options", name="设备管理", value={}))
             await db.commit()
 
         @asynccontextmanager
