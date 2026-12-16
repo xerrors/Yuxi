@@ -1,6 +1,7 @@
 """从工具原始结果派生审计文本、公开内容和失败语义。"""
 
 import json
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -62,15 +63,33 @@ def iter_saved_image_records(message: ToolMessage) -> Iterator[tuple[int, dict[s
             yield index, record
 
 
-def _image_public_block(block: dict, saved: dict | None, artifact_url_factory: Callable[[str], str] | None) -> dict | None:
-    """图片优先引用已落盘 artifact 的预览地址，退回内嵌 data URL。"""
-    if saved and artifact_url_factory is not None:
-        return {"type": "input_image", "image_url": artifact_url_factory(saved["path"])}
+def media_blob_path(block: dict, artifacts_root: str) -> str | None:
+    """只接受 Deep Agents 的完整内容哈希，文件路径由当前 Workdir 决定。"""
+    extras = block.get("extras")
+    digest = extras.get("deepagents_blob") if isinstance(extras, dict) else None
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+        return f"{artifacts_root}/blobs/{digest}"
+    return None
+
+
+def tool_image_data(block: dict) -> tuple[str, str] | None:
+    """工具图片落盘和预览共用同一份 MIME 类型和 Base64 数据。"""
     source = block.get("source")
     source = source if isinstance(source, dict) else {}
     data_b64 = block.get("base64") or source.get("data")
     mime = block.get("mime_type") or block.get("mimeType") or source.get("media_type")
     if isinstance(data_b64, str) and data_b64 and isinstance(mime, str) and mime:
+        return mime, data_b64
+    return None
+
+
+def _image_public_block(block: dict, saved: dict | None, artifact_url_factory: Callable[[str], str] | None) -> dict | None:
+    """图片优先引用已落盘 artifact 的预览地址，退回内嵌 data URL。"""
+    if saved and artifact_url_factory is not None:
+        return {"type": "input_image", "image_url": artifact_url_factory(saved["path"])}
+    image = tool_image_data(block)
+    if image:
+        mime, data_b64 = image
         return {"type": "input_image", "image_url": f"data:{mime};base64,{data_b64}"}
     return None
 
@@ -99,7 +118,7 @@ def _project_content_blocks(
     text: str,
     artifact_url_factory: Callable[[str], str] | None,
 ) -> Any:
-    """text 与 image 块投影为公开 input 协议；无法投影的整体退回 JSON 文本。"""
+    """投影文字和图片。部分图片无法预览时保留同条消息中已保存的图片。"""
     saved_media = {}
     if isinstance(output, dict):
         for record in output.get("additional_kwargs", {}).get(SAVED_MEDIA_KEY, []) or []:
@@ -116,7 +135,9 @@ def _project_content_blocks(
         elif part.get("type") == "image":
             block = _image_public_block(part, saved_media.get(index), artifact_url_factory)
             if block is None:
-                return text
+                if not saved_media:
+                    return text
+                block = {"type": "input_text", "text": "[图片无法预览]"}
             projected.append(block)
         else:
             return text

@@ -49,3 +49,72 @@ async def test_overflow_compacts_recent_tool_result_and_keeps_full_file(tmp_path
     assert response.command.update["_summarization_event"]["cutoff_index"] > 0
     outputs = workdir / "outputs/large_tool_results"
     assert [path.read_text() for path in outputs.rglob("*") if path.is_file()] == [content]
+
+
+@pytest.mark.unit
+async def test_summary_keeps_recent_messages_after_earlier_message_removed(tmp_path, monkeypatch):
+    """旧消息被移除后，连续压缩仍保留最近一轮，并追加到同一份历史文件。"""
+    (tmp_path / "project").mkdir()
+    monkeypatch.setattr(filesystem, "user_workspace_dir", lambda uid: tmp_path)
+    model = FakeListChatModel(responses=["first summary", "second summary"], profile={"max_input_tokens": 128000})
+    middleware = YuxiSummarizationMiddleware(
+        model=model,
+        backend=create_agent_file_backend(uid="test", workdir_path="project"),
+        trigger=("tokens", 100_000),
+        keep=("messages", 2),
+    )
+    messages = [
+        HumanMessage(id="1", content="first question"),
+        AIMessage(id="2", content="first answer"),
+        HumanMessage(id="3", content="second question"),
+        AIMessage(id="4", content="second answer"),
+    ]
+    first, _ = await middleware.aforce_summarize({"messages": messages})
+    recent = [HumanMessage(id="5", content="third question"), AIMessage(id="6", content="third answer")]
+    messages = messages[1:] + recent
+    second, _ = await middleware.aforce_summarize({**first, "messages": messages})
+
+    async def handler(request):
+        assert request.messages[1:] == recent
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    await middleware.awrap_model_call(ModelRequest(model=model, messages=messages, state={**second, "messages": messages}), handler)
+    [history] = (tmp_path / "project/outputs/conversation_history").rglob("*.md")
+    archived = history.read_text()
+    assert "first question" in archived and "second question" in archived
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("manual", [True, False])
+async def test_summary_drops_only_old_claude_thinking(tmp_path, monkeypatch, manual):
+    """压缩后的首次调用和后续调用都丢弃旧签名，保留新推理。"""
+    (tmp_path / "project").mkdir()
+    monkeypatch.setattr(filesystem, "user_workspace_dir", lambda uid: tmp_path)
+    model = FakeListChatModel(responses=["summary"], profile={"max_input_tokens": 128000})
+    middleware = YuxiSummarizationMiddleware(
+        model=model,
+        backend=create_agent_file_backend(uid="test", workdir_path="project"),
+        trigger=("tokens", 1),
+        keep=("messages", 2),
+    )
+    answer = AIMessage(
+        id="4",
+        response_metadata={"model_provider": "anthropic"},
+        content=[{"type": "thinking", "thinking": "old", "signature": "old"}, {"type": "text", "text": "answer"}],
+    )
+    messages = [HumanMessage(id="1", content="question"), AIMessage(id="2", content="reply"), HumanMessage(id="3", content="next"), answer]
+    state = {"messages": messages}
+
+    async def handler(request):
+        assert request.messages[-1].content == [answer.content[1]]
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    if manual:
+        update, _ = await middleware.aforce_summarize(state)
+    else:
+        response = await middleware.awrap_model_call(ModelRequest(model=model, messages=messages, state=state), handler)
+        update = response.command.update
+    new = answer.model_copy(update={"id": "5"})
+    effective = middleware._apply_event_to_messages([*messages, new], update["_summarization_event"])
+    assert effective[-2].content == [answer.content[1]]
+    assert effective[-1] == new

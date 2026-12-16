@@ -5,7 +5,7 @@ from __future__ import annotations
 import mimetypes
 from pathlib import PurePosixPath
 
-from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES, PreviewResult, detect_media_type
+from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES, RASTER_IMAGE_EXTENSIONS, PreviewResult, detect_media_type
 
 MAX_TEXT_PREVIEW_CHARS = 250_000
 
@@ -124,6 +124,8 @@ def detect_preview_type(path: str, raw_content: bytes) -> tuple[str, bool, str |
     if suffix in _TEXT_EXTENSIONS:
         return "text", True, None
     media_type = detect_media_type(path, raw_content)
+    if not suffix and media_type in RASTER_IMAGE_EXTENSIONS:
+        return "image", True, None
     if media_type.startswith(("audio/", "video/")):
         return media_type.split("/", 1)[0], True, None
     if b"\x00" in head:

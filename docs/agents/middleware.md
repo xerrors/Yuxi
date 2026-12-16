@@ -48,6 +48,10 @@ Skills middleware 按模型请求注入普通 Skill 摘要和预加载正文；�
 
 ## 文件和附件
 
+Deep Agents 会把用户消息和工具结果中的内嵌媒体转存到当前项目的 `outputs/blobs/`。文件名是内容的 SHA-256 值。转存成功后，后续 checkpoint 用文件引用保存这些媒体，已有的历史 checkpoint 保持原样。转存失败时，消息保留原始内容。
+
+模型请求只恢复当前上下文需要的图片。工具截图的预览、OCR 和历史归档共用已转存的文件。旧版 `outputs/tool_media/` 路径仍可用。删除媒体文件会影响引用它的消息和归档，模型再次加载时会收到文件不可用的提示。
+
 上传先保存隔离的附件草稿。提交消息时，接收事务把附件绑定到 Input，再由附件准备流程写入当前 Project Workdir。文件就绪后，消费事务创建 Message 并绑定最终附件，提交后才投递 Run。模型输入使用本次 Input 及此前已消费输入的附件上下文，按需提供文件名和当前路径；持久 Message 保留原始文本。状态与恢复边界见[输入队列与调度](../mechanisms/agent-request-queue.md#状态与故障恢复)。
 
 协作成员各自拥有 Thread、Input、Turn、Run、消息历史和 PostgreSQL checkpoint，共享同一 Project Workdir。同用户所有会话共用持久 Cube VM。共享文件的修改对其他成员可见，消息与执行归属仍由各自持久记录隔离。Viewer、附件和 artifact API 直接读取授权的 Workspace/Workdir 文件，文件访问与执行环境边界见[沙盒机制](../mechanisms/sandbox.md)。

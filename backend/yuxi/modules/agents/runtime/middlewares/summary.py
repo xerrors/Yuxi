@@ -11,19 +11,22 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from deepagents.middleware.summarization import (
-    Command,
-    ContextOverflowError,
+    SUMMARIZATION_EVENT_KEY,
+    SUMMARIZATION_SESSION_ID_KEY,
     SummarizationMiddleware,
     _aclip_overflow_tail,
+    _drop_bound_reasoning,
 )
 from langchain.agents.middleware.summarization import ContextSize
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
 from langchain.chat_models import BaseChatModel
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage, get_buffer_string
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.config import get_stream_writer
 from langgraph.constants import TAG_NOSTREAM
+from langgraph.types import Command
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.context import (
@@ -32,7 +35,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
-from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records, media_blob_path
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
 _APPROX_CHARS_PER_TOKEN = 4
@@ -98,7 +101,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
     async def aforce_summarize(self, state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         """主动压缩已有 checkpoint，并返回待持久化更新与结果指标。"""
         messages = list(state.get("messages") or [])
-        previous_event = state.get("_summarization_event")
+        previous_event = state.get(SUMMARIZATION_EVENT_KEY)
         effective_messages = self._apply_event_to_messages(messages, previous_event)
         before_tokens = self._count_tokens(effective_messages, None, [])
         cutoff_index = self._determine_cutoff_index(effective_messages)
@@ -111,17 +114,16 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             }
 
         compacted_messages = await self._compact_messages(effective_messages)
-        _, _, event, session_id = await self._summarize_history(state, effective_messages, compacted_messages, cutoff_index)
-        file_path = event["file_path"]
-        update = {"_summarization_event": event, "_summarization_session_id": session_id}
-        persisted_messages = self._apply_event_to_messages(messages, update["_summarization_event"])
+        update = await self._summarize_history(state, effective_messages, compacted_messages, cutoff_index)
+        event = update[SUMMARIZATION_EVENT_KEY]
+        persisted_messages = self._apply_event_to_messages(messages, event)
         after_tokens = self._count_tokens(persisted_messages, None, [])
         return update, {
             "status": "completed",
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "compressed_messages": cutoff_index,
-            "file_path": file_path,
+            "file_path": event["file_path"],
         }
 
     async def _awrap_model_call_with_compaction(
@@ -131,7 +133,8 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         effective_messages: list[AnyMessage],
         overflow_triggered: bool,
     ) -> tuple[ModelResponse | ExtendedModelResponse, dict[str, Any]]:
-        compacted_messages = await self._compact_messages(effective_messages)
+        history = request.state.get("messages") or []
+        compacted_messages = await self._compact_messages(effective_messages, history=history)
         compacted_tokens = self._count_tokens(compacted_messages, request.system_message, request.tools)
         should_summarize = overflow_triggered or compacted_tokens >= self._trigger_tokens
         if not should_summarize:
@@ -147,9 +150,9 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             response = await handler(request.override(messages=compacted_messages))
             return response, {}
 
-        new_messages, preserved_messages, new_event, session_id = await self._summarize_history(
-            request.state, effective_messages, compacted_messages, cutoff_index
-        )
+        update = await self._summarize_history(request.state, effective_messages, compacted_messages, cutoff_index)
+        event = update[SUMMARIZATION_EVENT_KEY]
+        preserved_messages = compacted_messages[cutoff_index:]
         if overflow_triggered:
             clipped_messages, clipped_tail = await _aclip_overflow_tail(
                 preserved_messages,
@@ -161,41 +164,58 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             )
             if not clipped_tail:
                 # 单条结果也可能挤满较小的模型窗口，即使整批还没触发 SDK 裁剪。
-                preserved_messages = await self._compact_messages(preserved_messages, overflow=True)
+                preserved_messages = await self._compact_messages(preserved_messages, overflow=True, history=history)
             else:
                 preserved_messages = [
                     _reindex_saved_media(original, clipped) if original is not clipped and isinstance(original, ToolMessage) else clipped
                     for original, clipped in zip(preserved_messages, clipped_messages, strict=True)
                 ]
-        file_path = new_event["file_path"]
-        response = await handler(request.override(messages=[*new_messages, *preserved_messages]))
-        return ExtendedModelResponse(
-            model_response=response,
-            command=Command(update={"_summarization_event": new_event, "_summarization_session_id": session_id}),
-        ), {"cutoff_index": new_event["cutoff_index"], "file_path": file_path}
+        response = await handler(request.override(messages=[event["summary_message"], *map(_drop_bound_reasoning, preserved_messages)]))
+        return ExtendedModelResponse(model_response=response, command=Command(update=update)), {
+            "cutoff_index": event["cutoff_index"],
+            "file_path": event["file_path"],
+        }
 
-    async def _summarize_history(self, state, effective_messages, compacted_messages, cutoff_index):
-        """选择历史、保存原文并构造对应原始位置的摘要事件。"""
-        selected, preserved = self._partition_messages(compacted_messages, cutoff_index)
-        original, _ = self._partition_messages(effective_messages, cutoff_index)
-        archived, failed_media = await self._aoffload_inline_media(self._backend, original)
+    async def _summarize_history(self, state, effective_messages, compacted_messages, cutoff_index) -> dict[str, Any]:
+        """归档原文，用压缩视图生成摘要，返回自动和手动压缩共用的 checkpoint 更新。"""
+        messages = state.get("messages") or []
+        # 自动压缩收到还原后的图片，手动压缩收到引用。两者都从 checkpoint 取已有路径。
+        originals = {msg.id: msg for msg in messages if msg.id}
+        root = getattr(self._backend, "artifacts_root", None)
+        history = [_archive_media(msg, originals.get(msg.id, msg), root) for msg in effective_messages[:cutoff_index]]
+        archived, failed_media = await self._aoffload_inline_media(self._backend, history)
         if failed_media:
             raise RuntimeError("对话媒体归档失败")
-        session_id = self._get_session_id(state)
-        file_path = await self._aoffload_to_backend(self._backend, archived, session_id)
+        session_id, create = self._resolve_session_id(state)
+        file_path = await self._aoffload_to_backend(self._backend, archived, session_id, create=create)
         if file_path is None:
             raise RuntimeError("无法保存可恢复的对话历史")
+        # 用户图片没有工具的路径注记，摘要模型也需要看到归档中的引用。
+        selected = [
+            saved if isinstance(msg, HumanMessage) else msg for saved, msg in zip(history, compacted_messages[:cutoff_index], strict=True)
+        ]
         summary = await self._acreate_summary(selected)
-        new_messages = self._build_new_messages_with_path(summary, file_path)
-        event = self._build_summary_event(state, cutoff_index, new_messages[0], file_path)
-        return new_messages, preserved, event, session_id
+        cutoff = self._compute_state_cutoff(state.get(SUMMARIZATION_EVENT_KEY), cutoff_index, messages)
+        return {
+            SUMMARIZATION_EVENT_KEY: {
+                "cutoff_index": cutoff,
+                "created_at_index": len(messages),
+                "cutoff_message_id": messages[cutoff].id if 0 <= cutoff < len(messages) else None,
+                "summary_message": self._build_new_messages_with_path(summary, file_path)[0],
+                "file_path": file_path,
+            },
+            SUMMARIZATION_SESSION_ID_KEY: session_id,
+        }
 
-    async def _compact_messages(self, messages: list[AnyMessage], *, overflow: bool = False) -> list[AnyMessage]:
+    async def _compact_messages(
+        self, messages: list[AnyMessage], *, overflow: bool = False, history: list[AnyMessage] | None = None
+    ) -> list[AnyMessage]:
         """压缩过大的工具结果及文件写入参数，保持消息顺序和标识不变。"""
         limit = self.tool_result_offload_token_limit
         # 模型已明确超限时，大预览也可能占满保留的最近几条消息。
         if overflow and limit is not None:
             limit = min(limit, DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT)
+        originals = {msg.id: msg for msg in history or [] if msg.id}
         compacted: list[AnyMessage] = []
         modified = False
         for message in messages:
@@ -209,6 +229,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
             ):
                 updated = await _replace_tool_message_content(
                     message,
+                    original_message=originals.get(message.id, message),
                     backend=self._backend,
                     tool_result_token_limit=limit,
                     large_tool_results_prefix=self._large_tool_results_prefix,
@@ -315,18 +336,16 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
 
             await refresh_execution_authorization(self.authorization_context)
 
-    def _build_summary_event(
-        self,
-        state: dict[str, Any],
-        cutoff_index: int,
-        summary_message: AnyMessage,
-        file_path: str | None,
-    ) -> dict[str, Any]:
-        return {
-            "cutoff_index": self._compute_state_cutoff(state.get("_summarization_event"), cutoff_index),
-            "summary_message": summary_message,
-            "file_path": file_path,
-        }
+
+def _archive_media(message: AnyMessage, original: AnyMessage, artifacts_root: str | None) -> AnyMessage:
+    """历史 XML 需要可读的媒体路径；保留未转存的块交给 SDK 归档。"""
+    if not artifacts_root or not isinstance(original.content, list):
+        return message
+    blocks = []
+    for block in original.content:
+        path = media_blob_path(block, artifacts_root) if isinstance(block, dict) else None
+        blocks.append({"type": "text", "text": f"[Media: {path}]"} if path else block)
+    return original.model_copy(update={"content": blocks}) if blocks != original.content else message
 
 
 def create_summary_middleware(
@@ -454,12 +473,14 @@ async def _replace_tool_message_content(
     message: ToolMessage,
     *,
     backend,
+    original_message: AnyMessage,
     tool_result_token_limit: int | None,
     large_tool_results_prefix: str,
 ) -> ToolMessage:
     content = _extract_text_content(message.content)
     tool_name = message.name if isinstance(message.name, str) and message.name else None
-    original = json.dumps(message.content, ensure_ascii=False) if isinstance(message.content, list) else content
+    archived = _archive_media(message, original_message, getattr(backend, "artifacts_root", None))
+    original = json.dumps(archived.content, ensure_ascii=False) if isinstance(archived.content, list) else content
     digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
     path = await _write_tool_result(backend, _tool_result_path(tool_name, digest, large_tool_results_prefix), original)
     preview, omitted_chars = _build_tool_result_preview(
