@@ -1,8 +1,8 @@
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { agentApi } from '@/apis'
 
 /** 一次读取完整协作摘要，状态查询不读取 checkpoint。 */
-export function useSessionCooperation({ threadId, enabled, onSnapshot }) {
+export function useSessionCooperation({ threadId, enabled, watchSources = [], onSnapshot, loadSummary = (id) => agentApi.getCooperationSummary(id) }) {
   const tree = ref(null)
   const error = ref('')
   const loading = ref(false)
@@ -13,7 +13,7 @@ export function useSessionCooperation({ threadId, enabled, onSnapshot }) {
     const id = threadId.value
     loading.value = true
     try {
-      const response = await agentApi.getCooperationSummary(id)
+      const response = await loadSummary(id)
       if (current !== generation) return
       tree.value = response
       error.value = ''
@@ -25,25 +25,23 @@ export function useSessionCooperation({ threadId, enabled, onSnapshot }) {
     }
   }
   watch(
-    [threadId, enabled],
-    ([id], previous) => {
-      generation += 1
+    [threadId, enabled, ...watchSources],
+    ([id, active], previous, cleanup) => {
       loading.value = false
       if (id !== previous?.[0]) {
         tree.value = null
         error.value = ''
       }
+      if (!id || !active) return
+      const timer = setInterval(refresh, 3000)
+      cleanup(() => {
+        generation += 1
+        clearInterval(timer)
+      })
       void refresh()
     },
     { immediate: true }
   )
-  const timer = setInterval(() => {
-    void refresh()
-  }, 3000)
-  onScopeDispose(() => {
-    generation += 1
-    clearInterval(timer)
-  })
   return {
     sessions: computed(() => tree.value?.sessions || []),
     error,

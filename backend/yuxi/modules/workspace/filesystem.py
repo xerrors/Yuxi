@@ -37,19 +37,25 @@ class Workspace:
         self.uid = str(uid)
         self._workspace_root = user_workspace_dir(self.uid)
 
-    def list_authorized_directory(self, path: str, *, root: str) -> list[dict]:
-        """列出 Workdir 内的普通文件与真实目录。"""
+    def list_authorized_directory(self, path: str, *, root: str, max_entries: int | None = None) -> list[dict]:
+        """列出 Workdir 内的普通文件与真实目录，超出指定检查上限时显式失败。"""
         self._require_within(path, root)
         base, parts = self._resolve_path(path)
         directory_fd = self._open_directory(base, parts)
         try:
             entries = []
-            for name in sorted(os.listdir(directory_fd), key=str.lower):
-                item_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                if not (stat.S_ISDIR(item_stat.st_mode) or stat.S_ISREG(item_stat.st_mode)):
-                    continue
-                entries.append({"name": name, **self._metadata_from_stat(item_stat)})
-            return entries
+            with os.scandir(directory_fd) as iterator:
+                for index, entry in enumerate(iterator):
+                    if max_entries is not None and index >= max_entries:
+                        raise FileTransferLimitError("directory exceeds entry limit")
+                    try:
+                        item_stat = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        # 目录快照期间完成删除或原子发布，下一次可读到新内容。
+                        continue
+                    if stat.S_ISDIR(item_stat.st_mode) or stat.S_ISREG(item_stat.st_mode):
+                        entries.append({"name": entry.name, **self._metadata_from_stat(item_stat)})
+            return sorted(entries, key=lambda entry: entry["name"].lower())
         finally:
             os.close(directory_fd)
 

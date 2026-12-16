@@ -71,6 +71,7 @@ test('故障保留最近已知树并显示重试错误，重试后读取新状�
 })
 
 test('会话失活保留协作列表，重新激活读取新状态且拒绝迟到结果', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
   let resolveLate,
     requests = 0
   const h = setup(t, async () => {
@@ -89,9 +90,16 @@ test('会话失活保留协作列表，重新激活读取新状态且拒绝迟�
   resolveLate(response([{ session_id: 'late' }]))
   await pending
   assert.equal(h.observed.sessions.value[0].session_id, 'child')
+  t.mock.timers.tick(5900)
+  assert.equal(requests, 2)
   h.enabled.value = true
   await settle()
   assert.equal(h.observed.sessions.value[0].turn_status, 'completed')
+  // 恢复时立即读取一次，旧计时器即使临近触发也不能再查一次。
+  t.mock.timers.tick(100)
+  assert.equal(requests, 3)
+  t.mock.timers.tick(2900)
+  assert.equal(requests, 4)
 })
 test('关闭页面后定时器和在途结果都不能继续回写', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] })
