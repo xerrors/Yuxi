@@ -418,6 +418,7 @@ import {
 import { useRouter } from 'vue-router'
 import { ChevronDown, Gauge, PanelRight, RefreshCw } from '@lucide/vue'
 import { agentApi } from '@/apis'
+import { sandboxApi } from '@/apis/sandbox_api'
 import { useUserStore } from '@/modules/identity'
 import { useInfoStore } from '@/modules/settings'
 import { handleChatError } from '@/shared/lib/errorHandler'
@@ -434,6 +435,7 @@ import { useSessionCooperation } from '../model/useSessionCooperation'
 import { normalizeArtifacts } from '../model/artifacts'
 import { getStatePanelPlacement } from '../model/statePanelLayout'
 import {
+  BROWSER_SECTION,
   COOPERATION_SECTION,
   FILE_TREE_SECTION,
   MESSAGE_DEBUG_SECTION,
@@ -620,9 +622,30 @@ const {
   onSnapshot: sessionRuntime.reconcileCooperationSessions
 })
 
+// 只在侧栏开始页查询可用操作。读取环境不创建或唤醒 VM。
+const browserViewerAvailable = ref(false)
+watch(
+  () => workspaceActive.value && isFilePanelOpen.value && activeAgentPanelSection.value?.type === 'start',
+  async (visible, _, onCleanup) => {
+    browserViewerAvailable.value = false
+    if (!visible) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    try {
+      const environment = await sandboxApi.get({ signal: controller.signal })
+      if (!controller.signal.aborted) {
+        browserViewerAvailable.value = environment.actions?.browser_viewer?.enabled === true
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) console.warn('读取沙盒浏览器能力失败', error)
+    }
+  }
+)
+
 const startPanelSections = computed(() => [
   FILE_TREE_SECTION,
   WORKSPACE_TREE_SECTION,
+  ...(browserViewerAvailable.value ? [BROWSER_SECTION] : []),
   ...(cooperationSessions.value.length > 1 ? [COOPERATION_SECTION] : []),
   ...(messageDebugEnabled.value ? [MESSAGE_DEBUG_SECTION] : [])
 ])

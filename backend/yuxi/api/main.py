@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from yuxi.api.cors import build_cors_options
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.lifespan import lifespan
 from yuxi.api.middleware.access_log import AccessLogMiddleware, extract_client_ip
@@ -37,57 +38,10 @@ setup_logging()
 RATE_LIMIT_MAX_ATTEMPTS = 10
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_ENDPOINTS = {("/api/auth/token", "POST")}
-DEFAULT_DEVELOPMENT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
-EXPLICIT_CORS_METHODS = ("DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT")
-EXPLICIT_CORS_HEADERS = (
-    "Accept",
-    "Authorization",
-    "Content-Type",
-    "Idempotency-Key",
-    "If-None-Match",
-    "Last-Event-ID",
-    "X-End-User-Id",
-    "X-Requested-With",
-)
 
 # 进程内登录尝试记录，收窄单个 worker 的暴力破解窗口。
 _login_attempts: defaultdict[str, deque[float]] = defaultdict(deque)
 _attempt_lock = asyncio.Lock()
-
-
-def parse_cors_origins() -> list[str]:
-    """读取 CORS 来源配置；生产环境未配置时默认拒绝跨域。"""
-    value = os.getenv("YUXI_CORS_ORIGINS")
-    origins = [origin.strip() for origin in (value or "").split(",") if origin.strip()]
-    if origins:
-        return origins
-
-    environment = (os.getenv("YUXI_ENV") or "development").strip().lower()
-    if environment in {"production", "prod"}:
-        return []
-
-    return list(DEFAULT_DEVELOPMENT_CORS_ORIGINS)
-
-
-def build_cors_options(origins: list[str] | None = None) -> dict[str, object]:
-    """组装 CORSMiddleware 参数；通配符来源必须关闭凭据。"""
-    allow_origins = parse_cors_origins() if origins is None else origins
-    if "*" in allow_origins:
-        return {
-            "allow_origins": ["*"],
-            "allow_credentials": False,
-            "allow_methods": ["*"],
-            "allow_headers": ["*"],
-            "expose_headers": ["ETag"],
-        }
-
-    return {
-        "allow_origins": allow_origins,
-        "allow_credentials": True,
-        "allow_methods": list(EXPLICIT_CORS_METHODS),
-        "allow_headers": list(EXPLICIT_CORS_HEADERS),
-        "expose_headers": ["Content-Disposition", "ETag", "X-Lock-Remaining", "X-App-Id"],
-    }
 
 
 app = FastAPI(

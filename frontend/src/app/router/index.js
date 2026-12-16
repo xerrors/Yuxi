@@ -45,6 +45,12 @@ const router = createRouter({
       ]
     },
     {
+      path: '/browser',
+      name: 'BrowserWindow',
+      component: () => import('../../pages/BrowserWindowView.vue'),
+      ...requireAuth()
+    },
+    {
       path: '/login',
       name: 'login',
       component: () => import('../../pages/LoginView.vue'),

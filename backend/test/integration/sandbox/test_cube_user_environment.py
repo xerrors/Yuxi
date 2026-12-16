@@ -319,7 +319,7 @@ def test_http_status_rebuild_is_authenticated_and_busy_returns_conflict(resource
         assert response.json()["paused_at"] is None
         assert response.json()["idle_deadline_at"] is None
         assert not any("token" in key for key in response.json())
-        assert response.json()["actions"] == {"start": {"enabled": True}, "browser": {"enabled": True}}
+        assert response.json()["actions"] == {"start": {"enabled": True}, "browser": {"enabled": True}, "browser_viewer": {"enabled": True}}
         assert client.post("/api/user/sandbox/rebuild", headers=headers, json={"rebuild_token": "0" * 64}).status_code == 409
         assert client.get("/api/user/sandbox", headers=headers).json()["state"] == "not_created"
         assert client.post("/api/user/sandbox/rebuild", headers=headers).status_code == 422

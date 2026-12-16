@@ -324,6 +324,8 @@ PostgreSQL、Redis、MinIO、Milvus 和 Neo4j 的端口只绑定 `127.0.0.1`，�
 
 ## 跨域（CORS）
 
+使用[沙盒浏览器](./sandbox-operations.md#打开沙盒浏览器)时，即使前端与 API 同源，也要在 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 中明确配置前端来源。WebSocket 握手不接受通配符。
+
 生产环境不会默认允许浏览器跨域请求：
 
 ```dotenv
@@ -336,7 +338,7 @@ YUXI_CORS_ORIGINS=https://frontend.example.com
 YUXI_CORS_ORIGINS=https://a.example.com,https://b.example.com
 ```
 
-前端与 API 同源时留空即可。设置为 `*` 会关闭 CORS credentials 支持，依赖跨域 Cookie 的请求无法携带该登录状态；生产浏览器入口应列出明确来源。开发环境在 `YUXI_ENV=development` 且未设置该变量时，默认允许 `http://localhost:5173` 和 `http://127.0.0.1:5173`；生产环境不会采用这个默认值。修改环境文件后重新创建 API 容器。
+普通 HTTP 请求在前端与 API 同源时可留空。设置为 `*` 会关闭 CORS credentials 支持，依赖跨域 Cookie 的请求无法携带该登录状态。生产浏览器入口应列出明确来源。开发环境在 `YUXI_ENV=development` 且未设置该变量时，默认允许 `http://localhost:5173` 和 `http://127.0.0.1:5173`。生产环境不会采用这个默认值。修改环境文件后重新创建 API 容器。
 
 ## 维护与故障排查
 

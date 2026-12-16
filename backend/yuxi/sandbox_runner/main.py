@@ -15,6 +15,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import HTTPConnection
 
 from yuxi.infrastructure.http_disconnect import until_disconnected
 from yuxi.infrastructure.runtime_settings import get_int_env
@@ -32,6 +33,7 @@ from yuxi.modules.schedules.check_transport import (
 from yuxi.modules.schedules.script_check_authorization import resolve_runner_authorized_check_uid
 from yuxi.sandbox_runner import operations
 from yuxi.sandbox_runner.browser import router as browser_router
+from yuxi.sandbox_runner.browser_viewer import router as browser_viewer_router
 from yuxi.sandbox_runner.commands import SandboxCommandRunner, sandbox_consumer
 from yuxi.sandbox_runner.settings import runner_backend, runner_token
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -131,7 +133,7 @@ async def _maintain_environments(operation: Callable[[], None], interval: int) -
         await asyncio.sleep(interval)
 
 
-async def authenticate(request: Request, authorization: str | None = Header(default=None)) -> None:
+async def authenticate(request: HTTPConnection, authorization: str | None = Header(default=None)) -> None:
     """所有部署使用同一认证边界，仅 Runner 持有运行时权限。"""
     if not authorization or not secrets.compare_digest(authorization.encode(), f"Bearer {request.app.state.token}".encode()):
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -146,6 +148,7 @@ app = FastAPI(
     dependencies=[Depends(authenticate)],
 )
 app.include_router(browser_router)
+app.include_router(browser_viewer_router)
 
 
 @app.get("/v1/ready")

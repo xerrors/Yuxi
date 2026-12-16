@@ -3616,6 +3616,7 @@ dependencies = [
     { name = "scikit-learn" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
     { name = "xlrd" },
 ]
 
@@ -3687,6 +3688,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.3.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34.2" },
+    { name = "websockets", specifier = ">=15,<17" },
     { name = "xlrd", specifier = ">=2.0.1" },
 ]
 
