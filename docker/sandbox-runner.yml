@@ -33,10 +33,10 @@ services:
     network_mode: none
     restart: "no"
 
-  # Cube 不启动或构建容器沙盒镜像。离线打包脚本可显式选取该服务。
+  # 两种后端共用 sandbox-image 服务名，Cube 用非默认 profile 排除容器镜像构建。
   cube-image:
     <<: *container-image
-    profiles: [offline-export]
+    profiles: [container-image]
 
   container:
     <<: *runner
@@ -68,12 +68,17 @@ services:
   cube:
     <<: *runner
     user: "1000:1000"
+    depends_on:
+      identity-init:
+        condition: service_completed_successfully
+    volumes:
+      - abridge-host:/run/abridge-host:ro
     environment:
       <<: *runner-env
       YUXI_SKILL_PROJECTION_DIR: /sandbox-skill-projections
       ABRIDGE_URL: ${ABRIDGE_URL:-http://abridge:8765}
       ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
-      ABRIDGE_MANAGED_BROWSER_ENABLED: ${ABRIDGE_MANAGED_BROWSER_ENABLED:-false}
+      ABRIDGE_BROWSER_HOST_TOKEN_FILE: /run/abridge-host/token
       CUBE_ENDPOINT: ${CUBE_ENDPOINT:-http://host.docker.internal:3000}
       CUBE_API_KEY: ${CUBE_API_KEY:-}
       CUBE_PROXY_NODE_IP: ${CUBE_PROXY_NODE_IP:-}

@@ -32,7 +32,7 @@ API 在 `/api/mcp` 提供只读知识库 MCP，与 HTTP API 共用进程和端�
 
 `modules/identity` 另提供可选的 OIDC 身份签发端，限定显式登记的静态客户端，复用当前有效人类用户完成登录，使用独立持久 RSA 密钥。`ProviderService.issue_delegation` 在签发前锁定并复核个人身份，签发后释放锁。业务调用方声明受众、用途和所需字段。
 
-可选 aBridge 集成通过 OIDC 接收 Yuxi 身份。Web 设备管理和个人沙盒浏览器直接使用 `modules/abridge`。API、Worker 和 Runner 仅从部署环境读取 `ABRIDGE_URL`。`modules/extensions/plugins/abridge` 负责智能体提示和专属 MCP 连接装配。设备页和聊天输入框的 `@` 选择器通过 `GET /api/platform/devices` 只读查询。只读与 MCP 委托分别限定受众、用途和权限，Server 按同一平台连接筛选设备。aBridge 拥有外部身份映射、设备授权和控制会话。授权打开已登记的浏览器时，aBridge 业务模块通过 SandboxClient 请求 Runner 恢复原实例。Runner 在用户锁内标记本轮运行需要休眠检查的实例，暂停前向服务确认会话和操作均已结束。其他实例按普通空闲规则暂停。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
+aBridge 随 Yuxi 默认启动，通过 OIDC 接收用户身份。个人设备管理适用于两种沙盒后端。Cube 模板预装 aBridge 浏览器客户端，用户确认后才登记设备。每台个人 Cube 的专用账号只启动一个 Chromium。Viewer 通过 Runner 接入其显示，aBridge 通过扩展操作同一浏览器。两条通道独立授权，观看与接管无需 aBridge 授权或 Agent 会话。API、Worker 和 Runner 仅从部署环境读取 `ABRIDGE_URL`。`modules/extensions/plugins/abridge` 负责智能体提示和专属 MCP 连接装配。设备页和聊天输入框的 `@` 选择器通过 `GET /api/platform/devices` 只读查询。只读与 MCP 委托分别限定受众、用途和权限，Server 按同一平台连接筛选设备。aBridge 拥有外部身份映射、设备授权和控制会话。授权打开已登记的浏览器时，aBridge 业务模块通过 SandboxClient 请求 Runner 恢复原实例。Runner 在用户锁内标记本轮运行需要休眠检查的实例，暂停前向服务确认会话和操作均已结束。其他实例按普通空闲规则暂停。每次 MCP 出站按当前用户签发最长一分钟的专用委托，不保存个人 refresh token。部署装配和失效边界见 [aBridge 接入](docs/advanced/abridge.md)。
 
 ## 后端代码地图
 

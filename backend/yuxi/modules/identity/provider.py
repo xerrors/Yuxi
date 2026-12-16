@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import BaseModel, Field
 
-from yuxi.infrastructure.runtime_settings import get_public_url
+from yuxi.infrastructure.runtime_settings import get_public_url, get_secret
 from yuxi.modules.identity.oidc import OIDCConfig
 
 
@@ -46,7 +46,9 @@ class ProviderConfig:
             raise ProviderError("access_denied", "身份提供端未启用", 404)
         issuer = provider_issuer()
         redirect = os.getenv(prefix + "REDIRECT_URI", "")
-        secret = os.getenv(prefix + "CLIENT_SECRET", "")
+        if not redirect and os.getenv(prefix + "REDIRECT_ORIGIN"):
+            redirect = get_public_url(prefix + "REDIRECT_ORIGIN") + "/api/auth/oidc/callback"
+        secret = get_secret(prefix + "CLIENT_SECRET")
         client_id = os.getenv(prefix + "CLIENT_ID", "")
         if not redirect or len(secret) < 32 or not client_id:
             raise ValueError("OIDC Provider 需要回调地址、客户端 ID 和至少 32 字符的客户端密钥")

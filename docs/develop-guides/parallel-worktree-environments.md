@@ -15,6 +15,7 @@ SANDBOX_CONTAINER_IMAGE=yuxi-dev-a-sandbox:dev
 
 YUXI_API_PORT=25050
 YUXI_FRONTEND_PORT=25173
+YUXI_ABRIDGE_PORT=28765
 YUXI_CORS_ORIGINS=http://localhost:25173,http://127.0.0.1:25173
 YUXI_POSTGRES_PORT=25432
 YUXI_REDIS_PORT=26379
@@ -26,7 +27,7 @@ YUXI_NEO4J_HTTP_PORT=27474
 YUXI_NEO4J_BOLT_PORT=27687
 ```
 
-需要 MinerU 时，同时启用 `container` 和 `all`，并设置独立的 `YUXI_MINERU_PORT`。
+需要 MinerU 时，使用 `docker compose --profile all up -d --build`，并设置独立的 `YUXI_MINERU_PORT`。沙盒后端由 `SANDBOX_BACKEND` 选择。
 
 启动：
 

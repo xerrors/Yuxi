@@ -19,6 +19,10 @@
 
 ## 1. 准备生产配置
 
+::: warning 升级前核对公开地址
+为兼容旧部署，缺少 `YUXI_PUBLIC_URL` 或 `ABRIDGE_PUBLIC_ORIGIN` 时，生产 Compose 仍会启动，缺失的来源默认指向 `https://localhost` 或 `https://localhost:18765`。远程用户登录 aBridge 时会跳转到自己的电脑。首次部署或升级前，请在生产环境文件中填写两个实际可访问的 HTTPS 来源，并按[接入指南](abridge.md#配置启动与访问)配置代理。修改后重新创建 API、worker 和 aBridge 容器。
+:::
+
 本文适用于[当前源码](../intro/quick-start.md#_1-下载代码)。部署稳定版请按[对应版本指南](https://github.com/xerrors/Yuxi/blob/v0.8.0/docs/advanced/deployment.md)使用配套的 Compose 和镜像。已有正式版部署先阅读[数据库与文件目录](#_3-数据库与文件目录)。后续命令在仓库根目录执行。
 
 Linux/macOS 可以使用初始化脚本准备 `.env.prod`。默认使用 Container；先构建固定的沙盒镜像，再通过安全环境注入模型 Key。首次部署使用空状态目录和独立项目名。沙盒镜像标签应与当前源码版本一致。
@@ -29,6 +33,8 @@ export YUXI_ENV=production
 export COMPOSE_PROJECT_NAME=production
 export YUXI_STATE_DIR=./.yuxi/production/state
 export YUXI_INSTANCE_ID=Production
+export YUXI_PUBLIC_URL=https://yuxi.example.com
+export ABRIDGE_PUBLIC_ORIGIN=https://bridge.example.com
 export SILICONFLOW_API_KEY='<siliconflow-api-key>'
 export SANDBOX_BACKEND=container
 export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.8.1.beta2
@@ -66,6 +72,8 @@ SANDBOX_POSTGRES_PASSWORD=<independent-hex-password>
 SANDBOX_CONTAINER_IMAGE=<prebuilt-sandbox-image>
 SANDBOX_CONTAINER_IMAGE_DIGEST=sha256:<image-id>
 YUXI_INSTANCE_ID=<stable-instance-name>
+YUXI_PUBLIC_URL=https://yuxi.example.com
+ABRIDGE_PUBLIC_ORIGIN=https://bridge.example.com
 ```
 
 JWT 与 API Key 派生这两个应用安全密钥必须彼此不同、没有首尾空白，并在重建时保留原值。可以用下面的命令生成随机值，再把结果安全地写入 `.env.prod`；runner 使用独立随机密钥，镜像准备见[Container 沙盒](./container-sandbox.md#配置)：
@@ -87,7 +95,9 @@ YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-comp
 YUXI_ENV_FILE=.env.staging docker compose --env-file .env.staging -f docker-compose.prod.yml up -d --build
 ```
 
-同机并行部署时，在各自的环境文件中设置不同的 `COMPOSE_PROJECT_NAME` 和 `YUXI_STATE_DIR`；项目名隔离应用容器、镜像与 Compose 网络，数据目录隔离持久文件。Cube 用户 VM 的引用保存在各自 PostgreSQL，节点共享路径需要另行隔离；Compose 项目名不会创建隔离的执行节点或共享挂载。默认数据目录为 `./docker/volumes`，同一目录只允许一套运行中的环境写入。已有部署更换项目名前，先停止接收任务、等待 Run 和命令清理并核对原执行环境，再用旧配置执行 `docker compose down`（保留数据，不加 `-v`），用新配置启动；复用数据时保持状态目录、节点挂载、实例身份和密钥不变。
+同机并行部署时，在各自的环境文件中设置不同的 `COMPOSE_PROJECT_NAME` 和 `YUXI_STATE_DIR`；项目名隔离应用容器、镜像与 Compose 网络，数据目录隔离持久文件。Cube 用户 VM 的引用保存在各自 PostgreSQL，节点共享路径需要另行隔离；Compose 项目名不会创建隔离的执行节点或共享挂载。默认数据目录为 `./docker/volumes`，同一目录只允许一套运行中的环境写入。已有部署更换项目名前，先停止接收任务、等待 Run 和命令清理并核对原执行环境，再用旧配置执行 `docker compose down`（保留数据，不加 `-v`）。项目名决定 aBridge 命名卷的名称。更名时需先将[原数据和凭据卷恢复到新项目](#停机备份与恢复演练)，再用新配置启动。复用数据时保持状态目录、节点挂载、实例身份和密钥不变。
+
+[aBridge 设备服务](abridge.md) 随 Yuxi 启动。请把两个示例地址换成实际 HTTPS 来源，并将 aBridge 的请求和 WebSocket 转发到 `127.0.0.1:18765`。多套部署分别设置 `YUXI_ABRIDGE_PORT`。
 
 生产 Web 端口通过 `YUXI_FRONTEND_PORT` 设置，默认 80；API 默认发布到 `127.0.0.1:6050`，管理服务端口也只绑定回环地址。具体默认值由 `docker-compose.prod.yml` 的 `ports` 定义；多套生产环境还需分别设置端口，启用 `all` profile 时包括 `YUXI_MINERU_PORT`。开发环境的端口隔离示例见[并行开发环境](../develop-guides/parallel-worktree-environments.md)。
 
@@ -307,6 +317,7 @@ worker 的 Compose 健康检查通过 `python -m yuxi.workers.health` 轻量读�
 | 端口 | 服务 | 用途 |
 | --- | --- | --- |
 | 5173 | Web | 开发 Web 界面 |
+| 18765 | aBridge | 个人设备服务，仅绑定回环地址 |
 | 5050 | API | API 和 Swagger 文档 |
 | runner 8090（容器内网） | sandbox-runner | 两种沙盒共用的内部接口，仅 API 和 Worker 访问 |
 | Cube 私网控制面/代理 | 专用 Linux/KVM 节点 | 显式选择 Cube 时由部署提供 |
@@ -378,12 +389,12 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml restart worker
 本节适用于同一版本、同一组组件版本的整套状态恢复。备份必须同时包含 PostgreSQL、MinIO、Milvus/etcd、Neo4j、Redis、用户 Workspace、Skills 来源及投影，并单独安全保存环境文件、两个应用安全密钥和镜像版本或 digest。Container 的 Home 与临时软件在容器回收后清除。显式选择 Cube 时，应用目录不包含节点磁盘和 VM Home；需要保留用户安装的软件与配置时，按[沙盒运维](./sandbox-operations.md#运维与验证)另行备份节点，保留实例身份与原挂载路径。
 
 1. 关闭外部入口，等待正在执行的 Run、待派发 Input、后台作业和沙盒命令收敛；暂停定时任务的触发来源。确认用户 VM 已空闲，按执行节点的停机规程保存节点状态。
-2. 停止 Web、API、worker 和 Runner，再停止全部本次部署的存储服务。不要复制仍在写入的 PostgreSQL、etcd、Neo4j 或对象目录。
-3. 对配置中的实际状态目录执行冷备份，保留数字属主、文件模式、符号链接和必要的扩展属性；外置共享目录或符号链接目标必须独立纳入同一批备份。保留原数据与原环境文件。
-4. 把备份解到新的空目录，核对文件摘要与数字属主。恢复环境使用同一组安全密钥；所有 bind mount、节点共享路径和实例身份必须与恢复方案一致，不能让新旧实例同时写同一目录。
-5. 用相同镜像启动存储、`app-init`、Runner、API、worker 和 Web。核对 Schema、readiness、原用户登录、会话最终结果、反馈、知识文件正文与检索、原始对象字节、图谱及用户文件；再提交一条新对话，确认恢复后的写入链路可用。
+2. 停止 Web、API、worker、Runner 和 aBridge，再停止全部本次部署的存储服务。不要复制仍在写入的 PostgreSQL、etcd、Neo4j 或对象目录。
+3. 对配置中的实际状态目录执行冷备份，保留数字属主、文件模式、符号链接和必要的扩展属性；外置共享目录或符号链接目标必须独立纳入同一批备份。同步备份 Compose 项目的 `abridge-data`、`abridge-identity`、`abridge-client`、`abridge-admin` 和 `abridge-host` 命名卷。旧部署若通过 `YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE` 挂载私钥，还须单独备份该文件。
+4. 把备份解到新的空目录，核对文件摘要与数字属主。在首次启动 `identity-init` 前恢复目标项目的命名卷和原有密钥，否则空卷会生成新凭据。所有 bind mount、节点共享路径和实例身份必须与恢复方案一致，不能让新旧实例同时写同一目录。
+5. 用相同镜像启动存储、`identity-init`、aBridge、`app-init`、Runner、API、worker 和 Web。核对 aBridge 登录和原有设备授权。核对 Schema、readiness、原用户登录、会话最终结果、反馈、知识文件正文与检索、原始对象字节、图谱及用户文件；再提交一条新对话，确认恢复后的写入链路可用。
 
-以下示例要求 `STATE_DIR` 是实际本地状态根，且其内部数据都已纳入备份。按现场环境设置绝对路径；环境文件含凭据，备份目录只允许运维身份读取。
+以下示例只处理本地状态目录和环境文件。命名卷与外置私钥位于 `STATE_DIR` 之外，需按上面的步骤另行备份和恢复。按现场环境设置绝对路径；环境文件含凭据，备份目录只允许运维身份读取。
 
 ```bash
 STATE_DIR=/absolute/path/to/yuxi-state
@@ -459,7 +470,7 @@ Compose 按 `docker/minio/Dockerfile` 构建 MinIO 镜像，从官方 GitHub Rel
 
 这张表只覆盖 Compose 的主要镜像本体，不是完整的软件物料清单，也不承诺 `latest` 镜像的内容固定。镜像还可能包含各自的基础系统和传递依赖，离线交付前要按实际 digest 核对许可证、版权声明和对应源码。
 
-如果通过 `docker/save_docker_images.sh` 或其他方式向第三方再分发包含 GPL/AGPL 软件的镜像，需要保留许可证文本和上游声明，并按对应许可证第 6 节提供匹配的完整对应源码或有效的书面源码要约。通过网络提供服务、修改 AGPL 组件或把组件集成进同一程序时，义务可能不同，不能只附一个上游链接就视为完成。
+如果向第三方再分发包含 GPL/AGPL 软件的镜像，需要保留许可证文本和上游声明，并按对应许可证第 6 节提供匹配的完整对应源码或有效的书面源码要约。通过网络提供服务、修改 AGPL 组件或把组件集成进同一程序时，义务可能不同，不能只附一个上游链接就视为完成。
 
 商业部署可以评估 Neo4j Enterprise、MinIO 商业订阅或其他兼容替代品，但这会带来新的协议、迁移和运维条件。
 

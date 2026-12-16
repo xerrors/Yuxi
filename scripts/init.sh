@@ -241,7 +241,7 @@ for name in SILICONFLOW_API_KEY WEB_SEARCH_PROVIDER DOUBAO_SEARCH_API_KEY TAVILY
     CUBE_NODE_USER_DATA_DIR CUBE_NODE_SKILL_PROJECTION_DIR \
     SANDBOX_BACKEND SANDBOX_RUNNER_TOKEN SANDBOX_RUNNER_URL SANDBOX_CONTAINER_IMAGE \
     SANDBOX_CONTAINER_IMAGE_DIGEST SANDBOX_CONTAINER_NETWORK SANDBOX_CONTAINER_UID SANDBOX_CONTAINER_GID \
-    COMPOSE_PROJECT_NAME YUXI_STATE_DIR YUXI_FRONTEND_PORT; do
+    COMPOSE_PROJECT_NAME YUXI_STATE_DIR YUXI_FRONTEND_PORT YUXI_PUBLIC_URL ABRIDGE_PUBLIC_ORIGIN YUXI_ABRIDGE_PORT; do
     if [ "${!name+x}" = x ]; then
         case "$name" in
             JWT_SECRET_KEY|API_KEY_DERIVATION_SECRET)
@@ -299,6 +299,9 @@ fi
 
 if [ "$(get_env_value YUXI_ENV)" = production ]; then
     compose_file=docker-compose.prod.yml
+    if [ -z "$(get_env_value YUXI_PUBLIC_URL)" ] || [ -z "$(get_env_value ABRIDGE_PUBLIC_ORIGIN)" ]; then
+        echo "Warning: Missing public origins default to localhost. Set YUXI_PUBLIC_URL and ABRIDGE_PUBLIC_ORIGIN to public HTTPS origins before using aBridge sign-in." >&2
+    fi
     for name in POSTGRES_PASSWORD NEO4J_PASSWORD MINIO_ACCESS_KEY MINIO_SECRET_KEY; do
         if [ -z "$(get_env_value "$name")" ]; then
             set_env_value "$name" "$(generate_hex 32)"
@@ -358,16 +361,6 @@ for image in "${images[@]}"; do
         exit 1
     fi
 done
-
-# MinIO 官方镜像已全面下架，改为从仓库内 Dockerfile 构建
-echo "🔄 Building minio and storage-init images..."
-if YUXI_ENV_FILE="$env_file" docker compose --env-file "$env_file" -f "$compose_file" build minio storage-init; then
-    echo "✅ Successfully built minio and storage-init images"
-else
-    echo "❌ Failed to build minio or storage-init image"
-    exit 1
-fi
-
 
 echo ""
 echo "🎉 Initialization complete!"

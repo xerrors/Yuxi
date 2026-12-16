@@ -49,12 +49,13 @@ class Display:
         """保存本次启动资源，不操作浏览器档案。"""
         self.home = home
         self.children = []
+        self.viewer = []
         self.lock = None
         self.number = free_display_number()
         self.environment = {"DISPLAY": f":{self.number}", "XAUTHORITY": str(home / "view.xauth")}
 
     def start(self):
-        """通过 Xserver 就绪管道启动无 TCP 的显示及 viewer。"""
+        """通过 Xserver 就绪管道启动无 TCP 的显示及窗口管理器。"""
         self.lock = os.open(self.home / "view.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,8 +122,36 @@ class Display:
             if write_fd >= 0:
                 os.close(write_fd)
 
+        self.children.append(self.spawn(["/usr/bin/openbox", "--sm-disable"]))
+
+    def spawn(self, command):
+        """显示进程只继承浏览器专用账号的环境。"""
+        return subprocess.Popen(
+            command,
+            env=dict(os.environ, **self.environment, HOME=str(self.home)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            umask=0o077,
+        )
+
+    def ensure_viewer(self):
+        """仅 Viewer 请求启动 VNC。转发进程故障不影响正在使用的 Chromium。"""
+        if self.viewer and all(child.poll() is None for child in self.viewer):
+            return
+        self.stop(self.viewer)
+        for name in ("view.rfb", "view.sock"):
+            (self.home / name).unlink(missing_ok=True)
+        try:
+            self.start_viewer()
+        except BaseException:
+            self.stop(self.viewer)
+            raise
+
+    def start_viewer(self):
+        """在当前显示上建立本地 VNC 和受控 WebSocket。"""
         for command in (
-            ["/usr/bin/openbox", "--sm-disable"],
             [
                 "/usr/bin/x11vnc",
                 "-norc",
@@ -152,28 +181,19 @@ class Display:
                 str(os.getpid()),
             ],
         ):
-            self.children.append(
-                subprocess.Popen(
-                    command,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    umask=0o077,
-                )
-            )
+            self.viewer.append(self.spawn(command))
         deadline = time.monotonic() + 10
         while not all((self.home / name).is_socket() for name in ("view.rfb", "view.sock")):
-            if time.monotonic() >= deadline or any(child.poll() is not None for child in self.children):
+            if time.monotonic() >= deadline or any(child.poll() is not None for child in self.viewer):
                 raise ViewError("viewer unavailable")
             time.sleep(0.05)
-        if any(child.poll() is not None for child in self.children):
+        if any(child.poll() is not None for child in self.viewer):
             raise ViewError("viewer unavailable")
 
-    def close(self):
-        """按 viewer、VNC、窗口管理器、Xserver 顺序回收本次进程。"""
-        for child in reversed(self.children):
+    @staticmethod
+    def stop(children):
+        """按启动的反向顺序回收子进程。"""
+        for child in reversed(children):
             if child.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGTERM)
@@ -183,7 +203,12 @@ class Display:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
-        self.children.clear()
+        children.clear()
+
+    def close(self):
+        """先关闭观看通道，再结束显示。"""
+        self.stop(self.viewer)
+        self.stop(self.children)
         if self.lock is not None:
             for name in ("view.xauth", "view.rfb", "view.sock"):
                 (self.home / name).unlink(missing_ok=True)

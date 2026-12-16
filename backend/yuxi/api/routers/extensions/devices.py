@@ -1,12 +1,12 @@
 """设备产品入口；身份与实例管理权限由后端依赖确定。"""
 
-import os
 import secrets
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 
 from yuxi.api.dependencies.auth import get_required_user, require_product_user
 from yuxi.infrastructure.http_disconnect import until_disconnected
+from yuxi.infrastructure.runtime_settings import get_secret
 from yuxi.modules.abridge.services.devices import personal_devices
 from yuxi.modules.abridge.services.personal_browser import (
     BrowserOpen,
@@ -45,7 +45,7 @@ async def authorize_sandbox_browser(
 @devices.post("/sandbox-browser/prepare", status_code=204, include_in_schema=False)
 async def prepare_hosted_browser(request: Request, body: BrowserOpen, authorization: str = Header(default="")) -> None:
     """专用服务凭据只允许 aBridge 通知已授权的会话打开。"""
-    token = os.getenv("ABRIDGE_BROWSER_HOST_TOKEN", "")
+    token = get_secret("ABRIDGE_BROWSER_HOST_TOKEN")
     if len(token) < 32 or not secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
         raise HTTPException(status_code=403, detail="浏览器宿主认证失败")
     try:

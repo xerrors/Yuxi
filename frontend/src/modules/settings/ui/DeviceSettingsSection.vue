@@ -1,5 +1,9 @@
 <template>
-  <section class="settings-page device-settings" aria-labelledby="workspace-devices-title">
+  <section
+    v-if="data?.state !== 'not_configured'"
+    class="settings-page device-settings"
+    aria-labelledby="workspace-devices-title"
+  >
     <div>
       <header class="device-header">
         <h2 id="workspace-devices-title" class="settings-section-title">我的设备</h2>
@@ -47,13 +51,7 @@
         </div>
         <template v-else-if="data">
           <a-alert
-            v-if="data.state === 'not_configured'"
-            type="info"
-            message="尚未配置设备服务，请联系管理员。"
-            show-icon
-          />
-          <a-alert
-            v-else-if="data.state === 'login_required'"
+            v-if="data.state === 'login_required'"
             type="info"
             :message="`使用 Yuxi 账户登录 aBridge，确认对 Yuxi 的连接授权后刷新设备。${grantScope}`"
             show-icon

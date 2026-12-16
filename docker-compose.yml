@@ -1,6 +1,9 @@
 # env_file 还承载用户自定义的模型配置，显式阻断沙盒连接信息向其他服务透传。
 x-no-sandbox-access: &no-sandbox-access
   ABRIDGE_BROWSER_HOST_TOKEN: ""
+  ABRIDGE_BROWSER_HOST_TOKEN_FILE: ""
+  ABRIDGE_ADMIN_TOKEN: ""
+  YUXI_OIDC_PROVIDER_CLIENT_SECRET: ""
   SANDBOX_BACKEND: ""
   SANDBOX_POSTGRES_PASSWORD: ""
   SANDBOX_POSTGRES_URL: ""
@@ -12,6 +15,20 @@ x-no-sandbox-access: &no-sandbox-access
   CUBE_TEMPLATE_ID: ""
   CUBE_NODE_USER_DATA_DIR: ""
   CUBE_NODE_SKILL_PROJECTION_DIR: ""
+
+x-identity-env: &identity-env
+  YUXI_PUBLIC_URL: &site-origin ${YUXI_PUBLIC_URL:-http://localhost:${YUXI_FRONTEND_PORT:-5173}}
+  YUXI_OIDC_PROVIDER_ENABLED: "true"
+  YUXI_OIDC_PROVIDER_ISSUER: &issuer ${YUXI_OIDC_PROVIDER_ISSUER:-}
+  YUXI_OIDC_PROVIDER_CLIENT_ID: ${YUXI_OIDC_PROVIDER_CLIENT_ID:-abridge}
+  YUXI_OIDC_PROVIDER_CLIENT_SECRET: ${YUXI_OIDC_PROVIDER_CLIENT_SECRET:-}
+  YUXI_OIDC_PROVIDER_CLIENT_SECRET_FILE: /run/abridge-client/token
+  YUXI_OIDC_PROVIDER_REDIRECT_URI: ${YUXI_OIDC_PROVIDER_REDIRECT_URI:-}
+  YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE: /run/yuxi-identity/provider.pem
+  ABRIDGE_URL: ${ABRIDGE_URL:-http://abridge:8765}
+  ABRIDGE_PUBLIC_ORIGIN: &abridge-origin ${ABRIDGE_PUBLIC_ORIGIN:-http://localhost:${YUXI_ABRIDGE_PORT:-18765}}
+  YUXI_OIDC_PROVIDER_REDIRECT_ORIGIN: *abridge-origin
+  ABRIDGE_ALLOW_INSECURE_HTTP: ${ABRIDGE_ALLOW_INSECURE_HTTP:-false}
 
 x-api-worker-env: &api-worker-env
   <<: *no-sandbox-access
@@ -64,6 +81,26 @@ x-logging: &default-logging
     max-file: "3"
 
 services:
+  identity-init:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.8.1.beta2}
+    extends:
+      file: ./docker/abridge.yml
+      service: identity-init
+    volumes:
+      - ./backend/yuxi:/app/yuxi:ro
+
+  abridge:
+    extends:
+      file: ./docker/abridge.yml
+      service: abridge
+    environment:
+      YUXI_PUBLIC_URL: *site-origin
+      ABRIDGE_OIDC_ISSUER_URL: *issuer
+      ABRIDGE_PUBLIC_ORIGIN: *abridge-origin
+
   api:
     build:
       context: .
@@ -71,7 +108,13 @@ services:
     image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.8.1.beta2}
     working_dir: /app
     user: "1000:1000"
+    group_add:
+      - "${YUXI_OIDC_PROVIDER_KEY_GID:-1000}"
     volumes:
+      # 旧部署直接挂载原私钥文件，新部署挂载自动初始化目录。
+      - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:-abridge-identity}:/run/yuxi-identity${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:+/provider.pem}:ro
+      - abridge-client:/run/abridge-client:ro
+      - abridge-host:/run/abridge-host:ro
       - ./backend/yuxi:/app/yuxi
       - type: bind
         source: ${YUXI_STATE_DIR:-./docker/volumes}/yuxi/threads
@@ -94,7 +137,9 @@ services:
       - ${YUXI_ENV_FILE:-.env}
     # region api_envs
     environment:
-      <<: *api-worker-env
+      <<: [*identity-env, *api-worker-env]
+      ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
+      ABRIDGE_BROWSER_HOST_TOKEN_FILE: /run/abridge-host/token
       YUXI_RUNTIME_DIR: /app/runtime/api
       YUXI_USER_DATA_DIR: /app/user-data
       POSTGRES_POOL_SIZE: ${API_POSTGRES_POOL_SIZE:-120}
@@ -113,6 +158,10 @@ services:
       retries: 8
       start_period: 180s
     depends_on:
+      abridge:
+        condition: service_started
+      identity-init:
+        condition: service_completed_successfully
       storage-init:
         condition: service_completed_successfully
       postgres:
@@ -131,7 +180,12 @@ services:
     image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.8.1.beta2}
     working_dir: /app
     user: "1000:1000"
+    group_add:
+      - "${YUXI_OIDC_PROVIDER_KEY_GID:-1000}"
     volumes:
+      # 旧部署直接挂载原私钥文件，新部署挂载自动初始化目录。
+      - ${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:-abridge-identity}:/run/yuxi-identity${YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE:+/provider.pem}:ro
+      - abridge-client:/run/abridge-client:ro
       - ./backend/yuxi:/app/yuxi
       - type: bind
         source: ${YUXI_STATE_DIR:-./docker/volumes}/yuxi/threads
@@ -153,7 +207,7 @@ services:
     env_file:
       - ${YUXI_ENV_FILE:-.env}
     environment:
-      <<: *api-worker-env
+      <<: [*identity-env, *api-worker-env]
       YUXI_RUNTIME_DIR: /app/runtime/worker
       YUXI_USER_DATA_DIR: /app/user-data
       ARQ_MAX_JOBS: ${ARQ_MAX_JOBS:-140}
@@ -172,6 +226,8 @@ services:
       retries: 6
       start_period: 180s
     depends_on:
+      identity-init:
+        condition: service_completed_successfully
       storage-init:
         condition: service_completed_successfully
       postgres:
@@ -494,6 +550,13 @@ services:
     networks:
       - app-network
     restart: unless-stopped
+
+volumes:
+  abridge-data:
+  abridge-identity:
+  abridge-client:
+  abridge-host:
+  abridge-admin:
 
 networks:
   # 内置 Redis 仅供可信应用进程使用。

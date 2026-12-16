@@ -29,6 +29,7 @@ with patch.object(sys, "path", [str(GUEST), *sys.path]), patch.dict(sys.modules)
     display = importlib.import_module("browser_display")
     rfb = importlib.import_module("browser_rfb")
     runtime = importlib.import_module("browser_runtime")
+    bridge = importlib.import_module("browser_abridge")
 
 VERSION = b"RFB 003.008\n"
 NEGOTIATION = VERSION + b"\x01\x01"
@@ -568,3 +569,96 @@ def test_start_reuses_existing_browser(socket_home, monkeypatch):
     """已持有就绪锁时，重复启动不会打断当前页面或重新拉起子进程。"""
     monkeypatch.setattr(runtime.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("unexpected duplicate browser"))
     runtime.start(socket_home)
+
+
+def test_shared_browser_actions_use_same_context_without_viewer_dependency(monkeypatch, tmp_path):
+    """扩展交接与状态查询复用浏览器上下文，任一操作都不需要启动 VNC。"""
+    context = object()
+    handoff = {"revision": 1}
+    calls = []
+    adapter = SimpleNamespace(
+        binding_for=lambda _: {"browser_origin": "https://bridge.example"},
+        validate_handoff=lambda home, data: data,
+        activate=lambda ctx, home, data: calls.append((ctx, home, data)),
+        describe=lambda home, ctx: calls.append((ctx, home, None)),
+    )
+    monkeypatch.setattr(bridge, "adapter", lambda: adapter)
+    for message in ({"action": "start", "handoff": handoff}, {"action": "status"}):
+        bridge.handle(message, context, tmp_path)
+    assert calls == [(context, tmp_path, handoff), (context, tmp_path, None)]
+
+
+def test_viewer_can_attach_without_extension_and_cannot_submit_handoff(tmp_path):
+    """没有扩展时仍能打开画面，授权失败不会关闭显示。"""
+    import socket
+
+    calls = []
+    stack = SimpleNamespace(ensure_viewer=lambda: calls.append("viewer"))
+    client, server = socket.socketpair()
+    with client, server:
+        client.sendall(b'{"action":"viewer"}\n')
+        runtime.dispatch(server, stack, object(), tmp_path, None)
+        assert json.loads(client.recv(128)) == {"status": "ready"}
+        client.sendall(b'{"action":"start","handoff":{}}\n')
+        with pytest.raises(view.ViewError, match="extension unavailable"):
+            runtime.dispatch(server, stack, object(), tmp_path, None)
+    assert calls == ["viewer"]
+
+
+def test_first_authorization_loads_extension_on_current_browser(monkeypatch, tmp_path):
+    """先观看无需配置或授权，交接校验通过后才在同一个上下文加载扩展。"""
+    calls = []
+    origin = "https://bridge.example"
+    handoff = {"browser_origin": origin}
+    session = SimpleNamespace(
+        send=lambda method, payload: calls.append((method, payload)),
+        detach=lambda: calls.append("detach"),
+    )
+    context = SimpleNamespace(browser=SimpleNamespace(new_browser_cdp_session=lambda: session))
+    client = SimpleNamespace(
+        binding_for=lambda _: None,
+        describe=lambda home, ctx: {"status": "unbound"},
+        validate_handoff=lambda home, data: calls.append("validate") or data,
+        prepare=lambda home, server, **options: calls.append((server, options)) or home / "extension",
+        activate=lambda ctx, home, data: calls.append((ctx, data)),
+    )
+    monkeypatch.setattr(bridge, "adapter", lambda: client)
+    args = bridge.extension_args(tmp_path)
+    assert not any(arg.startswith("--load-extension=") for arg in args)
+    assert bridge.handle({"action": "status"}, context, tmp_path) == {"status": "unbound"}
+    assert not calls
+    bridge.handle({"action": "start", "handoff": handoff}, context, tmp_path)
+    assert calls == [
+        "validate",
+        (origin, {"foreground_tabs": True, "allow_http": True}),
+        ("Extensions.loadUnpacked", {"path": str(tmp_path / "extension")}),
+        "detach",
+        (context, handoff),
+    ]
+
+
+def test_bound_browser_restores_only_its_own_extension(monkeypatch, tmp_path):
+    """已绑定的浏览器从私有资料恢复，不依赖 Viewer 提供服务地址。"""
+    origin = "https://bridge.example"
+    client = SimpleNamespace(
+        binding_for=lambda _: {"browser_origin": origin},
+        prepare=lambda home, server, **options: home / "extension" if server == origin else pytest.fail("unexpected origin"),
+    )
+    monkeypatch.setattr(bridge, "adapter", lambda: client)
+    assert bridge.extension_args(tmp_path) == [
+        f"--disable-extensions-except={tmp_path / 'extension'}",
+        f"--load-extension={tmp_path / 'extension'}",
+    ]
+
+
+def test_invalid_handoff_does_not_load_extension(monkeypatch, tmp_path):
+    """校验未通过时不写扩展目录，也不接触当前浏览器。"""
+
+    def reject(home, handoff):
+        raise ValueError("invalid handoff")
+
+    client = SimpleNamespace(binding_for=lambda _: None, validate_handoff=reject)
+    monkeypatch.setattr(bridge, "adapter", lambda: client)
+    with pytest.raises(ValueError, match="invalid handoff"):
+        bridge.handle({"action": "start", "handoff": {}}, None, tmp_path)
+    assert not list(tmp_path.iterdir())

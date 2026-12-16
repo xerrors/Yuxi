@@ -16,8 +16,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 INSTALLATION = Path("/opt/yuxi-managed-browser")
-ACCOUNT = "managed-browser"
-ACCOUNT_HOME = Path("/var/lib/yuxi-managed-browser")
+SHARED = Path("/opt/yuxi-browser/browser_abridge.py").is_file()
+ACCOUNT = "yuxi-browser" if SHARED else "managed-browser"
+ACCOUNT_HOME = Path("/var/lib/yuxi-browser" if SHARED else "/var/lib/yuxi-managed-browser")
 
 
 def install(archive: Path, checksum: str) -> None:
@@ -79,6 +80,8 @@ def _prepare_dependencies(bundle: Path) -> None:
     runpy.run_path(str(validator))["validate"](
         bundle, importlib.metadata.version("playwright")
     )
+    if SHARED and (bundle / "adapter_api").read_text().strip() != "1":
+        raise ValueError("客户端不支持共享浏览器适配器")
     existing = INSTALLATION / "chromium"
     chromium = bundle / "chromium"
     if existing.is_dir():

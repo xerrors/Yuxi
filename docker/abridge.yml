@@ -1,0 +1,67 @@
+# 开发与生产共用镜像、私有网络和凭据隔离。公开来源由各部署入口指定。
+services:
+  identity-init:
+    user: "0:0"
+    network_mode: none
+    restart: "no"
+    command: python -B -m yuxi.bootstrap.abridge
+    volumes:
+      - abridge-identity:/run/abridge-identity
+      - abridge-admin:/run/abridge-admin
+      - abridge-client:/run/abridge-client
+      - abridge-host:/run/abridge-host
+
+  abridge:
+    image: ghcr.io/xerrors/abridge:0.5.7@sha256:10c67b08da52127b8ff3f33aadce23ed90b44d986280b2d7be9c7c87029fd563
+    restart: unless-stopped
+    depends_on:
+      identity-init:
+        condition: service_completed_successfully
+    # 上游镜像只接收环境变量。显式配置优先，否则从独立只读卷加载。
+    command:
+      - sh
+      - -ec
+      - |
+        : "$${ABRIDGE_ADMIN_TOKEN:=$$(cat /run/abridge-admin/token)}"
+        : "$${ABRIDGE_BROWSER_HOST_TOKEN:=$$(cat /run/abridge-host/token)}"
+        : "$${ABRIDGE_OIDC_CLIENT_SECRET:=$$(cat /run/abridge-client/token)}"
+        export ABRIDGE_ADMIN_TOKEN ABRIDGE_BROWSER_HOST_TOKEN ABRIDGE_OIDC_CLIENT_SECRET
+        export ABRIDGE_PUBLIC_ORIGIN="$${ABRIDGE_PUBLIC_ORIGIN%/}"
+        export ABRIDGE_OIDC_ISSUER_URL="$${ABRIDGE_OIDC_ISSUER_URL:-$${YUXI_PUBLIC_URL%/}/api/auth/provider}"
+        exec node cli.js serve
+    environment:
+      ABRIDGE_DB: /data/server.db
+      ABRIDGE_BROWSER_HOST_TOKEN: ${ABRIDGE_BROWSER_HOST_TOKEN:-}
+      ABRIDGE_BROWSER_HOST_URL: http://api:5050/api/devices/sandbox-browser/prepare
+      ABRIDGE_ADMIN_TOKEN: ${ABRIDGE_ADMIN_TOKEN:-}
+      ABRIDGE_ALLOWED_HOSTS: abridge:8765
+      ABRIDGE_OIDC_CLIENT_ID: ${YUXI_OIDC_PROVIDER_CLIENT_ID:-abridge}
+      ABRIDGE_OIDC_CLIENT_SECRET: ${YUXI_OIDC_PROVIDER_CLIENT_SECRET:-}
+      # 浏览器仍使用公开 issuer；容器内发现、兑换与 JWKS 请求走私有 API 网络。
+      ABRIDGE_OIDC_BACKCHANNEL_ORIGIN: http://api:5050
+      ABRIDGE_DELEGATION_ENABLED: "true"
+      ABRIDGE_MANAGED_BROWSER_ENABLED: "true"
+      ABRIDGE_ALLOW_INSECURE_HTTP: ${ABRIDGE_ALLOW_INSECURE_HTTP:-false}
+    ports:
+      - "127.0.0.1:${YUXI_ABRIDGE_PORT:-18765}:8765"
+    volumes:
+      - abridge-data:/data
+      - abridge-admin:/run/abridge-admin:ro
+      - abridge-client:/run/abridge-client:ro
+      - abridge-host:/run/abridge-host:ro
+    networks:
+      - app-network
+    healthcheck:
+      # aBridge 部署必须支持浏览器宿主回调。
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:8765/health').then(async (response) => {
+          if (!response.ok || !(await response.json()).browser_host) process.exit(1);
+          }).catch(() => process.exit(1));
+      start_period: 10s
+      interval: 30s
+      timeout: 5s
+      retries: 3

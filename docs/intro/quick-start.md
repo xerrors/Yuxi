@@ -35,6 +35,8 @@ docker compose --profile container up --build -d
 
 ## 2. 选择沙盒并初始化
 
+两种沙盒都随 Yuxi 启动 [aBridge 设备服务](../advanced/abridge.md)，首次启动自动生成登录凭据。选择 Cube 后，默认配置支持[观看和操作沙盒浏览器](../advanced/sandbox-operations.md#打开沙盒浏览器)。如需授权 aBridge 控制浏览器，请先[配置 VM 可访问的 HTTPS 来源](../advanced/abridge.md#托管浏览器部署条件)。开发机的 `localhost` 地址在 VM 内不可用。
+
 沙盒用于智能体执行命令。选择下面一种方式，完成对应初始化即可。
 
 | 方式 | 适用场景 | 环境要求 |
@@ -83,7 +85,7 @@ Windows 下的 Docker Desktop 不支持启动 Cube。可以选择 Container；�
 ```bash
 test -e /dev/kvm && echo "KVM available"
 sudo bash docker/cube/setup-node.sh
-sudo cp docker/cube/Dockerfile.user docker/cube/browser_*.py docker/cube/build-template.sh /opt/yuxi-cube/
+sudo cp docker/cube/Dockerfile.user docker/cube/browser_*.py docker/cube/check_abridge_client.py docker/cube/build-template.sh /opt/yuxi-cube/
 sudo bash /opt/yuxi-cube/build-template.sh
 curl --fail http://127.0.0.1:3000/health
 ```
@@ -204,7 +206,7 @@ docker compose logs --tail=100 app-init api worker
 bash scripts/pull_image.sh python:3.13-slim
 ```
 
-需要代理时，先配置 Docker daemon 和构建环境使用的代理，再重试步骤 3 的启动命令。离线镜像导出可使用 `docker/save_docker_images.sh`，导出前核对所需镜像列表。
+需要代理时，先配置 Docker daemon 和构建环境使用的代理，再重试步骤 3 的启动命令。
 
 :::
 
