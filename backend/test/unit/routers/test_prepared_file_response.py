@@ -26,5 +26,5 @@ async def test_prepared_file_is_removed_when_response_body_send_fails(tmp_path, 
             raise failure("send interrupted")
 
     with pytest.raises(failure, match="send interrupted"):
-        await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+        await response({"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}, receive, send)
     assert not path.exists()

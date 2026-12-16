@@ -62,7 +62,12 @@ def test_单图时消息结构逐字节不变():
 
 
 def test_单值字符串与单元素数组构造结果一致():
-    assert build_chat_input_message("看图", "X").raw_message() == build_chat_input_message("看图", ["X"]).raw_message()
+    """两种写法的模型输入一致。LangChain 会给每条消息单独生成 id。"""
+    single = build_chat_input_message("看图", "X").raw_message()
+    listed = build_chat_input_message("看图", ["X"]).raw_message()
+    assert single.pop("id")
+    assert listed.pop("id")
+    assert single == listed
 
 
 def test_十张图全部进入模型输入且顺序保持():

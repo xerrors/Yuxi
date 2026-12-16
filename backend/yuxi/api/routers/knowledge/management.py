@@ -421,7 +421,7 @@ async def reconcile_graph_build(
 @knowledge.get("/knowledge-bases/{kb_id}/export")
 async def export_knowledge_base(
     kb_id: str,
-    format: str = Query("csv", enum=["csv", "xlsx", "md", "txt"]),
+    format: str = Query("csv", json_schema_extra={"enum": ["csv", "xlsx", "md", "txt"]}),
     include_vectors: bool = Query(False, description="是否在导出中包含向量数据"),
     current_user: User = Depends(require_knowledge_base_read),
 ):
