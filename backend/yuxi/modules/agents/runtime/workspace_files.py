@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import re
 from pathlib import PurePosixPath
 
 from deepagents.backends import CompositeBackend
@@ -19,6 +20,7 @@ from deepagents.backends.protocol import (
     ReadResult,
     WriteResult,
 )
+from deepagents.backends.utils import perform_string_replacement
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.workspace.runtime_files import MAX_FILE_BYTES, RuntimeFiles
@@ -27,6 +29,7 @@ from yuxi.modules.workspace.runtime_paths import (
     normalize_runtime_path,
     runtime_workdir_path,
 )
+from yuxi.shared.files import RASTER_IMAGE_EXTENSIONS, sniff_media_type
 
 _IMAGE_EXTENSIONS = {".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png", ".webp"}
 _DOCUMENT_EXTENSIONS = {".doc", ".docx", ".pdf", ".ppt", ".pptx", ".xls", ".xlsx"}
@@ -73,6 +76,11 @@ class WorkspaceFileBackend(BackendProtocol):
         if not str(uid).strip():
             raise ValueError("uid is required")
         self._files = RuntimeFiles(str(uid), workdir_path=workdir_path)
+        self._blob_dir = f"{runtime_workdir_path(workdir_path)}/outputs/blobs" if workdir_path else None
+
+    def _is_blob(self, path: str) -> bool:
+        parent, _, name = path.rpartition("/")
+        return parent == self._blob_dir and re.fullmatch(r"[0-9a-f]{64}", name) is not None
 
     def read(self, file_path: str, offset: int = 0, limit: int | None = 2000) -> ReadResult:
         """保持 Workspace 文本分页与图片协议。"""
@@ -84,11 +92,12 @@ class WorkspaceFileBackend(BackendProtocol):
             if suffix in _DOCUMENT_EXTENSIONS or suffix in _MEDIA_EXTENSIONS:
                 self._files.require_readable_file(path)
                 return ReadResult(error=_DOCUMENT_READ_ERROR if suffix in _DOCUMENT_EXTENSIONS else _BINARY_READ_ERROR)
-            if suffix in _IMAGE_EXTENSIONS:
-                content = self._files.read(path, _IMAGE_PREVIEW_MAX_BYTES)
+            blob = self._is_blob(path)
+            image = suffix in _IMAGE_EXTENSIONS
+            content = self._files.read(path, _IMAGE_PREVIEW_MAX_BYTES if image or blob else MAX_FILE_BYTES)
+            if image or (blob and sniff_media_type(content) in RASTER_IMAGE_EXTENSIONS):
                 return ReadResult(file_data={"content": base64.b64encode(content).decode(), "encoding": "base64"})
 
-            content = self._files.read(path)
             if b"\0" in content:
                 return ReadResult(error=_BINARY_READ_ERROR)
             try:
@@ -128,13 +137,12 @@ class WorkspaceFileBackend(BackendProtocol):
             path = normalize_runtime_path(file_path)
             scope = self._files.scope(path)
             content = self._files.workspace.read_authorized_file(scope, MAX_FILE_BYTES).decode("utf-8")
-            count = content.count(old_string)
-            if count == 0:
-                return EditResult(error=f"String not found in file: '{old_string}'")
-            if count > 1 and not replace_all:
-                return EditResult(error="String appears multiple times. Use replace_all=True to replace all occurrences.")
-            self._files.write(path, content.replace(old_string, new_string, -1 if replace_all else 1).encode(), overwrite=True)
-            return EditResult(path=path, occurrences=count if replace_all else 1)
+            result = perform_string_replacement(content, old_string, new_string, replace_all=replace_all)
+            if isinstance(result, str):
+                return EditResult(error=result)
+            updated, occurrences = result
+            self._files.write(path, updated.encode(), overwrite=True)
+            return EditResult(path=path, occurrences=occurrences)
         except Exception as exc:
             return EditResult(error=self._file_error(file_path, exc))
 
@@ -191,6 +199,8 @@ class WorkspaceFileBackend(BackendProtocol):
         results = []
         for path, content in files:
             try:
+                if not content and self._is_blob(path):
+                    raise ValueError("Empty media payload")
                 self._files.write(path, content, overwrite=True)
                 results.append(FileUploadResponse(path=path, error=None))
             except FileNotFoundError:

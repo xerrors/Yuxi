@@ -21,6 +21,7 @@ def verify_policy(root: Path) -> list[str]:
 
     update_entries = (
         ("uv", "/backend", "/backend"),
+        ("npm", "/packages/agent-demo", "/packages/agent-demo"),
         ("npm", "/packages/yuxi-cli", "/packages/yuxi-cli"),
         ("npm", "/frontend", "/frontend"),
         ("npm", "/docs", "/docs"),
@@ -47,6 +48,8 @@ def verify_policy(root: Path) -> list[str]:
         '"backend/pyproject.toml"',
         '"backend/pyproject.toml"',
         '"backend/uv.lock"',
+        '"packages/agent-demo/package.json"',
+        '"packages/agent-demo/package-lock.json"',
         '"packages/yuxi-cli/package.json"',
         '"packages/yuxi-cli/package-lock.json"',
         '"frontend/package.json"',

@@ -7,6 +7,7 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 
 import jwt
 import psycopg
@@ -311,8 +312,7 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issue
         resumed = []
         monkeypatch.setattr(cube.adapter, "state", lambda env: "running" if resumed else "paused")
         monkeypatch.setattr(cube.adapter, "resume", lambda env: resumed.append(env.sandbox_id))
-        monkeypatch.setattr(runner.app.state, "provider", cube, raising=False)
-        monkeypatch.setattr(runner.app.state, "token", "fixture-bridge-runner-token", raising=False)
+        monkeypatch.setattr(runner.app, "state", SimpleNamespace(provider=cube, token="fixture-bridge-runner-token"))
         monkeypatch.setenv("SANDBOX_RUNNER_TOKEN", "fixture-bridge-runner-token")
         app = FastAPI()
         app.add_exception_handler(DomainError, domain_error_handler)

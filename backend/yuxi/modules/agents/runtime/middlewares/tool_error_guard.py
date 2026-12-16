@@ -14,7 +14,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
 
 from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
-from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, unwrap_tool_result
+from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records, tool_image_data, unwrap_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +70,9 @@ class ToolErrorGuardMiddleware(AgentMiddleware):
         output = unwrap_tool_result(result, tool_call_id=call_id)
         # 失败优先使用最终错误，避免再次解析已被中间件处理的无效原始 Command。
         if isinstance(output, ToolMessage) and output.status == "success":
-            # 图片落盘只追加保存注记。带路径的结果必须原样发布，不能换回压缩前正文。
-            if not output.additional_kwargs.get(SAVED_MEDIA_KEY):
-                original = unwrap_tool_result(observation.output, tool_call_id=call_id)
-                if isinstance(original, ToolMessage) and original.status == "success":
-                    output = original
+            original = unwrap_tool_result(observation.output, tool_call_id=call_id)
+            if isinstance(original, ToolMessage) and original.status == "success":
+                output = _public_tool_output(output, original)
         self._emit_tool_event(request, "tool-finished" if observation.started else "tool-result", output=output)
 
     @staticmethod
@@ -107,6 +105,25 @@ class ToolErrorGuardMiddleware(AgentMiddleware):
         logger.warning("[tool-error-guard] 工具 %s 执行异常：%s", name, error_type)
         content = f"工具 {name} 执行失败：{error_type}\n{_ERROR_HINT}"
         return ToolMessage(content=content, name=name, tool_call_id=tool_call_id, status="error")
+
+
+def _public_tool_output(output: ToolMessage, original: ToolMessage) -> ToolMessage:
+    """已有预览路径的图片只发布引用，其他图片用工具原文回填，不修改 checkpoint。"""
+    if not output.additional_kwargs.get(SAVED_MEDIA_KEY):
+        return original
+    if not isinstance(output.content, list) or not isinstance(original.content, list):
+        return output
+    saved = dict(iter_saved_image_records(output))
+    blocks = list(output.content)
+    # 长文本裁剪会把预览移到最前面，图片的相对顺序不变。
+    images = (part for part in original.content if isinstance(part, dict) and part.get("type") in {"image", "image_url"})
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict) or block.get("type") not in {"image", "image_url"}:
+            continue
+        raw = next(images, None)
+        if index not in saved and raw and raw.get("type") == "image" and tool_image_data(raw):
+            blocks[index] = raw
+    return output.model_copy(update={"content": blocks})
 
 
 class _ToolObservation(BaseCallbackHandler):

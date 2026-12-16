@@ -7,6 +7,12 @@ updates:
     open-pull-requests-limit: 0
 
   - package-ecosystem: npm
+    directory: /packages/agent-demo
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: npm
     directory: /packages/yuxi-cli
     schedule:
       interval: weekly

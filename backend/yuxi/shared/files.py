@@ -81,6 +81,9 @@ def detect_media_type(path: str, raw_content: bytes | None = None) -> str:
     return mimetypes.guess_type(path)[0] or fallback_media_types.get(suffix, "application/octet-stream")
 
 
+RASTER_IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+
+
 def sniff_media_type(raw_content: bytes) -> str | None:
     """仅按内容签名识别常见媒体，未知格式返回空值。"""
     head = raw_content[: 16 * 1024]

@@ -17,6 +17,7 @@ from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.runtime_files import MAX_FILE_BYTES
 from yuxi.modules.workspace.runtime_paths import normalize_artifact_path, runtime_workdir_path, workspace_scope_from_runtime_path
 from yuxi.modules.workspace.workdir import Workdir
+from yuxi.shared.files import RASTER_IMAGE_EXTENSIONS, sniff_media_type
 
 _OCR_OUTPUT_DIR_NAME = "ocr"
 _OCR_PREVIEW_LIMIT = 1200
@@ -78,6 +79,12 @@ async def ocr_parse_file(file_path: str, runtime: ToolRuntime, ocr_engine: str |
             )
         except ValueError as exc:
             raise ValueError(f"文件不存在或不是普通文件: {source_virtual_path}") from exc
+        if not suffix:
+            # Deep Agents 按内容哈希存储图片，解析器需要带扩展名的临时文件。
+            with open(source_temp, "rb") as source:
+                extension = RASTER_IMAGE_EXTENSIONS.get(sniff_media_type(source.read(32)))
+            if extension:
+                source_temp = str(Path(source_temp).rename(source_temp + extension))
         result = await parse(source_temp, Path(directory) / "parsed", params={"ocr_engine": engine})
         base_name = _safe_ocr_output_stem(PurePosixPath(source_virtual_path))
         output_directory = f"/outputs/{_OCR_OUTPUT_DIR_NAME}/{base_name}_{uuid4().hex}"
