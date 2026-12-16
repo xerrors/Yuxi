@@ -9,12 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from websockets.exceptions import WebSocketException
 
-from yuxi.modules.sandbox.cube.browser_viewer import CubeBrowser
+from yuxi.modules.sandbox.cube.browser_viewer import CubeBrowser, authenticate_viewer
 from yuxi.modules.sandbox.viewer import ConnectionState, connect_viewer, relay
 from yuxi.shared.errors import DomainError, StateConflictError, UpstreamError
 
 router = APIRouter(prefix="/v1/browser-viewer")
-_HEARTBEAT_SECONDS = 4
+_ACTIVITY_SECONDS = 4
 UserId = Annotated[str, Query(min_length=1, max_length=128)]
 
 
@@ -25,10 +25,6 @@ class ViewerUser(BaseModel):
     uid: str = Field(min_length=1, max_length=128)
 
 
-class ViewerControl(ViewerUser, ConnectionState):
-    """每次操作同时校验本人、原 VM 和已连接的来宾窗口。"""
-
-
 @router.get("")
 def status(request: Request, uid: UserId) -> dict:
     """只读状态，既不创建也不唤醒沙盒。"""
@@ -37,7 +33,7 @@ def status(request: Request, uid: UserId) -> dict:
     except StateConflictError as exc:
         if exc.code == "browser_view_not_ready":
             return {"status": "stopped"}
-        if exc.code in {"browser_view_requires_cube", "browser_view_upgrade_required"}:
+        if exc.code == "browser_view_requires_cube":
             return {"status": "unsupported"}
         return {"status": "unavailable"}
     except UpstreamError:
@@ -50,63 +46,47 @@ def start(request: Request, body: ViewerUser) -> dict:
     return CubeBrowser.current(request.app.state.provider, body.uid).runtime("start")
 
 
-@router.post("/control")
-def control(request: Request, body: ViewerControl) -> dict:
-    """切换当前连接的输入，不改变浏览器进程或其他程序的状态。"""
-    browser = CubeBrowser.current(request.app.state.provider, body.uid)
-    view = browser.view("takeover" if body.input_enabled else "release", body.connection_id)
-    if view.input_enabled != body.input_enabled:
-        raise UpstreamError("未确认浏览器输入状态", code="browser_view_unavailable")
-    return browser.public_state(view)
-
-
-async def _heartbeat(browser: CubeBrowser, connection_id: str) -> None:
-    """来宾租约为 15 秒。仅短时传输故障允许重试一次，实例或身份变化立即断流。"""
-    retry = False
+async def _maintain(browser: CubeBrowser) -> None:
+    """WebSocket 自行检测失联，每轮只原子刷新一次原 VM。"""
     while True:
-        await asyncio.sleep(1 if retry else _HEARTBEAT_SECONDS)
-        try:
-            async with asyncio.timeout(4):
-                await asyncio.to_thread(browser.view, "heartbeat", connection_id)
-            retry = False
-        except (TimeoutError, UpstreamError):
-            if retry:
-                raise
-            retry = True
+        await asyncio.sleep(_ACTIVITY_SECONDS)
+        async with asyncio.timeout(5):
+            await asyncio.to_thread(browser.touch)
 
 
 @router.websocket("/view")
-async def stream(websocket: WebSocket, uid: UserId) -> None:
-    """首帧仅发布公开连接状态，后续只中转有界的二进制 RFB 帧。"""
+async def stream(websocket: WebSocket, uid: UserId, takeover: str | None = Query(default=None, pattern="^[a-f0-9]{64}$")) -> None:
+    """模式只在握手时决定，显示就绪且代次仍一致才发布连接。"""
     await websocket.accept()
     streaming = False
-    connection_id = None
+    code = 1011
     try:
         async with asyncio.timeout(12):
             browser = await asyncio.to_thread(CubeBrowser.current, websocket.app.state.provider, uid)
-            view = await asyncio.to_thread(browser.view, "connect")
-            connection_id = browser.public_state(view)["connection_id"]
-            uri, headers = await asyncio.to_thread(browser.endpoint)
-        async with connect_viewer(uri, view.token, headers) as upstream:
-            # 在发布第一帧前复核整个握手期间是否已重建、暂停或被另一窗口替换。
-            async with asyncio.timeout(5):
-                current = await asyncio.to_thread(browser.view, "heartbeat", connection_id)
-            await websocket.send_json(browser.public_state(current))
-            streaming = True
-            await relay(websocket, upstream, lambda: _heartbeat(browser, connection_id))
+            if takeover is not None and takeover != browser.identity:
+                raise StateConflictError("原浏览器已更换", code="browser_view_changed")
+            uri, headers, key = await asyncio.to_thread(browser.endpoint)
+        async with connect_viewer(uri, None, headers) as upstream:
+            async with asyncio.timeout(6):
+                await authenticate_viewer(upstream, key, takeover is not None)
+                banner = await upstream.recv()
+                if not isinstance(banner, bytes) or not banner:
+                    raise ValueError
+                await asyncio.to_thread(browser.touch)
+                state = ConnectionState(identity=browser.identity, input_enabled=takeover is not None)
+                await websocket.send_json(state.model_dump())
+                await websocket.send_bytes(banner)
+                streaming = True
+            code = await relay(websocket, upstream, lambda: _maintain(browser))
     except WebSocketDisconnect:
         return
     except (DomainError, OSError, ValueError, WebSocketException, TimeoutError) as exc:
         if not streaming:
-            error = exc if isinstance(exc, DomainError) else UpstreamError("浏览器连接失败", code="browser_view_unavailable")
+            # 无监听或显示服务启动失败时，让用户显式启动或修复，不在重连时唤醒 VM。
+            reason = exc.code if isinstance(exc, DomainError) else "browser_view_not_ready"
             with suppress(WebSocketDisconnect):
-                await websocket.send_json({"error": {"code": error.code, "message": error.message}})
+                await websocket.send_json({"error": {"code": reason}})
     finally:
         if websocket.application_state == WebSocketState.CONNECTED:
             with suppress(WebSocketDisconnect):
-                await websocket.close()
-        if connection_id:
-            # 断开先撤销输入。来宾也会在 WS 断流或心跳过期时释放按下状态。
-            with suppress(DomainError, TimeoutError):
-                async with asyncio.timeout(4):
-                    await asyncio.to_thread(browser.view, "disconnect", connection_id)
+                await websocket.close(code=code)

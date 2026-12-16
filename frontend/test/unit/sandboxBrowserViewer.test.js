@@ -31,7 +31,7 @@ async function mountBrowser(t) {
     emit(type, data) {
       if (type === 'open') this.readyState = 1
       this[`on${type}`]?.({ data })
-      this.dispatchEvent(new Event(type))
+      this.dispatchEvent(Object.assign(new Event(type), { code: data }))
     }
   }
   class Viewer extends EventTarget {
@@ -54,11 +54,10 @@ async function mountBrowser(t) {
       this.socket.close()
     }
   }
-  let reply = (payload) => payload
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = options.body ? JSON.parse(options.body) : undefined
     requests.push({ url, body, options })
-    return Response.json(url.endsWith('/control') ? await reply(body) : { status: 'ready' })
+    return Response.json({ status: 'ready' })
   })
   const previousWindow = globalThis.window
   const previousSocket = globalThis.WebSocket
@@ -184,7 +183,10 @@ async function mountBrowser(t) {
     socket.emit('open')
     socket.emit(
       'message',
-      JSON.stringify({ connection_id: 'view.' + sockets.length, input_enabled: false })
+      JSON.stringify({
+        identity: 'a'.repeat(64),
+        input_enabled: Boolean(JSON.parse(socket.sent[0]).takeover)
+      })
     )
     if (connected) viewers.at(-1).dispatchEvent(new Event('connect'))
     await settle()
@@ -200,9 +202,6 @@ async function mountBrowser(t) {
     settle,
     click,
     hasAction: () => Boolean(find(host, (node) => node.type === 'button')),
-    setReply: (fn) => {
-      reply = fn
-    },
     tick: async (milliseconds) => {
       t.mock.timers.tick(milliseconds)
       await settle()
@@ -210,38 +209,27 @@ async function mountBrowser(t) {
   }
 }
 
-test('首帧认证后只读，获准后接管，停止时立即关闭输入并保留画面', async (t) => {
+test('默认只读，接管与停止都重连，停止操作无需等只读连接成功', async (t) => {
   const view = await mountBrowser(t)
-  const rfb = await view.ready()
-  assert.equal(view.requests.length, 0)
+  const original = await view.ready()
   assert.equal(view.sockets[0].url, 'wss://yuxi.example/api/user/sandbox/browser/view')
-  assert.deepEqual(view.sockets[0].sent.map(JSON.parse), [{ token: 'fixture-token' }])
+  assert.deepEqual(JSON.parse(original.socket.sent[0]), { token: 'fixture-token' })
+  assert.equal(original.socket.sent.length, 1)
+  assert.equal(original.viewOnly, true)
   const frame = new Uint8Array([82, 70, 66]).buffer
-  view.sockets[0].emit('message', frame)
-  assert.deepEqual(rfb.frames, [frame])
-  const pending = Promise.withResolvers()
-  view.setReply(() => pending.promise)
+  original.socket.emit('message', frame)
+  assert.deepEqual(original.frames, [frame])
   await view.click('操作浏览器')
-  assert.equal(rfb.viewOnly, true)
-  assert.equal(rfb.focusCount, 0)
-  pending.resolve({ connection_id: 'view.1', input_enabled: true })
-  await view.settle()
-  assert.equal(rfb.viewOnly, false)
-  assert.equal(rfb.focusCount, 1)
-  const release = Promise.withResolvers()
-  view.setReply(() => release.promise)
+  assert.equal(original.disconnected, true)
+  const control = await view.ready()
+  assert.equal(JSON.parse(control.socket.sent[0]).takeover, 'a'.repeat(64))
+  assert.equal(control.viewOnly, false)
+  assert.equal(control.focusCount, 1)
   await view.click('停止操作')
-  assert.equal(rfb.viewOnly, true)
-  release.resolve({ connection_id: 'view.1', input_enabled: false })
-  await view.settle()
-  assert.equal(rfb.disconnected, false)
-  assert.deepEqual(
-    view.requests.map((request) => request.body),
-    [
-      { connection_id: 'view.1', input_enabled: true },
-      { connection_id: 'view.1', input_enabled: false }
-    ]
-  )
+  assert.equal(control.disconnected, true)
+  assert.equal(control.viewOnly, true)
+  assert.equal((await view.ready()).viewOnly, true)
+  assert.deepEqual(view.requests, [])
 })
 
 test('直接打开不支持 Cube 的独立页面时停止连接，不提供启动或重连操作', async (t) => {
@@ -274,38 +262,42 @@ test('浏览器尚未启动时等待用户确认，空闲后自动停止操作',
   assert.equal(view.requests.length, 0)
   await view.click('连接浏览器')
   assert.equal(view.requests[0].url, '/api/user/sandbox/browser/start')
-  const rfb = await view.ready()
+  await view.ready()
   await view.click('操作浏览器')
-  await view.tick(90000)
-  assert.equal(rfb.viewOnly, true)
-  assert.deepEqual(view.requests.at(-1).body, { connection_id: 'view.2', input_enabled: false })
+  const control = await view.ready()
+  control.socket.emit('close', 4001)
+  await view.settle()
+  assert.equal(control.disconnected, true)
+  assert.equal((await view.ready()).viewOnly, true)
 })
 
 test('隐藏后关闭连接，迟到的接管确认不能启用新连接，身份变化后断开', async (t) => {
   const view = await mountBrowser(t)
-  const rfb = await view.ready()
-  const pending = Promise.withResolvers()
-  view.setReply(() => pending.promise)
+  await view.ready()
   await view.click('操作浏览器')
+  const pending = await view.ready({ connected: false })
   view.props.active = false
   await view.settle()
-  assert.equal(rfb.disconnected, true)
+  assert.equal(pending.disconnected, true)
   view.props.active = true
   await view.settle()
   await view.click('重新连接')
   const fresh = await view.ready()
-  pending.resolve({ connection_id: 'view.1', input_enabled: true })
-  await view.settle()
+  pending.dispatchEvent(new Event('connect'))
   assert.equal(fresh.viewOnly, true)
   view.user.token = ''
   assert.equal(fresh.disconnected, true)
 })
 
-test('来自其他观看连接的控制回执不能打开输入', async (t) => {
+test('另一实例的接管确认不会启用输入，手动重连恢复只读', async (t) => {
   const view = await mountBrowser(t)
-  const rfb = await view.ready()
-  view.setReply(() => ({ connection_id: 'view.other', input_enabled: true }))
+  await view.ready()
   await view.click('操作浏览器')
-  assert.equal(rfb.viewOnly, true)
-  assert.equal(rfb.disconnected, true)
+  const socket = view.sockets.at(-1)
+  socket.emit('open')
+  socket.emit('message', JSON.stringify({ identity: 'b'.repeat(64), input_enabled: true }))
+  await view.settle()
+  assert.equal(socket.readyState, 3)
+  await view.click('重新连接')
+  assert.equal((await view.ready()).viewOnly, true)
 })

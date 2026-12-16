@@ -90,8 +90,6 @@ async def test_browser_transport_rejects_stale_ids_and_untrusted_actions(monkeyp
     node = CubeSandboxProvider(repository=SimpleNamespace(registered_sandbox=lambda uid: row.copy()))
 
     def run_guest_program(uid, generation, **options):
-        if options["command"] == "/usr/bin/test":
-            return 1, b""
         seen.append((uid, generation, options["arguments"][-1], options["owner"]))
         return 1, b'{"status":"running"}'
 
@@ -129,28 +127,6 @@ async def test_browser_transport_rejects_stale_ids_and_untrusted_actions(monkeyp
             await client.browser_status(target)
         assert changed.value.code == "sandbox_changed"
         assert seen == [("owner", 1, "status", owner)]
-
-
-async def test_browser_status_reports_legacy_template_without_service_account(monkeypatch):
-    """旧模板缺少专用账号时，允许用普通账号只读探测客户端是否存在。"""
-    row = {"generation": 1, "sandbox_id": "old-template", "state": "running"}
-    node = CubeSandboxProvider(repository=SimpleNamespace(registered_sandbox=lambda uid: row.copy()))
-
-    def run_guest_program(uid, generation, *, user, command, arguments, **options):
-        if user == "managed-browser":
-            raise UpstreamError("来宾程序未启动", code="sandbox_service_unavailable")
-        assert user == "user" and command == "/usr/bin/test" and arguments[0] in ("-f", "-x")
-        return 1, b""
-
-    monkeypatch.setattr(node, "run_guest_program", run_guest_program)
-    monkeypatch.setattr(runner.app.state, "token", _TOKEN, raising=False)
-    monkeypatch.setattr(runner.app.state, "provider", node, raising=False)
-    async with serve_http(runner.app) as service:
-        client = SandboxClient(base_url=str(service.base_url), token=_TOKEN)
-        instance = await client.inspect_browser("owner")
-        with pytest.raises(StateConflictError) as unsupported:
-            await client.browser_status(BrowserRequest(uid="owner", identity=instance.identity, owner=None))
-        assert unsupported.value.code == "sandbox_service_unsupported"
 
 
 async def test_read_only_browser_lookup_distinguishes_unsupported_and_uncreated(monkeypatch):

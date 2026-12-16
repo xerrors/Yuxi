@@ -61,7 +61,7 @@ async def viewer(monkeypatch, viewer_runner):
 
 
 async def test_view_and_control_own_window(viewer):
-    """画面与输入走同一连接，停止操作仍可观看，其他用户不能复用连接。"""
+    """模式切换重新握手，拒绝跨身份接管，空闲断开码传递至页面。"""
     http = viewer.http
     viewer.runner.state.started = False
     assert (await http.get(BASE, headers=viewer.headers)).json() == {"status": "stopped"}
@@ -73,19 +73,23 @@ async def test_view_and_control_own_window(viewer):
     async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
         await ws.send(json.dumps({"token": viewer.token}))
         ready = json.loads(await ws.recv())
-        assert set(ready) == {"connection_id", "input_enabled"} and ready["input_enabled"] is False
+        assert set(ready) == {"identity", "input_enabled"} and not ready["input_enabled"]
         assert await ws.recv() == b"RFB 003.008\n"
-        body = {**ready, "input_enabled": True}
-        assert (await http.post(BASE + "/control", headers=viewer.other, json=body)).status_code == 409
-        assert (await http.post(BASE + "/control", headers=viewer.headers, json={**body, "uid": "other"})).status_code == 422
-        assert not viewer.runner.state.input_enabled
-        for expected in (body, ready):
-            response = await http.post(BASE + "/control", headers=viewer.headers, json=expected)
-            assert response.json() == expected
-            assert viewer.runner.state.input_enabled is expected["input_enabled"]
-            await ws.send(b"frame")
-            assert await ws.recv() == b"frame"
+        assert (await http.post(BASE + "/control", headers=viewer.headers, json={})).status_code == 404
     await asyncio.wait_for(viewer.runner.state.disconnected.wait(), 3)
+    async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
+        await ws.send(json.dumps({"token": viewer.other["Authorization"].split()[1], "takeover": ready["identity"]}))
+        assert "error" in json.loads(await ws.recv())
+    async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
+        await ws.send(json.dumps({"token": viewer.token, "takeover": ready["identity"]}))
+        assert json.loads(await ws.recv()) == {**ready, "input_enabled": True}
+        assert await ws.recv() == b"RFB 003.008\n"
+        assert viewer.runner.state.input_enabled
+        await ws.send(b"idle")
+        with pytest.raises(ConnectionClosed) as closed:
+            await ws.recv()
+        assert closed.value.rcvd.code == 4001
+    assert viewer.runner.calls == [{"action": "status"}, {"action": "start"}]
 
 
 async def test_revoke_during_stream(viewer):
@@ -94,8 +98,10 @@ async def test_revoke_during_stream(viewer):
         await ws.send(json.dumps({"token": viewer.token}))
         ready = json.loads(await ws.recv())
         assert await ws.recv() == b"RFB 003.008\n"
-        body = {**ready, "input_enabled": True}
-        assert (await viewer.http.post(BASE + "/control", headers=viewer.headers, json=body)).status_code == 200
+    async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
+        await ws.send(json.dumps({"token": viewer.token, "takeover": ready["identity"]}))
+        assert json.loads(await ws.recv())["input_enabled"]
+        assert await ws.recv() == b"RFB 003.008\n"
         async with viewer.runner.sessions() as db:
             await LoginSessionRepository(db).revoke_token(viewer.token, utc_now() + timedelta(minutes=10))
             await db.commit()

@@ -285,37 +285,6 @@ class CubeSandboxProvider:
             raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
         return self._reference(row)
 
-    def run_on_running_instance(
-        self,
-        uid: str,
-        expected: tuple[int, str],
-        *,
-        user: str,
-        command: str,
-        arguments: list[str],
-        timeout: float,
-        stdin_data: bytes | None = None,
-        touch_idle: bool = False,
-    ) -> tuple[int, bytes]:
-        """观看期间不长期持有环境锁。只在原实例上执行，操作前后均核对代次。"""
-        check_instance = partial(self.running_environment, uid, expected)
-        result = self._execute_guest_program(
-            check_instance(),
-            user=user,
-            command=command,
-            arguments=arguments,
-            timeout=timeout,
-            stdin_data=stdin_data,
-            before_start=check_instance,
-        )
-        if touch_idle and result[0] == 0:
-            with self.repository.connect() as connection:
-                if not self.repository.touch_running_environment(connection, uid, expected):
-                    raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
-        else:
-            check_instance()
-        return result
-
     def _live_state(self, row: dict) -> str | None:
         """只有控制面确认原实例已删除才返回空，失联时禁止据此重建。"""
         try:

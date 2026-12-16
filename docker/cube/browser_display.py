@@ -14,7 +14,10 @@ import sys
 import time
 from pathlib import Path
 
-from browser_rfb import ViewError
+
+class ViewError(Exception):
+    """浏览器或显示未就绪。"""
+
 
 X11_LOCK_DIRECTORY = Path("/tmp")
 X11_SOCKET_DIRECTORY = Path("/tmp/.X11-unix")
@@ -63,8 +66,7 @@ class Display:
             os.close(self.lock)
             self.lock = None
             raise ViewError("display already running") from None
-        for name in ("view.xauth", "view.rfb", "view.sock"):
-            (self.home / name).unlink(missing_ok=True)
+        (self.home / "view.xauth").unlink(missing_ok=True)
 
         # FamilyWild 避免主机名差异；cookie 只写私有文件，不放命令行或日志。
         fields = [b"", str(self.number).encode(), b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16)]
@@ -136,59 +138,33 @@ class Display:
             umask=0o077,
         )
 
-    def ensure_viewer(self):
-        """仅 Viewer 请求启动 VNC。转发进程故障不影响正在使用的 Chromium。"""
-        if self.viewer and all(child.poll() is None for child in self.viewer):
+    def viewing(self):
+        """就绪确认后，转发进程存活才表示可以连接。"""
+        return bool(self.viewer and self.viewer[0].poll() is None)
+
+    def ensure_viewer(self, key):
+        """只在显式启动时装配常驻转发进程，密钥和就绪回执均走私有管道。"""
+        if self.viewing():
             return
         self.stop(self.viewer)
-        for name in ("view.rfb", "view.sock"):
-            (self.home / name).unlink(missing_ok=True)
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).with_name("browser_view.py")), str(os.getpid())],
+            env=dict(os.environ, **self.environment, HOME=str(self.home)),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.viewer.append(process)
         try:
-            self.start_viewer()
+            with process.stdin, process.stdout:
+                process.stdin.write(key)
+                process.stdin.flush()
+                if not select.select([process.stdout], [], [], 8)[0] or process.stdout.read(1) != b"1":
+                    raise ViewError("viewer unavailable")
         except BaseException:
             self.stop(self.viewer)
             raise
-
-    def start_viewer(self):
-        """在当前显示上建立本地 VNC 和受控 WebSocket。"""
-        for command in (
-            [
-                "/usr/bin/x11vnc",
-                "-norc",
-                "-display",
-                self.environment["DISPLAY"],
-                "-auth",
-                self.environment["XAUTHORITY"],
-                "-rfbport",
-                "0",
-                "-unixsock",
-                str(self.home / "view.rfb"),
-                "-nopw",
-                "-forever",
-                "-shared",
-                "-nosel",
-                "-no6",
-                "-rfbportv6",
-                "0",
-                "-rfbversion",
-                "3.8",
-            ],
-            [
-                sys.executable,
-                "-I",
-                str(Path(__file__).with_name("browser_view.py")),
-                "serve",
-                str(os.getpid()),
-            ],
-        ):
-            self.viewer.append(self.spawn(command))
-        deadline = time.monotonic() + 10
-        while not all((self.home / name).is_socket() for name in ("view.rfb", "view.sock")):
-            if time.monotonic() >= deadline or any(child.poll() is not None for child in self.viewer):
-                raise ViewError("viewer unavailable")
-            time.sleep(0.05)
-        if any(child.poll() is not None for child in self.viewer):
-            raise ViewError("viewer unavailable")
 
     @staticmethod
     def stop(children):
@@ -210,7 +186,6 @@ class Display:
         self.stop(self.viewer)
         self.stop(self.children)
         if self.lock is not None:
-            for name in ("view.xauth", "view.rfb", "view.sock"):
-                (self.home / name).unlink(missing_ok=True)
+            (self.home / "view.xauth").unlink(missing_ok=True)
             os.close(self.lock)
             self.lock = None

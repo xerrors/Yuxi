@@ -4,7 +4,7 @@ import { getApiToken } from './auth_context'
 const root = '/api/user/sandbox/browser'
 
 /** 首帧认证后立即交给 noVNC，避免在异步回调期间遗漏第一个 RFB 帧。 */
-function openViewer({ onReady, onError }) {
+function openViewer({ takeover, onReady, onError, onIdle }) {
   const token = getApiToken()
   if (!token) throw new Error('请先登录后连接浏览器')
   const url = new URL(`${root}/view`, window.location.origin)
@@ -12,7 +12,7 @@ function openViewer({ onReady, onError }) {
   const socket = new WebSocket(url.href)
   socket.binaryType = 'arraybuffer'
   let closed = false
-  const timeout = setTimeout(() => fail('浏览器连接超时，请重新连接'), 35000)
+  const timeout = setTimeout(() => fail('浏览器连接超时，请重新连接'), 45000)
 
   function disconnect() {
     if (closed) return
@@ -32,7 +32,12 @@ function openViewer({ onReady, onError }) {
   function handleError() {
     fail('浏览器观看连接失败，请重新连接')
   }
-  function handleClose() {
+  function handleClose(event) {
+    if (!closed && takeover && event.code === 4001) {
+      disconnect()
+      onIdle()
+      return
+    }
     fail('浏览器观看已断开，请重新连接')
   }
 
@@ -41,7 +46,7 @@ function openViewer({ onReady, onError }) {
       fail('登录身份已变化，请重新连接')
       return
     }
-    socket.send(JSON.stringify({ token }))
+    socket.send(JSON.stringify({ token, takeover }))
   }
   socket.onmessage = (event) => {
     try {
@@ -51,16 +56,17 @@ function openViewer({ onReady, onError }) {
         return
       }
       if (
-        typeof data?.connection_id !== 'string' ||
-        !data.connection_id ||
-        data.input_enabled !== false
+        typeof data?.identity !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(data.identity) ||
+        data.input_enabled !== Boolean(takeover) ||
+        (takeover && data.identity !== takeover)
       ) {
         fail('浏览器状态响应无效，请重新连接')
         return
       }
       clearTimeout(timeout)
       socket.onmessage = null
-      onReady(socket, data.connection_id)
+      onReady(socket, data.identity)
     } catch {
       fail('浏览器握手响应无效，请重新连接')
     }
@@ -70,17 +76,7 @@ function openViewer({ onReady, onError }) {
   return { disconnect }
 }
 
-/** 确认当前连接的输入状态，不能把过期连接的应答用于新窗口。 */
-async function setInput(connectionId, enabled, options) {
-  const body = { connection_id: connectionId, input_enabled: enabled }
-  const result = await apiPost(`${root}/control`, body, options)
-  if (result?.connection_id !== connectionId || result.input_enabled !== enabled) {
-    throw new Error('浏览器观看连接已失效，请重新连接')
-  }
-}
-
 export const sandboxBrowserApi = {
   start: (options) => apiPost(`${root}/start`, {}, options),
-  openViewer,
-  setInput
+  openViewer
 }

@@ -45,24 +45,15 @@
           {{ statusText }}
         </span>
         <a-button
-          v-if="!writable && controlBusy !== 'release'"
+          v-if="!writable"
           shape="round"
           type="primary"
-          :disabled="phase !== 'ready' || Boolean(controlBusy)"
-          :loading="controlBusy === 'takeover'"
-          @click="control(true)"
+          :disabled="phase !== 'ready'"
+          @click="connect(false, identity)"
         >
           操作浏览器
         </a-button>
-        <a-button
-          v-else
-          shape="round"
-          :disabled="Boolean(controlBusy)"
-          :loading="controlBusy === 'release'"
-          @click="control(false)"
-        >
-          停止操作
-        </a-button>
+        <a-button v-else shape="round" @click="connect()"> 停止操作 </a-button>
       </div>
       <a-button
         v-if="canFullscreen"
@@ -82,7 +73,7 @@
         shape="circle"
         title="断开观看"
         aria-label="断开观看"
-        @click="disconnect"
+        @click="disconnect()"
       >
         <template #icon><Unplug :size="16" aria-hidden="true" /></template>
       </a-button>
@@ -91,7 +82,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   Eye,
   Globe,
@@ -115,7 +106,6 @@ const screen = ref(null)
 const screenRatio = ref(1360 / 900)
 const phase = ref('idle')
 const error = ref('')
-const controlBusy = ref('')
 const provisioning = ref(false)
 const requiresConnection = ref(false)
 const requiresCube = ref(false)
@@ -126,20 +116,14 @@ const idleTitle = computed(() => {
   return requiresConnection.value ? '浏览器未就绪' : '观看已断开'
 })
 const statusText = computed(() => {
-  if (controlBusy.value === 'release') return '正在停止操作'
-  if (controlBusy.value === 'takeover') return '正在准备操作'
   return writable.value ? '正在操作浏览器' : '仅观看'
 })
 let generation = 0
 let transport = null
 let rfb = null
-let connectionId = null
-let idleTimer = null
+let identity
 let connectDeadline = null
 let requestAbort = null
-const IDLE_RELEASE_MS = 90000
-const INPUT_EVENTS = ['pointermove', 'pointerdown', 'keydown', 'wheel']
-
 function syncFullscreen() {
   fullscreen.value = document.fullscreenElement === panel.value
 }
@@ -153,17 +137,9 @@ async function toggleFullscreen() {
   }
 }
 
-/** 操作屏幕时重置计时，空闲后主动恢复仅观看。 */
-function armIdleRelease() {
-  if (!writable.value) return
-  clearTimeout(idleTimer)
-  idleTimer = setTimeout(() => void control(false), IDLE_RELEASE_MS)
-}
-
 /** 先关闭本地输入并使旧回调失效，断流后由沙盒释放已按下的键鼠。 */
-function disconnect() {
+function disconnect(keepFullscreen = false) {
   generation += 1
-  clearTimeout(idleTimer)
   clearTimeout(connectDeadline)
   requestAbort?.abort()
   requestAbort = null
@@ -176,20 +152,19 @@ function disconnect() {
   }
   transport?.disconnect()
   transport = null
-  connectionId = null
+  identity = undefined
   phase.value = 'idle'
-  controlBusy.value = ''
   provisioning.value = false
   requiresConnection.value = false
   requiresCube.value = false
   error.value = ''
-  if (fullscreen.value) void document.exitFullscreen().catch(() => {})
+  if (!keepFullscreen && fullscreen.value) void document.exitFullscreen().catch(() => {})
 }
 
 /** 初次打开仅观看，只有明确按钮操作才创建或唤醒浏览器。 */
-async function connect(provision = false) {
+async function connect(provision = false, takeover) {
   if (!props.active || unsupported) return
-  disconnect()
+  disconnect(true)
   const currentGeneration = generation
   const current = () => generation === currentGeneration && props.active
   const fail = (message, needsConnection = false, code = '') => {
@@ -214,9 +189,13 @@ async function connect(provision = false) {
     clearTimeout(connectDeadline)
     provisioning.value = false
     transport = sandboxBrowserApi.openViewer({
+      takeover,
+      onIdle() {
+        if (current()) void connect()
+      },
       onReady(socket, id) {
         if (!current()) return
-        connectionId = id
+        identity = id
         // 网关确认连接后，仍需等待 RFB 协议握手完成。
         connectDeadline = setTimeout(() => fail('浏览器画面连接超时，请重新连接'), 35000)
         // noVNC 在握手回调内同步接管 socket，不能在此 await 丢失首个 RFB 帧。
@@ -232,7 +211,15 @@ async function connect(provision = false) {
           clearTimeout(connectDeadline)
           const canvas = screen.value.querySelector('canvas')
           if (canvas?.width && canvas.height) screenRatio.value = canvas.width / canvas.height
+          // 只有显式接管的新连接启用输入。
+          writable.value = Boolean(takeover)
+          rfb.viewOnly = !takeover
+          rfb.focusOnClick = Boolean(takeover)
           phase.value = 'ready'
+          if (takeover)
+            void nextTick(() => {
+              if (current()) rfb.focus({ preventScroll: true })
+            })
         })
         rfb.addEventListener('disconnect', () => fail('浏览器画面已断开，请重新连接'))
         rfb.addEventListener('securityfailure', () => fail('浏览器画面认证失败，请重新连接'))
@@ -248,55 +235,14 @@ async function connect(provision = false) {
   }
 }
 
-/**
- * 获得服务端许可后才启用输入，停止时立即只读。
- * 若请求结果未知，关闭整条连接以免远端仍允许输入。
- */
-async function control(enabled) {
-  if (!props.active || controlBusy.value || phase.value !== 'ready') return
-  const currentGeneration = generation
-  controlBusy.value = enabled ? 'takeover' : 'release'
-  error.value = ''
-  clearTimeout(idleTimer)
-  writable.value = false
-  rfb.viewOnly = true
-  rfb.focusOnClick = false
-  const deadline = setTimeout(() => {
-    if (generation !== currentGeneration) return
-    disconnect()
-    error.value = '浏览器控制超时，请重新连接'
-  }, 35000)
-  try {
-    await sandboxBrowserApi.setInput(connectionId, enabled, { signal: requestAbort.signal })
-    if (generation !== currentGeneration) return
-    writable.value = enabled
-    rfb.viewOnly = !enabled
-    rfb.focusOnClick = enabled
-    if (enabled) {
-      rfb.focus()
-      armIdleRelease()
-    }
-  } catch (cause) {
-    if (generation !== currentGeneration) return
-    disconnect()
-    error.value = cause.message || '浏览器控制失败，请重新连接'
-  } finally {
-    clearTimeout(deadline)
-    if (generation === currentGeneration) controlBusy.value = ''
-  }
-}
-
-watch([() => props.active, getApiToken], disconnect, { flush: 'sync' })
+watch([() => props.active, getApiToken], () => disconnect(), { flush: 'sync' })
 onMounted(() => {
   if (canFullscreen) document.addEventListener('fullscreenchange', syncFullscreen)
-  for (const type of INPUT_EVENTS)
-    screen.value.addEventListener(type, armIdleRelease, { passive: true, capture: true })
   if (props.active) void connect()
 })
 onDeactivated(disconnect)
 onBeforeUnmount(() => {
   if (canFullscreen) document.removeEventListener('fullscreenchange', syncFullscreen)
-  for (const type of INPUT_EVENTS) screen.value.removeEventListener(type, armIdleRelease, true)
   disconnect()
 })
 </script>
