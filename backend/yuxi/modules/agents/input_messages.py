@@ -83,17 +83,19 @@ def deserialize_input_message(message: dict) -> AgentRunInputMessage:
 
 def build_chat_input_message(query: str, image_content: str | list[str] | None = None) -> AgentRunInputMessage:
     """按文本和图片构造模型输入，首图供 Message 投影，完整顺序留在原始消息。"""
+    # 原始消息参与回执指纹计算，沿用旧版 id=None，消息进入图后再分配 ID。
     images = normalize_image_contents(image_content)
     if images:
         langchain_message = HumanMessage(
+            id=None,
             content=[
                 {"type": "text", "text": query},
                 *({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}} for image in images),
-            ]
+            ],
         )
         message_type = "multimodal_image"
     else:
-        langchain_message = HumanMessage(content=query)
+        langchain_message = HumanMessage(content=query, id=None)
         message_type = "text"
 
     return AgentRunInputMessage(
@@ -154,7 +156,7 @@ def build_chat_input_message_from_openai_content(content: str | list[dict[str, A
         content=query,
         message_type="multimodal_image",
         image_content=first_image_content,
-        langchain_message=HumanMessage(content=parts),
+        langchain_message=HumanMessage(content=parts, id=None),
     )
 
 

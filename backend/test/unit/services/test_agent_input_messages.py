@@ -62,12 +62,15 @@ def test_单图时消息结构逐字节不变():
 
 
 def test_单值字符串与单元素数组构造结果一致():
-    """两种写法的模型输入一致。LangChain 会给每条消息单独生成 id。"""
-    single = build_chat_input_message("看图", "X").raw_message()
-    listed = build_chat_input_message("看图", ["X"]).raw_message()
-    assert single.pop("id")
-    assert listed.pop("id")
-    assert single == listed
+    assert build_chat_input_message("看图", "X").raw_message() == build_chat_input_message("看图", ["X"]).raw_message()
+
+
+def test_输入重试保留旧回执使用的空消息标识():
+    """新版本 LangChain 默认生成随机 ID，同一输入会被误判为幂等冲突。"""
+    for content in ["问题", [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}]]:
+        message = input_messages.build_chat_input_message_from_openai_content(content)
+        assert message.raw_message()["id"] is None
+    assert build_chat_input_message("看图", "X").raw_message()["id"] is None
 
 
 def test_十张图全部进入模型输入且顺序保持():
