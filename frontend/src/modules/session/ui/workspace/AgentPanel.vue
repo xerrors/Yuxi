@@ -275,6 +275,11 @@
         />
         <div v-else class="preview-empty">正在加载文件内容...</div>
       </div>
+      <SandboxBrowserViewer
+        v-if="normalizedSections.some((section) => section.type === 'browser')"
+        v-show="activeSection?.type === 'browser'"
+        :active="visible && componentActive && activeSection?.type === 'browser'"
+      />
       <div
         v-if="hasMessageDebugSection"
         v-show="activeSectionKey === 'message-debug'"
@@ -336,6 +341,7 @@ import {
   Download,
   Folder,
   Folders,
+  Globe,
   Maximize2,
   Minimize2,
   PanelRight,
@@ -380,6 +386,7 @@ import { threadApi } from '@/apis/agent_api'
 defineOptions({
   components: {
     AgentFilePreview: createAsyncPanel(() => import('./AgentFilePreview.vue')),
+    SandboxBrowserViewer: createAsyncPanel(() => import('@/modules/sandbox/ui/SandboxBrowserViewer.vue')),
     MessageDebugPanel: createAsyncPanel(() => import('../MessageDebugPanel.vue')),
     TurnSourcesPanel: createAsyncPanel(() => import('./TurnSourcesPanel.vue'))
   }
@@ -458,6 +465,7 @@ const fileSearchOpen = ref(false)
 const fileSearchScope = ref('thread')
 const sectionIcons = {
   start: Compass,
+  browser: Globe,
   'file-tree': Folder,
   'workspace-tree': Folders,
   'message-debug': Bug,

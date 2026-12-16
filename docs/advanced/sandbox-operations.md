@@ -16,7 +16,7 @@ sudo bash docker/cube/setup-node.sh
 
 在启用 SELinux 的 OpenCloudOS 节点上，若 Cubestor 无法挂载 JuiceFS，或 CubeProxy 无法读取证书，先核对审计日志中的拒绝记录。检查容器挂载的共享目录、缓存、代理证书和日志目录的安全标签。仅修正确认被拒绝的挂载点并重启对应服务，保持 SELinux 强制模式。安装完成后还要验证模板发布、创建实例和执行命令，单独的控制面健康检查无法覆盖这些路径。
 
-将 `docker/cube/Dockerfile.user` 和 `docker/cube/build-template.sh` 复制到 `/opt/yuxi-cube/`，运行 `sudo bash /opt/yuxi-cube/build-template.sh` 注册 `yuxi-user` 模板。模板的普通账号 UID/GID 默认为 1000，与应用文件身份一致，禁用 sudo。
+将 `docker/cube/Dockerfile.user`、`docker/cube/browser_*.py` 和 `docker/cube/build-template.sh` 复制到 `/opt/yuxi-cube/`，运行 `sudo bash /opt/yuxi-cube/build-template.sh` 注册 `yuxi-user` 模板。模板的普通账号 UID/GID 默认为 1000，与应用文件身份一致，禁用 sudo。
 
 ### 连接应用
 
@@ -53,11 +53,19 @@ Runner 启动时检查控制面、模板及代理。按[运维与验证](#运维
 
 默认开发工具链为 Node 24、npm/npx、Python 3.13.15、pip、venv、uv/uvx 0.12.6 和 Git。`python`、`python3`、`pip`、`pip3` 指向模板提供的 Python 3.13；Ubuntu 的 `/usr/bin/python3` 保留供系统和内部文件操作使用。项目优先通过 `uv venv` 和 `uv pip install --python .venv/bin/python <package>` 安装依赖，其他 Python 版本由 uv 在用户 Home 中按需管理。
 
-模板预装 `curl wget jq ripgrep file zip unzip`、Noto CJK 和 Poppler PDF 工具。默认 Python 提供固定版本的 Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL；uv 新建的独立虚拟环境仍按项目声明依赖。Playwright 配套的 Chromium 和系统库在模板构建时安装，浏览器缓存位于 `/home/user/.cache/ms-playwright`，普通账号可直接通过 `python -m playwright` 或 `playwright` 使用。默认执行无头浏览器，不启动桌面、VNC 或常驻浏览器服务；包和浏览器需配套升级，实际能力由普通用户的截图、下载及 PDF 产物回读验证。
+模板预装 `curl wget jq ripgrep file zip unzip`、Noto CJK 和 Poppler PDF 工具。默认 Python 提供固定版本的 Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL；uv 新建的独立虚拟环境仍按项目声明依赖。Playwright 配套的 Chromium 和系统库在模板构建时安装，普通用户的 `/home/user/.cache/ms-playwright` 链接到只读的 `/opt/yuxi-browser/chromium`，普通账号可直接通过 `python -m playwright` 或 `playwright` 使用。普通用户的 Playwright 默认以无头模式运行。包和浏览器需配套升级。
 
 Skills 页的推荐区提供“浏览器与网页自动化”分组，可按需安装 Vercel [agent-browser](https://github.com/vercel-labs/agent-browser) 或 Microsoft [playwright-cli](https://github.com/microsoft/playwright-cli) 官方 Skill。Skill 提供操作指南，所需 CLI 和浏览器依赖按上游指南安装在用户 VM；预装的 Python Playwright 不提供这两个 CLI。
 
 浏览器 profile、session 与登录状态的复用由所选 CLI 的实际配置管理，系统提示词只负责选择浏览器 Skill。agent-browser 跨浏览器重启保存状态需要显式配置持久 profile 或状态恢复，详见[上游会话文档](https://agent-browser.dev/sessions)。不同用户有各自的 VM Home；显式重建既有 VM 前需按下文确认 Home 数据保留，因为重建可能清除浏览器配置。
+
+## 打开沙盒浏览器
+
+在个人空间「设备与运行环境」点击「打开浏览器」，也可以从聊天侧栏选择「浏览器」。登录后可直接访问 `/browser`。首次使用时点击「连接浏览器」，系统会启动或唤醒个人 Cube，并打开专用账号下的 Chromium。该窗口使用独立的登录资料，无需创建对话或授权 aBridge。
+
+初次连接仅观看。点击「操作浏览器」启用键盘和鼠标，点击「停止操作」可继续观看。连续 90 秒没有操作会切回仅观看。一个浏览器同时保留一个观看连接，新窗口接入会断开旧连接。关闭观看窗口会释放按键并断开连接，浏览器仍保留在沙盒里。重新连接默认仅观看。
+
+使用自定义反向代理时，为 `/api/user/sandbox/browser/view` 启用 WebSocket 升级，并在 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 中明确配置页面来源。Runner 经 CubeProxy 访问沙盒私有端口 `6081`，无需向公网开放此端口。旧 VM 缺少显示组件或专用账号时，需要管理员升级。发布新模板只影响新建实例，重建前请核对需要保留的数据。
 
 ## 升级已有部署
 

@@ -81,6 +81,20 @@
 
     <div class="sandbox-surface">
       <div class="sandbox-overview">
+        <div v-if="status?.actions.browser_viewer" class="sandbox-row">
+          <span class="settings-form-label">沙盒浏览器</span>
+          <a-button
+            size="small"
+            href="/browser"
+            target="_blank"
+            rel="noopener noreferrer"
+            :disabled="rebuilding || !status.actions.browser_viewer.enabled"
+            :title="status.actions.browser_viewer.reason"
+          >
+            打开浏览器
+            <ExternalLink :size="14" aria-hidden="true" />
+          </a-button>
+        </div>
         <!-- 首次启动与第 1 代共用组件，重建后丢弃旧授权弹窗。 -->
         <SandboxBrowserSettings
           ref="browser"
@@ -98,7 +112,7 @@
           class="sandbox-disk"
           title="系统和主目录所在磁盘，不含共享工作区"
         >
-          <div class="sandbox-disk-heading">
+          <div class="sandbox-row">
             <span class="settings-form-label">磁盘</span>
             <span v-if="diskUsage" class="sandbox-disk-content" title="上次手动查询的结果">
               {{ diskUsage.label }}
@@ -157,6 +171,7 @@ import {
   CircleDashed,
   CircleHelp,
   CirclePlay,
+  ExternalLink,
   LoaderCircle,
   Moon,
   MoreHorizontal,
@@ -446,7 +461,7 @@ defineExpose({ refresh })
 .sandbox-timing {
   flex-basis: 100%;
 }
-.sandbox-disk-heading {
+.sandbox-row {
   display: flex;
   align-items: center;
   justify-content: space-between;

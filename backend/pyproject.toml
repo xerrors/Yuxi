@@ -11,6 +11,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "fastapi>=0.121",
     "uvicorn[standard]>=0.34.2",
+    "websockets>=15,<17",
     "arq>=0.26.3",
     "croniter>=6.0.0",
     "aiofiles>=24.1.0",

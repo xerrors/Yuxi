@@ -1,8 +1,9 @@
 """认证与授权相关的 FastAPI 依赖。"""
 
-from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.identity.models import APIKey, User
@@ -30,7 +31,7 @@ async def get_db():
 
 
 async def get_current_user(
-    request: Request,
+    request: HTTPConnection,
     authorization: str | None = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
@@ -130,7 +131,7 @@ async def get_required_user(user: User | None = Depends(get_current_user)):
     return user
 
 
-async def require_product_user(request: Request, user: User = Depends(get_required_user)) -> User:
+async def require_product_user(request: HTTPConnection, user: User = Depends(get_required_user)) -> User:
     """只接受产品登录凭据。"""
     if getattr(request.state, "api_key", None) is not None:
         raise HTTPException(status_code=403, detail="此操作仅向产品登录用户开放")

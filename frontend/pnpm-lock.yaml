@@ -55,6 +55,9 @@ importers:
       '@lucide/vue':
         specifier: ^1.92.0
         version: 1.92.0(vue@3.5.47(typescript@6.0.3))
+      '@novnc/novnc':
+        specifier: 1.7.0
+        version: 1.7.0
       '@opencode-ai/models':
         specifier: 0.0.165
         version: 0.0.165
@@ -649,6 +652,9 @@ packages:
   '@napi-rs/canvas@1.2.1':
     resolution: {integrity: sha512-dTFJYKi4eE9Yr9FlLi7hN/Q+15VVmpnA1HrKkTzGQuWiVw5MWBL2reLXAaXUMENmzKxtlqYCtCp1NIeQqx+uEA==}
     engines: {node: '>= 10'}
+
+  '@novnc/novnc@1.7.0':
+    resolution: {integrity: sha512-ucEJOx4T2avIRCleodk7YobZj5O2Ga2AeLfQ69A/yjG9HHba2+PDgwSkN3FttrmG+70ZGx21sElNFouK13RzyA==}
 
   '@opencode-ai/models@0.0.165':
     resolution: {integrity: sha512-l0imDCDooVfGibShwbyFSsZPSgHlQEKkIMjTmtNYPqcWEsULoAe3K335l71kRF3qkUvl4+kakWhtqQ2cuW2EXw==}
@@ -2789,6 +2795,8 @@ snapshots:
       '@napi-rs/canvas-win32-arm64-msvc': 1.2.1
       '@napi-rs/canvas-win32-x64-msvc': 1.2.1
     optional: true
+
+  '@novnc/novnc@1.7.0': {}
 
   '@opencode-ai/models@0.0.165': {}
 

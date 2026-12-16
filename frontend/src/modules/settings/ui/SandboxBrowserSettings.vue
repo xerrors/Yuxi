@@ -1,7 +1,7 @@
 <template>
-  <div v-if="browserAction || saving" class="sandbox-browser" role="group" aria-label="沙盒浏览器">
+  <div v-if="browserAction || saving" class="sandbox-browser" role="group" aria-label="沙盒浏览器 aBridge 授权">
     <div class="sandbox-browser-summary">
-      <h3 class="settings-form-label">沙盒浏览器</h3>
+      <h3 class="settings-form-label">aBridge 浏览器授权</h3>
       <span class="settings-section-description" role="status">{{ stateLabel }}</span>
       <p v-if="readError || error" class="sandbox-browser-error" role="alert">
         {{ readError || error }}
@@ -88,7 +88,7 @@ const stateLabel = computed(() => {
     reauthorize: '需要重新授权',
     paused: '设备授权已暂停，请在 aBridge 管理',
     revoked: '设备授权已撤销，请在 aBridge 管理',
-    unavailable: '当前部署未启用沙盒浏览器'
+    unavailable: '当前部署未启用 aBridge 浏览器授权'
   }
   return labels[status.value] || '状态未确认'
 })

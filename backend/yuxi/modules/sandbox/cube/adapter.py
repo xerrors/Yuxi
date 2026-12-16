@@ -151,12 +151,16 @@ class CubeAdapter:
             response.raise_for_status()
             return response
 
-    def _proxy(self, environment: Environment) -> httpx.Client:
-        """通过固定 CubeProxy 地址路由到原实例，不转发控制面密钥。"""
-        headers = {"E2b-Sandbox-Id": environment.sandbox_id, "E2b-Sandbox-Port": "49983"}
+    @staticmethod
+    def _proxy_headers(environment: Environment, port: int) -> dict[str, str]:
+        """只把实例路由和流量凭据交给 CubeProxy。"""
+        headers = {"E2b-Sandbox-Id": environment.sandbox_id, "E2b-Sandbox-Port": str(port)}
         if environment.traffic_token:
             headers["E2b-Traffic-Access-Token"] = environment.traffic_token
-        return httpx.Client(base_url=self.config.proxy_url, headers=headers, trust_env=False)
+        return headers
+
+    def _proxy(self, environment: Environment) -> httpx.Client:
+        return httpx.Client(base_url=self.config.proxy_url, headers=self._proxy_headers(environment, 49983), trust_env=False)
 
     def health(self) -> dict:
         """确认控制面、模板与 HTTP 代理在线，不创建或唤醒沙盒。"""
@@ -417,3 +421,10 @@ class CubeAdapter:
         if exit_code is None:
             raise RuntimeError("Cube 进程退出未确认")
         return exit_code, bytes(stdout)
+
+    def browser_view_endpoint(self, environment: Environment) -> tuple[str, dict[str, str]]:
+        """沿用 CubeProxy 数据面路由头，管理密钥和 envd 凭据不进入观看连接。"""
+        if self.state(environment) != "running":
+            raise StateConflictError("当前 Cube 未运行", code="sandbox_changed")
+        uri = self.config.proxy_url.replace("http://", "ws://", 1) + "/view"
+        return uri, self._proxy_headers(environment, 6081)

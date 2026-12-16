@@ -61,11 +61,12 @@ def _rebuild_token(uid: str, row: dict, observed: str | None) -> str | None:
 def _environment_actions(uid: str, row: dict | None, observed: str | None, active_operations: int) -> dict:
     """启动和唤醒共用入口。只有运行中的原实例可接受浏览器绑定。"""
     if not row:
-        return {"start": {"enabled": True}, "browser": {"enabled": True}}
+        return {"start": {"enabled": True}, "browser": {"enabled": True}, "browser_viewer": {"enabled": True}}
     actions = {}
     if observed in {"running", "paused"}:
         actions["disk_usage"] = {"enabled": True}
         actions["browser"] = {"enabled": True}
+        actions["browser_viewer"] = {"enabled": True}
         # 恢复回执可能丢失。控制面已运行但本地仍记为休眠时，显式启动可核准原实例。
         if observed == "paused" or row["state"] == "paused":
             actions["start"] = {"enabled": True}
@@ -255,22 +256,65 @@ class CubeSandboxProvider:
                 raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
             require_owner = partial(self._require_run_owner, connection, uid, owner)
             require_owner()
-            try:
-                exit_code, output = self.adapter.run_guest_program(
-                    self._reference(row),
-                    user=user,
-                    command=command,
-                    arguments=arguments,
-                    timeout=timeout,
-                    stdin_data=stdin_data,
-                    before_start=require_owner,
-                )
-            except (OSError, RuntimeError, ValueError, httpx.HTTPError):
-                raise UpstreamError("Cube 来宾程序执行未确认", code="sandbox_service_unavailable") from None
+            exit_code, output = self._execute_guest_program(
+                self._reference(row),
+                user=user,
+                command=command,
+                arguments=arguments,
+                timeout=timeout,
+                stdin_data=stdin_data,
+                before_start=require_owner,
+            )
             if touch_idle and exit_code == 0:
                 row["last_active_at"] = utc_now()
                 self.repository.save_environment(connection, row)
             return exit_code, output
+
+    def _execute_guest_program(self, environment: Environment, **options) -> tuple[int, bytes]:
+        """统一屏蔽来宾传输错误中的地址、凭据与原始输出。"""
+        try:
+            return self.adapter.run_guest_program(environment, **options)
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError):
+            raise UpstreamError("Cube 来宾程序执行未确认", code="sandbox_service_unavailable") from None
+
+    def running_environment(self, uid: str, expected: tuple[int, str]) -> Environment:
+        """只读取仍在运行的原实例，休眠、重建或换代均使旧连接失效。"""
+        with self.repository.connect() as connection:
+            row = self.repository.environment(connection, uid)
+        if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running":
+            raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
+        return self._reference(row)
+
+    def run_on_running_instance(
+        self,
+        uid: str,
+        expected: tuple[int, str],
+        *,
+        user: str,
+        command: str,
+        arguments: list[str],
+        timeout: float,
+        stdin_data: bytes | None = None,
+        touch_idle: bool = False,
+    ) -> tuple[int, bytes]:
+        """观看期间不长期持有环境锁。只在原实例上执行，操作前后均核对代次。"""
+        check_instance = partial(self.running_environment, uid, expected)
+        result = self._execute_guest_program(
+            check_instance(),
+            user=user,
+            command=command,
+            arguments=arguments,
+            timeout=timeout,
+            stdin_data=stdin_data,
+            before_start=check_instance,
+        )
+        if touch_idle and result[0] == 0:
+            with self.repository.connect() as connection:
+                if not self.repository.touch_running_environment(connection, uid, expected):
+                    raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
+        else:
+            check_instance()
+        return result
 
     def _live_state(self, row: dict) -> str | None:
         """只有控制面确认原实例已删除才返回空，失联时禁止据此重建。"""
@@ -508,8 +552,9 @@ class CubeSandboxProvider:
                 except (OSError, RuntimeError, ValueError, httpx.HTTPError):
                     failures += 1
                     continue
+                if not self.repository.begin_idle_pause(connection, row, idle_before):
+                    continue
                 row["state"] = "pausing"
-                self.repository.save_environment(connection, row)
                 try:
                     paused = self.adapter.pause(environment)
                     row.update(state="paused", paused_at=utc_now() if paused else None, error=None)

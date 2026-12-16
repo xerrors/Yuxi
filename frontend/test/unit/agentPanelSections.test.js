@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 
 import {
+  BROWSER_SECTION,
   FILE_TREE_SECTION,
   START_SECTION,
   WORKSPACE_TREE_SECTION,
@@ -18,6 +20,35 @@ test('同一子线程重复打开时更新已有 Section 而不新增', () => {
   const second = upsertAgentPanelSection(first, { ...section, title: '研究助手' })
   assert.equal(second.length, 2)
   assert.equal(second[1].title, '研究助手')
+})
+
+test('侧栏按沙盒观看能力显示浏览器，打开开始页不启动 VM 或查询 aBridge 授权', async (t) => {
+  const { state } = await mountSessionWorkspace(t, undefined, { root: true, stubChildren: true })
+  const requests = []
+  let actions = {}
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push([options.method, url])
+    return Response.json({ actions })
+  })
+  const showsBrowser = () => state.startPanelSections.value.some((item) => item.key === BROWSER_SECTION.key)
+  state.showStartPanel()
+  await setImmediate()
+  assert.equal(showsBrowser(), false)
+  state.hideFilePanel()
+  await setImmediate()
+  actions = { browser_viewer: { enabled: true } }
+  state.showStartPanel()
+  await setImmediate()
+  assert.equal(showsBrowser(), true)
+  assert.deepEqual(requests, [['GET', '/api/user/sandbox'], ['GET', '/api/user/sandbox']])
+})
+
+test('浏览器入口复用唯一标签，关闭最后一个浏览器标签回到开始页', () => {
+  const sections = upsertAgentPanelSection([BROWSER_SECTION], BROWSER_SECTION)
+  assert.deepEqual(sections, [{ key: 'browser', type: 'browser', title: '浏览器' }])
+  assert.deepEqual(closeAgentPanelSection(sections, 'browser', 'browser'), {
+    sections: [START_SECTION], activeKey: 'start'
+  })
 })
 
 test('关闭活动 Tab 后激活相邻项', () => {

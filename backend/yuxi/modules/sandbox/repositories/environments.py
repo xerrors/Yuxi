@@ -81,6 +81,24 @@ class SandboxRepository:
             (uid,),
         )
 
+    def touch_running_environment(self, connection, uid: str, expected: tuple[int, str]) -> bool:
+        """仅为仍在运行的同一 VM 刷新活动时间，不覆盖生命周期状态。"""
+        result = connection.execute(
+            "UPDATE user_sandboxes SET last_active_at=GREATEST(last_active_at, now()) "
+            "WHERE uid=%s AND generation=%s AND sandbox_id=%s AND state='running'",
+            (uid, *expected),
+        )
+        return result.rowcount == 1
+
+    def begin_idle_pause(self, connection, row: dict, idle_before: datetime) -> bool:
+        """观看续期不占用户锁，切换状态时必须原子复核最后活动时间。"""
+        result = connection.execute(
+            "UPDATE user_sandboxes SET state='pausing' "
+            "WHERE uid=%s AND generation=%s AND sandbox_id=%s AND state='running' AND last_active_at<=%s",
+            (row["uid"], row["generation"], row["sandbox_id"], idle_before),
+        )
+        return result.rowcount == 1
+
     def active_operation_count(self, connection, uid: str) -> int:
         """统计占用用户 VM 的同步操作、模型命令和待清理资源。"""
         return connection.execute(
