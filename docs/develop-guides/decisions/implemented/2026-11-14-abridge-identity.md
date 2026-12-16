@@ -22,7 +22,7 @@ Compose 拥有服务、持久目录和只读签名密钥装配，区分内部通
 
 session 的 [回执解析](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/abridgeToolResult.js)与 [AbridgeTool](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/tools/renderers/AbridgeTool.vue) 复用现有工具卡片、图片查看器和状态投影，展示设备、连接能力、桌面/浏览器动作、命令输出与设备文件。连接能力取当前会话回执，缺失时才用请求参数；不从相邻工具猜测设备或结果。文件正文仅在完成且回执为 executed 时按纯文本展示，远端路径不链接到 Yuxi 工作区。失败、拒绝和结果未知不投影为成功；命令查询区分处理中、结束与输出过期。参数和完整回执保留折叠入口，无执行回执的错误保留默认原因。基础卡片失败时保留工具图标，并通过明确的状态文字区分成功、失败和结果未知。
 
-浏览器工具按 aBridge 的 MCP 回执展示。读取文本或表格时保留范围、分页及截断提示，等待条件经确认后显示满足，脚本显示返回值、日志与完成步骤。操作查询与取消按同一回执区分结果未知、已请求取消和已取消。旧会话中的 `command_status` 和 `command_cancel` 仍使用原有展示。脚本代码只进入参数详情。部署版本见 [aBridge 0.5.2 发布镜像与启动](2026-11-25-abridge-0-5-2.md)。
+浏览器工具按 aBridge 的 MCP 回执展示。读取文本或表格时保留范围、分页及截断提示，等待条件经确认后显示满足，脚本显示返回值、日志与完成步骤。操作查询与取消按同一回执区分结果未知、已请求取消和已取消。旧会话中的 `command_status` 和 `command_cancel` 仍使用原有展示。脚本代码只进入参数详情。部署版本见 [aBridge 发布镜像与 Cube 客户端配套升级](2026-11-25-abridge-0-5-2.md)。
 
 配置、协议展示与提示的职责收敛见 [aBridge 简化决定](2026-11-17-abridge-simplification.md)。
 

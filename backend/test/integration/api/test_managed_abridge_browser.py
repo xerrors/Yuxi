@@ -286,10 +286,13 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issue
                 """单独记录本地进程存活和 aBridge 设备在线。"""
                 assert uid == "owner" and generation == 1 and owner is None
                 if command == "/usr/bin/test":
+                    if arguments == ["-f", "/opt/yuxi-browser/browser_abridge.py"]:
+                        assert user == "user" and not touch_idle
+                        return 0, b""
                     assert user == "user" and arguments == ["-x", "/opt/yuxi-managed-browser/abridge-client-browser"] and not touch_idle
                     return 0, b""
-                assert command == "/usr/local/bin/python3" and user == "managed-browser"
-                assert arguments[:2] == ["-I", "/opt/yuxi-managed-browser/abridge-client-browser"]
+                assert command == "/usr/local/bin/python3" and user == "yuxi-browser"
+                assert arguments[:2] == ["-I", "/opt/yuxi-browser/browser_abridge.py"]
                 nonlocal guest_bound
                 if revoke_on_check and arguments[-1] == "status":
                     registration["status"] = "revoked"

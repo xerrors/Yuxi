@@ -1,8 +1,10 @@
 """个人沙盒浏览器的启动、只读状态查询和进程回收。"""
 
 import fcntl
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +17,35 @@ from browser_display import start_display
 from browser_view import RUNTIME_READY, ViewError, browser_home, browser_ready, json_bytes
 
 
-def serve(home: Path) -> None:
+def call(home, message, timeout):
+    """专用账号的私有请求通道，交接数据不进入命令行或日志。"""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(home / "runtime.sock"))
+        sock.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        with sock.makefile("rb") as reader:
+            return json.loads(reader.readline(8193))
+
+
+def dispatch(connection, display, context, home, on_request):
+    """观看只连接显示，授权只访问已加载的扩展。"""
+    connection.settimeout(2)
+    with connection.makefile("rb") as reader:
+        raw = reader.readline(8193)
+    if len(raw) > 8192 or not raw.endswith(b"\n"):
+        raise ValueError("invalid request")
+    message = json.loads(raw)
+    if message == {"action": "viewer"}:
+        display.ensure_viewer()
+        result = {"status": "ready"}
+    elif on_request:
+        result = on_request(message, context, home)
+    else:
+        raise ViewError("extension unavailable")
+    connection.sendall(json_bytes(result))
+
+
+def serve(home: Path, *, args=(), on_request=None, ignore_default_args=None) -> None:
     """监督一个持久 Profile 与私有显示，退出时先撤销就绪标记。"""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
@@ -36,18 +66,34 @@ def serve(home: Path) -> None:
                 chromium_sandbox=True,
                 env=dict(os.environ, **display.environment),
                 timeout=15000,
-                args=["--start-maximized", "--restore-last-session"],
+                args=["--start-maximized", "--restore-last-session", *args],
+                ignore_default_args=ignore_default_args,
             )
+            endpoint = home / "runtime.sock"
             try:
-                with (home / RUNTIME_READY).open("a") as ready:
+                endpoint.unlink(missing_ok=True)
+                with socket.socket(socket.AF_UNIX) as listener, (home / RUNTIME_READY).open("a") as ready:
+                    listener.bind(str(endpoint))
+                    listener.listen(4)
+                    listener.settimeout(0.2)
                     fcntl.flock(ready, fcntl.LOCK_EX)
                     while all(child.poll() is None for child in display.children):
                         try:
-                            context.wait_for_event("close", timeout=1000)
-                            break
-                        except PlaywrightTimeout:
-                            continue
+                            connection, _ = listener.accept()
+                        except TimeoutError:
+                            try:
+                                context.wait_for_event("close", timeout=100)
+                                break
+                            except PlaywrightTimeout:
+                                continue
+                        with connection:
+                            try:
+                                dispatch(connection, display, context, home, on_request)
+                            except Exception:
+                                # 单次授权或观看失败不影响浏览器和另一条通道。
+                                continue
             finally:
+                endpoint.unlink(missing_ok=True)
                 context.close()
 
 
@@ -56,7 +102,7 @@ def start(home: Path) -> None:
     if browser_ready(home):
         return
     process = subprocess.Popen(
-        [sys.executable, "-I", __file__, "serve"],
+        [sys.executable, "-I", str(Path(__file__).with_name("browser_host.py"))],
         env={
             "HOME": str(home),
             "LANG": "C.UTF-8",
@@ -90,15 +136,14 @@ def main() -> int:
     os.umask(0o077)
     try:
         home = browser_home()
-        if sys.argv[1:] == ["serve"]:
-            serve(home)
-            return 0
         if sys.argv[1:] == ["start"]:
             start(home)
+            if call(home, {"action": "viewer"}, 15) != {"status": "ready"}:
+                raise ViewError("viewer unavailable")
         elif sys.argv[1:] != ["status"]:
             raise ViewError("invalid command")
         status = "ready" if browser_ready(home) else "stopped"
-    except (KeyError, OSError, ViewError):
+    except (KeyError, OSError, ValueError, ViewError):
         status = "failed"
     sys.stdout.buffer.write(json_bytes({"status": status}))
     return int(status == "failed")

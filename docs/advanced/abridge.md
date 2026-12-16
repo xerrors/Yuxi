@@ -1,33 +1,21 @@
 # aBridge 设备接入
 
-本页供部署管理员启用 aBridge 统一登录和个人设备访问。需要 Yuxi、Docker Compose，以及浏览器可达的两个公开来源。未启用集成时，Yuxi 的普通聊天与 aBridge 本地账户继续独立工作。
+aBridge 随 Yuxi 默认启动。Container 和 Cube 用户都可以在「个人空间 → 设备与运行环境 → 我的设备」管理个人设备。只有 Cube 提供[沙盒浏览器](#cube-托管浏览器)。
 
 ## 配置、启动与访问
 
-**设备页和聊天输入框的 `@` 选择器最低要求 aBridge Server 0.5.7。** 该版本提供 `GET /api/platform/devices`。开发和生产共用的 Compose 文件固定使用官方 0.5.7 镜像，升级前可从环境文件移除旧的 `ABRIDGE_IMAGE`，该变量已不再生效。
+按[快速开始](../intro/quick-start.md)运行 `docker compose up -d`。开发环境默认从 `http://localhost:5173` 登录 Yuxi，访问 `http://localhost:18765` 使用 aBridge。宿主端口分别由 `YUXI_FRONTEND_PORT` 和 `YUXI_ABRIDGE_PORT` 设置。
 
-仅使用普通设备时可以先升级 Server。已有 Cube 登记的部署须在维护窗口[同步切换 Server、API、Worker 和 Runner](#升级已有登记和-cube)。
+[生产部署](deployment.md)时，在环境文件中填写两个浏览器可访问的 HTTPS 来源。将 aBridge 的请求和设备 WebSocket 代理到宿主机回环端口 `18765`。
 
-先按[部署指南](deployment.md)准备 Yuxi 环境文件。生产部署将下面的 `.env` 换成 `.env.prod` 或实际使用的环境文件。生成集成配置：
-
-```bash
-uv run --project backend python scripts/init_abridge.py \
-  --env-file .env \
-  --yuxi-url https://yuxi.example.com \
-  --abridge-origin https://bridge.example.com
+```dotenv
+YUXI_PUBLIC_URL=https://yuxi.example.com
+ABRIDGE_PUBLIC_ORIGIN=https://bridge.example.com
 ```
 
-初始化器生成独立 RSA 签名密钥、OIDC 客户端凭据和 aBridge 管理员 Token，保存到环境文件和旁边的私有 `.yuxi-identity/` 目录。重复运行保留已有凭据。目录为私有访问，密钥以 `0640` 供文件所属组只读；Compose 将该组补充给固定 UID 的 API/worker，避免宿主用户 UID 不同时无法读取。环境文件及密钥需要备份，不能提交到仓库；aBridge 仅取得公开密钥，不取得 Yuxi 登录签名密钥或 Provider 私钥。
+Compose 首次启动时自动生成独立的 RSA 签名密钥、OIDC 客户端凭据、aBridge 管理员 Token 和浏览器宿主回调凭据，后续启动复用。按[停机备份与恢复演练](deployment.md#停机备份与恢复演练)保留数据卷、凭据卷和已有密钥。升级旧部署时沿用原项目名和凭据，先[核对两个公开地址](deployment.md#_1-准备生产配置)，再使用基础 Compose 文件启动。
 
-升级前备份 aBridge 数据卷，核对实际镜像和数据库。使用 Cube 托管浏览器时，请先阅读[升级已有登记和 Cube](#升级已有登记和-cube)。
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.abridge.yml up -d --wait
-```
-
-生产环境将基础文件改为 `docker-compose.prod.yml`，并使用对应 `--env-file`。可选 aBridge 文件不替代基础拓扑。[Compose](https://github.com/xerrors/Yuxi/blob/main/docker-compose.abridge.yml) 沿用镜像的 Server 启动入口，将状态存入独立命名卷，并默认只在回环地址发布端口 `18765`。反向代理需要将 aBridge 的公开来源转发到该端口，并支持设备 WebSocket。调整宿主端口使用 `YUXI_ABRIDGE_PORT`。默认端口可用 `curl -fsS http://127.0.0.1:18765/health` 核对运行版本。再用 `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/api/platform/devices` 检查接口。无凭据时应返回 401，返回 404 表示接口缺失。
-
-公开来源是浏览器和设备使用的地址。生产 Yuxi 的 OIDC 回调使用 HTTPS。初始化器只接受回环地址上的 HTTP 来源。隔离部署已配置 HTTP 来源时，需在 Yuxi 与 aBridge 显式设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。aBridge 的 OIDC backchannel 在 Compose 中映射到 `http://api:5050`，只改变服务器请求的传输地址，issuer、浏览器跳转和令牌受众仍使用公开来源。使用浏览器可以访问的公开地址。
+当前 Compose 固定使用 aBridge Server 0.5.7。可执行 `curl -fsS http://127.0.0.1:18765/health` 检查运行版本。访问 `/api/platform/devices` 时，无凭据应返回 401，返回 404 表示版本缺少设备接口。已有 Cube 登记的部署请先阅读[升级注意事项](#升级已有登记和-cube)。
 
 登录 Yuxi 后，在「个人空间 → 设备与运行环境」中进入 aBridge。首次统一登录自动建立普通 aBridge 用户，再按 aBridge 原有流程绑定电脑或浏览器。首次统一登录创建的平台连接默认允许访问本人全部设备及全部能力（屏幕、输入、命令、文件、浏览器）。需要限制范围时，在 aBridge 的连接设置中选择指定设备和能力；Yuxi 不另设授权副本。返回 Yuxi 刷新后，设备页只显示该平台连接获准访问的设备；Agent 使用相同用户的权限。离线和本机暂停不代表权限被解除。
 
@@ -53,13 +41,13 @@ OIDC ID Token 只完成登录。Yuxi 为当前有效人类用户签发最长一�
 
 ## Cube 托管浏览器
 
-沙盒浏览器仅供个人用户授权。首次登记需要管理员先启用托管浏览器，并配置支持宿主回调的 aBridge Server、宿主凭据和 Cube 模板。具体步骤见下方[部署条件](#托管浏览器部署条件)。
+Cube 默认模板预装 aBridge 浏览器客户端。首次登记需要本人确认授权，且 VM 能访问 aBridge 的公开地址。只需观看和接管时，直接[打开沙盒浏览器](sandbox-operations.md#打开沙盒浏览器)，无需先授权。首次授权时，客户端在当前 Chromium 中加载预装扩展，无需重启浏览器。此后扩展会随浏览器启动，并能使用其中已登录的网站。
 
-在「个人空间 → 设备与运行环境」找到「沙盒浏览器」。运行中显示「授权 aBridge 操作浏览器」，休眠时显示「唤醒 VM 并授权」，尚未创建时显示「启动沙盒并授权」。点击后页面会复查环境状态。阅读权限范围并在 Yuxi 确认后，页面按需先启动沙盒，成功后再将浏览器登记到同一身份的 aBridge 账号。取消或启动失败都不会登记设备。也可以单独启动沙盒，稍后再授权。如果上次唤醒超时，页面可能显示「确认运行状态」，点击后会重新核对原 VM。
+在「个人空间 → 设备与运行环境」找到「aBridge 浏览器授权」。若没有这一项，请管理员核对下方[部署条件](#托管浏览器部署条件)。运行中显示「授权 aBridge 操作浏览器」，休眠时显示「唤醒 VM 并授权」，尚未创建时显示「启动沙盒并授权」。点击后页面会复查环境状态。阅读权限范围并在 Yuxi 确认后，页面按需先启动沙盒，成功后再将浏览器登记到同一身份的 aBridge 账号。取消或启动失败都不会登记设备。也可以单独启动沙盒，稍后再授权。如果上次唤醒超时，页面可能显示「确认运行状态」，点击后会重新核对原 VM。
 
-「沙盒浏览器」显示授权状态。已授权的 Cube 休眠后，浏览器仍然可用，智能体打开控制会话时会自动唤醒原 VM。要查看设备是否在线，请在同页「我的设备」点击「刷新设备」。
+「aBridge 浏览器授权」显示授权状态。已授权的 Cube 休眠后，浏览器仍然可用，智能体打开控制会话时会自动唤醒原 VM。要查看设备是否在线，请在同页「我的设备」点击「刷新设备」。
 
-- 重建环境后，在「沙盒浏览器」点击「重新授权」。
+- 重建环境后，在「aBridge 浏览器授权」点击「重新授权」。
 - 如果页面显示已授权，但打开会话时提示本地绑定丢失，在「运行环境 → 环境操作」选择「重新授权浏览器」。正常休眠或短暂离线无需重新授权。
 - 如果设备已暂停或授权已撤销，先在 aBridge 核对设备和授权。Yuxi 不会自动恢复被撤销的权限。
 
@@ -73,31 +61,9 @@ OIDC ID Token 只完成登录。Yuxi 为当前有效人类用户签发最长一�
 
 ### 托管浏览器部署条件
 
-1. 内置镜像支持宿主回调和 `POST /api/browser-host/activity`。在环境文件里设置 `ABRIDGE_MANAGED_BROWSER_ENABLED=true`，再执行上文的初始化命令。初始化器会生成独立的 `ABRIDGE_BROWSER_HOST_TOKEN`。重复运行会保留原值。
-
-   Compose 将宿主回调指向 API 的 `/api/devices/sandbox-browser/prepare`。API、Runner 和 Server 需要同一宿主凭据。Runner 只对本轮运行标记为需要检查的实例通过 `ABRIDGE_URL` 查询占用。服务不可用时这些实例推迟休眠，普通实例不受影响。仅在受信网络中使用 HTTP，跨主机部署请使用 HTTPS。核对 Server 的 `/health` 返回 `browser_host: true`，再开放流量。旧镜像、凭据不匹配或占用查询不可用时，巡检会保留待检查的 VM，修复后下一轮自动重试。
-2. 新建模板时，获取 [aBridge 0.5.7 的 Linux 浏览器客户端](https://github.com/xerrors/aBridge/releases/tag/v0.5.7) `abridge-client-browser-0.5.7-linux.tar.gz`，按受信的 SHA-256 校验后解包。在 Cube 节点用解包目录作为镜像构建上下文。模板基础镜像需带与发行物相同版本的 Playwright 和 Chromium。Cube 使用 Python 3.13，发行包中仅供 Python 3.11 以下版本使用的 `tomli` 无需安装。
-
-   ```bash
-   docker build -f docker/cube/Dockerfile.managed-browser \
-     --build-arg CUBE_USER_IMAGE=127.0.0.1:5000/yuxi-user:0.1 \
-     --build-context abridge-browser-client=/path/to/abridge-client-browser \
-     -t yuxi-user-managed-browser:local docker/cube
-   ```
-
-   用 [Cube 节点](sandbox-operations.md#原生执行节点)的本地镜像仓库登记新版模板。
-
-   ```bash
-   docker tag yuxi-user-managed-browser:local 127.0.0.1:5000/yuxi-user-managed-browser:local
-   docker push 127.0.0.1:5000/yuxi-user-managed-browser:local
-   cubemastercli template create-from-image \
-     --image http://127.0.0.1:5000/yuxi-user-managed-browser:local \
-     --alias yuxi-user-managed-browser --cpu 1000 --memory 2048 \
-     --writable-layer-size 2G --expose-port 49983 --probe 49983 --probe-path /health
-   ```
-
-   按[沙盒配置与运维](sandbox-operations.md#原生执行节点)为 Sandbox Runner 配置 Cube 节点，设置 `SANDBOX_BACKEND=cube`，并将 `CUBE_TEMPLATE_ID` 设为新模板别名。新模板只用于新建 VM。浏览器 Profile 属于当前 VM 的专用账户，暂停恢复或重启会沿用它。
-3. 从 Cube 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。aBridge 客户端使用该地址兑换票据和建立浏览器连接。Cube 默认拒绝访问私网地址。API 和 Worker 从已配置的内部服务 URL 调用登记和 MCP。隔离测试环境如需使用 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
+1. 按[沙盒配置与运维](sandbox-operations.md#原生执行节点)构建默认模板，配置 `SANDBOX_BACKEND=cube`。构建时自动下载并校验 aBridge 0.5.7 Linux 浏览器客户端。模板只影响新建 VM，已有 VM 可按下文[单独升级客户端](#升级已有登记和-cube)。
+2. 从 VM 验证 `ABRIDGE_PUBLIC_ORIGIN` 的 HTTPS 和 WebSocket 可达。VM 内的 `localhost` 指向 VM 自身，Cube 默认拒绝访问私网地址。隔离测试环境如需 HTTP，Yuxi 和 aBridge 都需设置 `ABRIDGE_ALLOW_INSECURE_HTTP=true`。
+3. 核对 aBridge 的 `/health` 返回 `browser_host: true`。Compose 将宿主回调指向 API 的 `/api/devices/sandbox-browser/prepare`。Runner 只对本轮运行标记为需要检查的实例查询占用，服务不可用时推迟这些实例的休眠。
 
 个人浏览器登记使用登录用户的稳定身份，由 aBridge 同一账号下的普通平台连接决定可见设备和可用能力。登记接口只接受已运行的原实例。Yuxi 核对实例身份、aBridge 只读协议和来源后，由 Runner 通过私有 stdin 将一次性票据交给来宾客户端。客户端负责扩展握手，Yuxi 最后核对来宾回执与 aBridge 已生效的设备和登记版本。只有打开控制会话时才要求设备当前在线。
 
@@ -107,7 +73,7 @@ OIDC ID Token 只完成登录。Yuxi 为当前有效人类用户签发最长一�
 
 在维护窗口暂停接收新任务，排空任务并关闭控制会话。先在备份副本上验证目标 Server 能读取原有登记和设备凭据。保留 PostgreSQL 和 aBridge 数据卷，同时切换配套的 Server、API、Worker 和 Sandbox Runner。新版 Server 停止向浏览器发送会话占用，新版客户端的 `status` 不再返回 `active`，旧 Runner 会误判或无法确认空闲。不要混用两套休眠机制。
 
-已有个人登记、浏览器资料和能正常启动的客户端无需改动。新版 Runner 不进入 VM 查询占用。关闭新登记时保留宿主凭据，已有个人设备仍受原授权和休眠检查保护。放流前确认 Server 的 `/health` 返回 `browser_host: true`，用原设备打开控制会话，跨过空闲阈值后确认 VM 仍在运行，关闭后检查后续巡检能正常暂停。
+旧 VM 继续使用原客户端。要让 Viewer 与扩展共用浏览器，需要[更新模板并重建 VM](sandbox-operations.md#打开沙盒浏览器)，单独升级客户端无法切换浏览器运行方式。新版 Runner 不进入 VM 查询占用。放流前确认 Server 的 `/health` 返回 `browser_host: true`，用原设备打开控制会话，跨过空闲阈值后确认 VM 仍在运行，关闭后检查后续巡检能正常暂停。
 
 仅需安装或更新客户端时，将 `scripts/abridge/upgrade-managed-browser.py` 和 `docker/cube/check_abridge_client.py` 复制到 VM 内同一管理员目录。先停止浏览器专用账号的进程，再通过可信来宾管理通道以 root 执行，传入受信发行物的 SHA-256。普通模板需要能下载固定 Playwright 版本对应的 Chromium。
 

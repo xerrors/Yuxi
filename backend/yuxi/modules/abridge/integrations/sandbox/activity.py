@@ -1,17 +1,17 @@
 """在 Runner 的休眠检查中只使用专用凭据，不装载身份签名私钥。"""
 
-import os
 from collections.abc import Callable
 
 import httpx
 
+from yuxi.infrastructure.runtime_settings import get_secret
 from yuxi.modules.abridge.config import service_origin
 
 
 def browser_pause_checks() -> tuple[Callable[[str], bool], ...]:
-    """仅为接入托管服务的部署注册。停用新登记后，已有设备仍可操作。"""
-    token = os.getenv("ABRIDGE_BROWSER_HOST_TOKEN", "")
-    if not token and os.getenv("ABRIDGE_MANAGED_BROWSER_ENABLED") != "true":
+    """有宿主凭据的部署注册休眠检查，异常时保留已有会话。"""
+    token = get_secret("ABRIDGE_BROWSER_HOST_TOKEN")
+    if not token:
         return ()
     try:
         origin = service_origin()

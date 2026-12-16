@@ -21,6 +21,16 @@ class CubeNodeSetupTest(unittest.TestCase):
         self.assertEqual(len(versions[0]), 1)
         self.assertEqual(*versions)
 
+    def test_cube_client_matches_abridge_server(self):
+        """升级服务端时同步更新默认模板的客户端版本和发行包摘要。"""
+        server = (ROOT / "docker/abridge.yml").read_text()
+        template = (SETUP.parent / "Dockerfile.user").read_text()
+        versions = re.findall(r"ghcr.io/xerrors/abridge:(\d+\.\d+\.\d+)@sha256:", server)
+        self.assertEqual(len(versions), 1)
+        version = versions[0]
+        archive = f"https://github.com/xerrors/aBridge/releases/download/v{version}/abridge-client-browser-{version}-linux.tar.gz"
+        self.assertRegex(template.replace("\\\n", " "), rf"ADD --checksum=sha256:[a-f0-9]{{64}}\s+{re.escape(archive)}\s")
+
     def test_installer_uses_official_bundle(self):
         """安装过程不改写发行包，不调整节点配额。"""
         subprocess.run(["bash", "-n", SETUP], check=True)

@@ -1,11 +1,10 @@
 """验证 aBridge 凭据用途、出站地址与初始化产物。"""
 
 import hashlib
-import importlib.util
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,6 +12,8 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 
+from yuxi.bootstrap.abridge import initialize
+from yuxi.infrastructure.runtime_settings import get_secret
 from yuxi.modules.abridge.client import browser_enrollment, mcp
 from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.modules.abridge.integrations.sandbox import activity
@@ -21,6 +22,7 @@ from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.extensions.mcp.runtime import MCPUnavailableError
 from yuxi.modules.extensions.plugins.abridge.mcp import abridge_mcp_connection
+from yuxi.modules.identity.provider import ProviderConfig
 from yuxi.modules.identity.services.provider import ProviderService
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
 from yuxi.shared.datetime import utc_now
@@ -88,35 +90,43 @@ async def test_auth_only_sends_delegation_to_configured_endpoint(url):
     assert "admin-private" not in repr(auth.__dict__)
 
 
-def test_init_writes_persistent_independent_key_and_preserves_secrets(tmp_path):
-    """重复配置保留实际密钥字节与凭据，不触碰其他环境项。"""
-    script = Path(__file__).resolve().parents[4] / "scripts/init_abridge.py"
-    if not script.is_file():
-        pytest.skip("API 镜像未挂载仓库脚本，宿主配置测试负责该契约")
-    spec = importlib.util.spec_from_file_location("init_abridge", script)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    env_file = tmp_path / "settings.env"
-    key_file = tmp_path / "identity/provider.pem"
-    env_file.write_text(
-        f"UNRELATED=keep\nABRIDGE_MANAGED_BROWSER_ENABLED=true\nYUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE={key_file}\n"
-        "ABRIDGE_ADMIN_TOKEN=fixture#hash\nYUXI_OIDC_PROVIDER_CLIENT_SECRET=fixture with spaces\n"
-    )
-    module.initialize(env_file, "http://localhost:35173", "http://localhost:18765")
-    first_env, first_key = env_file.read_bytes(), key_file.read_bytes()
-    module.initialize(env_file, "http://localhost:35173", "http://localhost:18765")
-    assert env_file.read_bytes() == first_env
-    assert key_file.read_bytes() == first_key
-    assert serialization.load_pem_private_key(first_key, password=None).key_size >= 2048
-    assert key_file.stat().st_mode & 0o777 == 0o640
-    assert env_file.stat().st_mode & 0o777 == 0o600
-    assert b"UNRELATED=keep" in first_env
-    assert b"ABRIDGE_BROWSER_HOST_TOKEN=" in first_env
-    from dotenv import dotenv_values
+def test_init_writes_persistent_independent_key_and_preserves_secrets(tmp_path, monkeypatch):
+    """重复执行容器入口时保留各独立卷的持久密钥。"""
+    for name in ("identity", "admin", "client", "host"):
+        (tmp_path / f"abridge-{name}").mkdir()
+    initialize(tmp_path, owner=os.getuid())
+    first = {path: path.read_bytes() for path in tmp_path.glob("*/*")}
+    initialize(tmp_path, owner=os.getuid())
+    assert {path: path.read_bytes() for path in tmp_path.glob("*/*")} == first
+    assert len(set(first.values())) == 4
+    assert all(path.stat().st_mode & 0o777 == 0o400 and len(data) >= 32 for path, data in first.items())
+    assert serialization.load_pem_private_key(first[tmp_path / "abridge-identity/provider.pem"], password=None).key_size >= 2048
 
-    values = dotenv_values(env_file, interpolate=False)
-    assert values["ABRIDGE_ADMIN_TOKEN"] == "fixture#hash"
-    assert values["YUXI_OIDC_PROVIDER_CLIENT_SECRET"] == "fixture with spaces"
+    monkeypatch.setenv("YUXI_OIDC_PROVIDER_ENABLED", "true")
+    monkeypatch.setenv("YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE", str(tmp_path / "abridge-identity/provider.pem"))
+    monkeypatch.setenv("YUXI_OIDC_PROVIDER_CLIENT_SECRET_FILE", str(tmp_path / "abridge-client/token"))
+    monkeypatch.setenv("YUXI_OIDC_PROVIDER_CLIENT_ID", "abridge")
+    for suffix in ("ISSUER", "REDIRECT_URI", "CLIENT_SECRET"):
+        monkeypatch.setenv("YUXI_OIDC_PROVIDER_" + suffix, "")
+    monkeypatch.setenv("YUXI_PUBLIC_URL", "https://site.example/")
+    monkeypatch.setenv("YUXI_OIDC_PROVIDER_REDIRECT_ORIGIN", "https://bridge.example/")
+    config = ProviderConfig.from_env()
+    assert config.issuer == "https://site.example/api/auth/provider"
+    assert config.redirect_uri == "https://bridge.example/api/auth/oidc/callback"
+
+
+def test_explicit_abridge_secret_precedes_generated_file(tmp_path, monkeypatch):
+    """旧部署使用原凭据，新部署严格读取挂载文件。"""
+    key = "ABRIDGE_BROWSER_HOST_TOKEN"
+    secret = tmp_path / "token"
+    monkeypatch.setenv(f"{key}_FILE", str(secret))
+    monkeypatch.setenv(key, "existing")
+    assert get_secret(key) == "existing"
+    monkeypatch.setenv(key, "")
+    with pytest.raises(FileNotFoundError):
+        get_secret(key)
+    secret.write_text("generated")
+    assert get_secret(key) == "generated"
 
 
 @pytest.mark.asyncio
@@ -252,9 +262,9 @@ def test_pause_check_rejects_invalid_service_origin(monkeypatch, origin):
 
 
 def test_browser_pause_check_requires_explicit_idle(monkeypatch):
-    """仅明确的空闲答复允许休眠，关闭登记后仍须保护已有会话。"""
-    monkeypatch.setenv("ABRIDGE_MANAGED_BROWSER_ENABLED", "false")
+    """仅明确的空闲答复允许休眠，未接入 aBridge 时无需查询。"""
     monkeypatch.delenv("ABRIDGE_BROWSER_HOST_TOKEN", raising=False)
+    monkeypatch.delenv("ABRIDGE_BROWSER_HOST_TOKEN_FILE", raising=False)
     assert activity.browser_pause_checks() == ()
     monkeypatch.setenv("ABRIDGE_URL", "http://abridge:8765")
     monkeypatch.setenv("ABRIDGE_BROWSER_HOST_TOKEN", "x" * 32)

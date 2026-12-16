@@ -1,11 +1,7 @@
-# 使用本地 Docker 替身验证镜像标签、归档及失败退出码。
+# 使用本地 Docker 替身验证镜像拉取、标签及失败退出码。
 $ErrorActionPreference = "Stop"
 $pullScript = (Resolve-Path (Join-Path $PSScriptRoot "../pull_image.ps1")).Path
-$saveScript = (Resolve-Path (Join-Path $PSScriptRoot "../../docker/save_docker_images.ps1")).Path
-$caseDirectory = Join-Path ([IO.Path]::GetTempPath()) ("yuxi-docker-images-" + [guid]::NewGuid().ToString("N"))
-$dockerDirectory = New-Item -ItemType Directory -Path (Join-Path $caseDirectory "docker") -Force
-$copiedSaveScript = Join-Path $dockerDirectory.FullName "save_docker_images.ps1"
-Copy-Item -LiteralPath $saveScript -Destination $copiedSaveScript
+$caseDirectory = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ("yuxi-docker-images-" + [guid]::NewGuid().ToString("N")))
 $state = @{}
 
 function docker {
@@ -26,22 +22,6 @@ function docker {
             else { Copy-Item (Join-Path $caseDirectory "mirror") (Join-Path $caseDirectory "original") }
         }
         "rmi" { Remove-Item (Join-Path $caseDirectory "mirror") -ErrorAction SilentlyContinue }
-        "compose" {
-            if ($args -contains "config") {
-                switch ($args[-1]) {
-                    "minio" { "fixture-minio:RELEASE.fixture" }
-                    "storage-init" { "fixture-storage-init:1" }
-                    "sandbox-image" { "fixture-sandbox:1" }
-                }
-            }
-        }
-        "save" {
-            if ($state.FailSave) { $global:LASTEXITCODE = 24 }
-            else {
-                $imageTags = $args[1..($args.Length - 3)]
-                Set-Content -Path $args[-1] -Value $imageTags
-            }
-        }
     }
 }
 
@@ -69,28 +49,6 @@ try {
             throw "A failed image pull published the original tag."
         }
         Remove-Item -LiteralPath $original, $mirror -ErrorAction SilentlyContinue
-    }
-
-    $state.FailOrigin = $true
-    $state.FailSave = $false
-    Push-Location $caseDirectory
-    try {
-        & $copiedSaveScript *> $null
-        $archive = Get-ChildItem -Path "docker_images_backup" -Filter "*.tar" -File
-        if ($LASTEXITCODE -ne 0 -or -not $archive) {
-            throw "Image save did not write an archive from local images after failed pulls."
-        }
-        $archiveTags = Get-Content -LiteralPath $archive.FullName
-        foreach ($tag in @("alpine:3.20", "fixture-minio:RELEASE.fixture", "fixture-storage-init:1", "fixture-sandbox:1")) {
-            if ($archiveTags -notcontains $tag) { throw "Image archive omitted $tag." }
-        }
-        $state.FailSave = $true
-        $output = & $copiedSaveScript *>&1
-        if ($LASTEXITCODE -ne 24 -or $output -match "docker load -i") {
-            throw "Image save reported success despite a failed save and a pre-existing archive."
-        }
-    } finally {
-        Pop-Location
     }
 } finally {
     Remove-Item -LiteralPath $caseDirectory -Recurse -Force

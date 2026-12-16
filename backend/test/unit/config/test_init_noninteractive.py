@@ -104,12 +104,16 @@ def test_production_generates_credentials_for_same_host_cube(tmp_path):
     """生产初始化默认连接同机节点，两种后端使用同一认证流程。"""
     result = run_init(tmp_path, YUXI_ENV="production", SANDBOX_BACKEND="cube", SILICONFLOW_API_KEY="test-key")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "YUXI_PUBLIC_URL" in result.stderr and "ABRIDGE_PUBLIC_ORIGIN" in result.stderr
     values = read_env(tmp_path)
     for name in ["POSTGRES_PASSWORD", "NEO4J_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY"]:
         assert len(values[name]) >= 32
     assert values["YUXI_ENV"] == "production"
     assert values["SANDBOX_BACKEND"] == "cube"
     assert len(values["SANDBOX_RUNNER_TOKEN"]) >= 32
+    result = run_init(tmp_path, YUXI_PUBLIC_URL="https://site.example", ABRIDGE_PUBLIC_ORIGIN="https://bridge.example")
+    assert result.returncode == 0 and "localhost" not in result.stderr
+    assert read_env(tmp_path)["ABRIDGE_PUBLIC_ORIGIN"] == "https://bridge.example"
 
 
 @pytest.mark.parametrize("filename", ["docker-compose.yml", "docker-compose.prod.yml"])
@@ -165,6 +169,8 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
     assert runner["user"] == "1000:1000"
     assert "sandbox-image" not in runner["depends_on"]
     assert runner["environment"]["SANDBOX_BACKEND"] == "cube"
+    assert runner["depends_on"]["identity-init"]["condition"] == "service_completed_successfully"
+    assert {volume["source"] for volume in runner["volumes"] if volume["type"] == "volume"} == {"abridge-host"}
     mounts = {volume["target"]: volume for volume in runner["volumes"]}
     assert runner["environment"]["YUXI_USER_DATA_DIR"] in mounts
     assert mounts[runner["environment"]["YUXI_SKILL_PROJECTION_DIR"]]["read_only"]
@@ -192,6 +198,59 @@ def test_cube_compose_defaults_and_explicit_paths_after_init(tmp_path, filename,
             assert not app.get("SANDBOX_POSTGRES_PASSWORD")
             assert not app.get("SANDBOX_POSTGRES_URL")
             assert app["SANDBOX_RUNNER_TOKEN"] == token
+
+
+@pytest.mark.parametrize("filename", ["docker-compose.yml", "docker-compose.prod.yml"])
+def test_existing_abridge_credentials_stay_scoped_to_consumers(tmp_path, filename):
+    """旧配置保留原私钥与凭据，各进程仅取得自己的权限。"""
+    import json
+    import shutil
+
+    if not shutil.which("docker"):
+        pytest.skip("需要 Docker Compose 命令验证旧部署")
+    result = run_init(tmp_path, YUXI_ENV="production", SANDBOX_BACKEND="cube", SILICONFLOW_API_KEY="test-key")
+    assert result.returncode == 0, result.stderr
+    env_file = tmp_path / ".env.prod"
+    key = tmp_path / "provider.pem"
+    key.touch()
+    with env_file.open("a") as output:
+        output.write(
+            f"YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE={key}\nYUXI_OIDC_PROVIDER_KEY_GID=1234\n"
+            "YUXI_OIDC_PROVIDER_CLIENT_SECRET=old-client\nABRIDGE_ADMIN_TOKEN=old-admin\nABRIDGE_BROWSER_HOST_TOKEN=old-host\n"
+        )
+    rendered = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_file),
+            "--profile",
+            "all",
+            "-f",
+            str(project_root() / filename),
+            "config",
+            "--format",
+            "json",
+        ],
+        env={**isolated_environment(), "YUXI_ENV_FILE": str(env_file)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    services = json.loads(rendered.stdout)["services"]
+    for name in ("api", "worker"):
+        service = services[name]
+        assert service["environment"]["YUXI_OIDC_PROVIDER_CLIENT_SECRET"] == "old-client"
+        assert service["group_add"] == ["1234"]
+        mount = next(v for v in service["volumes"] if v["target"] == "/run/yuxi-identity/provider.pem")
+        assert mount["source"] == str(key) and mount["read_only"]
+    assert services["abridge"]["environment"]["ABRIDGE_OIDC_CLIENT_SECRET"] == "old-client"
+    for name, service in services.items():
+        env = service.get("environment", {})
+        assert bool(env.get("ABRIDGE_ADMIN_TOKEN")) == (name == "abridge")
+        assert bool(env.get("ABRIDGE_BROWSER_HOST_TOKEN")) == (name in {"api", "abridge", "sandbox-runner"})
+        assert bool(env.get("YUXI_OIDC_PROVIDER_CLIENT_SECRET")) == (name in {"api", "worker"})
 
 
 def test_container_backend_generates_runner_token_in_development(tmp_path):
@@ -274,6 +333,31 @@ def test_default_container_initialization_renders_complete_compose(tmp_path, fil
     for name in ("api", "worker"):
         assert not services[name]["environment"].get("SANDBOX_BACKEND")
     assert runner["environment"]["SANDBOX_BACKEND"] == "container"
+    assert not services["abridge"].get("profiles")
+    assert services["api"]["depends_on"]["abridge"]["condition"] == "service_started"
+    assert services["identity-init"]["network_mode"] == "none"
+    site = "https://localhost" if production else "http://localhost:5173"
+    origin = "https://localhost:18765" if production else "http://localhost:18765"
+    bridge = services["abridge"]["environment"]
+    assert bridge["YUXI_PUBLIC_URL"] == site
+    assert bridge["ABRIDGE_PUBLIC_ORIGIN"] == origin
+    for name in ("api", "worker"):
+        app = services[name]["environment"]
+        assert app["YUXI_OIDC_PROVIDER_ISSUER"] == bridge["ABRIDGE_OIDC_ISSUER_URL"]
+        assert app["YUXI_PUBLIC_URL"] == site
+        assert app["YUXI_OIDC_PROVIDER_REDIRECT_ORIGIN"] == origin
+        assert not app["ABRIDGE_ADMIN_TOKEN"]
+    for service, expected in {
+        "api": {"abridge-client", "abridge-host", "abridge-identity"},
+        "worker": {"abridge-client", "abridge-identity"},
+        "abridge": {"abridge-client", "abridge-host", "abridge-admin"},
+        "sandbox-runner": set(),
+    }.items():
+        volumes = [v for v in services[service]["volumes"] if v["target"].startswith("/run/")]
+        assert {v["source"] for v in volumes} == expected
+        assert all(v["read_only"] for v in volumes)
+        if expected:
+            assert services[service]["depends_on"]["identity-init"]["condition"] == "service_completed_successfully"
     assert services["sandbox-image"]["image"] == services["sandbox-runner"]["environment"]["SANDBOX_CONTAINER_IMAGE"]
 
 

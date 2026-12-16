@@ -29,5 +29,5 @@ sudo env MIRROR= CUBE_PROXY_COREDNS_IMAGE="$cube_dns_image" bash docker/cube/set
     sudo ss -lntup '( sport = :53 )'
     exit 1
 }
-sudo cp docker/cube/Dockerfile.user docker/cube/browser_*.py /opt/yuxi-cube/
+sudo cp docker/cube/Dockerfile.user docker/cube/browser_*.py docker/cube/check_abridge_client.py /opt/yuxi-cube/
 sudo bash docker/cube/build-template.sh

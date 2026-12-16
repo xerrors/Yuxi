@@ -90,6 +90,8 @@ async def test_browser_transport_rejects_stale_ids_and_untrusted_actions(monkeyp
     node = CubeSandboxProvider(repository=SimpleNamespace(registered_sandbox=lambda uid: row.copy()))
 
     def run_guest_program(uid, generation, **options):
+        if options["command"] == "/usr/bin/test":
+            return 1, b""
         seen.append((uid, generation, options["arguments"][-1], options["owner"]))
         return 1, b'{"status":"running"}'
 
@@ -137,7 +139,7 @@ async def test_browser_status_reports_legacy_template_without_service_account(mo
     def run_guest_program(uid, generation, *, user, command, arguments, **options):
         if user == "managed-browser":
             raise UpstreamError("来宾程序未启动", code="sandbox_service_unavailable")
-        assert user == "user" and command == "/usr/bin/test" and arguments[0] == "-x"
+        assert user == "user" and command == "/usr/bin/test" and arguments[0] in ("-f", "-x")
         return 1, b""
 
     monkeypatch.setattr(node, "run_guest_program", run_guest_program)
