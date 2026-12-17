@@ -432,5 +432,4 @@ onMounted(() => { void reload(); void loadAgents() })
 .detail-metadata { margin: 0; > div { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 16px; padding: 8px 0; font-size: 12px; line-height: 1.6; } dt { color: var(--gray-600); } dd { margin: 0; color: var(--gray-800); overflow-wrap: anywhere; } }
 .detail-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; span { color: var(--gray-600); font-size: 12px; } }
 .session-error { margin: 0 0 12px; color: var(--color-error-700); font-size: 13px; }
-@media (prefers-reduced-motion: reduce) { .feedback-skeleton :deep(.ant-skeleton-content .ant-skeleton-title), .feedback-skeleton :deep(.ant-skeleton-content .ant-skeleton-paragraph > li) { animation: none; } }
 </style>

@@ -260,12 +260,4 @@ function closeList() {
     cursor: pointer;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .attention-card,
-  .attention-chevron,
-  .attention-list-collapse.yuxi-collapse-enter-active,
-  .attention-list-collapse.yuxi-collapse-leave-active {
-    transition: none;
-  }
-}
 </style>

@@ -1585,13 +1585,6 @@ watch(currentChatId, (threadId, oldThreadId) => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .loading-spark::before,
-  .loading-spark::after {
-    animation: none;
-  }
-}
-
 .generating-status {
   display: flex;
   justify-content: flex-start;

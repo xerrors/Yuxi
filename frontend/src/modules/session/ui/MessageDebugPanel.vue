@@ -1994,18 +1994,6 @@ const copyAllTimelineJson = async () => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .spinning {
-    animation-duration: 1.8s;
-  }
-
-  .selected-window,
-  .range-input::-webkit-slider-thumb,
-  .range-input::-moz-range-thumb {
-    transition-duration: 0.01ms;
-  }
-}
-
 @container (min-width: 580px) {
   .trace-workbench.has-inspector {
     grid-template-columns: minmax(300px, 1fr) 4px minmax(260px, var(--inspector-width, 42%));

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -855,6 +856,32 @@ def _validate_router_boundaries(root: Path, errors: list[str]) -> int:
     return checked
 
 
+def _validate_dependency_patches(root: Path, errors: list[str]) -> None:
+    """检查仓库中的补丁文件和包管理器配置，跳过本地依赖及构建目录。"""
+    ignored = {".git", ".yuxi", ".venv", "node_modules", "dist", "__pycache__"}
+    manifests = {
+        "package.json",
+        "package-lock.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        ".yarnrc.yml",
+        "yarn.lock",
+    }
+    patch_setting = re.compile(
+        r"\b(?:patchedDependencies|patch-package|patch_hash|pnpm\s+patch(?:-commit)?)\b|\bpatch:"
+    )
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name not in ignored]
+        for name in files:
+            path = Path(directory) / name
+            if name.lower().endswith((".patch", ".diff")):
+                errors.append(f"禁止提交依赖补丁：{path.relative_to(root)}")
+            elif name in manifests and patch_setting.search(
+                path.read_text(encoding="utf-8")
+            ):
+                errors.append(f"禁止配置依赖补丁：{path.relative_to(root)}")
+
+
 def _validate_frontend_api_boundary(root: Path, errors: list[str]) -> int:
     source_root = root / "frontend/src"
     checked = 0
@@ -951,6 +978,7 @@ def verify(root: Path) -> tuple[list[str], dict[str, Any]]:
     agents_files = _validate_agents_files(resolved_root, errors)
     document_files = _validate_document_prose(resolved_root, errors)
     router_files = _validate_router_boundaries(resolved_root, errors)
+    _validate_dependency_patches(resolved_root, errors)
     frontend_files = _validate_frontend_api_boundary(resolved_root, errors)
     workspace_boundary_files = _validate_workspace_host_path_boundary(
         resolved_root, errors

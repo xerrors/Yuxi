@@ -1154,12 +1154,6 @@ watch(
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .spin {
-    animation-duration: 2.4s;
-  }
-}
-
 @media (max-width: 600px) {
   .install-flow-shell {
     min-height: calc(100vh - 48px);

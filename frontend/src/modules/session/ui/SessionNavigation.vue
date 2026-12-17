@@ -628,9 +628,4 @@ const handleDeleteProject = async (projectId) => {
     outline-offset: -2px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .session-panel-shell .session-navigation-content {
-    transition: none;
-  }
-}
 </style>

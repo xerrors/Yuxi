@@ -386,19 +386,4 @@ const toggleToolCallsExpanded = () => {
   from { mask-position: 150% 0; }
   to { mask-position: -50% 0; }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .tool-calls-container {
-    .live-header {
-      animation: none;
-      mask-image: none;
-    }
-
-    .tool-calls-summary .summary-chevron,
-    .tool-calls-collapse-panel,
-    .tool-calls-collapse-inner {
-      transition: none;
-    }
-  }
-}
 </style>

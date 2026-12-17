@@ -937,15 +937,6 @@ onUnmounted(() => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .search-modal-enter-active,
-  .search-modal-leave-active,
-  .search-modal-enter-active .global-search-modal,
-  .search-modal-leave-active .global-search-modal {
-    transition-duration: 1ms;
-  }
-}
-
 .global-search-mode-bar {
   display: flex;
   gap: 14px;

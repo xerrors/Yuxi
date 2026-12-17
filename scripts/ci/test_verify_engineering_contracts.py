@@ -406,6 +406,23 @@ Owner 与 gate 必须在同一变更中保持一致。
         self.assertTrue(any("db.execute" in error for error in errors))
         self.assertTrue(any("db.delete" in error for error in errors))
 
+    def test_dependency_patches_are_rejected_outside_installed_packages(self) -> None:
+        self._write("frontend/node_modules/example/fixture.patch", "fixture")
+        self._write("frontend/patches/lib.patch", "diff --git a/lib b/lib")
+        self._write(
+            "frontend/pnpm-workspace.yaml",
+            "patchedDependencies:\n  lib: patches/lib.patch\n",
+        )
+        self._write("docs/package.json", '{"scripts":{"postinstall":"patch-package"}}')
+        self.assertCountEqual(
+            [error for error in self._errors() if "依赖补丁" in error],
+            [
+                "禁止提交依赖补丁：frontend/patches/lib.patch",
+                "禁止配置依赖补丁：frontend/pnpm-workspace.yaml",
+                "禁止配置依赖补丁：docs/package.json",
+            ],
+        )
+
     def test_frontend_api_literal_outside_api_owner_is_rejected(self) -> None:
         self._write(
             "frontend/src/components/InvalidComponent.vue",
@@ -430,15 +447,19 @@ Owner 与 gate 必须在同一变更中保持一致。
                 "普通 Service/Repository 不得取得 UserWorkspace 宿主 Path",
             ),
             (
-                "from yuxi.infrastructure.runtime_settings import get_user_data_dir\n"
-                "def scan():\n"
-                "    return list((get_user_data_dir() / 'shared').iterdir())\n",
+                (
+                    "from yuxi.infrastructure.runtime_settings import get_user_data_dir\n"
+                    "def scan():\n"
+                    "    return list((get_user_data_dir() / 'shared').iterdir())\n"
+                ),
                 "普通 Service/Repository 不得取得 UserWorkspace 宿主 Path",
             ),
             (
-                "import os\nfrom pathlib import Path\n"
-                "def scan():\n"
-                "    return list(Path(os.environ['YUXI_USER_DATA_DIR']).iterdir())\n",
+                (
+                    "import os\nfrom pathlib import Path\n"
+                    "def scan():\n"
+                    "    return list(Path(os.environ['YUXI_USER_DATA_DIR']).iterdir())\n"
+                ),
                 "不得读取 UserWorkspace 宿主根环境变量",
             ),
         )

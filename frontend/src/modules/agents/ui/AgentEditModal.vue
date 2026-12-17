@@ -1294,12 +1294,6 @@ defineExpose({
   padding-top: 12px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .agent-sharing-options {
-    transition: none !important;
-  }
-}
-
 .modal-form {
   display: flex;
   flex-direction: column;

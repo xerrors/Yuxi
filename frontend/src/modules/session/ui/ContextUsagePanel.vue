@@ -651,12 +651,4 @@ const tokenUsageSupplementRows = computed(() => {
     cursor: not-allowed;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .state-section-chevron,
-  .state-collapse-panel,
-  .state-collapse-inner {
-    transition: none;
-  }
-}
 </style>

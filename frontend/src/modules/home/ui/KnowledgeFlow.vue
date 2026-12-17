@@ -16,7 +16,6 @@ const pointer = { x: 0, y: 0 }
 const target = { x: 0, y: 0 }
 let context
 let observer
-let media
 let frame = null
 let active = true
 let width = 0
@@ -170,13 +169,12 @@ function animate(timestamp) {
   draw()
 }
 
-/** 页面隐藏、失活和系统减少动效时仅保留静态绘制。 */
+/** 页面隐藏或失活时暂停动画。 */
 function syncAnimation() {
   if (frame !== null) cancelAnimationFrame(frame)
   frame = null
-  if (media?.matches) engagement = Number(props.engaged)
   draw()
-  if (!active || media?.matches || document.hidden || !context) return
+  if (!active || document.hidden || !context) return
   previous = performance.now()
   frame = requestAnimationFrame(animate)
 }
@@ -194,7 +192,7 @@ function resize() {
 
 /** 指针只轻微牵动背景，不干扰文字和输入框。 */
 function movePointer(event) {
-  if (!active || media?.matches) return
+  if (!active) return
   target.x = event.clientX / window.innerWidth - 0.5
   target.y = event.clientY / window.innerHeight - 0.5
 }
@@ -205,14 +203,6 @@ function resetPointer() {
   target.y = 0
 }
 
-watch(
-  () => props.engaged,
-  () => {
-    if (!media?.matches) return
-    engagement = Number(props.engaged)
-    draw()
-  }
-)
 watch(
   () => themeStore.isDark,
   async () => {
@@ -228,8 +218,6 @@ onMounted(() => {
   readPalette()
   observer = new ResizeObserver(resize)
   observer.observe(host.value)
-  media = window.matchMedia('(prefers-reduced-motion: reduce)')
-  media.addEventListener('change', syncAnimation)
   document.addEventListener('visibilitychange', syncAnimation)
   window.addEventListener('pointermove', movePointer, { passive: true })
   document.documentElement.addEventListener('pointerleave', resetPointer)
@@ -247,7 +235,6 @@ onUnmounted(() => {
   active = false
   syncAnimation()
   observer?.disconnect()
-  media?.removeEventListener('change', syncAnimation)
   document.removeEventListener('visibilitychange', syncAnimation)
   window.removeEventListener('pointermove', movePointer)
   document.documentElement.removeEventListener('pointerleave', resetPointer)

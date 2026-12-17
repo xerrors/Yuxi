@@ -419,11 +419,4 @@ const confirmSave = async () => {
     padding: 9px 6px 9px 12px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .artifact-reveal-enter-active,
-  .artifact-reveal-leave-active,
-  .artifacts-toggle svg {
-    transition: none;
-  }
-}
 </style>

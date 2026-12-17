@@ -774,17 +774,6 @@ const confirmDeleteProject = (project) => {
     pointer-events: auto;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .project-list,
-  .project-sessions,
-  .recent-list,
-  .collapse-icon {
-    transition-duration: 0.01ms !important;
-  }
-  .nav-skeleton-block::after {
-    animation: none;
-  }
-}
 @keyframes nav-skeleton-shimmer {
   0%,
   15% {

@@ -504,9 +504,4 @@ defineExpose({ cleanup, resizeCharts })
     transform: rotate(360deg);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .spinning {
-    animation: none;
-  }
-}
 </style>

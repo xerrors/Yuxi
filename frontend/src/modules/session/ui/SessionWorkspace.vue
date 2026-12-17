@@ -1779,14 +1779,6 @@ watch(
   text-align: center;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .state-section-chevron,
-  .state-collapse-panel,
-  .state-collapse-inner {
-    transition: none;
-  }
-}
-
 .state-list {
   display: flex;
   flex-direction: column;

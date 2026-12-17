@@ -130,11 +130,4 @@ const summary = computed(() => formatProcessDuration(props.durationMs))
   display: flex;
   flex-direction: column;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .process-collapse-panel,
-  .process-collapse-inner {
-    transition: none;
-  }
-}
 </style>

@@ -160,9 +160,6 @@ defineExpose({ focus, isActive })
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .reference-source-popover { animation: none; }
-}
 :global(.dark .reference-source-popover) { background: var(--gray-100); }
 .reference-source-pagination {
   display: flex;

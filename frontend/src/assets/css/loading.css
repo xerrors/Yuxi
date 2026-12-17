@@ -50,12 +50,6 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .yuxi-loading > div {
-    animation: none;
-    transform: scaleY(0.4);
-  }
-}
 /* 面板占满所属内容区域，兼容 flex 页签和设置弹窗的滚动容器。 */
 .async-panel-loading {
   display: flex;

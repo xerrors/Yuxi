@@ -134,13 +134,6 @@ watch(
   to { transform: translateX(100%); }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tool-result-image-skeleton::after {
-    animation: none;
-    background: none;
-  }
-}
-
 .tool-result-image {
   display: block;
   max-width: min(400px, 100%);

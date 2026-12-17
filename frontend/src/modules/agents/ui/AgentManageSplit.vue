@@ -102,10 +102,4 @@ defineProps({
     height: 100%;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .manage-split-list {
-    transition: none;
-  }
-}
 </style>

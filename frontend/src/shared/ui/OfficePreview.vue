@@ -1,5 +1,11 @@
 <template>
-  <div ref="hostRef" class="office-preview-host">
+  <div
+    ref="hostRef"
+    class="office-preview-host"
+    @wheel.capture="zoomSpreadsheet"
+    @pointerdown.capture="keepSlidesInPreview"
+    @focusin.capture="keepSlidesInPreview"
+  >
     <div v-if="failed" class="office-preview-status">
       <p class="office-preview-error" role="alert">
         <CircleAlert :size="18" aria-hidden="true" />
@@ -11,6 +17,7 @@
       <component
         :is="viewer.component"
         v-if="active && viewer"
+        ref="viewerRef"
         class="office-preview-frame"
         :file="file"
         :options="viewerOptions"
@@ -43,12 +50,30 @@ defineEmits(['download'])
 
 const themeStore = useThemeStore()
 const hostRef = ref(null)
+const viewerRef = ref(null)
 const viewer = shallowRef(null)
 const visible = ref(false)
 const deactivated = ref(false)
 const failed = ref(false)
 const reading = ref(false)
 const active = computed(() => visible.value && !deactivated.value)
+const spreadsheet = computed(() => /\.xlsx?$/i.test(props.file.name))
+const slides = computed(() => /\.pptx$/i.test(props.file.name))
+
+// 表格会消费滚轮事件。组合键走预览器的缩放接口，普通滚轮仍交给表格。
+function zoomSpreadsheet(event) {
+  if (!spreadsheet.value || !viewerRef.value || reading.value || !event.deltaY) return
+  if (!event.ctrlKey && !event.metaKey) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.deltaY < 0) viewerRef.value.zoomIn()
+  else viewerRef.value.zoomOut()
+}
+
+// 放映器通过点击和聚焦激活全局快捷键。只读预览保留浏览器自己的 F5 行为。
+function keepSlidesInPreview(event) {
+  if (slides.value && event.target.closest?.('.pptx-viewer-shell')) event.stopPropagation()
+}
 
 const viewerOptions = computed(() => ({
   rendererMode: 'replace',
@@ -56,7 +81,7 @@ const viewerOptions = computed(() => ({
   theme: themeStore.isDark ? 'dark' : 'light',
   locale: 'zh-CN',
   messages: { 'spreadsheet.state.rowsAndColumns': '共 {rows} 行，{cols} 列' },
-  styleIsolation: 'shadow',
+  styleIsolation: spreadsheet.value || slides.value ? 'scoped' : 'shadow',
   toolbar: false
 }))
 
@@ -119,6 +144,35 @@ watch([active, () => props.file], async ([isActive, file], [, previousFile]) => 
 /* FileViewer 的通用加载面板位于 Shadow DOM，沿用应用加载指示。 */
 .office-preview-frame::part(loading-state) {
   display: none;
+}
+
+.office-preview-frame :deep(.pptx-slideshow-button),
+.office-preview-frame :deep(.excel-wrapper .loading-brand),
+.office-preview-frame :deep(.excel-wrapper .loading-kicker),
+.office-preview-frame :deep(.excel-wrapper .loading-copy p) {
+  display: none;
+}
+
+.office-preview-frame :deep(.excel-wrapper .loading-card),
+.office-preview-frame :deep(.excel-wrapper .loading-copy) {
+  display: contents;
+}
+
+.office-preview-frame :deep(.excel-wrapper .loading) {
+  gap: 8px;
+  background: var(--gray-0);
+}
+
+.office-preview-frame :deep(.excel-wrapper .loading-copy strong) {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text-secondary);
+}
+
+.office-preview-frame :deep(.excel-wrapper .loading-spinner) {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
 }
 
 .office-preview-loading {

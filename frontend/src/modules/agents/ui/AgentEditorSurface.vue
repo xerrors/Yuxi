@@ -65,18 +65,16 @@ defineEmits(['cancel', 'after-open-change'])
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .agent-pane-enter-active,
-  .agent-pane-leave-active {
-    transition:
-      opacity var(--manage-split-duration) ease,
-      transform var(--manage-split-duration) var(--manage-split-easing);
-  }
+.agent-pane-enter-active,
+.agent-pane-leave-active {
+  transition:
+    opacity var(--manage-split-duration) ease,
+    transform var(--manage-split-duration) var(--manage-split-easing);
+}
 
-  .agent-pane-enter-from,
-  .agent-pane-leave-to {
-    opacity: 0;
-    transform: translateX(10px);
-  }
+.agent-pane-enter-from,
+.agent-pane-leave-to {
+  opacity: 0;
+  transform: translateX(10px);
 }
 </style>

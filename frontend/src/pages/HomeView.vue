@@ -469,10 +469,4 @@ button.primary-button:focus-visible {
     min-height: 64px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .entry-shell,
-  .primary-button {
-    transition: none;
-  }
-}
 </style>

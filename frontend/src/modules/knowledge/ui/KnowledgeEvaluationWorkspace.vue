@@ -1046,10 +1046,4 @@ defineExpose({ loadOverview })
     min-width: 72px;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .evaluation-spin {
-    animation: none;
-  }
-}
 </style>

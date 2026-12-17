@@ -324,9 +324,4 @@ function selectAttention({ key }) {
   line-height: 1.6;
   color: var(--color-text-secondary);
 }
-@media (prefers-reduced-motion: reduce) {
-  .summary-trigger {
-    transition: none;
-  }
-}
 </style>

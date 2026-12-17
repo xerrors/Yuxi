@@ -295,10 +295,4 @@ const totalValue = computed(() => normalizedDays.value.reduce((sum, item) => sum
     opacity: 0.9;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .heatmap-loading-cell {
-    animation: none;
-  }
-}
 </style>

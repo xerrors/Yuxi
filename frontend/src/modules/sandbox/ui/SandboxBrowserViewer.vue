@@ -356,9 +356,4 @@ onBeforeUnmount(() => {
     transform: rotate(360deg);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .browser-spinner {
-    animation: none;
-  }
-}
 </style>

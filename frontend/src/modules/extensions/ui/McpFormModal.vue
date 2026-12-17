@@ -407,11 +407,6 @@ const handleFormSubmit = async () => {
   .mcp-form-grid .form-item { margin-bottom: 0; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .mcp-connection-options .connection-options-content,
-  .mcp-connection-options .connection-options-toggle svg { transition: none; }
-}
-
 @media (max-width: 600px) {
   .mcp-form-grid, .mcp-form-grid.endpoint-row, .mcp-form-grid.oauth-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .mcp-connection-options .mcp-form-grid { gap: 16px; }

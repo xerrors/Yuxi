@@ -1068,14 +1068,6 @@ onBeforeRouteLeave(async () => {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .workspace,
-  .skill-tree-enter-active,
-  .skill-tree-leave-active {
-    transition: none;
-  }
-}
-
 @media (max-width: 768px) {
   :deep(.extension-detail-tabs > .ant-tabs-nav) {
     flex-wrap: wrap;

@@ -464,13 +464,4 @@ watch(
     font-size: 16px;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .search-modal-enter-active,
-  .search-modal-leave-active,
-  .search-modal-enter-active .file-search-modal,
-  .search-modal-leave-active .file-search-modal {
-    transition-duration: 1ms;
-  }
-}
 </style>

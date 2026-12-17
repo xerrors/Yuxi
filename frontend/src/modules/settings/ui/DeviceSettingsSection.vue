@@ -249,10 +249,4 @@ onMounted(loadDevices)
   border-radius: 4px;
   background: var(--gray-100);
 }
-@media (prefers-reduced-motion: reduce) {
-  .device-skeleton :deep(.ant-skeleton-content *::after),
-  .device-skeleton :deep(.ant-skeleton-avatar::after) {
-    animation: none;
-  }
-}
 </style>

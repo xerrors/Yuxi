@@ -1486,12 +1486,3 @@ select {
     padding-bottom: env(safe-area-inset-bottom);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
-    scroll-behavior: auto !important;
-  }
-}

@@ -127,8 +127,7 @@ function scrollToScene(index) {
   if (!panel) return
 
   // 平滑滚动途中会依次掠过后面的面板，若在此提前置为当前步骤，高亮会先跳过去再跳回来。
-  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  panel.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' })
+  panel.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 // 面板进入视口中部判定带时接管当前步骤；当前步骤离开后交给带内仍可见的面板，避免高亮滞留在已滚出中线的截图上。
@@ -162,8 +161,6 @@ const lazyImageObservers = new WeakMap()
 // 进入视口后只播放一次，并在节点卸载时释放观察器。
 const vReveal = {
   mounted(el) {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-
     el.classList.add('yx-reveal')
     const observer = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return
@@ -217,8 +214,6 @@ let animationFrame = 0
 let context = null
 let lastFrameAt = 0
 let loopStartedAt = 0
-let motionQuery = null
-let themeObserver = null
 
 /** 返回当前主题对应的像素场景色板。 */
 function getPalette() {
@@ -429,24 +424,14 @@ function renderLoop(timestamp) {
   animationFrame = window.requestAnimationFrame(renderLoop)
 }
 
-/** 根据系统动效偏好启动动态或静态场景。 */
+/** 重置场景计时并启动动画。 */
 function restartRendering() {
   window.cancelAnimationFrame(animationFrame)
   animationFrame = 0
   lastFrameAt = 0
   loopStartedAt = 0
 
-  if (motionQuery?.matches) {
-    drawScene(0.72)
-    return
-  }
-
   animationFrame = window.requestAnimationFrame(renderLoop)
-}
-
-/** 在主题变化时刷新静态降级帧。 */
-function handleThemeChange() {
-  if (motionQuery?.matches) drawScene(0.72)
 }
 
 /** 在页面重新可见时恢复动画循环。 */
@@ -468,11 +453,7 @@ onMounted(() => {
   canvas.width = LOGICAL_SIZE
   canvas.height = LOGICAL_SIZE
   context = canvas.getContext('2d', { alpha: true })
-  motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
-  motionQuery.addEventListener('change', restartRendering)
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  themeObserver = new MutationObserver(handleThemeChange)
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
   restartRendering()
 })
 
@@ -480,9 +461,7 @@ onBeforeUnmount(() => {
   window.cancelAnimationFrame(animationFrame)
   sceneObserver?.disconnect()
   sceneObserver = null
-  motionQuery?.removeEventListener('change', restartRendering)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
-  themeObserver?.disconnect()
 })
 </script>
 
@@ -1812,35 +1791,6 @@ docker compose --profile container up --build -d</code></pre>
 
   .yx-tour__step {
     padding: 8px 18px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .yx-home *,
-  .yx-home *::before,
-  .yx-home *::after {
-    scroll-behavior: auto !important;
-    transition-duration: .01ms !important;
-    animation-duration: .01ms !important;
-    animation-iteration-count: 1 !important;
-  }
-
-  .yx-marquee__row {
-    overflow-x: auto;
-    mask-image: none;
-  }
-
-  .yx-marquee__track {
-    animation: none;
-  }
-
-  .pixel-mascot__character {
-    animation: none;
-  }
-
-  .yx-reveal {
-    opacity: 1;
-    transform: none;
   }
 }
 </style>

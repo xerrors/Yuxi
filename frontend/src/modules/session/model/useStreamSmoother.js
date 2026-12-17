@@ -11,7 +11,6 @@ export function useStreamSmoother({ getThreadState }) {
     const state = getThreadState(threadId)
     const item = state?.itemState.items[itemId]
     if (!item || item.type !== 'message') return
-    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
     state.displayText ||= {}
     state.displayText[itemId] ||= ''
     const key = `${threadId}:${itemId}`

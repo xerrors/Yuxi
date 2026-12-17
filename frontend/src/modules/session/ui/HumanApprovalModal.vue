@@ -1396,21 +1396,4 @@ const formattedToolArgs = computed(() => formatToolApprovalArgs(activeToolReques
     font-size: 12px;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .slide-up-enter-active,
-  .slide-up-leave-active {
-    transition: none;
-  }
-
-  .processing-spinner {
-    animation-duration: 1.5s;
-  }
-
-  .tool-args-chevron,
-  .tool-args-expand-enter-active,
-  .tool-args-expand-leave-active {
-    transition: none;
-  }
-}
 </style>

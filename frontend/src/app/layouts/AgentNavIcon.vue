@@ -22,12 +22,10 @@ defineProps({
 </template>
 
 <style scoped>
-@media (prefers-reduced-motion: no-preference) {
-  .agent-nav-eyes {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: agent-nav-blink 5s ease-in-out infinite;
-  }
+.agent-nav-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: agent-nav-blink 5s ease-in-out infinite;
 }
 
 @keyframes agent-nav-blink {

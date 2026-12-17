@@ -504,12 +504,6 @@ const getLineRange = (chunk) => {
     }
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .close-btn {
-    transition: none;
-  }
-}
 </style>
 
 <style lang="less">

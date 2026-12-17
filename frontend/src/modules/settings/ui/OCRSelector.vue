@@ -392,11 +392,4 @@ onMounted(() => {
   padding: 20px 12px;
   text-align: center;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .ocr-selector-trigger,
-  .ocr-selector-option {
-    transition: none;
-  }
-}
 </style>

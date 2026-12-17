@@ -399,15 +399,6 @@ const handleDrop = (event) => {
   outline-offset: 2px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .more-action,
-  .drop-overlay-enter-active,
-  .drop-overlay-leave-active,
-  .workspace-file-list :deep(.ant-table-tbody > tr > td) {
-    transition: none;
-  }
-}
-
 .menu-item-content {
   display: inline-flex;
   align-items: center;

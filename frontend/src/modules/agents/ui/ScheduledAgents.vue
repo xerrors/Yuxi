@@ -836,16 +836,4 @@ onBeforeRouteLeave(canDismissEditor)
     gap: 0;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .detail-slide-enter-active,
-  .detail-slide-leave-active {
-    transition: none;
-  }
-
-  .detail-slide-enter-from,
-  .detail-slide-leave-to {
-    transform: none;
-  }
-}
 </style>

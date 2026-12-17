@@ -1411,12 +1411,6 @@ watch(
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .resize-divider::before {
-    transition: none;
-  }
-}
-
 .agent-panel {
   width: 100%;
   height: 100%;

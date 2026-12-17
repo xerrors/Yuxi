@@ -33,13 +33,12 @@ const index = ref(0)
 const current = computed(() => agents[index.value])
 let active = true
 let timer = null
-let motion
 
-/** 仅在空闲、可见且允许动效时轮播示例智能体。 */
+/** 仅在空闲且可见时轮播示例智能体。 */
 function syncRotation() {
   clearInterval(timer)
   timer = null
-  if (!motion || !active || props.paused || motion.matches || document.hidden) return
+  if (!active || props.paused || document.hidden) return
   timer = setInterval(() => {
     index.value = (index.value + 1) % agents.length
   }, 5000)
@@ -47,8 +46,6 @@ function syncRotation() {
 
 watch(() => props.paused, syncRotation)
 onMounted(() => {
-  motion = window.matchMedia('(prefers-reduced-motion: reduce)')
-  motion.addEventListener('change', syncRotation)
   document.addEventListener('visibilitychange', syncRotation)
   syncRotation()
 })
@@ -62,7 +59,6 @@ onDeactivated(() => {
 })
 onUnmounted(() => {
   clearInterval(timer)
-  motion?.removeEventListener('change', syncRotation)
   document.removeEventListener('visibilitychange', syncRotation)
 })
 </script>
@@ -94,11 +90,5 @@ onUnmounted(() => {
 .agent-preview-leave-to {
   opacity: 0;
   transform: translateY(-4px);
-}
-@media (prefers-reduced-motion: reduce) {
-  .agent-preview-enter-active,
-  .agent-preview-leave-active {
-    transition: none;
-  }
 }
 </style>

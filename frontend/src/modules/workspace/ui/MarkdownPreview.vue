@@ -707,11 +707,6 @@ const showCopiedFeedback = (btn, label = '已复制') => {
     color: var(--gray-600);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .yk-markdown-preview .reference-citation {
-    transition: none;
-  }
-}
 .yk-markdown-preview .source-line-highlight {
   background-color: var(--color-warning-25);
   outline: 1px solid var(--color-warning-50);

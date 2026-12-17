@@ -463,9 +463,4 @@ const control = async (stopped) => {
     height: 40px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .is-spinning {
-    animation: none;
-  }
-}
 </style>

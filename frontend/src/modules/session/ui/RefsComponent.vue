@@ -392,7 +392,6 @@ async function rate(rating, event) {
 }
 .reference-loading { animation: reference-spin 1s linear infinite; }
 @keyframes reference-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .reference-loading { animation: none; } }
 .refs {
   display: flex;
   flex-direction: column;
