@@ -1,5 +1,9 @@
 # 决策：评估参考块跨代次对齐与失效提示
 
+## 简介
+
+Milvus 入库会给 chunk_id 加代次后缀，文件重新入库后，基准保存的参考块 ID 与检索结果对不上，召回变成 0；参考块已不在库里的题也按 0 分混进平均值。比较前去掉代次后缀，评估开始时核对参考块是否仍在库中，整题失效不计入检索平均值并写入提示。对齐只看文件和分块序号，不验证内容，失效只能提示重建基准。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/evaluation/service.py

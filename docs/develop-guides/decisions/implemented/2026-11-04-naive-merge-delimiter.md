@@ -1,5 +1,9 @@
 # 分块合并使用配置的分隔符
 
+## 简介
+
+默认分块器接收分隔符参数却从不使用，合并时硬编码换行，切分粒度与配置不符，空格敏感的代码和表格内容被改写，向量索引随之偏移。当时在合并入口按配置归一分隔符，两条拼接路径共用，并去掉预算路径的前导分隔符；未配置时仍回退换行。切分粒度仍由 token 预算决定。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/chunking/ragflow_like/nlp.py

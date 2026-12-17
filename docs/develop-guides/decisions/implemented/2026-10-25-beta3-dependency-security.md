@@ -1,5 +1,9 @@
 # beta3 候选的依赖安全补丁
 
+## 简介
+
+候选 eddfdc4d 的依赖审计在 Python、前端和文档三个 job 失败，多个包命中公开告警，标签要求同一提交全绿。当时只升级命中告警的包和解析所需的关联依赖，应用版本与既有门禁不动。Pillow 跨主版本后连带更新 Docling Core 与 Doclang，镜像内的系统结果仍待远端 CI。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/uv.lock

@@ -1,5 +1,9 @@
 # 前端工具 Renderer 按需加载与共享
 
+## 简介
+
+工具详情静态导入撑大聊天首屏 chunk，每个卡片实例各自创建异步包装又重复定义组件，协作分组另建入口时加载和失败提示容易走偏。决定在模块级集中定义工具映射和异步组件，卡片与协作分组共用同一组件和十秒超时的局部失败提示。动态 chunk 在网络异常时仍可能加载失败，提示不影响工具执行事实。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/ui/tools/toolRenderers.js

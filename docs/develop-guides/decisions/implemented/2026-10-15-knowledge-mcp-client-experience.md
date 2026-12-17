@@ -1,5 +1,9 @@
 # 知识库 MCP 的模型调用体验
 
+## 简介
+
+外部模型用 API Key 调知识库工具时，分不清文件名搜索和内容检索，失败后不知道下一步。决定为五个工具写明用途和参数选择，初始化说明交代检索与核对来源的流程，响应同时给出文本和结构化结果。代价是传输体积变大，错误只给可操作说明。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/api/routers/public_v1/knowledge_mcp.py

@@ -1,5 +1,9 @@
 # 工具结果图片预览
 
+## 简介
+
+读取图片的工具结果可能被序列化成 JSON 或 Base64 文本，用户看不到图；模型说截图已嵌入时，消息里仍可能没有图片。session model 统一维护解析和图片来源规则，工具结果组件按顺序渲染文本块和图片块，受保护的同源图片经统一鉴权读取后转成对象 URL。对象 URL 只在当前结果组件存活期间有效。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/modules/session/ui/tools/ToolResultContent.vue

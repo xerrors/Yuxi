@@ -1,5 +1,9 @@
 # 默认部署使用 Container 沙盒
 
+## 简介
+
+首次部署默认要求额外的虚拟化执行节点，快速开始已有 Container 选项，各处默认值并不一致。现在各处缺省统一为 Container，显式选择 Cube 的环境保持原配置，缺少必要配置就明确失败，不自动切换。缺少后端设置的旧 Cube 环境升级前要显式补上。
+
 状态：implemented
 类型：feature
 Owner：docker-compose.yml

@@ -1,5 +1,9 @@
 # 输入接收与执行消息投影分离
 
+## 简介
+
+输入一接收就写成正式消息，排队顺序与执行顺序不一致会污染时间线，多个引导提交被并成一条。决定每次提交只保存原始输入和当时配置，正式消息改在执行时生成。这是破坏性变更，各端调用方要同时改用新约定，旧数据库拒绝启动且不迁移数据。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/inputs.py
@@ -12,15 +16,29 @@ Owner：backend/yuxi/modules/agents/services/inputs.py
 
 ### 实现方案
 
-PostgreSQL AgentInput 永久保存每次提交的有序原始消息和冻结配置。接收事务只创建 Input、Receipt 并绑定附件；Message 在消费事务内生成，保留 source_input_id、input_position 和 received_at，created_at 表示投影时间。移除 AgentInputMessage、cutoff_seq、唯一 pending steer 和 Run.input_id，Run 的 input_ids 从消费关系按接收序号查询。提交级附件与不可变 Receipt 的后续收敛由[附件简化决定](2026-10-10-input-attachment-simplification.md)拥有，取代本决定初版的逐消息文件引用及回执消费回填。
+**输入与消息**
 
-Session 行锁串行化领取、取消、转换和接收。follow-up 单条领取；steer 按接收序号领取附件就绪的连续前缀。消费事务同时创建 Turn/Run、消息、附件最终关联和消费归属，提交后投递 ARQ。接续 Run 沿用当前配置，空闲批次使用首个 Input 配置和来源。消息来源和执行范围由数据库约束；重试不重复生成消息。
+PostgreSQL 的 AgentInput 永久保存每次提交的有序原始消息和冻结配置。接收事务只创建 Input、Receipt 并绑定附件；Message 在消费事务内生成，保留 `source_input_id`、`input_position` 和 `received_at`，`created_at` 表示投影时间。
 
-新增幂等 input.promote 控制事件，pending follow-up 原地转 steer，保持身份、正文和顺序。等待用户/审批、协作等待、取消清理及附件未就绪时拒绝；暂停只允许调整优先级。取消仅改变选中的 pending Input，保留原始内容和附件归属。前端从 Input 渲染待处理队列，仅将真实 Message 投影加入正式历史；普通发送与直接引导共享图片与附件校验。
+移除 AgentInputMessage、cutoff_seq、唯一 pending steer 和 Run.input_id；Run 的 input_ids 从消费关系按接收序号查询。提交级附件与不可变 Receipt 的后续收敛由[附件简化决定](2026-10-10-input-attachment-simplification.md)拥有，取代本决定初版的逐消息文件引用及回执消费回填。
 
-业务 Schema 升版并撤下旧升级入口，旧库明确拒绝启动。采用独立 worktree、新槽位和新数据库验证，不迁移、清空或重排现有用户数据；旧协议不兼容。普通发送默认排队，停止交互不扩展。
+**领取与消费**
 
-本决定初版使用 Schema 7，后续附件简化升至 Schema 8。本决定更新[优先输入队列](2026-10-01-thread-priority-input-queue.md)中的唯一 steer、接收合并和整批取消策略，以及[附件事实归一](2026-10-09-agents-owner-simplification.md)中的 Receipt 关联和 Schema 升级边界。当前机制由[输入队列与调度](../../../mechanisms/agent-request-queue.md)说明，公开协议由[Agents API](../../../advanced/agents-public-api.md)说明。Input 内部配置快照只用于持久审计与执行，公开 Input/queue 响应不返回系统提示词或管理员摘要配置。
+Session 行锁串行化领取、取消、转换和接收。follow-up 单条领取；steer 按接收序号领取附件就绪的连续前缀。消费事务同时创建 Turn/Run、消息、附件最终关联和消费归属，提交后才投递 ARQ。接续 Run 沿用当前配置；空闲批次使用首个 Input 的配置和来源。消息来源和执行范围由数据库约束保证，重试不重复生成消息。
+
+**引导转换与取消**
+
+新增幂等的 `input.promote` 控制事件：pending follow-up 原地转成 steer，保持身份、正文和顺序。等待用户或审批、协作等待、取消清理以及附件未就绪时拒绝转换；暂停只允许调整优先级。取消只改变被选中的 pending Input，保留原始内容和附件归属。
+
+**前端与公开响应**
+
+前端从 Input 渲染待处理队列，只有真实 Message 投影才进入正式历史；普通发送和直接引导共用图片与附件校验。Input 的内部配置快照只用于持久审计与执行，公开的 Input/queue 响应不返回系统提示词或管理员摘要配置。
+
+**升级与兼容**
+
+业务 Schema 升版并撤下旧升级入口，旧库明确拒绝启动。验证采用独立 worktree、新槽位和新数据库，不迁移、清空或重排现有用户数据；旧协议不兼容。普通发送默认排队，停止交互不扩展。
+
+本决定初版使用 Schema 7，后续附件简化升至 Schema 8。本决定更新[优先输入队列](2026-10-01-thread-priority-input-queue.md)中的唯一 steer、接收合并和整批取消策略，以及[附件事实归一](2026-10-09-agents-owner-simplification.md)中的 Receipt 关联和 Schema 升级边界。当前机制由[输入队列与调度](../../../mechanisms/agent-request-queue.md)说明，公开协议由[Agents API](../../../advanced/agents-public-api.md)说明。
 
 ## 替代方案
 
@@ -31,9 +49,25 @@ Session 行锁串行化领取、取消、转换和接收。follow-up 单条领�
 
 ## 后果
 
-这是业务 Schema 和公开协议的破坏性变更，Web、CLI、Demo、协作身份和 SSE 消费方同时采用新契约。保留原始输入增加文本和图片存储量，消费消息的事务更大，文件准备仍在消费事务外完成。附件取消后仍归属原 Input，不能重新提交到另一条消息；删除输入不等于释放文件。持续引导仍可推迟普通 FIFO。
+**兼容范围**
 
-Session 锁拥有领取、取消与转换的竞争边界，附件锁按整个提交的文件 ID 排序，避免逐消息反向绑定死锁。安全接管重新检查当前优先队头是否 ready；已就绪队头被取消后暴露未就绪队头时，原 Run 继续执行。领取后进程失联仍由既有 lease 收敛为明确失败并暂停队列，不自动重复已经执行的副作用。
+这是业务 Schema 和公开协议的破坏性变更，Web、CLI、Demo、协作身份和 SSE 消费方同时采用新契约。
+
+**存储与事务代价**
+
+保留原始输入增加文本和图片存储量，消费消息的事务更大；文件准备仍在消费事务外完成。
+
+**取消与附件**
+
+附件取消后仍归属原 Input，不能重新提交到另一条消息；删除输入不等于释放文件。持续引导仍可推迟普通 FIFO。
+
+**锁与竞争**
+
+Session 锁拥有领取、取消与转换的竞争边界；附件锁按整个提交的文件 ID 排序，避免逐消息反向绑定死锁。
+
+**失联与队头**
+
+安全接管重新检查当前优先队头是否 ready；已就绪队头被取消后暴露未就绪队头时，原 Run 继续执行。领取后进程失联仍由既有 lease 收敛为明确失败并暂停队列，不自动重复已经执行的副作用。
 
 ## 验证
 

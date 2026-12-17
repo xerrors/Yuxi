@@ -1,5 +1,9 @@
 # 个人空间展示实际工作区文件
 
+## 简介
+
+用户反馈个人空间目录树按 Project 是否可选过滤，上传文件、新建目录或保存产物后在列表里找不到。当时改为目录树直接读取实际文件，包括会话自动创建的 Workdir，Project 可选性交给独立的 Project 接口判断。用户能看到自己保存的文件和会话产生的目录，Project 选择器仍以可选记录为准。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/workspace/services/files.py

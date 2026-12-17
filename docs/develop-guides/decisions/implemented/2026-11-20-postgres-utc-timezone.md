@@ -1,20 +1,32 @@
 # PostgreSQL 容器时区固定为 UTC
 
+## 简介
+
+后端约定时间按 UTC 存储，但数据库容器沿用本地时区，本地时间会混进时间读写和日志。团队把两份部署配置里数据库的启动参数和日志时区固定为 UTC，应用代码不动。历史数据不改写，库或角色上的显式设置仍可覆盖默认值。
+
 状态：implemented
 类型：bug-fix
 Owner：docker-compose.yml
 
 ## 问题
 
-后端时间契约（`backend/yuxi/shared/datetime.py` 模块声明）为"按 UTC 存储、ISO 8601 对外"，但 `docker-compose.yml` 与 `docker-compose.prod.yml` 的 postgres 服务未设置 server 时区（容器默认 `TZ=Asia/Shanghai` 还会写入 localtime 日志）。数据库服务器、日志与依赖会话时区的 SQL（`now()::timestamp`、`CURRENT_DATE` 分桶、导出工具）因此可能把本地时间静默混入按 naive 解读的时间读写，部署机 locale 不同则形态不同，事后难以归因。
+后端的时间约定写在 `backend/yuxi/shared/datetime.py`：按 UTC 存储，对外用 ISO 8601。`docker-compose.yml` 与 `docker-compose.prod.yml` 的 postgres 服务没有设置服务器时区，容器默认 `TZ=Asia/Shanghai`，日志时间也按本地时区写入。
+
+数据库服务器、日志和依赖会话时区的 SQL 因此可能把本地时间静默混入按 naive 解读的时间读写：
+
+- `now()::timestamp`、`CURRENT_DATE` 分桶和导出工具都取服务器的会话时区。
+- 部署机的 locale 不同，混进来的形态也不同。
+- 事后难以归因是哪台机器引入的本地时间。
 
 ## 决策
 
-两份 Compose 的 postgres 服务启动参数固定 `-c timezone=UTC -c log_timezone=UTC`，容器 `TZ` 默认同步为 UTC。没有显式覆盖的新连接继承服务器默认，不取决于数据库或数据卷的创建时间。
+两份 Compose 的 postgres 服务启动参数固定 `-c timezone=UTC -c log_timezone=UTC`，容器 `TZ` 默认同步为 UTC。
 
 ### 实现方案
 
-时区参数放在 `max_connections` 之前，两份 Compose 的注释指向[部署时区检查](../../../advanced/deployment.md#检查-postgresql-会话时区)。应用时间读写代码不变。
+- 时区参数放在 `max_connections` 之前；两份 Compose 的注释指向[部署时区检查](../../../advanced/deployment.md#检查-postgresql-会话时区)。
+- 没有显式覆盖的新连接继承服务器默认，不取决于数据库或数据卷的创建时间。
+- 应用的时间读写代码不变。
 
 ## 替代方案
 
@@ -23,8 +35,8 @@ Owner：docker-compose.yml
 
 ## 后果
 
-- 保留数据卷并以新参数启动 PostgreSQL 时，无覆盖的新会话直接得到 UTC；不会重写历史数据。已有数据库或角色的显式设置保存在 `pg_db_role_setting`，与客户端/会话设置一样能覆盖默认值。只按应用会话实查结果处理实际覆盖项。
-- 依赖 PG 容器本地时间的既有自定义报表若曾默认 `Asia/Shanghai`，数值口径随之对齐 UTC；这正是要暴露而非保留的行为。
+- 保留数据卷、以新参数启动 PostgreSQL 后，没有覆盖的新会话直接得到 UTC，历史数据不会被改写。已有数据库或角色的显式设置保存在 `pg_db_role_setting`，与客户端、会话设置一样能覆盖默认值；实际覆盖项只按应用会话的实查结果处理。
+- 依赖 PG 容器本地时间的既有自定义报表，若原先默认 `Asia/Shanghai`，数值口径会随之对齐到 UTC。这正是要暴露而非保留的行为。
 
 ## 验证
 

@@ -1,5 +1,9 @@
 # 测试 Vite 实例独占临时依赖缓存
 
+## 简介
+
+前端单测的 Vite 实例与开发服务共用默认缓存目录，替身插件改变配置哈希后旧缓存被删，开发服务未加载的模块随即返回 504。决定让单测统一经 createTestServer 创建服务，每次分配独立临时 cacheDir 并自行删除。每次冷启动依赖优化，异常终止时仍可能留下临时目录。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/test/helpers/createTestServer.js

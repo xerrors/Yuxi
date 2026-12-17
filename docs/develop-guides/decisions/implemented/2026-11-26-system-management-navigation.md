@@ -1,5 +1,9 @@
 # 系统管理导航与旧链接迁移
 
+## 简介
+
+管理员要从侧栏管理模型供应商、API 接入、用户和部门，所有登录用户都要管理自己可见的 API Key，已发布的书签还带着标签和锚点。系统管理页按角色开放标签，旧的 `/agent-manage`、`/dashboard` 和反馈链接迁到新路由，其余参数和锚点保留；Key 管理放到「设置 → API Key」，普通用户从头像菜单进入设置。前端升级不需要数据库迁移。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/pages/SystemManageView.vue

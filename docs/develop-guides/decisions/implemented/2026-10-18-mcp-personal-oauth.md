@@ -1,5 +1,9 @@
 # MCP 个人授权与运行边界
 
+## 简介
+
+共享 MCP 配置表达不了个人授权，连接提示和目录缓存又分散在多处，按模型可见性授权会让已装配的工具绕过撤销。现在由 MCP 服务统一解析授权并在执行处复查，配置修订变化就清空凭据。本地断开不等于供应商侧撤销，工具定义到新的 Run 才更新。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/mcp/service.py
@@ -12,19 +16,47 @@ Owner：backend/yuxi/modules/extensions/mcp/service.py
 
 ### 实现方案
 
+#### 授权解析与模块归属
+
 MCP service 统一解析全局服务开关与本人连接，按可信运行 uid 返回可用服务和工具；repository 负责持久查询，复用 session 时刷新已加载 ORM 对象。授权配置归 oauth_config，协议归 oauth_protocol，个人连接事务归 oauth_service，个人工具与出站适配归 oauth_runtime。HTTP 路由只负责认证上下文、协议与响应。操作说明归 [MCP 集成](../../../agents/mcp-integration.md)，当前机制归 [MCP 机制](../../../mechanisms/mcp.md)。
 
-个人连接由 PostgreSQL 唯一约束与行锁隔离，授权发起、回调和当前登录用户确认均核对浏览器、state、配置修订及连接世代。配置修订改变时，同一事务推进世代并清空凭据，配置改回原值也不能恢复旧授权；断开同样使旧事务失效。刷新在连接锁内轮换令牌，远端返回后复查策略再保存；晚到的 401 只撤销仍与被拒值相同的凭据。
+#### 连接隔离与撤销
 
-Agent、Skills、协作与定时执行沿已确定的执行用户调用 service。Authorization 统一实施配置选择、Skill 激活与嵌套依赖门控，在模型和工具执行边界读取当前策略；Skills 只负责提示内容、激活及实际激活依赖的工具绑定。Context 持有本 Run 装配所需的工具对象及来源，不保存禁用工具投影。未连接服务从装配结果排除，普通聊天继续；连接状态与操作入口由扩展页面提供。Context 的故障提示与网络异常隔离由 [MCP 故障隔离决定](./2026-10-20-mcp-runtime-degradation.md)补充。
+个人连接由 PostgreSQL 唯一约束与行锁隔离。授权发起、回调和当前登录用户确认都要核对浏览器、state、配置修订及连接世代。
 
-共享 headers 与个人 OAuth 每个实际使用服务每 Run 成功发现一次目录，合法空目录同样复用；新 Run 使用独立 Context 重新发现。管理端普通 GET 直接读取远端工具。删除进程缓存、配置哈希、失效函数、刷新开关、统计缓存和重复刷新接口；API 与 worker 无需维护目录同步。Authorization 在实际调用前检查执行用户与当前策略；共享 HTTP 适配器复查服务模式、加载时连接字段和工具开关，个人 HTTP 适配器按当前用户及配置修订取得有效 token。个人 token 不缓存在工具对象里。
+配置修订改变时，同一事务推进世代并清空凭据，配置改回原值也不能恢复旧授权；断开同样使旧事务失效。
 
-凭据只保存在服务端加密列中；OAuth 回调 query 不进入访问日志，异常日志保留堆栈但关闭局部变量展开，避免 adapter 与 ExceptionGroup 携带的 token、code 或 secret 被诊断输出。生产 Nginx 复用 OIDC 的安全日志格式，为 MCP API 回调与 `/extensions` 返回页记录固定路径并设置 `no-store`、`no-referrer`，关闭会携带原始请求的该入口 error log；普通请求的 Referer 同样屏蔽这些授权来源。
+刷新在连接锁内轮换令牌，远端返回后复查策略再保存；晚到的 401 只撤销仍与被拒值相同的凭据。
 
-平台 OIDC 登录与 MCP 资源授权分离，资源账号不要求与平台企业员工一致；拒绝已删除的企业身份策略字段。界面统一使用 Plug，删除自定义图标、标签和 GitHub/Notion 表单预设，保留 DeepWiki 与通用授权配置。所有用户可查看简介并管理本人连接，仅超级管理员管理全局服务；键盘入口遵循同一权限边界。
+#### 执行处复查
 
-通用凭据密钥与固定回调由 [部署配置决定](./2026-10-19-common-credential-encryption.md)拥有，认证中心和考勤示例由 [独立认证部署](./2026-10-18-extract-yuxi-auth.md)拥有，数据库结构和 UID 容量由 [Schema 基线](./2026-10-19-schema-baseline-one.md)拥有。工具结果进入真实模型的文本协议见 [模型发送边界](./2026-10-18-mcp-tool-text-wire.md)。
+Agent、Skills、协作与定时执行沿已确定的执行用户调用 service。Authorization 统一实施配置选择、Skill 激活与嵌套依赖门控，在模型和工具执行边界读取当前策略；Skills 只负责提示内容、激活及实际激活依赖的工具绑定。
+
+Context 持有本 Run 装配所需的工具对象及来源，不保存禁用工具投影。未连接服务从装配结果排除，普通聊天继续；连接状态与操作入口由扩展页面提供。Context 的故障提示与网络异常隔离由 [MCP 故障隔离决定](./2026-10-20-mcp-runtime-degradation.md) 补充。
+
+#### 目录发现
+
+共享 headers 与个人 OAuth 的每个实际使用服务，每 Run 成功发现一次目录，合法空目录同样复用；新 Run 使用独立 Context 重新发现。管理端普通 GET 直接读取远端工具。
+
+删除进程缓存、配置哈希、失效函数、刷新开关、统计缓存和重复刷新接口，API 与 worker 无需维护目录同步。
+
+Authorization 在实际调用前检查执行用户与当前策略；共享 HTTP 适配器复查服务模式、加载时连接字段和工具开关，个人 HTTP 适配器按当前用户及配置修订取得有效 token。个人 token 不缓存在工具对象里。
+
+#### 凭据与日志
+
+凭据只保存在服务端加密列中。OAuth 回调 query 不进入访问日志；异常日志保留堆栈但关闭局部变量展开，避免 adapter 与 ExceptionGroup 携带的 token、code 或 secret 被诊断输出。
+
+生产 Nginx 复用 OIDC 的安全日志格式，为 MCP API 回调与 `/extensions` 返回页记录固定路径并设置 `no-store`、`no-referrer`，并关闭会携带原始请求的该入口 error log；普通请求的 Referer 同样屏蔽这些授权来源。
+
+#### 界面与权限
+
+平台 OIDC 登录与 MCP 资源授权分离，资源账号不要求与平台企业员工一致；拒绝已删除的企业身份策略字段。
+
+界面统一使用 Plug，删除自定义图标、标签和 GitHub/Notion 表单预设，保留 DeepWiki 与通用授权配置。所有用户可查看简介并管理本人连接，仅超级管理员管理全局服务；键盘入口遵循同一权限边界。
+
+#### 由其他决定拥有
+
+通用凭据密钥与固定回调由 [部署配置决定](./2026-10-19-common-credential-encryption.md) 拥有，认证中心和考勤示例由 [独立认证部署](./2026-10-18-extract-yuxi-auth.md) 拥有，数据库结构和 UID 容量由 [Schema 基线](./2026-10-19-schema-baseline-one.md) 拥有。工具结果进入真实模型的文本协议见 [模型发送边界](./2026-10-18-mcp-tool-text-wire.md)。
 
 ## 替代方案
 

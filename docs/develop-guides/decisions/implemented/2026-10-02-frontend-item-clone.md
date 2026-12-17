@@ -1,12 +1,18 @@
 # 前端协议 Item 克隆
 
+## 简介
+
+SSE 的 item 快照和 done 事件在多个路径用 JSON 序列化深拷贝，既在流式恢复的热区，又会丢掉 undefined 等值。决定优先用原生 structuredClone，运行时没有该能力才回退 JSON 克隆，不引入手写递归或第三方依赖。item 仍须是可结构化克隆的普通对象和数组，不可克隆的值会显式失败。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/model/agentItems.js
 
 ## 问题
 
-SSE item 快照和 done 事件在多个路径使用 JSON 序列化深拷贝。该路径位于流式恢复和内容块收敛的热区，且 JSON 克隆会丢失 `undefined` 等 JavaScript 值。
+SSE 的 item 快照和 done 事件在多个路径都用 JSON 序列化做深拷贝，这些路径位于流式恢复和内容块收敛的热区。
+
+JSON 克隆会丢掉 `undefined` 等 JavaScript 值，复制结果与原对象不再等价。
 
 ## 决策
 

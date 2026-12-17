@@ -1,5 +1,9 @@
 # Integration 测试的 ORM 装配与 Schema 锁入口
 
+## 简介
+
+单独运行后台作业的数据库测试时，文件只导入部分模型，映射初始化整体失败；锁的并发用例调用了不存在的方法，等到超时。决定在集成测试的共享夹具里统一注册全部模型，不连库也不建表，锁用例改用真实入口，装配失败在初始化阶段报出。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/test/integration/conftest.py
@@ -8,7 +12,11 @@ Owner：backend/test/integration/conftest.py
 
 ## 问题
 
-独立运行 后台作业 PostgreSQL 测试时，文件只导入当前用例涉及的部分 ORM 类型。SQLAlchemy 配置共享 registry 时仍需要解析 `User.agent_env` 指向的 `AgentEnv`；缺少其定义会使整个 registry 初始化失败。API、worker 和 unit 测试进程已经加载的模型不会跨进程传播，运行环境就绪不代表独立 pytest 进程已经完成装配。Schema 锁并发测试还调用了 manager 上不存在的方法，子任务提前失败，主测试等待进入事件直至超时；锁入口由 `yuxi.migrations.schema` 拥有。
+单独运行后台作业 PostgreSQL 测试时，文件只导入当前用例涉及的部分 ORM 类型。SQLAlchemy 配置共享 registry 时仍要解析 `User.agent_env` 指向的 `AgentEnv`，缺少它的定义会让整个 registry 初始化失败。
+
+API、worker 和 unit 测试进程已经加载的模型不会跨进程传播。运行环境就绪不代表独立 pytest 进程完成了装配；整套收集时其他文件的导入会掩盖这个缺陷。
+
+Schema 锁并发测试调用了 manager 上不存在的方法，子任务提前失败，主测试等待进入事件直至超时。锁入口由 `yuxi.migrations.schema` 拥有。
 
 ## 决策
 

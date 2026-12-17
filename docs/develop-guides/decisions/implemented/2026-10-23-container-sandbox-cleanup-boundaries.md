@@ -1,5 +1,9 @@
 # Container 沙盒清理边界
 
+## 简介
+
+同一 Docker daemon 上的独立部署共享受管标签，清理会跨部署；命令清空环境变量后，取消找不到进程组。runner 从宿主数据根派生稳定 scope 写入容器名称与标签，枚举、删除和复用都校验 scope，包装进程按进程组收尾，对账只按容器 ID 删除。取消无法确认时按容器 ID 强制删除容器并报错，会中断同 Run 的其他命令；旧容器没有 scope，升级前要等已有 Run 收尾。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/sandbox/container/provider.py

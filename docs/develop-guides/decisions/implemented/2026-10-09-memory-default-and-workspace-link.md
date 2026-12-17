@@ -1,5 +1,9 @@
 # Memory 默认启用与工作区查看入口
 
+## 简介
+
+Memory 的用户配置原先默认关闭，账户设置里也没有查看记忆文件的入口。没有已保存配置的用户默认启用，已保存的关闭状态继续生效，不批量改写数据；设置页在开关旁增加“查看 Memory”按钮，导航到工作区并复用已有预览与文件授权。本记录写的是原决定：平台后来把长期记忆改为默认关闭，只保留已保存的开关选择和查看入口。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/identity/preferences.py
@@ -8,7 +12,7 @@ Owner：backend/yuxi/modules/identity/preferences.py
 
 ## 问题
 
-Memory 的用户配置默认关闭，账户设置缺少直接查看记忆文件的入口。
+Memory 的用户配置默认关闭，账户设置里也没有直接查看记忆文件的入口。用户要确认记忆里有什么，只能自己到工作区里找对应文件。
 
 ## 决策
 

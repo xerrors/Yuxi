@@ -1,5 +1,9 @@
 # Skill 来源与文件一致性边界
 
+## 简介
+
+共享 Skill、个人 Skill、安装草稿和用户侧 Skill 文件曾由一个 service 混合处理；共享文件加入行锁和修订值后，各操作用的来源和锁协议并不一致。决定按来源拆分模块：共享文件入口先锁数据库行并重查权限，再从可信根逐层 no-follow 打开。同名覆盖保持不变；写入失败时清理未引用目录，不再原地替换当前包。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/extensions/skills/projection.py

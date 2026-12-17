@@ -1,5 +1,9 @@
 # SiliconFlow 用量数据按 provider 域声明为不可信并从聚合中剔除
 
+## 简介
+
+SiliconFlow 返回的用量与真实账单有偏差，累计会污染用量聚合和前端展示，而剔除名单硬编码在观测中间件里，系统默认的模型提供方也在其中。决定由模型提供方目录维护不可信清单，中间件只读取，历史数据读取时继续剔除。管理员自建的提供方按可信处理，目前无法标记为不可信。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/models/providers/builtin.py

@@ -1,5 +1,9 @@
 # 定时任务执行历史分页
 
+## 简介
+
+任务列表只带最近三次执行，用户查不到更早的间歇性失败，而 occurrence 和错误早已持久化。新增按任务读执行历史的 HTTP 入口，在当前用户的任务范围内按计划时间和 ID 倒序分页并返回总数，未知任务和其他用户的任务都返回 404。代价是 offset 分页期间新记录会让相邻页移动，不承诺跨请求快照。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/schedules/repository.py

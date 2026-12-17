@@ -1,20 +1,26 @@
 # MinIO 首次并发上传的 Bucket 创建幂等
 
+## 简介
+
+第一次往空对象存储批量上传时，文件可能只存进去一部分，任务报失败。原因是两个上传同时发现存储桶不存在，后创建的一方收到"桶已归你所有"的响应，被当成创建失败。决定只对这一种创建结果放行：继续设置策略并上传对象，其他错误照旧报错。不加进程锁或分布式锁，也不做启动期预建，所以多个进程和多个客户端都适用。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/minio/client.py
 
 ## 问题
 
-空对象存储中两个上传同时检查到 Bucket 不存在，先创建者成功，后创建者收到 `BucketAlreadyOwnedByYou`。客户端把后者转换为上传失败，导致一次批量上传只有部分文件保存。
+空对象存储中，两个上传同时检查到 Bucket 不存在。先创建的一方成功，后创建的一方收到 `BucketAlreadyOwnedByYou`——这个响应说明 Bucket 已归当前账号所有，客户端却把它转换成上传失败，于是批量上传只有部分文件保存。
 
 ## 决策
 
 ### 实现方案
 
-只在 `make_bucket` 的异常边界接受 `BucketAlreadyOwnedByYou`，继续已有策略设置和对象上传。该结果证明 Bucket 已归当前账号所有。存在检查、其他创建错误和策略设置失败仍通过 `StorageError` 上报，不接受 `BucketAlreadyExists` 或权限错误。
+只在 `make_bucket` 的异常边界接受 `BucketAlreadyOwnedByYou`：该结果证明 Bucket 已归当前账号所有，随后继续已有的策略设置和对象上传。
 
-修复放在 MinIOClient，知识库、附件和图片的上传共同使用该边界；不增加进程锁、分布式锁或启动期创建清单。
+其余情况仍通过 `StorageError` 上报：存在检查失败、其他创建错误和策略设置失败。不接受 `BucketAlreadyExists`，也不接受权限错误。
+
+修复放在 MinIOClient，知识库、附件和图片的上传共用这一边界；不增加进程锁、分布式锁或启动期创建清单。
 
 ## 替代方案
 

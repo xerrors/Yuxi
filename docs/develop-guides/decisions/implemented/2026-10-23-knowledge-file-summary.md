@@ -1,5 +1,9 @@
 # 知识库文件状态、统计与失败详情
 
+## 简介
+
+知识库里有解析失败时，摘要只显示待解析和待入库，列表也丢了持久化的错误信息。摘要和逐状态计数由 repository 按全库有效文件聚合，列表把 error_message 传下去，工具栏改成需关注状态和文件数两个下拉入口，失败标签展示纯文本原因。摘要不受目录、分页和筛选影响，读取错误不触发重试，统计刷新只重读既有字段。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/knowledge/ui/KnowledgeFileSummary.vue

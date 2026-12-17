@@ -1,5 +1,9 @@
 # 个人空间与 Viewer 拒绝删除会话压缩留档
 
+## 简介
+
+会话摘要和大工具结果存在 Workdir 的 outputs 留档目录里，删除保护只挡住根路径，用户能连内容一起删掉，删掉后摘要无法从原文件恢复。当时个人空间和 Viewer 都拒绝删除这两个目录及其内部路径，其他路径的删除行为不变，沙盒里的 rm 不在限制内。代价是删除整个 outputs 仍会连带清掉留档。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/workspace/runtime_paths.py

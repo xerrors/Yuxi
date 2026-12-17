@@ -1,18 +1,31 @@
 # 模型重试耗尽保留失败语义
 
+## 简介
+
+模型调用反复失败、重试用尽之后，Agent 过去仍会返回一条合成出来的错误回答：这条消息不带模型调用审计记录，失败终态关联不到当前 Run，父智能体也读不到子任务的真实失败原因。现在次数重试和网络预算照常执行，耗尽后抛出原始异常，由 Run 和 worker 记录失败；父智能体通过子 Run 结果读到真实失败原因，合成回答不再写入 checkpoint。限流调度、并发配额和历史 checkpoint 迁移不在本次范围内。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/middlewares/network_retry.py
 
 ## 问题
 
-模型重试中间件默认把耗尽异常合成为 AIMessage。该消息没有 model lifecycle 审计，终态持久化无法关联当前 Run；跳过一致性检查又会使无输出的失败 Run 成为 completed。子任务失败还需要通过真实 worker 链路证明父任务可读取失败并完成清理。
+触发条件是模型调用连续失败，直到重试次数用尽。重试中间件默认把耗尽异常合成为一条普通 AIMessage 返回，由此带来两个问题：
+
+- 这条消息没有 model lifecycle 审计记录，失败终态持久化时无法关联到当前 Run。
+- 如果再跳过一致性检查，没有输出的失败 Run 会被记成 completed。
+
+验收还要求通过真实 worker 链路证明：子任务失败时，父任务能读到失败并完成清理。
 
 ## 决策
 
 本决定部分取代[网络重试预算](./2026-09-10-network-retry-budget-ownership.md)中的次数重试耗尽策略；该记录拥有的网络预算、退避计时与异常分类规则继续有效。
 
-统一中间件使用上游的 on_failure="error"，保留次数重试和网络预算，耗尽后抛出原异常。Run 用例和 worker 拥有失败终态、错误与清理，`agents/messages.py` 保留输出关联检查。已有部分输出由失败通道保存，带 is_error 和当前错误元数据。范围不含限流调度、并发配额或历史 checkpoint 迁移。
+- 统一中间件改用上游的 `on_failure="error"`：次数重试和网络预算保持不变，耗尽后抛出原异常，不再合成消息。
+- 失败终态、错误记录和清理由 Run 用例与 worker 负责；`agents/messages.py` 保留输出关联检查。
+- 已经产生的部分输出由失败通道保存，带 `is_error` 和当前错误元数据。
+
+范围不含限流调度、并发配额和历史 checkpoint 迁移。
 
 ## 替代方案
 
@@ -22,7 +35,11 @@ Owner：backend/yuxi/modules/agents/runtime/middlewares/network_retry.py
 
 ## 后果
 
-父智能体通过子 Run 结果读取真实模型失败原因并决定后续操作；默认继续策略的合成错误回答不进入 checkpoint。无需新增消息标记、持久化豁免或 Run 状态。真实 provider 漂移仍需外部探针校准。网络异常的既有分类、预算与取消行为保持原有实现。
+- 父智能体通过子 Run 结果读到真实的模型失败原因，并据此决定后续操作。
+- 默认继续策略下的合成错误回答不再进入 checkpoint。
+- 不需要新增消息标记、持久化豁免或 Run 状态。
+- 真实 provider 漂移仍需外部探针校准。
+- 网络异常的既有分类、预算与取消行为保持原有实现。
 
 ## 验证
 

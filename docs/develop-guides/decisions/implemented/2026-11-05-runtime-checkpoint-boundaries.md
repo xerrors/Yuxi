@@ -1,12 +1,20 @@
 # 运行图的工具身份与 checkpoint 拓扑
 
+## 简介
+
+业务 Run 身份占用了 LangGraph 图流重连用的 metadata.run_id，清理 checkpoint 时简化协作节点会让同一份 checkpoint 在两个拓扑间恢复。当时只在交给 LangGraph 的副本里改名为 yuxi_run_id，清理图保留协作节点和状态通道，结果查询只读必要列。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/agent_backends/chatbot/graph.py
 
 ## 问题
 
-业务 Run 身份不能占用 LangGraph 为图流重连保留的 metadata.run_id。运行与 checkpoint 清理必须共享协作节点和状态通道。精确协作结果查询需要保留 Turn/Run 归属并避免读取无关大载荷。
+三处边界要同时守住。
+
+- **身份。** 业务 Run 身份不能占用 LangGraph 为图流重连保留的 `metadata.run_id`。
+- **拓扑。** 运行图和 checkpoint 清理图必须共享协作节点和状态通道。清理图简化协作节点时，同一份 checkpoint 会在两个不同拓扑间恢复。
+- **查询。** 精确协作结果查询要保留 Turn/Run 归属，同时避免读取无关的大载荷。
 
 ## 决策
 

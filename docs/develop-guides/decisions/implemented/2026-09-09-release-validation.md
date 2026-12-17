@@ -1,5 +1,9 @@
 # 候选发布验证与 CLI 独立发布
 
+## 简介
+
+应用发布与 CLI 包版本相互独立，但应用 Release 会触发未升版 CLI 的重复 PyPI 上传，候选 tag 也没有完整的 CI 检查。发布门禁改为监听版本 tag 并跑完整检查，CLI 只保留手动发布入口，运行测试显式传入认证账号。代价是候选和正式 tag 都要跑完整 CI，CLI 发布需要维护者手动操作。
+
 状态：implemented
 类型：process
 Owner：.github/workflows/system-tests.yml

@@ -1,5 +1,9 @@
 # 共享技术依赖与结构审计收尾
 
+## 简介
+
+业务域反向引用 worker 健康入口、Agent 队列访问器和 bootstrap 注册表，配置定义与存储同处一个文件形成导入环，模型适配器还改写异常类型。健康键、ARQ 连接、Option 配置和模型异常各交回基础设施或所属域，配置写入只留 service 一个提交点。HTTP、存量数据、Redis 键和上传协议兼容，锁键沿用旧值；供应商模型质量与生产部署未验证。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/infrastructure/redis/queue.py
@@ -10,11 +14,23 @@ Owner：backend/yuxi/infrastructure/redis/queue.py
 
 ## 决策
 
+### 健康键、队列连接与任务注册
+
 健康键、TTL 与续租写入归 infrastructure/worker_health；ARQ 连接生命周期归 infrastructure/redis/queue，Agent Run 与 BackgroundJob 各自拥有投递策略。池的初始化串行化，失败允许后续重试。关闭 ARQ 出错时仍清理共用 Redis；API 与 worker 的关闭边界记录组件失败并继续后续清理，worker 返回后由 ARQ 关闭自己的消费池。JobDefinition 与惰性字符串表均归 background_jobs/registry，保留持久 job_type/version 和 handler 契约。
 
-Option 是携带读取行为的配置对象，由 system/services/options 拥有，沿用各域 `.get()` 消费入口。配置服务拥有校验、管理员提交/回滚、提交后缓存失效和表单输出；repositories/options 拥有 SQL；bootstrap/options 显式汇总并同步域定义。运行时读取不反向导入 documents/extensions 定义，两个汇总文件环消失。system/options 保留系统定义及显式汇总入口，DashboardService 归 services。共享授权查询归 identity/repositories/resource_grants，保留当前角色校验与锁。
+### Option 配置
+
+Option 是携带读取行为的配置对象，由 system/services/options 拥有，沿用各域 `.get()` 消费入口。配置服务拥有校验、管理员提交/回滚、提交后缓存失效和表单输出；repositories/options 拥有 SQL；bootstrap/options 显式汇总并同步域定义。运行时读取不反向导入 documents/extensions 定义，两个汇总文件环消失。system/options 保留系统定义及显式汇总入口，DashboardService 归 services。
+
+### 授权查询
+
+共享授权查询归 identity/repositories/resource_grants，保留当前角色校验与锁。
+
+### 模型适配器
 
 文本模型适配器重新抛出原异常，load_chat_model 与 select_model 分别服务完整 LangChain runtime 和文本任务。模型供应商的 credentials 叶子契约供缓存重建与服务共用；models/providers/service 拥有 DeepSeek OCR 当前支持的供应商凭据及端点解析，documents 只消费结果。
+
+### Workspace、Viewer 与知识
 
 Workspace 拥有 runtime 路径映射及 Project 领域异常，Viewer 不再导入 Agent runtime。知识下载直接调用元数据读取，删除纯别名和无效 refresh 参数。PREPROCESSED_UPLOADS_KEY 由知识上传元数据边界拥有，前端及持久 Job 的既有 `_preprocessed_map` 字节保持有效，单文件处理参数继续过滤此键。
 

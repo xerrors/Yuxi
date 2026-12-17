@@ -1,5 +1,9 @@
 # 共享模型重放在 Knowledge 拓扑切换后启动
 
+## 简介
+
+候选 f1ea93c7 的生命周期阶段批量模型连接失败：共享重放是随 API 容器启动的独立进程，后面的 Knowledge 关闭与恢复会重建容器，重放随之结束。当时把 Knowledge 关闭/恢复验证整体挪到启动共享重放之前，两个共享进程与后续消费者共用同一个 API 容器，不新增服务或超时配置。
+
 状态：implemented
 类型：testing
 Owner：.github/workflows/system-tests.yml

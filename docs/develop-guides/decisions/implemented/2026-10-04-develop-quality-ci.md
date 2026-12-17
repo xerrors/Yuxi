@@ -1,5 +1,9 @@
 # develop 分支的质量检查
 
+## 简介
+
+0.8.0 开发分支交付需要同一提交的检查证据，但质量工作流只对 main 推送运行，开发分支只自动构建文档。决定让质量工作流也匹配该分支，复用原有的任务、权限和路径过滤。代价是运行成本增加，main 和 PR 的检查与保护规则不变。
+
 状态：implemented
 类型：testing
 Owner：.github/workflows/system-tests.yml

@@ -1,5 +1,9 @@
 # Yuxi 退出只撤销本地凭据
 
+## 简介
+
+退出按钮原本撤销本地会话后跳认证中心 end_session，结束同浏览器其他产品共用的 SSO；密码登录退出只清浏览器状态，旧 JWT 仍可用。现在前端只回到 Yuxi 登录页，后端撤销当前 OIDC 会话，或把密码 JWT 的摘要写入 PostgreSQL，每次鉴权核对。代价是新增一张撤销表和一次查询；API Key 不受影响，认证中心的全局退出只能由它自己发起。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/identity/services/logout.py

@@ -1,12 +1,19 @@
 # Agent 生命周期与服务边界
 
+## 简介
+
+普通消息原先先进请求表，恢复路径却直接创建消息和运行，两条路径没有同一个接收实体。决定每批消息先落成有序的 Input 并留下回执，调度器按会话加锁领取队头，在同一事务里创建 Turn 和首段 Run，提交后才投递队列。旧请求数据不迁移，新结构只用于新环境。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/inputs.py
 
 ## 问题
 
-普通消息曾先进入 AgentRunRequest，等待恢复直接创建 Message 和 Run；两条路径共用 request_id 却没有同一个接收实体。Thread、Session、队列、Run 和结果各自推断工作状态，steer 还会改写排队请求的 Turn 归属。旧聊天、Invocation 和 Public 入口重复管理幂等、事务和权限，使跨执行段的状态与结果难以从持久关系直接验证。
+- **两条接收路径。** 普通消息先进 AgentRunRequest，等待恢复却直接创建 Message 和 Run；两条路径共用 `request_id`，却没有同一个接收实体。
+- **工作状态靠推断。** Thread、Session、队列、Run 和结果各自推断这轮工作的状态。
+- **steer 改写归属。** steer 会改写排队请求的 Turn 归属。
+- **入口各自为政。** 旧聊天、Invocation 和 Public 入口重复管理幂等、事务和权限，跨执行段的状态与结果难以从持久关系直接验证。
 
 ## 决策
 

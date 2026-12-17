@@ -1,5 +1,9 @@
 # OIDC 登录的协议、身份与会话边界
 
+## 简介
+
+旧 OIDC 实现缺少身份令牌校验、PKCE 和浏览器关联，授权状态只在单进程有效。决定校验发现文档和签名密钥，授权状态存进 Redis 并绑定浏览器，身份按签发方和主体唯一映射。同名账号不再自动合并，存量绑定由部署者处理。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/identity/services/oidc.py
@@ -12,11 +16,19 @@ OIDC 基线仅交换 access token 并读取 UserInfo，缺少 ID token、PKCE �
 
 ### 实现方案
 
+#### 协议与令牌校验
+
 协议客户端统一通过 discovery 校验 issuer 和端点，通过 JWKS 验证允许的非对称签名及 ID token 的 iss、aud、azp、exp、iat、nonce、sub 和可选 at_hash，UserInfo 的 sub 必须一致。所有授权使用 PKCE S256，生产配置要求 HTTPS，开发联调允许明确的开发环境 HTTP。远端网络和解码均有界，错误不暴露 token 或原始响应。
+
+#### 登录状态与浏览器绑定
 
 Redis 保存带 TTL 的 state/登录结果，HttpOnly SameSite=Lax cookie 绑定浏览器，Lua 原子核对及消费 state。结果兑换可在短 TTL 内重试，但每次核对 PostgreSQL 的账号和会话，注销、退出和过期不可恢复旧凭据。前端先清回调 URL，再应用响应；离页或切换会话后忽略迟到响应。
 
+#### 身份与会话
+
 PostgreSQL 保存 OIDCIdentity 的 issuer+subject 唯一映射以及 OIDCSession 的本地会话，API 认证依赖逐次核对 OIDC 会话有效性。自动开户只创建普通用户，不按同名或邮箱绑定、不恢复已删除账号。Schema 升级为 11；当前数据库直接调整到目标结构；代码不提供旧 OIDC 自动迁移或历史绑定推断。保留本地密码登录作为独立入口。
+
+#### 退出
 
 退出行为由[本地退出决定](./2026-10-13-yuxi-local-logout.md)收敛为只撤销 Yuxi 凭据并返回登录页，不结束认证中心 SSO。Back-channel logout 校验签名和专用 logout claims，持久记录事件并撤销匹配会话；事件也阻止进行中的旧认证在登出后发布。该机制依赖 IdP 发送标准通知，不提供 SCIM 或对目录停用事件的轮询。
 

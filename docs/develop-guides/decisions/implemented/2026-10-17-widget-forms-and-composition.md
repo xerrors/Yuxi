@@ -1,22 +1,36 @@
 # 对话组件的图文组合与表单回答
 
+## 简介
+
+内置的对话组件 Skill 把「图片优先」写成了禁止图片进入卡片布局，结果带说明的图文组合用不了，用户也没法在对话里直接填写答案。现在 Skill 按展示目的选择布局，图文可以组合，对话里可以填表，提交的回答作为一条普通用户消息发出，编辑器里的草稿和附件不受影响。逐节点流式呈现仍未实现，也不承诺完整兼容 ChatKit。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/shared/lib/chatWidgets.js
 
 ## 问题
 
-图片展示优先的要求被 Skill 扩大为禁止图片进入 Card、Row、Col，导致有说明需求的图文组合无法自然使用。用户还需要在对话中填写少量文本、单选和日期，并提交答案让模型继续工作。
+Skill 里「图片优先展示」的要求被扩大为禁止图片进入 Card、Row、Col。想让图片带标题和说明时，只能放弃说明或把图片单独放，图文组合无法自然使用。用户还需要在对话里填写少量文本、单选和日期，提交答案让模型继续工作。
 
 ## 决策
 
 ### 实现方案
 
-内置 chat-widgets Skill 按展示目的选择现有布局：纯图片使用独立 Image/ImageGroup，图文内容允许 Image 与 Card、Row、Col 组合，分类比较继续使用 Chart。引导聚焦信息层次和具体例子，不扩展检索、摘要或推荐续聊的场景体系，不改变按需发现机制。
+#### 布局选择
+
+内置 chat-widgets Skill 按展示目的选择现有布局：纯图片使用独立 Image/ImageGroup，图文内容允许 Image 与 Card、Row、Col 组合，分类比较继续使用 Chart。引导聚焦信息层次和具体例子，不新增检索、摘要或推荐续聊等场景，不改变按需发现机制。
+
+#### 表单协议
 
 chatWidgets.js 拥有模型 JSON 的有限协议校验，WidgetNode 拥有 Form、Input、Textarea、RadioGroup、DatePicker 和 Button 的原生表单渲染。Button 的 submit、label、style、variant 等沿用 ChatKit 命名；Form 的 onSubmitAction 和 Button 的 onClickAction 只开放固定的 send_message 动作，payload.text 表达提交目的。表单字段由 name 标识，label 持续可见，浏览器先验证必填和日期范围，再收集回答。
 
-WidgetRenderer 等待会话动作回调确认接收，并显示提交中、失败和已发送反馈。SessionWorkspace 将回答作为独立普通用户消息交给现有 sessionInput，不携带或清空编辑器的草稿、图片和附件；失败复用现有请求身份和重试。输入接收回调同时通知原组件，因此通过会话入口重试成功也会消除原表单的失败提示。未知服务端动作、嵌套表单、重名字段与交互嵌套在模型边界拒绝。生成期和无法接收消息时只读。组件不直接执行工具或业务写入，不新增 API 或持久状态。
+#### 提交与反馈
+
+WidgetRenderer 等待会话动作回调确认接收，并显示提交中、失败和已发送反馈。SessionWorkspace 把回答作为独立普通用户消息交给现有 sessionInput，不携带也不清空编辑器的草稿、图片和附件；失败复用现有请求身份和重试。输入接收回调同时通知原组件，所以通过会话入口重试成功也会消除原表单的失败提示。
+
+#### 拒绝边界与只读期
+
+未知服务端动作、嵌套表单、重名字段与交互嵌套在模型边界拒绝。生成期和无法接收消息时只读。组件不直接执行工具或业务写入，不新增 API 或持久状态。
 
 逐节点流式呈现本轮不实现；完整围栏闭合后展示。
 

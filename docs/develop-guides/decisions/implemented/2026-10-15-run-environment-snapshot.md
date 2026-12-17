@@ -1,5 +1,9 @@
 # Run 执行使用环境变量快照
 
+## 简介
+
+普通命令逐条新建数据库连接读用户环境变量，同一 Run 的命令可能因配置更新用到不同值。runner 在执行流开始时读一次配置，快照只留在当前执行内存，退出时恢复上下文。代价是已开始的执行不再接收后续配置修改，包括密钥替换和删除；重试 attempt 和恢复出的新 Run 会重新读取，快照不写入 Run 清单、checkpoint 或日志。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/runner.py

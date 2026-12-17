@@ -1,20 +1,44 @@
 # 仅展示当前流式思考段
 
+## 简介
+
+连续工具调用之后，已经结束的思考段会一直留在工具时间线和历史消息里，推理文本越积越多，盖住结果。现在界面只显示当前这次运行正在产出的那一段思考：正文开始、新的工具调用或新的思考段出现时，前一段就不再显示。
+
+原始数据、协议和持久化都不改，后端也不加字段。断线恢复后按快照校正；只读历史时无法判断某段是否还在产出。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/modules/session/model/agentItems.js
 
 ## 问题
 
-会话把已经完成的思考段保留在工具时间线和历史消息中，连续工具调用后积累的推理文本干扰结果阅读。界面需要在模型正在产出思考时提供反馈，并在该段结束后隐藏；历史读取、终态回读和断线恢复不能让已结束的思考重新出现。
+会话把已经完成的思考段保留在工具时间线和历史消息中，连续工具调用后积累的推理文本干扰结果阅读。
+
+界面需要满足三点：
+
+- 模型正在产出思考时有反馈。
+- 该段结束后不再显示。
+- 历史读取、终态回读和断线恢复都不会让已结束的思考重新出现。
 
 ## 决策
 
 ### 实现方案
 
-前端 Thread 状态记录从当前 Run 接受的非空 reasoning.delta 对应的 item_id 和 content_index。正文开始、新工具调用或新的思考段出现时，事件消费者把旧段记入展示专用的隐藏集合，防止迟到增量重新激活它；重置运行展示时清理标记和集合。段结束、item 终态和恢复快照的完成索引共同限制可见性。运行结束、取消或进入等待状态时不展示思考。
+**当前段的认定**
 
-[消息展示投影](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/agentItems.js)仅接收当前可见思考段，其余 reasoning_content 为空。[事件消费者](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/useAgentStreamHandler.js)拥有当前片段的切换规则；实时主视图和进行中消息复用同一个 runtime 投影。完整原始思考仍由既有 item reducer、协议和持久化拥有；隐藏集合不关闭协议内容块，缺失 done 的迟到增量仍完整写入原始 item。历史快照不会主动创建当前思考标记。不增加后端字段、配置项或定时判断。
+前端 Thread 状态记录它从当前 Run 接受的非空 `reasoning.delta` 对应的 `item_id` 和 `content_index`。段结束、item 终态和恢复快照的完成索引共同限制可见性。运行结束、取消或进入等待状态时不展示思考。
+
+**切换与迟到增量**
+
+正文开始、新工具调用或新的思考段出现时，事件消费者把旧段记入展示专用的隐藏集合，防止迟到的增量重新激活它。重置运行展示时清理标记和集合。
+
+**投影与原始数据**
+
+[消息展示投影](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/agentItems.js)只接收当前可见的思考段，其余 `reasoning_content` 为空。[事件消费者](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/useAgentStreamHandler.js)拥有当前片段的切换规则；实时主视图和进行中消息复用同一个 runtime 投影。
+
+完整原始思考仍由既有 item reducer、协议和持久化拥有。隐藏集合不关闭协议内容块，缺失 done 的迟到增量仍完整写入原始 item。历史快照不会主动创建当前思考标记。
+
+不增加后端字段、配置项或定时判断。
 
 ## 替代方案
 

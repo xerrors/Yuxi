@@ -1,20 +1,41 @@
 # 知识库领域命名统一
 
+## 简介
+
+同一知识库对象在管理接口、前端和 ORM 中各用一套名称，既增加查找成本，也容易与持久化数据库混淆。系统与消费者都是全新部署，统一为 KnowledgeBase，管理路径同步改名，不留旧路径和别名。前后端、worker、测试和部署须同版本，旧接口消费者和旧图片链接另行迁移。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/api/routers/knowledge/management.py
 
 ## 问题
 
-知识库在产品、ORM 和部分服务中使用 KnowledgeBase，在管理接口、前端状态与调用中使用 database。同一对象的两套名称增加导航成本，并让知识库与持久化数据库混淆。
+同一对象在两层各用一套名称：
+
+- 产品、ORM 和部分服务使用 `KnowledgeBase`；
+- 管理接口、前端状态与调用使用 `database`。
+
+两套名称增加查找成本，也让知识库与真正的持久化数据库混淆：看到 database 时要靠上下文判断指的是哪一个。
 
 ## 决策
 
 ### 实现方案
 
-用户确认系统与消费者均为全新部署。知识库业务对象统一使用 KnowledgeBase、knowledge_base、knowledgeBase；集合使用相应复数。管理资源路径为 `/api/knowledge/knowledge-bases`，创建与更新使用 `name`，列表响应使用 `knowledge_bases`，更新响应使用 `knowledge_base`。前端 API、Store、文件名、组件、状态、事件与引用同步统一。Dashboard 的知识库统计与知识投影删除事件使用同一领域名称。图片代理 URL 的生成和浏览器允许规则同步使用新路径。
+用户确认系统与消费者均为全新部署，因此直接切换，不做兼容层。
 
-不保留旧路径、旧字段或导出别名。`kb_id`、知识库权限、文件状态、查询结果、任务发布顺序与 `knowledge_bases` 表保持现有语义。Milvus 数据库 SDK、Notion database_id、PostgreSQL 连接与时钟、Lucide 图标及 MySQL 工具属于技术或外部契约，保留其名称。历史归档不改写。
+**统一后的名称**
+
+知识库业务对象统一使用 `KnowledgeBase`、`knowledge_base`、`knowledgeBase`，集合使用相应复数。管理资源路径为 `/api/knowledge/knowledge-bases`；创建与更新使用 `name`，列表响应使用 `knowledge_bases`，更新响应使用 `knowledge_base`。前端 API、Store、文件名、组件、状态、事件与引用同步统一。Dashboard 的知识库统计和知识投影删除事件使用同一领域名称。图片代理 URL 的生成和浏览器允许规则同步使用新路径。
+
+**保持不变**
+
+- `kb_id`、知识库权限、文件状态、查询结果、任务发布顺序与 `knowledge_bases` 表保持现有语义。
+- Milvus 数据库 SDK、Notion `database_id`、PostgreSQL 连接与时钟、Lucide 图标及 MySQL 工具属于技术或外部契约，保留其名称。
+- 历史归档不改写。
+
+**不保留旧入口**
+
+不保留旧路径、旧字段或导出别名。
 
 ## 替代方案
 

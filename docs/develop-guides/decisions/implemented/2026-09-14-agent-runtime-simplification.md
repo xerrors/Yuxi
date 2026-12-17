@@ -1,12 +1,18 @@
 # Agent 运行时 Context 与 manifest 只准备一次
 
+## 简介
+
+同一 Run 的配置和 Skill 内容如果在 manifest 和构图阶段各读一次，记录与实际执行会不一致；运行身份混进持久配置还会扩大可控制的范围。worker 取得 Run 租约后只准备一个 Context，manifest、执行和构图都用它。配置摘要只用于审计，动态授权仍在读取时校验。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/preparation.py
 
 ## 问题
 
-同一 Run 的执行配置、工作区提示词与 Skill 内容若在 manifest 和 LangGraph 构图阶段分别读取，会出现记录与实际执行不一致。运行身份若混入持久 Agent 配置，又会扩大客户端可控制的执行范围。
+同一 Run 的执行配置、工作区提示词与 Skill 内容如果在 manifest 和 LangGraph 构图阶段分别读取，两处可能读到不同版本，记录与实际执行不一致。
+
+运行身份如果混入持久 Agent 配置，客户端可控制的执行范围会扩大。
 
 ## 决策
 

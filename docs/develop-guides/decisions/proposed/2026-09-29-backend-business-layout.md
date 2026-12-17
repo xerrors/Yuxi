@@ -1,14 +1,26 @@
 # 后端业务优先目录与文件迁移提案
 
+## 简介
+
+后端原先分成两个顶层项目：HTTP 与 worker 在 `backend/server`，业务实现在 `backend/package/yuxi`。同一个业务的服务、仓储、运行时和 ORM 分散在两处，改一条链路要来回跳转，入口层和业务层也常混在一起。
+
+本提案把两者合并成一个导入命名空间 `yuxi`：HTTP 与 worker 只做接入，业务模块自带用例与持久化，技术设施和启动装配各有固定位置。迁移不改公开协议、数据表、队列状态和权限规则。目标目录已经落到工作树，本文保留逐文件来源映射；生产链路的完整验收还没执行，所以这份记录仍是提案。
+
 状态：proposed
 类型：architecture
 Owner：backend/pyproject.toml
 
 ## 问题
 
-本提案面向后端维护者，基于 2026-09-29 工作目录中的实际源码，定义从 `backend/yuxi/` 开始的目标文件树和来源映射。目标目录现已落到工作树；本文保留逐文件来源映射。生产链路的完整验收尚未执行，故记录仍处于 proposed。
+**一条业务链路跨两个项目。** Agent 对话从 `backend/server` 的路由进入，执行、持久化和运行时在 `backend/package/yuxi`。新增一个用例要同时改两处，导入路径和打包配置也要跟着改。
 
-后端入口与业务实现分别位于 `backend/server` 和 `backend/package/yuxi`，业务服务、repository、运行时和资源管理采用不同归组方式。目标是合并后端项目边界，以业务模块组织用例与持久化，并明确 HTTP、worker、技术设施和启动装配的位置。
+**同一业务的代码按技术分层散开。** 服务、repository、运行时和资源管理各用一套归组方式，同一个 Agent 模块的文件分布在 services、repositories、agents、storage 多个顶层目录里。
+
+**入口层和业务层互相越界。** 现有 service 里零散的 HTTPException、部分 router 内部的查询、knowledge manager/base 的宽职责，让“哪一层拥有事务和权限”只能靠读代码判断。
+
+**技术设施和启动装配没有固定位置。** 连接、解析引擎、对象存储、日志和环境加载散落在 utils 与 services 里，API、worker 和 schema-init 各自拼装一遍。
+
+本提案面向后端维护者，基于 2026-09-29 工作目录中的实际源码，定义从 `backend/yuxi/` 开始的目标文件树和来源映射。
 
 非目标：本次目录迁移不主动修改公开协议、数据库表、队列状态与权限规则；不引入微服务、通用事件总线、统一状态机或全量抽象接口。
 
@@ -26,7 +38,7 @@ Owner：backend/pyproject.toml
 
 ### 目标文件树
 
-这是一份目标结构快照，所有目标路径均相对 `backend/yuxi/`。来源前缀 `Y/` = `backend/package/yuxi/`，`S/` = `backend/server/`。`[移]` 为文件迁移，`[移改]` 同时重命名或收窄原入口，`[整移]` 为目录整体迁移，`[拆]` 为从来源文件抽取一部分，`[合]` 为合并多个来源中的指定职责，`[新]` 为装配需要的新文件。
+这是一份目标结构快照，按迁移当时的来源写成，不随后续演进更新；它与当前工作树的差异见[目标树与当前工作树的差异](#目标树与当前工作树的差异)。所有目标路径均相对 `backend/yuxi/`。来源前缀 `Y/` = `backend/package/yuxi/`，`S/` = `backend/server/`。`[移]` 为文件迁移，`[移改]` 同时重命名或收窄原入口，`[整移]` 为目录整体迁移，`[拆]` 为从来源文件抽取一部分，`[合]` 为合并多个来源中的指定职责，`[新]` 为装配需要的新文件。
 
 整体迁移表示内部文件布局和业务职责保留，仍需机械修正 import、动态注册字符串及资源定位。存在内部新增、拆分或合并的目录全部展开。树列出具有职责的文件与现有 initializer；新增目录只在工具链或注册需求实际要求时补空 `__init__.py`，不在本提案批量制造空文件。
 
@@ -370,6 +382,36 @@ backend/yuxi/
 
 内置 Skill 的 Markdown、脚本和相对资源路径属于交付资源；保留目录内容不等于自动保证镜像携带这些资源，必须从构建后的运行环境回读。数据库作业 type、handler_version、工具 slug、Agent backend_id、模型 provider ID 和公开 URL 不随纯 Python 目录迁移修改；后台作业的独立命名、schema 与 API 变更由[后台作业命名决策](../implemented/2026-10-04-background-job-naming-and-dispatch.md)拥有。
 
+### 目标树与当前工作树的差异
+
+树是迁移当时的快照，后续演进又移动、合并和新增了一批文件。下表是核对到的差异，不代表完整清单；查当前目录结构以工作树为准，不要按树里的路径执行命令。
+
+| 树中位置 | 当前情况 |
+| --- | --- |
+| `bootstrap/models.py` | 未落地。显式加载全部 ORM 的现行文件是 `infrastructure/postgres/models.py`，与[拆分表](#拆分与合并的具体边界)一致；树与拆分表在这一处冲突，以拆分表为准 |
+| `bootstrap/background_job_handlers.py` | 未落地。作业定义与 handler 惰性加载都在 `modules/background_jobs/registry.py`，worker 侧执行与收敛在 `workers/background_jobs.py`，启动装配在 `bootstrap/worker.py` |
+| `infrastructure/uploads.py` | 不存在；有界上传读取在 `api/uploads.py` |
+| `infrastructure/office_conversion.py` | 不存在；Office 相关处理出现在 `infrastructure/file_preview.py`、`shared/files.py` 和 `api/responses/files.py` |
+| `modules/agents/services/scope.py`、`input_messages.py` | 分别在 `modules/agents/scope.py`、`modules/agents/input_messages.py` |
+| `modules/agents/services/messages.py`、`state.py` | 拆成 `message_recorder.py`、`message_audits.py`、`checkpoint_messages.py`、`checkpoint_state.py`，状态投影在 `modules/agents/state_projection.py` |
+| `modules/agents/services/events.py` | 由 `subscriptions.py` 和 `openai_events.py` 承接 |
+| `modules/agents/services/subagents.py` | 由会话协作 `modules/agents/services/cooperation.py` 承接 |
+| `modules/agents/services/commands.py` | 不存在；沙盒命令执行另在 `modules/agents/runtime/run_commands.py` 与 `sandbox_runner/commands.py` |
+| `modules/agents/services/model_audit.py`、`tool_audit.py` | 不存在；审计查询在 `modules/agents/repositories/` |
+| `modules/agents/models/threads.py` | 现为 `modules/agents/models/sessions.py` |
+| `modules/agents/repositories/subagents.py`、`threads.py` | 由 `cooperation.py`、`sessions.py`、`thread_history.py` 承接 |
+| `modules/agents/runtime/backends/` | 现为 `modules/agents/runtime/agent_backends/` |
+| `modules/agents/runtime/builtin/` | 内置实现现为 `modules/agents/runtime/agent_backends/chatbot/`，与 `runtime/backends/` 合并在同一目录；后端注册表在 `agent_backends/__init__.py` |
+| `modules/agents/runtime/questions.py` | 已移除，见[内置工具拆分与提问入口契约](../implemented/2026-09-30-builtin-tool-question-contract.md) |
+| `modules/knowledge/services/folders.py` | 现为 `directories.py`，同目录另有 access、imports、retrieval、statistics、uploads 等服务 |
+| `modules/extensions/skills/draft.py` | 现为 `install_draft.py` |
+| `modules/extensions/tools/utils.py` | 当前工作树中没有这个文件；工具注册在 `modules/extensions/tools/registry.py`，内置工具共用的运行时读取在 `modules/extensions/tools/builtin/file_context.py` |
+| `modules/extensions/tools/debug/` | 当前工作树中没有这个目录，也没有 `debug` 类别的注册工具 |
+| `modules/extensions/tools/knowledge/` | 已移除；知识工具由 Knowledge 自有 MCP 提供，现行位置 `modules/knowledge/mcp/`，见[Knowledge 自有 MCP 与内部认证](../implemented/2026-10-24-knowledge-domain-mcp-ownership.md) |
+| `modules/system/dashboard.py` | 现为 `modules/system/services/dashboard.py` |
+
+树里没有的新增位置包括 `modules/extensions/plugins/`、`modules/extensions/web/`、`modules/knowledge/mcp/`、`modules/knowledge/storage/`、`sandbox_runner/` 和 `api/errors.py`。
+
 ## 替代方案
 
 - 保留技术分层并在 services/repositories 内按业务归组：迁移成本更低，同一业务仍跨多个顶层目录维护。
@@ -386,13 +428,15 @@ backend/yuxi/
 
 ### 来源覆盖与当前范围
 
-迁移前对 310 个源文件核对了目标或退役说明；目标树中列出的目标文件当前均已存在。来源前缀 `Y/`、`S/` 保留为历史映射，不能再作为当前目录执行命令。此次只进行静态、打包与少量配置测试；PostgreSQL、HTTP、worker 和 E2E 语义待后续变更完成后统一验证。
+迁移前对 310 个源文件核对了目标或退役说明，当时目标树中列出的目标文件均已存在。来源前缀 `Y/`、`S/` 保留为历史映射，不能再作为当前目录执行命令；目标文件在后续演进中的移动见[目标树与当前工作树的差异](#目标树与当前工作树的差异)。此次只进行静态、打包与少量配置测试；PostgreSQL、HTTP、worker 和 E2E 语义待后续变更完成后统一验证。
 
 ### 验证记录
 
+以下结果是迁移当时的记录。`Passed` 指当时执行过的检查，不代表当前工作树的状态。
+
 | 检查 | 结果与范围 |
 |---|---|
-| 源文件映射与目标文件存在性 | Passed：迁移前 310 个源文件均有去向，当前目标文件均存在。 |
+| 源文件映射与目标文件存在性 | Passed：迁移前 310 个源文件均有去向，当时目标文件均存在。 |
 | `ruff check yuxi`、`ruff format yuxi --check`、`compileall` | Passed：迁移后的生产代码与测试均可静态解析。 |
 | `pytest test/unit --collect-only -q` | Passed：2366 个单测可收集；不代表测试行为通过。 |
 | Compose 边界单测 | Passed：45 个测试。 |

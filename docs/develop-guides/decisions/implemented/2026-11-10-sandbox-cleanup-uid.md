@@ -1,5 +1,9 @@
 # 沙盒清理使用创建时的 uid 目录名
 
+## 简介
+
+容器标签保存的是创建时生成的目录名，清理临时输入时却把标签原样当作目录段，标签带斜杠或点号就会走出数据根。决定打开目录前按创建规则校验，标签值必须等于创建时的目录名，非法值直接放弃本次清理。合法标识的清理不受影响。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/sandbox/container/provider.py

@@ -1,5 +1,9 @@
 # 收敛闲置工具入口与知识文件提交逻辑
 
+## 简介
+
+代码体检发现一批存储便捷方法、前端 API 包装和网络搜索 SDK 已无生产调用方，知识文件的四个提交动作还各写一套流程。删除闲置入口和两项依赖后，四个动作共用提交后的状态处理，接口与参数仍各自选择。源码净减 381 行，公开协议和持久格式不变；静态扫描证明不了动态入口不可达，未加重复率检查。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/knowledge/model/knowledgeBase.js

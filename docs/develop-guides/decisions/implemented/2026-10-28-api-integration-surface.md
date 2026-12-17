@@ -1,5 +1,9 @@
 # API 集成入口与知识库 MCP 接入说明
 
+## 简介
+
+对外 API 的接入信息散在文档和 Key 列表里，管理员看不到哪些 APP 在用、各有多少影子用户和调用量，知识库接 MCP 也要自己拼地址和请求头。新增「API 集成」面板，集中给出凭据明细和汇总，知识库详情页提供 MCP 接入弹窗。汇总只标「累计输入」，不代表请求量、Token 或模型调用量。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/modules/settings/ui/ApiIntegrationPanel.vue
@@ -12,11 +16,17 @@ Owner：frontend/src/modules/settings/ui/ApiIntegrationPanel.vue
 
 ### 实现方案
 
-系统管理的「API 集成」展示接入概览，入口与角色见[系统管理导航与旧链接迁移](./2026-11-26-system-management-navigation.md)。`ApiIntegrationPanel` 进入标签或刷新时读取 `GET /api/user/apikey/apps`，同一响应提供完整的 APP 凭据明细与汇总，避免默认列表分页截断。加载失败时保留接入说明，隐藏不可用的统计，刷新可恢复。
+#### API 集成面板
+
+系统管理的“API 集成”展示接入概览，入口与角色见[系统管理导航与旧链接迁移](./2026-11-26-system-management-navigation.md)。`ApiIntegrationPanel` 在进入标签或刷新时读取 `GET /api/user/apikey/apps`；同一响应给出完整的 APP 凭据明细与汇总，避免默认列表分页截断。加载失败时保留接入说明，隐藏不可用的统计，刷新可恢复。
+
+#### 权限与统计口径
 
 HTTP 入口在 `backend/yuxi/api/routers/identity/users.py`，identity 服务执行超级管理员权限检查并组合仓储结果。`APIKeyRepository` 读取绑定 APP、未撤销且所属用户仍有效的凭据；有效 Key 另按模型的启用、过期及撤销规则计数。禁用或过期的 Key 保留在明细中并标记无效。影子用户只统计未删除的 `end_user`；`AgentInputRepository` 统计 APP 的持久输入，排除继承 APP 身份的内部协作输入。汇总明确命名为“累计输入”，不表达 HTTP 请求量、Token 或模型调用量。
 
-知识库详情页提供“MCP 接入”弹窗，展示同源服务地址、Bearer 请求头和当前知识库 ID，说明 Streamable HTTP 与远程域名许可要求。开发代理与生产反向代理转发该同源地址。复制复用共享剪贴板实现，兼容局域网 HTTP。「管理 API Key」按钮在知识库详情页打开「设置 → API Key」。主要 Public API 端点维护在 `apis/apikey_api.js`，按方法与路径唯一标识，并以运行服务的 OpenAPI 验证。
+#### 知识库 MCP 接入
+
+知识库详情页提供“MCP 接入”弹窗，展示同源服务地址、Bearer 请求头和当前知识库 ID，并说明 Streamable HTTP 与远程域名许可要求。开发代理与生产反向代理转发该同源地址。复制复用共享剪贴板实现，兼容局域网 HTTP。“管理 API Key”按钮在知识库详情页打开“设置 → API Key”。主要 Public API 端点维护在 `apis/apikey_api.js`，按方法与路径唯一标识，并以运行服务的 OpenAPI 验证。
 
 ## 替代方案
 

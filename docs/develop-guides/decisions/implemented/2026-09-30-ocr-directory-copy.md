@@ -1,5 +1,9 @@
 # OCR 解析目录整体复制
 
+## 简介
+
+OCR 工具原先按资源清单逐个调用沙盒上传接口，还自行处理取消与回收，看不出把完整解析目录保存到当前 Workdir 这个用例。现在由 Workdir 整体复制解析目录，沿用 Workspace 不跟随符号链接的边界，原子发布且不覆盖已有目标，OCR 工具只调用一次。代价是依赖现有 Linux 容器、共享挂载和同一文件系统。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/workspace/workdir.py
@@ -10,9 +14,19 @@ OCR 工具按资源清单逐个调用沙盒上传接口，并自行处理取消�
 
 ## 决策
 
-Workdir 提供从服务临时目录整体复制的能力，复用 Workspace 的 fd-relative、no-follow 边界。目录复制保留嵌套文件和空目录，在 Workspace 父目录的服务私有临时目录准备完整产物，再通过 Linux `renameat2(RENAME_NOREPLACE)` 原子发布；已有目标即使为空也不覆盖。失败回收私有半成品，取消先等待复制结束再回收。OCR 工具调用一次目录复制，返回同一 runtime Markdown 路径，不逐文件调用沙盒上传。
+Workdir 提供从服务临时目录整体复制的能力，复用 Workspace 的 fd-relative、no-follow 边界。OCR 工具调用一次目录复制，返回同一 runtime Markdown 路径，不再逐文件调用沙盒上传。
 
-回收校验本次创建目录的 device/inode；其他操作将目录改名或替换后，保留其文件，不扫描工作区追回目录。Markdown 预览在复制前完成，目录复制是工具发布前的最后一次等待。下载和预览取消时等待本地 I/O 完成后释放临时目录。
+### 复制与发布
+
+- 目录复制保留嵌套文件和空目录。
+- 完整产物先在 Workspace 父目录的服务私有临时目录里准备好，再通过 Linux `renameat2(RENAME_NOREPLACE)` 原子发布。
+- 已有目标即使为空也不覆盖。
+
+### 取消与回收
+
+- 复制失败时回收私有半成品；取消先等待复制结束再回收。
+- 回收前校验本次创建目录的 device/inode。其他操作把目录改名或替换之后，保留其文件，不扫描工作区追回目录。
+- Markdown 预览在复制前完成，目录复制是工具发布前的最后一次等待。下载和预览取消时，等待本地 I/O 完成后才释放临时目录。
 
 ## 替代方案
 

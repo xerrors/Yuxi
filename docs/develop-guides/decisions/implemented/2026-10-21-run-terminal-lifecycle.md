@@ -1,5 +1,9 @@
 # 收敛 Run 终态与清理职责
 
+## 简介
+
+Run 完成、输出、失败和失联恢复各自准备锁，测试还复制了一份，取消清理在两个模块间互相调用，事务和清理责任分散。现在由生命周期模块统一负责加锁顺序、终态写入和清理补偿，调用方不再重复准备锁，清理失败仍可重试。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/run_lifecycle.py
@@ -14,13 +18,32 @@ Run 完成、checkpoint 输出、失败和失联恢复分别准备 Thread、Turn
 
 本决定沿用[Agent 事务与生命周期的共同契约](2026-10-12-agent-transaction-lifecycle.md)中的用例提交、消息归属与通知时序，并将终态锁准备与清理职责收敛到共同 Owner。
 
-`services/run_lifecycle.py` 统一拥有 Thread→Turn→Input→Run 的结算锁序、steer 裁决及 Run/Turn 终态投影。checkpoint 消息用例先取得该事务边界，在同一事务对账输出并结算；runner 使用生产结算入口，失联恢复复用相同锁准备，并由 repository 在 Run 锁下独立判断 lease 是否过期。测试直接调用生产入口，独立回读数据库事实。
+锁序与终态：
 
-checkpoint、runner 与 lease 恢复用例继续拥有各自提交与发布时序：输出和终态同事务提交，提交后投递 steer 接续 Run，命令清理成功后发布终态。正常执行、终态重投和 cleanup 恢复共用清理及派发/observation 边界；终态重投只在补偿 pending cleanup 时重发终态，清理后重读新快照再派发。
+- `services/run_lifecycle.py` 统一拥有 Thread→Turn→Input→Run 的结算锁序、steer 裁决及 Run/Turn 终态投影。
+- checkpoint 消息用例先取得该事务边界，在同一事务对账输出并结算。
+- runner 使用生产结算入口；失联恢复复用相同锁准备，并由 repository 在 Run 锁下独立判断 lease 是否过期。
+- 测试直接调用生产入口，独立回读数据库事实。
 
-生命周期 Owner 同时拥有命令清理、等待 checkpoint 清理和 cancelling 补偿。命令清理持有 Run 锁直到外部命令确认停止，退出该事务后才取得 Thread/Turn 锁结束取消；等待取消持有 Thread/Turn 锁完成 checkpoint 清理，防止新轮与迟到清理交叉。`turns` 保留取消接收、恢复和查询，`leases` 保留领取、续租及恢复扫描；生命周期层不反向依赖这两个模块。
+提交与发布时序仍由各用例拥有：
 
-Run 的 interrupted、yielded 仍是执行段终态，所属 Turn 继续等待或运行。取消 Run 必须完成持久 cleanup 后才结束 cancelling Turn。queue pause、指定 Turn 取消和后代独立工作、attempt/audit fencing 及失联的可观察失败继续由原有 repository 约束和各阶段维护。公开协议、状态词表和持久 schema 保持现有契约。
+- 输出和终态同事务提交，提交后投递 steer 接续 Run，命令清理成功后发布终态。
+- 正常执行、终态重投和 cleanup 恢复共用清理及派发/observation 边界。
+- 终态重投只在补偿 pending cleanup 时重发终态，清理后重读新快照再派发。
+
+清理责任与锁范围：
+
+- 生命周期 Owner 同时拥有命令清理、等待 checkpoint 清理和 cancelling 补偿。
+- 命令清理持有 Run 锁直到外部命令确认停止，退出该事务后才取得 Thread/Turn 锁结束取消。
+- 等待取消持有 Thread/Turn 锁完成 checkpoint 清理，防止新轮与迟到清理交叉。
+- `turns` 保留取消接收、恢复和查询，`leases` 保留领取、续租及恢复扫描；生命周期层不反向依赖这两个模块。
+
+保持不变的边界：
+
+- Run 的 interrupted、yielded 仍是执行段终态，所属 Turn 继续等待或运行。
+- 取消 Run 必须完成持久 cleanup 后才结束 cancelling Turn。
+- queue pause、指定 Turn 取消和后代独立工作、attempt/audit fencing 及失联的可观察失败继续由原有 repository 约束和各阶段维护。
+- 公开协议、状态词表和持久 schema 保持现有契约。
 
 ## 替代方案
 

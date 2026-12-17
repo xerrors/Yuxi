@@ -1,5 +1,9 @@
 # 文档解析产物与资源发布边界
 
+## 简介
+
+解析引擎在转换时直接上传图片并生成知识库链接，聊天附件和文字识别工具拿不到完整产物。决定解析只写本地输出目录并返回结果，引擎不再访问对象存储和知识库链接，资源缺失、路径非法或写入失败一律拒绝。取消要等当前同步读写结束，崩溃留下的远端残留不保证及时清理。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/infrastructure/document_parsing/parser.py
@@ -8,17 +12,33 @@ Owner：backend/yuxi/infrastructure/document_parsing/parser.py
 
 ## 问题
 
-解析引擎在转换过程中上传图片并生成知识库 URL，聊天附件与 OCR 工具无法保存可搬运的完整产物。图片缺少文档级归属，部分引擎吞掉资源失败后仍返回成功文本。
+解析引擎在转换过程中上传图片并生成知识库 URL，聊天附件与 OCR 工具无法保存可搬运的完整产物。
+
+具体表现有两类：
+
+- 图片缺少文档级归属，删除或替换文档时不知道该回收哪些对象。
+- 部分引擎吞掉资源失败后仍返回成功文本，调用方拿到一份缺图的 Markdown，却以为解析成功。
 
 ## 决策
 
 ### 实现方案
 
-`infrastructure/document_parsing/parser.py` 的 `parse` 接收本地输入、输出目录与已解析的参数，生成 `document.md` 及相对引用的资源，返回 `ParseResult`。输出目录由调用方管理，轻量契约集中在包入口，格式转换由 `parser.py` 拥有，资源与归档处理由 `artifacts.py` 拥有；引擎契约、声明和惰性装配集中在 `engines/` 包入口，引擎统一位于 `engines/`，不访问 MinIO、业务数据库或知识库 URL。资源缺失、非法路径及写入失败明确拒绝。
+**解析边界。** `infrastructure/document_parsing/parser.py` 的 `parse` 接收本地输入、输出目录与已解析的参数，生成 `document.md` 及相对引用的资源，返回 `ParseResult`。
 
-`modules/documents` 解析系统配置和 MinIO 输入；`parse_to_hosted_markdown` 接收明确的上传位置与 URL 构造能力，上传资源后返回 Markdown。知识库在文档下以一次解析的唯一前缀发布资源与 Markdown，持久化结果后回收旧产物，失败回收本次产物。聊天临时解析保存用户隔离的本地目录，确认时完整复制到 Project Workdir，删除附件时删除整个解析目录；OCR 工具同样写入完整目录。
+- 输出目录由调用方管理。
+- 轻量契约集中在包入口，格式转换由 `parser.py` 拥有，资源与归档处理由 `artifacts.py` 拥有。
+- 引擎契约、声明和惰性装配集中在 `engines/` 包入口，引擎统一位于 `engines/`。
+- 引擎不访问 MinIO、业务数据库或知识库 URL。资源缺失、非法路径及写入失败明确拒绝。
 
-管理员配置定义分别由 documents、extensions 与 system 拥有，跨域汇总由 bootstrap 统一承担；持久化、脱敏和缓存仍由 system 管理。无产品调用方的独立 Markdown 转换 HTTP 接口删除。项目为全新体系，不提供旧资源迁移或旧 Python 入口兼容。
+**调用方与发布。**
+
+- `modules/documents` 解析系统配置和 MinIO 输入。`parse_to_hosted_markdown` 接收明确的上传位置与 URL 构造能力，上传资源后返回 Markdown。
+- 知识库在文档下以一次解析的唯一前缀发布资源与 Markdown，持久化结果后回收旧产物，失败回收本次产物。
+- 聊天临时解析保存用户隔离的本地目录，确认时完整复制到 Project Workdir，删除附件时删除整个解析目录。OCR 工具同样写入完整目录。
+
+**配置归属。** 管理员配置定义分别由 documents、extensions 与 system 拥有，跨域汇总由 bootstrap 统一承担；持久化、脱敏和缓存仍由 system 管理。
+
+**不提供兼容。** 无产品调用方的独立 Markdown 转换 HTTP 接口删除。项目为全新体系，不提供旧资源迁移或旧 Python 入口兼容。
 
 ## 替代方案
 

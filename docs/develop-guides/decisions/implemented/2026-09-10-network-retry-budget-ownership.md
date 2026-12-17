@@ -1,5 +1,9 @@
 # 网络重试预算：单中间件内区分网络预算重试与非网络次数重试
 
+## 简介
+
+断网时任务应挂起等待恢复。初版把网络预算和次数重试拆成两个中间件，外层仍会重试网络错误，预算被放大，耗尽后错误还被写成消息并标为完成。现在只用一个中间件继承父类，在 handler 包装里区分两类错误，预算耗尽时显式抛出。默认预算 600 秒，5xx、连接失败和超时归入网络预算，4xx 仍按次数重试。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/middlewares/network_retry.py

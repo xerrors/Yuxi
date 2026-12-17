@@ -1,5 +1,9 @@
 # 嵌套 Cube 节点资源配置与空闲页回收
 
+## 简介
+
+嵌套节点里用户 VM 休眠后，guest 的空闲页和文件缓存仍让外层 QEMU 占着较大常驻内存；默认调度额度和实例数上限又让百台轻量 VM 无法同时运行。决定把 QEMU 定为八核／24 GiB、容器上限 32 GiB，启用空闲页上报，并放宽 Cubelet 逻辑额度。逻辑额度只允许超售，不构成资源保证；八核配置下没有重新跑过百台业务负载，历史四核结果不能当作八核的容量证明。
+
 状态：implemented
 类型：architecture
 Owner：docker/cube/setup-node.sh

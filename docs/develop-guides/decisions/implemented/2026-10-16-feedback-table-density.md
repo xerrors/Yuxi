@@ -1,5 +1,9 @@
 # 反馈列表使用紧凑工具栏与统一表格行高
 
+## 简介
+
+反馈页重复展示标题和说明，筛选与刷新分散占用首屏；列表用网格卡片模拟表格，行高随内容变化，难以连续扫描。删除重复文案，来源改用下拉，筛选、数量、重置与刷新收进同一工具栏；列表换成语义 table，每行统一 64px，摘要最多两行，窄容器横向滚动，不再转卡片。两行之外的正文只能在详情里看，后端接口与数据不变。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/dashboard/ui/AgentFeedbackList.vue

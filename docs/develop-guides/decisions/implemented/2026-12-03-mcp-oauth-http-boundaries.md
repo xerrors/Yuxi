@@ -1,5 +1,9 @@
 # MCP OAuth 回调与出站 HTTP 策略
 
+## 简介
+
+内网连接器的 HTTP 出站例外和浏览器 OAuth 回调保护的不是同一处，管理员要分清被拒绝的是哪个地址。按回调用途选例外：生产回调要求 HTTPS，非生产的 HTTP 回调须明确登记；发起授权前校验回调，兑换授权码前再核对，配置变了就结束本次授权。实验环境多一项登记；公开站点来源变更后，未兑换的授权要重新发起，现有出站例外照旧生效。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/extensions/mcp/oauth_config.py

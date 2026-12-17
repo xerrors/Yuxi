@@ -1,5 +1,9 @@
 # Turn 按需标注来源
 
+## 简介
+
+回答中的结论与知识库、网页证据之间没有可恢复的对应关系，Run 分组还会漏掉恢复前取得的证据。决定由用户点击触发，用冻结模型对最终 Run 快照独立调用，返回行范围、来源编号和摘录，校验后存入最终回答的 Message；输入超 60000 字符或调用超 90 秒即失败。标注只表达支持关系，不能证明生成时的因果来源。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/services/references.py
@@ -8,17 +12,25 @@ Owner：backend/yuxi/modules/agents/services/references.py
 
 ## 问题
 
-用户能查看检索结果，但回答中的具体结论与知识库、网页证据尚无可恢复的对应关系。来源提取依赖旧知识库工具名，且 Run 分组会漏掉同一 Turn 在恢复前取得的证据。
+用户能查看检索结果，但回答中的具体结论与知识库、网页证据之间没有可恢复的对应关系：看得到引用了哪些资料，却不知道哪一句来自哪篇文档，也无法回到原文位置。实现上还有两处障碍：来源提取依赖旧知识库工具名；Run 分组会漏掉同一 Turn 在恢复前取得的证据。
 
 ## 决策
 
 ### 实现方案
 
-Agent service 从当前产品用户可见的 completed Turn 读取 result_run_id 指向的最终回答，并汇总同一 Turn 成功完成的 query_kb、open_kb_document、find_kb_document 与 web_search 工具消息。知识库来源按当前读取权限过滤。Web 内部 HTTP GET 提供来源与已保存标注，POST 按需从最终 Run 的完整 context_snapshot 读取冻结模型发起独立调用，缺失模型明确拒绝；仅接受产品用户登录 JWT，拒绝 API Key，不进入 Public 协议。入口与作用域由 [Web 内部边界决策](2026-10-09-web-reference-boundary.md) 说明。调用不进入 Agent 执行图，不创建新 Turn 或修改回答。
+**读哪些内容。** Agent service 从当前产品用户可见的 completed Turn 读取 `result_run_id` 指向的最终回答，并汇总同一 Turn 成功完成的 `query_kb`、`open_kb_document`、`find_kb_document` 与 `web_search` 工具消息。知识库来源按当前读取权限过滤。
 
-模型只返回回答原始 Markdown 行范围、服务端来源编号及证据摘录。后端验证编号、行范围与摘录，知识库位置使用检索记录拥有的原文范围；无法精确定位时显示检索片段。来源归一化、独立调用和输出校验集中在 `services/references.py`。引用保存在最终回答 Message.extra_metadata.references，由 Web 内部 GET 读取；Public Turn metadata 不包含引用。该字段已有持久化与明确 Turn/Run 归属，无需为派生标注新增 Schema 或升级步骤。当前 business Schema 与 v5→v6 升级由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有。同一 Turn 的并发标注请求由 PostgreSQL 事务锁串行拒绝，成功结果可直接重放；调用有时限，失败不保存成功结果。
+**入口与认证。** Web 内部 HTTP GET 提供来源与已保存标注，POST 按需从最终 Run 的完整 `context_snapshot` 读取冻结模型发起独立调用，缺失模型明确拒绝；仅接受产品用户登录 JWT，拒绝 API Key，不进入 Public 协议。入口与作用域由 [Web 内部边界决策](2026-10-09-web-reference-boundary.md) 说明。调用不进入 Agent 执行图，不创建新 Turn 或修改回答。
 
-前端复用 Markdown 原始行映射在对应块尾显示域名或文件名胶囊，同段多个来源合并为 `+N`，悬浮或聚焦展开可切换的来源卡片；正文仅在查看来源时轻量高亮。交互决策与证据见[回答来源胶囊与悬浮预览](2026-10-09-reference-source-capsules.md)。回答不裁剪前导空行，SVG/HTML 预览在 token 层保留原始行范围。知识库 manager 的真实文档能力决定入口：支持文档的来源打开现有 FileDetailModal，Dify、Notion 等只读连接器显示检索片段；网页使用 HTTP(S) 链接。文档代次或原文变化时禁用旧行号定位。刷新后从持久结果恢复。
+**模型返回什么、后端校验什么。** 模型只返回回答原始 Markdown 行范围、服务端来源编号及证据摘录。后端验证编号、行范围与摘录；知识库位置使用检索记录拥有的原文范围，无法精确定位时显示检索片段。来源归一化、独立调用和输出校验集中在 `services/references.py`。
+
+**结果存在哪里。** 引用保存在最终回答 `Message.extra_metadata.references`，由 Web 内部 GET 读取；Public Turn metadata 不包含引用。该字段已有持久化与明确 Turn/Run 归属，无需为派生标注新增 Schema 或升级步骤。当前 business Schema 与 v5→v6 升级由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有。
+
+**并发与失败。** 同一 Turn 的并发标注请求由 PostgreSQL 事务锁串行拒绝，成功结果可直接重放；调用有时限，失败不保存成功结果。
+
+**前端怎么展示。** 前端复用 Markdown 原始行映射，在对应块尾显示域名或文件名胶囊，同段多个来源合并为 `+N`，悬浮或聚焦展开可切换的来源卡片；正文仅在查看来源时轻量高亮。交互决策与证据见[回答来源胶囊与悬浮预览](2026-10-09-reference-source-capsules.md)。回答不裁剪前导空行，SVG/HTML 预览在 token 层保留原始行范围。
+
+**来源入口由文档能力决定。** 支持文档的知识库来源打开现有 FileDetailModal；Dify、Notion 等只读连接器显示检索片段；网页使用 HTTP(S) 链接。文档代次或原文变化时禁用旧行号定位。刷新后从持久结果恢复。
 
 ## 替代方案
 

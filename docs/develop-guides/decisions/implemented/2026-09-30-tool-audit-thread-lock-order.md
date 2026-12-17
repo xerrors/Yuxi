@@ -1,12 +1,16 @@
 # Tool 审计遵循 Thread 到 Run 的锁顺序
 
+## 简介
+
+工具审计先锁运行记录，再写入引用会话的消息，而追踪绑定按线程、轮次、运行的顺序加锁，并发时会形成反向锁序，数据库可能检出死锁并中断运行。现在审计先锁线程对应的会话，再校验归属并锁运行，线程不存在时直接失败。同一线程的追踪与审计写入会短暂串行。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/repositories/tool_audit.py
 
 ## 问题
 
-Tool lifecycle 审计先锁定 `AgentRun`，再插入引用 `Conversation` 的 `Message`；Langfuse trace 绑定按 Thread、Turn、Run 顺序锁定。并发子 Agent 工具与父 Run trace 绑定会形成 Run→Conversation 和 Conversation→Run 的反向顺序，PostgreSQL 可检测到死锁并中断 Run。
+Tool lifecycle 审计先锁定 `AgentRun`，再插入引用 `Conversation` 的 `Message`；Langfuse trace 绑定按 Thread、Turn、Run 顺序锁定。并发子 Agent 工具与父 Run trace 绑定同时发生时，锁的获取顺序正好相反：审计是 Run→Conversation，绑定是 Conversation→Run。PostgreSQL 可检测到死锁并中断 Run。
 
 ## 决策
 

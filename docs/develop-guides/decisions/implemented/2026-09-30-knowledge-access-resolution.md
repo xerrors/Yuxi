@@ -1,22 +1,31 @@
 # 知识库可见范围的领域归属与执行时授权
 
+## 简介
+
+Agent Context 的知识库解析混合了权限查询和会话选择，知识工具复用快照，撤权后仍能继续读取。决定由知识库 service 取用户可见范围与会话选择的交集，只返回工具所需摘要，Context 只存归一化 ID，工具每次调用重新解析权限。代价是每次调用多一次权限读取，结果随撤权变化，不保证跨远端读取的原子撤权。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/knowledge/services/access.py
 
 ## 问题
 
-Agent Context 的知识库解析混合用户权限查询、会话选择和运行态写入。知识工具复用 Context 快照，权限撤销后仍可继续读取；未准备的 `"all"` 选择被当成字符列表筛选。
+Agent Context 的知识库解析混合了用户权限查询、会话选择和运行态写入。
+
+- 知识工具复用 Context 快照，权限撤销后仍可继续读取。
+- 未准备的 `"all"` 选择被当成字符列表筛选。
 
 ## 决策
 
 ### 实现方案
 
-知识库 service 接收用户 ID 与 `"all"` 或显式 ID 列表，调用现有 Manager 的用户可见性查询后取选择交集，只返回工具所需摘要。identity 的资源权限谓词与知识库 repository 保持事实 Owner；service 不接收或修改 Agent Context。
+**范围解析。** 知识库 service 接收用户 ID 与 `"all"` 或显式 ID 列表，调用现有 Manager 的用户可见性查询后取选择交集，只返回工具所需摘要。identity 的资源权限谓词与知识库 repository 保持事实 Owner；service 不接收或修改 Agent Context。
 
-Context 准备仅保存已归一化的知识库 ID，不生成无人消费的知识摘要缓存或重复查询权限；知识工具在每次调用时按当前用户权限与会话选择重新解析，不将准备快照作为执行授权。Public API 复用同一 service。查询失败向调用边界传播，不伪装成空权限范围。Agent runtime 的知识解析模块已删除。本决定部分取代[Agent runtime 边界决定](2026-09-30-agent-runtime-boundaries.md)中的知识解析归属。
+**运行态与执行。** Context 准备仅保存已归一化的知识库 ID，不生成无人消费的知识摘要缓存或重复查询权限。知识工具在每次调用时按当前用户权限与会话选择重新解析，不将准备快照作为执行授权。Public API 复用同一 service。查询失败向调用边界传播，不伪装成空权限范围。Agent runtime 的知识解析模块已删除。
 
-目标是统一范围解析并证明撤权生效；不改变共享权限协议、Run 生命周期、沙盒与持久化模型，不引入权限缓存或兼容入口。假设同进程 Context 身份由既有执行入口拥有，工具选择服从当前资源选择协议。
+**取代关系。** 本决定部分取代[Agent runtime 边界决定](2026-09-30-agent-runtime-boundaries.md)中的知识解析归属。
+
+**目标与边界。** 目标是统一范围解析并证明撤权生效。不改变共享权限协议、Run 生命周期、沙盒与持久化模型，不引入权限缓存或兼容入口。假设同进程 Context 身份由既有执行入口拥有，工具选择服从当前资源选择协议。
 
 ## 替代方案
 

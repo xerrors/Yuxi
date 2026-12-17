@@ -1,5 +1,9 @@
 # 用量统计统一读取 Run 快照并保留缺报
 
+## 简介
+
+Token 趋势读 Message 的旧用量，会话审计读 Run.token_usage，同一批执行结果不一致，未上报的用量还被算成零。Dashboard 现在只从 Run.token_usage 聚合已上报值，未上报的部分保留未知并输出完整性。历史 Run 缺快照无法恢复真实消耗，运行中的快照可能尚未结算。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/system/repositories/dashboard.py

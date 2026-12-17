@@ -1,5 +1,9 @@
 # Skill 安装草稿的可确认条目
 
+## 简介
+
+安装草稿的条目原先混着有效包快照和拉取失败结果，两个确认入口各自解释成功标记和路径。决定条目只放已解析的包快照，失败另存，草稿流程归一个模块，确认时重新解析复制后的包。Agent 专用安装工具已交给沙盒命令行，重试不保证并发确认时恰好安装一次。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/extensions/skills/install_draft.py

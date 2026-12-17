@@ -1,5 +1,9 @@
 # 知识库缺少向量模型时显示可处理的错误
 
+## 简介
+
+历史 Milvus 知识库可能没有 Embedding 配置，解析成功后入库创建向量集合时失败，后台任务只显示通用错误。执行器把缺少模型的校验改成固定文案的领域异常，任务服务只对它生成 public_error，详情页和列表按当前配置显示提醒。历史任务没有这个字段，仍显示通用提示；底层异常不公开，历史配置和失败记录不改写。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/services/background_jobs.py

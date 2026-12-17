@@ -1,26 +1,48 @@
 # 内置内容定义与发现
 
+## 简介
+
+预置角色、Skill 和 MCP 的定义散落在 repository、清单和连接服务里，新增角色要跨层注册。当时把角色和 Skill 改成按文件与目录发现，执行后端改由 AGENT_BACKENDS 显式声明并按需创建，删掉实例缓存和重载。执行后端和 MCP 新增能力仍要手工改注册，已有角色的 ID 与定制不会被重写。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/agent_backends/__init__.py
 
 ## 问题
 
-预置角色的提示词与初始化方法混在 repository 中，新增角色需要跨层注册。内置 Skill 的元数据分散在 Python 清单与 SKILL.md；MCP 固定定义嵌入连接服务。执行后端的目录扫描与实例管理又把能力声明、缓存和重载耦合起来，而实际 Graph 每次运行都独立构建，不使用实例上的 graph 缓存。
+- 预置角色的提示词与初始化方法混在 repository 中，新增角色需要跨层注册。
+- 内置 Skill 的元数据分散在 Python 清单与 SKILL.md；MCP 固定定义嵌入连接服务。
+- 执行后端用目录扫描和实例管理，把能力声明、缓存与重载耦合在一起；而实际 Graph 每次运行都独立构建，不使用实例上的 graph 缓存。
 
 ## 决策
 
 执行后端与沙盒的目录职责见[运行时边界决定](2026-09-30-agent-runtime-boundaries.md)。
 
-执行后端由 `AGENT_BACKENDS` 显式字典声明，稳定后端 ID 映射到 Python 类。`get_agent_backend` 按需创建轻量对象，`list_agent_backend_info` 返回以字典键为 ID 的基础信息。后端不使用单例、实例缓存、全量初始化或重载，BaseAgent 不持有 Graph 缓存，也不根据类名生成对外 ID。每次运行的 Context、Graph 和 middleware 持有本次状态，知识库增删无需重载后端。
+### 执行后端
+
+执行后端由 `AGENT_BACKENDS` 显式字典声明，稳定后端 ID 映射到 Python 类。`get_agent_backend` 按需创建轻量对象，`list_agent_backend_info` 返回以字典键为 ID 的基础信息。
+
+后端不使用单例、实例缓存、全量初始化或重载，BaseAgent 不持有 Graph 缓存，也不根据类名生成对外 ID。每次运行的 Context、Graph 和 middleware 持有本次状态，知识库增删无需重载后端。
+
+### 未知后端
 
 未知后端抛出 `AgentBackendNotFoundError`。HTTP 接入与配置边界转换为 404；角色更新在任何字段修改或提交前解析后端，未知后端不会产生部分更新。worker 中的配置错误仍进入既有失败收敛流程。
 
 ### 实现方案
 
-预置 Agent 与子智能体各用一个 Python 模块导出 `AgentPreset`，递归按文件发现，子智能体定义放在 `subagents/`。发现结果以稳定排序把 `default-chatbot` 放到最前，其余角色保持文件顺序；`modules/agents/services/configuration.py` 在任何落库前确认全部后端存在，再交给 repository 依次初始化。因此空库中默认助手最先创建、ID 最小；已有记录的 ID、创建时间与定制不因顺序变化而重写。默认智能助手继续维护既有默认与共享约束。角色类型由 `backend_id` 推导，无需重复声明子智能体标志。初始化用例复用配置 service，不单独创建仅承载一个函数的 `builtin_agent_service.py`。
+#### 预置角色与子智能体
 
-Skill 通过目录发现，SKILL.md frontmatter 唯一拥有名称、描述、版本和依赖；同步逻辑保留启停状态。发行包包含整个内置 Skill 目录，新增脚本与资源无需逐项登记打包规则。MCP 固定定义由独立 `mcp/builtin.py` 拥有，同步和执行逻辑直接消费同一字典；远程连接的权威在代码中。远程传输限制与 DeepWiki 定义见 [MCP 仅连接远程服务](2026-09-17-remote-only-mcp.md)。
+预置 Agent 与子智能体各用一个 Python 模块导出 `AgentPreset`，递归按文件发现，子智能体定义放在 `subagents/`。发现结果以稳定排序把 `default-chatbot` 放到最前，其余角色保持文件顺序；`modules/agents/services/configuration.py` 在任何落库前确认全部后端存在，再交给 repository 依次初始化。因此空库中默认助手最先创建、ID 最小；已有记录的 ID、创建时间与定制不因顺序变化而重写。
+
+默认智能助手继续维护既有默认与共享约束。角色类型由 `backend_id` 推导，无需重复声明子智能体标志。初始化用例复用配置 service，不单独创建仅承载一个函数的 `builtin_agent_service.py`。
+
+#### Skill
+
+Skill 通过目录发现，SKILL.md frontmatter 唯一拥有名称、描述、版本和依赖；同步逻辑保留启停状态。发行包包含整个内置 Skill 目录，新增脚本与资源无需逐项登记打包规则。
+
+#### MCP
+
+MCP 固定定义由独立 `mcp/builtin.py` 拥有，同步和执行逻辑直接消费同一字典；远程连接的权威在代码中。远程传输限制与 DeepWiki 定义见 [MCP 仅连接远程服务](2026-09-17-remote-only-mcp.md)。
 
 ## 替代方案
 

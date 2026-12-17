@@ -1,5 +1,9 @@
 # 知识库统计投影的当前 HTTP 回归入口
 
+## 简介
+
+知识库统计的回归用例当时仍请求已移除的修复端点，拿到 404，而源码、路由和前端都没有使用方。文件操作后的统计从已提交状态聚合写回持久行，列表接口返回这份投影，缓存里的旧值不覆盖新值。专用回归不再进入自动化检查，覆盖政策由测试覆盖取舍决定。
+
 状态：implemented
 类型：testing
 Owner：backend/yuxi/modules/knowledge/services/statistics.py

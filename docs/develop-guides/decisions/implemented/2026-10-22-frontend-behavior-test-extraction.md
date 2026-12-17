@@ -1,5 +1,9 @@
 # 前端纯逻辑测试从源码断言迁移
 
+## 简介
+
+一批前端 unit 用 readFileSync 读源码，再用正则或 compileScript 断言实现细节，行为损坏时会通过，无害重构时反而失败。先把列表排序、协作深度校验、上传元数据和交付物展示四处纯逻辑提到 model，测试直接调用函数。读源码的测试文件从 52 个降到 49 个，组件的输入、提示和提交方式不变，剩余源码断言仍是技术债。
+
 状态：implemented
 类型：testing
 Owner：frontend/src/modules/knowledge/model/uploadMetadata.js

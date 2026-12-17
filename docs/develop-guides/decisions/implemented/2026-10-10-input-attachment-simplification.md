@@ -1,24 +1,38 @@
 # 提交级附件与不可变接收回执
 
+## 简介
+
+逐消息附件要接收时记位置、消费时逐条绑定，回执回填还重复保存执行归属。决定由 Input 保存提交级附件 ID，接收时绑定 input_id，消费时一次绑定该 Input 的末条用户消息；Receipt 只记命令意图与目标，消费不再改写，执行归属改从 Input 读取。协议与 Schema 不兼容，附件上限收紧为每次提交共 20 个，删除文件后原始引用不可回放。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/inputs.py
 
 ## 问题
 
-读者为输入队列与附件维护者，前置知识为 Input 接收、Message 消费投影与 Run 执行。逐消息附件要求接收时记录位置、消费时逐消息绑定；Receipt 的消费回填重复保存执行归属。本决定保留多消息提交和多个 Input 同 Run 消费，简化附件归属与回执职责，取代[输入投影分离决定](2026-10-10-input-message-projection.md)中逐消息文件归属及回执消费回填的部分。
+**读者与前置知识。** 面向输入队列与附件维护者，需要先了解 Input 接收、Message 消费投影与 Run 执行。
+
+**现状。** 逐消息附件要求接收时记录位置、消费时逐消息绑定；Receipt 的消费回填又重复保存了一份执行归属。
+
+**范围。** 本决定保留多消息提交和多个 Input 同 Run 消费，只简化附件归属与回执职责，取代[输入投影分离决定](2026-10-10-input-message-projection.md)中逐消息文件归属及回执消费回填的部分。
 
 ## 决策
 
 ### 实现方案
 
-Input 保存有序原始 messages、提交级 attachment_file_ids 和冻结配置。HTTP 创建 Session 与消息事件统一在 yuxi.attachment_file_ids 接收最多 20 个文件，拒绝旧逐消息字段；同一幂等键的正文或附件列表变化返回冲突。附件只在接收时绑定 input_id，消费事务创建完整消息后一次绑定该 Input 最后一条用户 Message。保留 Message.input_position 的原始定位和唯一约束，附件复合外键保证最终消息来自同一 Input。
+**Input 保存什么。** Input 保存有序原始 messages、提交级 `attachment_file_ids` 和冻结配置。HTTP 创建 Session 与消息事件统一在 `yuxi.attachment_file_ids` 接收最多 20 个文件，拒绝旧逐消息字段；同一幂等键的正文或附件列表变化返回冲突。
 
-模型输入按本批正式 Message 的附件关联补充文件名与路径：单 Input 多消息时仅补到该 Input 的末条用户 Message，多个 Input 合批时分别使用自己的锚点。执行器不扫描全线程附件，不把历史附件重挂到新消息，也不按 Backend 区分策略。原文件继续经授权工具读取；不改变原始 Input 或 Message 正文。
+**附件什么时候绑定。** 附件只在接收时绑定 `input_id`，消费事务创建完整消息后一次绑定该 Input 最后一条用户 Message。保留 `Message.input_position` 的原始定位和唯一约束，附件复合外键保证最终消息来自同一 Input。
 
-Receipt 固定记录命令意图及目标，提交、转换、取消输入只指向 Input；消费不修改回执。执行控制保留自己的 Turn/Run 目标，输入的执行归属由 Input 查询和 Run 生命周期事件读取。Web、CLI、Demo、协作和定时任务同步采用该读取方式。正式历史直接按 message_id 装配附件；pending/cancelled Input 返回原文、原始文件 ID 与现存附件，items 为空。
+**模型输入怎么补附件信息。** 模型输入按本批正式 Message 的附件关联补充文件名与路径：单 Input 多消息时仅补到该 Input 的末条用户 Message，多个 Input 合批时分别使用自己的锚点。执行器不扫描全线程附件，不把历史附件重挂到新消息，也不按 Backend 区分策略。原文件继续经授权工具读取；不改变原始 Input 或 Message 正文。
 
-取消仅停止执行，保留绑定并允许文件继续准备；删除附件沿用删除行和字节的行为，不保留历史占位。原始 Input 保留文件 ID，不承诺已删文件可回放。保持现有 Session 锁、连续 ready steer 消费、follow-up FIFO、配置冻结和崩溃恢复边界。数据库初始化遵循[当前 Schema 基线](2026-10-19-schema-baseline-one.md)，由 [app-init](2026-10-18-app-initialization.md) 建立空库或校验当前版本，不自动迁移或清空现有数据库。
+**Receipt 记什么。** Receipt 固定记录命令意图及目标，提交、转换、取消输入只指向 Input；消费不修改回执。执行控制保留自己的 Turn/Run 目标，输入的执行归属由 Input 查询和 Run 生命周期事件读取。Web、CLI、Demo、协作和定时任务同步采用该读取方式。
+
+**历史与未消费输入怎么读。** 正式历史直接按 `message_id` 装配附件；pending/cancelled Input 返回原文、原始文件 ID 与现存附件，items 为空。
+
+**取消与删除。** 取消仅停止执行，保留绑定并允许文件继续准备；删除附件沿用删除行和字节的行为，不保留历史占位。原始 Input 保留文件 ID，不承诺已删文件可回放。
+
+**保持不变的边界。** 保持现有 Session 锁、连续 ready steer 消费、follow-up FIFO、配置冻结和崩溃恢复边界。数据库初始化遵循[当前 Schema 基线](2026-10-19-schema-baseline-one.md)，由 [app-init](2026-10-18-app-initialization.md) 建立空库或校验当前版本，不自动迁移或清空现有数据库。
 
 ## 替代方案
 

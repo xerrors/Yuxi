@@ -1,5 +1,9 @@
 # 会话协作工具按插件启用
 
+## 简介
+
+原先每个持久 Run 都向模型展示协作工具和操作提示，简单问答也能主动派发任务，用户无法选择由哪些智能体负责协作。现在协作工具收进内置插件 session-cooperation，智能体配置保存选择，会话保存配置快照。代价是智能体首次使用前要先加载一次插件，升级前仍需用旧版处理定向消息。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/extensions/plugins/cooperation/plugin.py

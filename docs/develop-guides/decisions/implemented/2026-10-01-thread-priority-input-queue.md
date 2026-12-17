@@ -1,12 +1,16 @@
 # Thread 级优先输入队列
 
+## 简介
+
+发送时绑定轮次的 steer 在在途轮次结束后会被拒绝，独立的 follow-up 队列也排不出线程级优先级。现在 steer 是线程内优先级最高的输入，待处理输入不再绑定轮次，消费时才固定轮次和运行。持久数据结构和公开消息协议都要改，旧客户端和旧数据库要另行迁移，持续 steer 会推迟 follow-up。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/inputs.py
 
 ## 问题
 
-接收时绑定 Turn 的 steer 会因在途 Turn 已结束而被拒绝。分离的 follow-up 队列和 Turn 专属 steer 批次不能表达 Thread 级优先级，effective_mode 又重复解释输入类型。
+steer 在接收时就绑定 Turn。用户发出 steer 时，如果它要引导的 Turn 已经结束，请求被拒绝。follow-up 走分离的队列，Turn 专属的 steer 批次只能表达“这一轮的 steer”，表达不了 Thread 级优先级。输入类型还要在 `effective_mode` 里再解释一遍。
 
 ## 决策
 

@@ -1,12 +1,18 @@
 # 知识库文件列表按全量结果排序
 
+## 简介
+
+在知识库文件列表点表头排序，第一页看着有序，翻页后整体次序却对不上：原来的排序只比较当前页的数据。现在排序改由后端在筛选之后、分页之前完成，跨页顺序一致；不选排序时列表顺序不变；排序参数只传一半或取值非法时，请求在查询前就返回 400。按文件名排序时，升序和降序都把文件夹排在前面。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/repositories/files.py
 
 ## 问题
 
-知识库文件表头的排序由 ant-design-vue 对当前页数据调用比较函数。翻页后顺序只在页内成立，不能表示筛选结果的整体次序。未选择排序时，列表仍应按文件夹在前、文件名升序、创建时间降序、file_id 升序返回。
+表头排序原先由 ant-design-vue 在浏览器里完成：它只拿当前页的数据调用比较函数。筛选结果跨多页时，每一页各自排好，整体次序仍然是错的，第二页的文件名可以比第一页最后一个文件名更靠前。
+
+未选择排序时，列表保持原有默认顺序：文件夹在前，再按文件名升序、创建时间降序、`file_id` 升序。
 
 ## 决策
 
@@ -14,7 +20,16 @@ Owner：backend/yuxi/modules/knowledge/repositories/files.py
 
 文件列表查询增加可选 `sort_by` 与 `sort_order`。只接受 `filename`、`content_amount`、`status`、`created_at`，以及 `ascend`、`descend`。两个参数都缺省时保持原默认顺序；只传其中一个或传入其他值，在打开数据库会话前失败，路由返回 400。
 
-排序作用在筛选之后、分页之前。`filename` 两种方向都先排文件夹，再按小写文件名，最后用 `file_id` 升序稳定次序。`content_amount` 按 `token_count`，空值当 0。`created_at` 按时间，空值视为最早。`status` 使用 repository 的 `_STATUS_SORT_WEIGHTS`，升序时未知状态排在已知状态之后，降序时在前。这三列不额外把文件夹固定在前面。
+排序作用在筛选之后、分页之前，各列规则如下：
+
+| `sort_by` | 排序规则 |
+| --- | --- |
+| `filename` | 两种方向都先排文件夹，再按小写文件名，最后按 `file_id` 升序稳定次序 |
+| `content_amount` | 按 `token_count`，空值当 0 |
+| `created_at` | 按时间，空值视为最早 |
+| `status` | 按 repository 的 `_STATUS_SORT_WEIGHTS`；升序时未知状态排在已知状态之后，降序时在前 |
+
+后三列不额外把文件夹固定在前面。
 
 前端列使用受控 `sortOrder` 和 `sorter: true`，不再提供只比较当前页的函数。表头排序清空选中并回到第 1 页；翻页保留当前排序。默认不传排序参数。
 

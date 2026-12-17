@@ -1,12 +1,30 @@
-# 前端组件重构报告
+# 会话工作区按业务边界重构
+
+## 简介
+
+会话页面把聊天、输入、文件、调试和子智能体都压在一个主组件里：深链接能不能打开取决于侧栏列表有没有加载到它，输入、面板和子智能体的状态都挂在同一个页面对象上，主聊天和子智能体各有一套读历史、接流和收尾的做法。提案按业务边界重建会话数据、输入和面板：页面只负责组合，对话阅读组件只凭 Thread ID 工作，输入组件自己管完整草稿和提交回执。代价是内部组件接口整体替换。
+
+这份记录写于 2026-09-30，保存当时的调研快照和整体方案。应用装配与目录归属、每 Thread 一份 item 与输入提交、仅凭 Thread ID 的阅读组件、文件预览归属已经由后续记录落地；输入组件、面板停靠、指定子 Run 阅读和全量 TypeScript 仍是提案。
 
 状态：proposed
 类型：architecture
 Owner：frontend/src/pages/AgentView.vue
 
-调研日期：2026-09-30。读者为前端维护者、产品设计者和后续实现的 Reviewer。本文保存以 AgentView 完整可见工作区为中心的调研快照和整体重构方案。[主干决策](../implemented/2026-09-30-frontend-architecture-spine.md)记录应用装配、目录归属与页面协调。[Session 收敛决策](../implemented/2026-10-15-session-item-input-ownership.md)记录共享 item 与输入提交。[会话工作区与 Thread 阅读](../implemented/2026-11-17-thread-session-reading.md)记录详情、阅读、单 Thread 编辑及协作装配。[文件预览决定](../implemented/2026-11-17-file-preview-session.md)记录文件标签、缓存和 URL 生命周期。完整输入组件、指定子 Run 阅读、完整草稿持久化和全量 strict TypeScript 仍属于后续提案。
+调研日期 2026-09-30。读者是前端维护者、产品设计者和后续实现的 Reviewer。[主干决策](../implemented/2026-09-30-frontend-architecture-spine.md)记录应用装配、目录归属与页面协调；[Session 收敛决策](../implemented/2026-10-15-session-item-input-ownership.md)记录共享 item 与输入提交；[会话工作区与 Thread 阅读](../implemented/2026-11-17-thread-session-reading.md)记录详情、阅读、单 Thread 编辑及协作装配；[文件预览决定](../implemented/2026-11-17-file-preview-session.md)记录文件标签、缓存和 URL 生命周期。
 
-结论：前端需要围绕业务边界进行系统重构。优先建立按 Thread 隔离的会话数据与订阅模块、仅传 `threadId` 即可工作的对话阅读组件，以及管理完整草稿与提交回执的统一输入组件。页面负责组合这些能力，文件、状态、子智能体、调试和管理功能分别拥有自己的数据与界面。Vue 3、Vite、Pinia 和现有设计 token 可以继续使用。
+## 提案现在覆盖什么
+
+| 提案内容 | 现状 | 依据 |
+| --- | --- | --- |
+| 应用装配、目录归属、依赖边界检查 | 已落地 | 主干决策、`frontend/eslint-boundaries.js` |
+| 每 Thread 一份 item、输入冻结与幂等重试、工具结果只存一份 | 已落地 | Session 收敛决策、`frontend/src/modules/session/model/sessionInput.js` |
+| 仅凭 Thread ID 的阅读组件、同 Thread 共用首读与 SSE、隐藏视图与身份切换 | 已落地 | 会话工作区与 Thread 阅读、`frontend/src/modules/session/ui/ThreadTimeline.vue` |
+| 文件标签、缓存与对象 URL 归属 | 已落地 | 文件预览决定 |
+| steer 不带模型与审批策略 | 已落地：API 层按 mode 剥离，后端对非空覆盖返回 422 | `frontend/src/apis/agent_api.js`、`backend/yuxi/modules/agents/services/inputs.py` |
+| 完整草稿持久化、输入组件、面板停靠、指定子 Run 阅读器 | 未落地 | 本提案 |
+| 全量 TypeScript strict | 部分：`typecheck` 是 `tsc --project tsconfig.json`，build 先执行；strict 已开，但只覆盖 `src/**/*.ts`，没有接入 vue-tsc | 主干决策、`frontend/package.json` |
+
+调研时的主组件和子智能体组件已经不存在：`AgentChatComponent` 的职责在 `SessionWorkspace.vue`，`SubagentThreadView.vue` 的职责并入 `SessionThreadView.vue`，`ThreadMessageList.vue` 已删除。
 
 ## 已确定的产品与工程约束
 
@@ -20,7 +38,16 @@ Owner：frontend/src/pages/AgentView.vue
 
 ## 问题
 
-### 调研范围与验收目标
+### 用户会遇到什么
+
+- 打开一个不在侧栏已加载列表里的对话链接：调研时页面按列表判断目标是否存在，可能先去重新加载列表；这是静态核对，没有在浏览器复现。今天 `selectThreadFromRoute` 只切换本地 `currentChatId`，由 `ThreadTimeline` 重新核对授权和历史，不再查侧栏列表；侧栏外深链接已由[会话工作区与 Thread 阅读](../implemented/2026-11-17-thread-session-reading.md)验收。
+- 刷新页面：文本草稿还在，未发送的图片要重新选。
+- 父任务已经完成，子任务还在等待回答：父流结束时如果停止观察，子任务的问答表单不会再出现。
+- 一个工具调用结束：页面不能据此认为这一轮已经完成，最终回答要按后端持久结果取。
+
+这些是调研时从源码读出的风险，不是已复现的运行故障。
+
+### 调研范围与完成标准
 
 本报告回答三个问题：AgentView 可见能力怎样划分职责；对话与输入组件怎样独立复用；其余前端模块怎样遵守相同的依赖、状态和测试规则。
 
@@ -32,7 +59,7 @@ Owner：frontend/src/pages/AgentView.vue
 | 全局框架 | 给出目录、依赖、路由、状态、API、类型、样式、生命周期和测试的目标边界 |
 | 可执行性 | 提供公开组件契约、保留与删除范围、实施顺序、负向案例与证据要求 |
 
-调研阶段的产出是本报告；主干实现的范围、行为与证据由独立决策记录维护。没有历史包袱按“允许删除内部旧接口、重复流程和无消费者兼容代码”理解，现有用户能力、权限、数据和后端运行语义继续作为验收约束。
+调研阶段的产出是本报告；主干实现的范围、行为与证据由独立决策记录维护。没有历史包袱按"允许删除内部旧接口、重复流程和无消费者兼容代码"理解，现有用户能力、权限、数据和后端运行语义继续作为验收约束。
 
 ### 证据范围
 
@@ -40,7 +67,7 @@ Owner：frontend/src/pages/AgentView.vue
 
 深读范围包括 AgentView、AgentChatComponent、三层输入组件、ThreadMessageList、SubagentThreadView、AgentPanel、会话相关 composable/store/API、消息投影、App/AppLayout/router，以及后端 History、Thread/Turn 快照和事件读取 Owner。其他页面以目录、入口和依赖抽样评估；全局组织建议不等于对每个页面逐行完成审计。
 
-### 当前代码结构
+### 调研时的代码结构
 
 现有关系如下。AppLayout 包含 AgentView 外围可见功能，AgentChatComponent 拥有主会话多数流程。
 
@@ -65,29 +92,29 @@ flowchart TD
 
 源码规模在读取时为：AgentView 377 行，AgentChatComponent 5,629 行，MessageInputComponent 1,731 行，AgentInputArea 489 行，AgentPanel 1,824 行，MessageDebugPanel 2,098 行，AppLayout 1,034 行。统计包含模板、脚本和样式，仅用于定位审阅压力；重构验收以职责和行为为准。
 
-源码证据：[AgentView](https://github.com/xerrors/Yuxi/blob/main/frontend/src/pages/AgentView.vue)、[AgentChatComponent](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/SessionWorkspace.vue)、[AppLayout](https://github.com/xerrors/Yuxi/blob/main/frontend/src/app/layouts/AppLayout.vue)。链接提供稳定定位，具体判断以工作区调研快照为准，远端 main 可能与快照不同。
+源码证据：[AgentView](https://github.com/xerrors/Yuxi/blob/main/frontend/src/pages/AgentView.vue) 和 [AppLayout](https://github.com/xerrors/Yuxi/blob/main/frontend/src/app/layouts/AppLayout.vue) 今天仍在原路径；`AgentChatComponent` 已不存在，链接指向承接其职责的 `SessionWorkspace.vue`。链接提供稳定定位，具体判断以工作区调研快照为准，远端 main 可能与快照不同。
 
-### 影响维护性的具体问题
+### 调研时影响维护性的源码事实
 
-| 源码事实 | 维护影响与判断 |
-| --- | --- |
-| AgentView 通过组件 ref 调用 `selectThreadFromRoute`，子组件通过 `thread-change` 回写 URL，另有同步标志避免循环 | 路由与选中状态形成双向协调。建议 URL 拥有页面 Thread 身份，子组件直接消费 prop |
-| `selectThreadFromRoute` 从 `threads` 寻找目标，不存在时重新加载列表；store 默认读取前 100 个非置顶项 | 深链接读取依赖侧栏分页。按此控制流，未进入已加载列表的 Thread 会被判不存在；实际页面表现未执行验证 |
-| `currentThread` 从导航列表派生，AgentChatComponent 使用全局 `currentThreadId`、`selectedAgentId` 与全局消息 loading | 一个组件实例依赖全局选中上下文，难以同时展示两个 Thread，导航缓存与实体读取相互影响 |
-| 历史、runs、attachments、流式 state、模型选择、配置提示、预览缓存分散在多个按 Thread 索引的对象里 | 同一业务归属需要维护多个更新和清理点，关系无法通过单一契约核对 |
-| 主聊天与子智能体各自加载历史、维护增量、处理 SSE、重连、终态回读和滚动 | 实现已经出现两套会话阅读流程；ThreadMessageList 只是接收数组的展示组件，尚不满足仅传 threadId 的要求 |
-| 主聊天自行渲染对话行，子智能体使用 ThreadMessageList，二者合并历史与增量的方式不同 | 相同消息的展示与去重规则存在多处修改点；应共享一个投影流程 |
-| `useAgentRunStream` 通过大量回调访问外部 state，并按当前 Turn 过滤和在结束时停流 | 页面仍需编排读取、审批、队列和副作用；从命名与接口上也未完整表达 Thread 级观察 |
-| MessageInputComponent 同时处理 contenteditable DOM、Selection/Range、提及检索、资源分组和提交按钮 | 编辑器、业务资源与发送策略缺少明确界面，光标问题和资源问题容易互相牵动 |
-| 文本草稿在 Thread draft session，图片在 AgentInputArea 本地，附件在父组件；`handleSend` 发出事件后清空图片 | Vue 事件没有提交回执契约。创建失败或普通发送失败的恢复范围需要重新设计，不能靠父组件调用 `restoreImages` 补全 |
-| `handleSendMessage` 生成请求 key、清空文本、构造乐观消息，并等待 `startRunStream` 整条流结束 | 输入接收与运行观察在一个异步流程中；网络结果不明、后续编辑和运行恢复的职责难以独立测试 |
-| `handleSendMessage` 对 follow-up 与 steer 都传模型和审批策略；后端拒绝 steer 的非空配置覆盖 | 前后端契约在引导路径不一致；应按 mode 序列化，steer 继承当前运行配置。此为静态核对，尚未浏览器复现 |
-| AgentPanel 接收预览缓存、多个选中态和轮询条件；父组件同时管理路径、标签、宽度和缓存释放 | 面板外观与文件工作区生命周期相互绑定，文件功能更改会扩散到聊天主组件 |
-| 工具卡片通过字符串 `inject` 取得父页面方法；AgentMessageComponent 从 agent store 取知识库目录 | 叶子展示组件隐含宿主要求，独立嵌入时能力不完整或读到别的上下文 |
-| App、router guard、AppLayout、AgentView、聊天组件均包含 agent 初始化入口；AppLayout 还加载其他域资源 | 启动 Owner 分散，进入一个页面会牵动多个领域；初始化中的调用也缺少统一的完成承诺 |
-| 单测包含纯函数、Vue 运行时以及源码字符串断言；浏览器脚本由开发者在登录环境手动执行 | 已有有效证据值得保留，但字符串存在性无法证明 IME、焦点、粘贴、拖拽和真实订阅行为 |
+| 源码事实（2026-09-30） | 维护影响与判断 | 今天 |
+| --- | --- | --- |
+| AgentView 通过组件 ref 调用 `selectThreadFromRoute`，子组件通过 `thread-change` 回写 URL，另有同步标志避免循环 | 路由与选中状态形成双向协调。建议 URL 拥有页面 Thread 身份，子组件直接消费 prop | 仍是 ref 调用加 `thread-change` 回写；同步标志换成 `pages/agent/threadRouteCoordinator.ts` 的串行队列与 revision |
+| `selectThreadFromRoute` 从 `threads` 寻找目标，不存在时重新加载列表；store 默认读取前 100 个非置顶项 | 深链接读取依赖侧栏分页。按此控制流，未进入已加载列表的 Thread 会被判不存在；实际页面表现未执行验证 | 侧栏 `PAGE_SIZE` 仍是 100，但同时取全部分页的置顶项，另有游标分页和 ETag 分页缓存；`currentThread` 改从 sessionRuntime 的每线程 detail 读取 |
+| `currentThread` 从导航列表派生，AgentChatComponent 使用全局 `currentThreadId`、`selectedAgentId` 与全局消息 loading | 一个组件实例依赖全局选中上下文，难以同时展示两个 Thread，导航缓存与实体读取相互影响 | `currentChatId` 是组件本地 ref，loading 取每线程 `readingLoading`，`selectedAgentId` 只在新建会话时回退 |
+| 历史、runs、attachments、流式 state、模型选择、配置提示、预览缓存分散在多个按 Thread 索引的对象里 | 同一业务归属需要维护多个更新和清理点，关系无法通过单一契约核对 | 本轮未核对 |
+| 主聊天与子智能体各自加载历史、维护增量、处理 SSE、重连、终态回读和滚动 | 实现已经出现两套会话阅读流程；ThreadMessageList 只是接收数组的展示组件，尚不满足仅传 threadId 的要求 | 已合并：主聊天由 `ThreadTimeline.vue` 渲染，协作成员会话复用 `SessionThreadView.vue`，`ThreadMessageList.vue` 已删除 |
+| 主聊天自行渲染对话行，子智能体使用 ThreadMessageList，二者合并历史与增量的方式不同 | 相同消息的展示与去重规则存在多处修改点；应共享一个投影流程 | 已合并，展示分组由 `threadMessageProjection.js` 派生 |
+| `useAgentRunStream` 通过大量回调访问外部 state，并按当前 Turn 过滤和在结束时停流 | 页面仍需编排读取、审批、队列和副作用；从命名与接口上也未完整表达 Thread 级观察 | 本轮未核对 |
+| MessageInputComponent 同时处理 contenteditable DOM、Selection/Range、提及检索、资源分组和提交按钮 | 编辑器、业务资源与发送策略缺少明确界面，光标问题和资源问题容易互相牵动 | 未变：`MessageInputComponent.vue` 仍是 `AgentInputArea.vue` 的内部输入控件 |
+| 文本草稿在 Thread draft session，图片在 AgentInputArea 本地，附件在父组件；`handleSend` 发出事件后清空图片 | Vue 事件没有提交回执契约。创建失败或普通发送失败的恢复范围需要重新设计，不能靠父组件调用 `restoreImages` 补全 | 未变：`restoreImages` 仍在 `AgentInputArea.vue`，调用点在 `SessionThreadView.vue` |
+| `handleSendMessage` 生成请求 key、清空文本、构造乐观消息，并等待 `startRunStream` 整条流结束 | 输入接收与运行观察在一个异步流程中；网络结果不明、后续编辑和运行恢复的职责难以独立测试 | 已拆分：`sessionInput.js` 拥有冻结载荷、回执与重试，接收后由队列观察者启动 Run |
+| `handleSendMessage` 对 follow-up 与 steer 都传模型和审批策略；后端拒绝 steer 的非空配置覆盖 | 前后端契约在引导路径不一致；应按 mode 序列化，steer 继承当前运行配置。此为静态核对，尚未浏览器复现 | 已修复：API 层按 mode 剥离 `model` 与 `tool_approval_mode`，后端仍对非空覆盖返回 422 |
+| AgentPanel 接收预览缓存、多个选中态和轮询条件；父组件同时管理路径、标签、宽度和缓存释放 | 面板外观与文件工作区生命周期相互绑定，文件功能更改会扩散到聊天主组件 | 文件标签、缓存与对象 URL 已归 `workspace/model/filePreviewSession.js`；面板装配仍在工作区 |
+| 工具卡片通过字符串 `inject` 取得父页面方法；AgentMessageComponent 从 agent store 取知识库目录 | 叶子展示组件隐含宿主要求，独立嵌入时能力不完整或读到别的上下文 | 只剩两处 provide：`ThreadTimeline.vue` 的 `getAgentThreadState` 和 `SessionThreadView.vue` 的 `sessionAgentConfigurableItems`；`AgentMessageComponent.vue` 仍从 agent store 取知识库目录 |
+| App、router guard、AppLayout、AgentView、聊天组件均包含 agent 初始化入口；AppLayout 还加载其他域资源 | 启动 Owner 分散，进入一个页面会牵动多个领域；初始化中的调用也缺少统一的完成承诺 | App 与 router guard 不再初始化；AppLayout 和 AgentView（仅无 threadId 时）仍是入口，另有登录页、定时智能体和调试页 |
+| 单测包含纯函数、Vue 运行时以及源码字符串断言；浏览器脚本由开发者在登录环境手动执行 | 已有有效证据值得保留，但字符串存在性无法证明 IME、焦点、粘贴、拖拽和真实订阅行为 | 源码字符串断言基本消失；浏览器脚本改为注入 token 和路由 mock，仍靠 `playwright-cli run-code` 手工执行 |
 
-源码证据：[chatThreads store](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/chatThreads.js)、[会话运行状态](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/sessionRuntime.js)、[SubagentThreadView](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/SubagentThreadView.vue)、[输入包装](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/AgentInputArea.vue)、[编辑器](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/MessageInputComponent.vue)、[Thread SSE](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/useAgentRunStream.js)、[agent store](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/agents/model/agent.js)。
+源码证据：[chatThreads store](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/chatThreads.js)、[会话运行状态](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/sessionRuntime.js)、[输入包装](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/AgentInputArea.vue)、[编辑器](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/MessageInputComponent.vue)、[Thread SSE](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/useAgentRunStream.js)、[agent store](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/agents/model/agent.js) 今天仍在原路径；调研时的 `SubagentThreadView.vue` 已并入 [SessionThreadView](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/ui/SessionThreadView.vue)，链接指向承接它的文件。
 
 ### 可以保留的基础
 
@@ -98,6 +125,8 @@ flowchart TD
 相关 Owner：[消息转换](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/messageProcessor.js)、[消息分组](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/messageGrouping.js)、[滚动](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/session/model/scrollController.js)、[Markdown 安全渲染](https://github.com/xerrors/Yuxi/blob/main/frontend/src/shared/lib/markdown_preview.js)、[设置惰性装配](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/settings/ui/SettingsModal.vue)。
 
 ## 提案
+
+结论：前端需要围绕业务边界进行系统重构。优先建立按 Thread 隔离的会话数据与订阅模块、仅传 `threadId` 即可工作的对话阅读组件，以及管理完整草稿与提交回执的统一输入组件。页面负责组合这些能力，文件、状态、子智能体、调试和管理功能分别拥有自己的数据与界面。Vue 3、Vite、Pinia 和现有设计 token 可以继续使用。
 
 ### 实现方案
 
@@ -124,7 +153,7 @@ flowchart TD
 | 账号、API Key、基础/OCR/用户/部门/环境配置、主题 | settings/identity/system 模块 + 全局 overlay | 按权限与实际打开的设置项加载 |
 | 后台任务中心、应用导航、品牌与外部项目入口 | tasks 模块与应用 shell | 具有应用级生命周期，聊天不拥有其初始化 |
 
-“非核心”表示可以从会话执行主链路中拆出，不表示删除用户功能。等待点和队列控制属于核心业务，独立组件仍与会话事实同步。文件操作、智能体编辑和调试可按需打开，摘要数据保持轻量。
+"非核心"表示可以从会话执行主链路中拆出，不表示删除用户功能。等待点和队列控制属于核心业务，独立组件仍与会话事实同步。文件操作、智能体编辑和调试可按需打开，摘要数据保持轻量。
 
 ### 目标组件关系
 
@@ -153,24 +182,26 @@ AgentView 只负责将 route 参数与新建上下文传给 SessionWorkspace，�
 
 ### 自洽的 Thread 对话组件
 
+现状：`ThreadTimeline.vue` 已经能仅凭 `threadId` 读取和观察，状态来自 `runtime.getThreadState(threadId)`，不读侧栏，也不读全局选中的 Agent，唯一外部依赖是登录态。提案里的 `runId` 范围和 `open-resource` 事件还没有实现，现有事件是 `loaded`、`terminal`、`open-refs`、`open-session`、`artifact-saved`、`open-preview`。
+
 现有独立阅读组件为 `ThreadTimeline`；以下资源查看与子 Run 范围仍是提案。最小用法如下，调用方提供 Thread 身份，组件完成授权读取、历史展示、流式更新、重连、错误提示和滚动。登录与 HTTP 客户端由应用提供，调用方无需先选择 Agent、初始化侧栏或传入消息数组。
 
 ```vue
 <ThreadTimeline :thread-id="threadId" />
 ```
 
-| 公开契约 | 建议语义 |
-| --- | --- |
-| `threadId`，必需 | 现有 Thread 身份；为空时显示无目标状态，不创建 Thread |
-| `runId`，可选 | 精确查看该 Thread 内指定 Run；用于已有子智能体详情，不推断相邻 Run |
-| `active`，默认 true | 可见性提示；与组件激活、停用和页面可见性共同决定观察需求 |
-| `open-resource` 事件 | 携带规范化资源引用，宿主可在文件面板打开；组件本身提供基本查看入口 |
+| 公开契约 | 建议语义 | 现状 |
+| --- | --- | --- |
+| `threadId`，必需 | 现有 Thread 身份；为空时显示无目标状态，不创建 Thread | 已有 |
+| `runId`，可选 | 精确查看该 Thread 内指定 Run；用于已有子智能体详情，不推断相邻 Run | 未实现 |
+| `active`，默认 true | 可见性提示；与组件激活、停用和页面可见性共同决定观察需求 | 已有，另加 `pageVisible` 提示 |
+| `open-resource` 事件 | 携带规范化资源引用，宿主可在文件面板打开；组件本身提供基本查看入口 | 未实现；现有 `open-refs`、`open-session`、`open-preview` |
 
-组件默认只读。独立阅读可以显示“正在运行”“等待回答”“失败”和暂停摘要，回答或审批由 TurnActionPanel 提供。它不会因为挂载就创建消息、取消任务或标记已读；是否记录已读由用户实际查看的工作区负责。复制、展开、查看来源属于阅读行为。
+组件默认只读。独立阅读可以显示"正在运行""等待回答""失败"和暂停摘要，回答或审批由 TurnActionPanel 提供。它不会因为挂载就创建消息、取消任务或标记已读；是否记录已读由用户实际查看的工作区负责。复制、展开、查看来源属于阅读行为。
 
 文件、引用和产物的基本查看入口由 session 的轻量资源预览组合提供。宿主接管 `open-resource` 时使用工作区面板。资源加载依旧通过对应领域 API；ThreadTimeline 的独立使用不得隐含要求父组件提供文件面板或字符串注入方法。
 
-共享事实由现有 `sessionRuntime` 持有，`threadMessageProjection` 派生展示分组，`ThreadTimeline` 直接管理本实例的观察、滚动、展开和选择，不再包装第二层读取组件。展示叶子组件接收完整展示数据，不从全局“选中 Agent”获取来源名称。这里的自洽体现在公开使用闭合；内部共享数据模块仍可独立测试和复用。[Vue composable 文档](https://vuejs.org/guide/reusability/composables.html)支持封装有状态逻辑，也明确普通 composable 调用会创建独立状态，因此共享会话需要显式的共享 Owner。
+共享事实由现有 `sessionRuntime` 持有，`threadMessageProjection` 派生展示分组，`ThreadTimeline` 直接管理本实例的观察、滚动、展开和选择，不再包装第二层读取组件。展示叶子组件接收完整展示数据，不从全局"选中 Agent"获取来源名称。这里的自洽体现在公开使用闭合；内部共享数据模块仍可独立测试和复用。[Vue composable 文档](https://vuejs.org/guide/reusability/composables.html)支持封装有状态逻辑，也明确普通 composable 调用会创建独立状态，因此共享会话需要显式的共享 Owner。
 
 #### 会话数据与观察生命周期
 
@@ -190,27 +221,44 @@ Thread 切换、用户退出、组件卸载、KeepAlive 停用和隐藏标签页
 
 身份切换先终止旧 scope 的网络工作并清空业务缓存。每次加载记录捕获的 scope、Thread 和请求版本，旧响应不得写入新 scope。相同 Thread 双查看器去重与身份隔离必须通过行为测试证明。这里采用小型消费者计数来服务已有 Timeline/Composer/面板复用需求，不扩展成跨标签页连接 broker。
 
-#### 历史与流式统一投影
+#### 事件与投影：工具结束不等于整轮完成
 
-投影保留后端明确的 Thread/Turn/Input/Run 关系：按 Turn 展示一轮工作，按 Run 展示其中执行过程，用持久 Message 身份或协议明确来源身份对账。排队 Input 即使尚无 Run 也有自己的消息与投递状态；普通输入不依赖空白 Run 占位。显示进度时区分接收中、已排队、执行中、等待用户和业务终态。
+**现状。** 工具结束只产生 item 事件，不改变 Run 或 Turn 状态；Run 终态由执行器在 checkpoint 结算时写入，并发出 `yuxi.session.run.settled`，Turn 终态由订阅投影为完成、失败或取消。Turn 的最终回答取 `result_run_id` 指向 Run 的 `output_message_id`，公开 item 只有命中这层关系时才标记为最终回答。排队 Input 即使还没有 Run 也有自己的消息与投递状态，普通输入不依赖空白 Run 占位。观察不随一个 Run 或 Turn 结束而停止：Thread 订阅持续到 30 分钟上限或客户端关闭，每轮重读回执与 runs，覆盖后继 Turn 和队列领取。断线用 Last-Event-ID 续订，收到 `yuxi.session.resync` 后回读历史和该轮快照。
 
-将主聊天与 ThreadMessageList 的重复渲染统一到 `SessionTimeline`。推荐行模型只覆盖现有消费者：用户消息、回答、执行过程组、产物、配置提示和状态提示。工具结果使用 `(runId, toolCallId)` 关联。父流携带的子运行身份属于事件来源，子消息写入子 Thread 桶；根 Turn 的状态只能由对应根关系更新。
+**提案。** 页面不能用最后一条工具消息、流停止或按钮 loading 消失判断这一轮完成。显示进度时区分接收中、已排队、执行中、等待用户和业务终态。Run 过滤只改变阅读范围，共享传输仍按 Thread 管理；未消费的事件不通过叶子组件决定 Thread 归属。
 
-Turn 的最终回答必须来自 `result_run_id` 指向 Run 的 `output_message_id`。不能用“最后一条 AI 消息”或最后一个 Run 作为最终结果。History 返回 `thread/runs/items`，公开 item 携带稳定身份、Turn/Run 和输入归属；实时事件与历史快照使用同一公开投影。Turn 的完整结果与等待点由精确 Turn 读取拥有，不能以 item 的排序代替结果关系。实施统一阅读器时复用会话模块的公开 item reducer；若按 Turn 查询造成批量开销，再单独提出紧凑结果映射的后端变更。
+**待验收。** 收到 `yuxi.session.resync` 后的回读已经接上，但 cursor 过期、损坏和快照与订阅交接的恢复契约没有闭合：History 只提供 item 分页位置，没有与自身读取对应的恢复 cursor，竞态分析见[历史与流式交接](#历史与流式交接)。后端契约闭合前不验收为可靠流式重构。
 
-子任务拥有独立 Thread/Turn/Run，自身承担结果、等待、恢复和执行租约，通过委派关系关联父 Run。指定子 Run 的阅读先从后端 Run 快照或 History 的 runs 定位 childTurnId，再通过 `getThreadTurn(childThreadId, childTurnId)` 读取该轮的状态、结果和等待点。恢复后的后续 Run 仍属于同一个 child Turn；子任务的其他 Turn 不能替代指定轮的结果。父完成或失败不结束子任务，父取消只沿对应委派关系处理在途子 Turn。统一会话模块共享传输、归属和展示基础，观察目标始终保留明确的 Thread/Turn/Run 身份。[Run 快照服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/runs.py)拥有此读取契约。
+#### 父任务结束后子任务怎么办
 
-相关事实 Owner：[History 投影](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/checkpoint_messages.py)、[Thread 快照](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/threads.py)、[Turn 结果与等待点](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/turns.py)。普通用户可见 History 与受限 Model/Tool audits 继续分离，调试模型中间消息不能成为普通历史的备用数据源。
+- 子任务拥有独立 Thread/Turn/Run，通过委派关系关联父 Run，自身承担结果、等待、恢复和执行租约。
+- 父 Run 完成或失败不结束子任务：父 Run 终态只暂停自己的队列，实现里明确禁止父轮次结束默认影响后代。
+- 父取消不会自动取消在途子 Turn。当前只有显式协作工具和整树停止能取消子任务。提案原先写的"父取消只沿对应委派关系处理在途子 Turn"在实现里没有对应规则，页面不能假设父取消后子任务会跟着停。
+- 子任务恢复后产生的新 Run 仍属于同一个 child Turn；同一个 child Thread 的其他 Turn 不能替代指定轮的结果。
+- 指定子 Run 的阅读先从 Run 快照或 History 的 runs 定位 childThreadId 和 childTurnId，再通过 `getThreadTurn` 读取该轮的状态、结果和等待点。
+- 子订阅在断流或 resync 回读到等待状态时也要恢复问答或审批，不能要求重开面板才显示。
 
-SSE transport 只负责鉴权、字节解码、事件边界、取消和协议错误，前端业务 reducer 负责归属与更新。Thread 观察覆盖后继 Turn 和队列领取，不随一个 Run 或 Turn 结束就永久停止观察。Run 过滤只改变阅读范围，共享传输仍按 Thread 管理。未消费的事件不通过叶子组件决定 Thread 归属。
+#### 历史与流式交接
 
-Thread cursor 是后端拥有的复合游标，客户端保存原值并通过 Last-Event-ID 传回；公开事件的 event_id 用于逻辑去重，与 Thread cursor 和 Redis sequence 分别处理。游标过期或 `yuxi.session.resync` 触发回读持久状态，恢复成功后再更新连接提示。损坏事件显示可观察的协议错误并尝试快照恢复，禁止把解析异常包装成业务完成。[SSE 协议说明](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)支持事件 id 与多行 data，项目 cursor 结构以[后端事件服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/subscriptions.py)为准。
+投影保留后端明确的 Thread/Turn/Input/Run 关系：按 Turn 展示一轮工作，按 Run 展示其中执行过程，用持久 Message 身份或协议明确来源身份对账。
 
-历史读取与订阅之间的竞态是单独的验收项。当前 History 没有提供与自身读取原子对应的恢复 cursor，不能直接宣称“取历史再开流”无遗漏。先验证订阅后缓冲、回读、按明确来源去重及终态再回读的组合；若协议无法证明重放增量的身份和顺序，需由事件服务提供快照与恢复位置契约。后端契约未闭合前，不验收为可靠流式重构。
+将主聊天与子智能体的重复渲染统一到 `SessionTimeline`。推荐行模型只覆盖现有消费者：用户消息、回答、执行过程组、产物、配置提示和状态提示。工具结果使用 `(runId, toolCallId)` 关联。父流携带的子运行身份属于事件来源，子消息写入子 Thread 桶；根 Turn 的状态只能由对应根关系更新。
+
+History 返回 thread、runs 和 items，公开 item 携带稳定身份、Turn/Run 和输入归属；实时事件与历史快照使用同一公开投影。Turn 的完整结果与等待点由精确 Turn 读取拥有，不能以 item 的排序代替结果关系。实施统一阅读器时复用会话模块的公开 item reducer；若按 Turn 查询造成批量开销，再单独提出紧凑结果映射的后端变更。
+
+SSE transport 只负责鉴权、字节解码、事件边界、取消和协议错误，前端业务 reducer 负责归属与更新。
+
+Thread cursor 是后端拥有的复合游标，由回执、Run、Redis sequence 和阶段组成，客户端保存原值并通过 Last-Event-ID 传回；公开事件的 event_id 用于逻辑去重，与 Thread cursor 和 Redis sequence 分别处理。游标过期或 `yuxi.session.resync` 触发回读持久状态，恢复成功后再更新连接提示。损坏事件显示可观察的协议错误并尝试快照恢复，禁止把解析异常包装成业务完成。[SSE 协议说明](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)支持事件 id 与多行 data，项目 cursor 结构以[后端事件服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/subscriptions.py)为准。
+
+历史读取与订阅之间的竞态是单独的验收项。History 只提供 item 分页位置，没有与自身读取原子对应的恢复 cursor，不能直接宣称"取历史再开流"无遗漏。先验证订阅后缓冲、回读、按明确来源去重及终态再回读的组合；若协议无法证明重放增量的身份和顺序，需由事件服务提供快照与恢复位置契约。后端契约未闭合前，不验收为可靠流式重构。
 
 流式平滑只影响展示节奏。持久终态回读成功后，以持久结果替换对应增量；回读失败时保留已展示内容并标记同步失败，不能清空成成功空态。长历史先按 Turn 折叠过程、限制重复投影与 Markdown 重渲染，再用测量决定是否引入虚拟列表或历史分页。后两项分别影响 DOM 与后端读接口，不能凭文件规模提前增加依赖。[Vue 性能指南](https://vuejs.org/guide/best-practices/performance.html)提供稳定 props、代码拆分和大列表虚拟化的依据，具体采用以本项目测量为准。
 
+相关事实 Owner：[History 投影](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/checkpoint_messages.py)、[Thread 快照](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/threads.py)、[Turn 结果与等待点](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/turns.py)、[Run 快照服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/runs.py)。普通用户可见 History 与受限 Model/Tool audits 继续分离，调试模型中间消息不能成为普通历史的备用数据源。
+
 ### 统一输入组件
+
+现状：输入区仍是 `AgentInputArea.vue`，编辑表面是它内部的 `MessageInputComponent.vue`。`SessionComposer`、`ComposerEditor` 和 `useMentionSuggestions` 都没有实现，提及由 `useAgentMentionConfig.js`、`useSessionMentionResources.js` 和 `mention_utils.js` 承担。等待点响应由 `useThreadTurnAction.js` 和 `HumanApprovalModal.vue` 等承担，没有独立的 TurnActionPanel。
 
 建议将产品级输入命名为 `SessionComposer`，将纯编辑表面命名为 `ComposerEditor`。前者自洽地管理完整草稿、上传、上下文选择、命令可用性与提交回执；后者负责文字、提及节点、光标、键盘、IME、粘贴和拖拽事件。Agent/Project/模型目录和附件传输由对应数据模块提供，页面不再自行拼接输入内容。
 
@@ -227,7 +275,7 @@ Thread cursor 是后端拥有的复合游标，客户端保存原值并通过 La
 
 已有 Thread target 从持久快照取得 Agent/Project 绑定，组件可以独立工作，无需父组件设置全局 selectedAgentId。draft target 使用稳定 draftId；打开两个新建入口有不同草稿，不能统一写入全局 `__draft__`。`thread-created` 用于宿主导航，`accepted` 用于提示或分析接收结果，它们只报告结果，不替代组件内部 await 的命令回执。
 
-“全能”覆盖当前产品支持的文字、资源提及、多图、附件、模型与审批策略、普通输入和 steer。问题回答与工具批准保留独立 TurnActionPanel，因为其目标是消费固定等待点，数据不是一条普通输入；不能用十余个 boolean 将完全不同的提交语义塞进同一个编辑器。
+"全能"覆盖当前产品支持的文字、资源提及、多图、附件、模型与审批策略、普通输入和 steer。问题回答与工具批准保留独立 TurnActionPanel，因为其目标是消费固定等待点，数据不是一条普通输入；不能用十余个 boolean 将完全不同的提交语义塞进同一个编辑器。
 
 #### 一个完整草稿
 
@@ -247,7 +295,9 @@ Thread cursor 是后端拥有的复合游标，客户端保存原值并通过 La
 
 #### 输入接收与运行执行分离
 
-提交命令返回三类显式结果：`accepted` 表示有持久 Input 回执，`rejected` 表示已知拒绝，`unknown` 表示请求发出但无法确认是否接收。命令在接收回执后完成，SSE 由会话观察继续运行。运行失败发生在 accepted 之后，作为对应 Input/Turn 结果展示，不能再次恢复成“未发送”的草稿。
+提交命令返回三类显式结果：`accepted` 表示有持久 Input 回执，`rejected` 表示已知拒绝，`unknown` 表示请求发出但无法确认是否接收。命令在接收回执后完成，SSE 由会话观察继续运行。运行失败发生在 accepted 之后，作为对应 Input/Turn 结果展示，不能再次恢复成"未发送"的草稿。
+
+现状：`sessionInput.js` 已有准备、接收、拒绝三个回调和按 Thread 保存的在途提交；未知结果保留在途记录并显示"发送结果待确认"。后端已有按 idempotency key 查询回执和按 input id 查询输入的接口，前端是否用它们重确认，本轮未核对。
 
 一次提交的线性步骤如下。
 
@@ -256,9 +306,9 @@ Thread cursor 是后端拥有的复合游标，客户端保存原值并通过 La
 3. 将冻结载荷转换为 Public Thread Input，follow-up 携带执行选项，steer 省略 model_spec 与 tool_approval_mode。两种 mode 共用文本、图片和附件转换，一次请求重试保持 key 和载荷相同。
 4. accepted 时消费该 revision 的内容与附件绑定，保留提交期间新增的编辑和上传；由 Input 回执更新排队或已领取状态。
 5. rejected 时保留对应草稿与图片，在输入区域展示错误。服务端已创建的 Thread 仍保持明确关联，附件确认失败可以独立重试。
-6. unknown 时保留冻结提交，显示“接收结果待确认”，允许按原 key/载荷重新确认；禁止自动改 key 发第二条消息，也禁止把未知结果报告成已拒绝。
+6. unknown 时保留冻结提交，显示"接收结果待确认"，允许按原 key/载荷重新确认；禁止自动改 key 发第二条消息，也禁止把未知结果报告成已拒绝。
 
-传输失败时是否提供按 key 查询，需要核对现有 Public API 的幂等回执能力。当前前端仅将 key 放在 Idempotency-Key header，尚没有完整的 unknown 恢复 UI。提案默认通过同 key、同载荷的幂等重提交确认，不凭空假设已存在查询 endpoint；必须用真实 HTTP 和持久 Input 数量验证。
+传输失败时按 key 查询回执的接口已经存在，前端目前只有待确认提示和同 key 重试。提案默认通过同 key、同载荷的幂等重提交确认，必须用真实 HTTP 和持久 Input 数量验证。
 
 提交期间允许用户继续编辑下一草稿。新 Thread 创建期间锁定 Agent/Project 绑定选择，发送与停止按钮的行为由冻结提交、当前草稿和服务端动作状态共同决定；拒绝结果不能用旧图片数组覆盖提交期间的新图片。已有 `restoreImages` 命令式补丁由版本化草稿消费取代。
 
@@ -267,7 +317,7 @@ Thread cursor 是后端拥有的复合游标，客户端保存原值并通过 La
 | 当前状态 | 主操作 | 其他操作与约束 |
 | --- | --- | --- |
 | 空闲且草稿可提交 | 发送 | 空草稿不提交；图片可形成有效输入 |
-| 运行中且有新内容 | 加入队列 | 对当前 Turn 可 steer 时显示“引导”；复用同一草稿序列化，不能漏掉图片 |
+| 运行中且有新内容 | 加入队列 | 对当前 Turn 可 steer 时显示"引导"；复用同一草稿序列化，不能漏掉图片 |
 | 运行中且无新内容 | 停止当前任务 | 以当前 Turn/Run 为目标发出取消，不删除排队输入 |
 | 已接收但尚未领取 | 展示排队 | 可取消指定 Input；取消结果回读队列 |
 | 等待问题或审批 | 展示 TurnActionPanel | 可以编辑后续草稿，普通提交不可用；回复绑定固定 waitpoint |
@@ -286,8 +336,8 @@ loading、empty、error、上传部分失败、停止待确认、断线、只读
 
 会话重构同时收敛以下机制，不能只完成组件搬迁：
 
-- 等待点按 `threadId + turnId + runId + waitpointId` 保存，展示层只显示当前可见线程；多个线程同时 waiting 时，各自事实不得互相覆盖，切换线程后从对应桶恢复。
-- Input 领取使用每个 Thread 至多一个观察循环，不为每条 Input 创建独立长期 timer；消费、取消、拒绝和等待状态都以服务端队列快照及精确 Input 读取为准。若要进一步减少读取次数，先由 Public Thread API 提供批量状态/事件契约，前端不得猜测已消费 Input。
+- 等待点按 Thread、Turn、Run 和等待点身份保存，展示层只显示当前可见线程；多个线程同时 waiting 时，各自事实不得互相覆盖，切换线程后从对应桶恢复。现状：等待点存在 Turn 行上，等待点 ID 由 Run ID 派生，Thread 与 Turn 由该行隐含；过期或已消费的提交返回 409，等待期间普通输入同样被拒，协作等待除外。
+- Input 领取使用每个 Thread 至多一个观察循环，不为每条 Input 创建独立长期 timer；消费、取消、拒绝和等待状态都以服务端队列快照及精确 Input 读取为准。若要进一步减少读取次数，先由 Public Thread API 提供批量状态/事件契约，前端不得猜测已消费 Input。现状：领取由 Thread 行锁和活跃 Turn 的部分唯一索引保证。
 - 主 Thread 与子 Run SSE 共用有界指数退避；有效事件重置尝试次数，断流重连保留 Thread cursor，终态、隐藏和卸载清理 timer。固定间隔不得作为长期恢复策略。
 - 协议 item 的持久事实与展示平滑分离，reducer 不在每个 delta 上进行无界 JSON 深拷贝；替换克隆方式必须保留 undefined/数组/嵌套对象语义并有长流基准。
 - 主聊天与子 Thread 使用同一个公开 item 投影 Owner；工具调用归一化属于 session model，UI registry 只装配图标和 renderer 入口。
@@ -297,7 +347,9 @@ loading、empty、error、上传部分失败、停止待确认、断线、只读
 
 ### 非核心功能的组织
 
-SessionWorkspace 使用一个面板停靠区，负责宽度、响应式位置、标签与开关。 面板选择用明确的联合类型表达，例如 file scope/resource、child thread/run、inspector thread、debug thread；各面板拥有数据读取和错误状态。面板组合只覆盖已有类型，不建设动态插件框架、事件总线或通用 panel engine。
+SessionWorkspace 使用一个面板停靠区，负责宽度、响应式位置、标签与开关。面板选择用明确的联合类型表达，例如 file scope/resource、child thread/run、inspector thread、debug thread；各面板拥有数据读取和错误状态。面板组合只覆盖已有类型，不建设动态插件框架、事件总线或通用 panel engine。
+
+现状：面板由工作区的混合面板导航、`useSessionPanel.js` 和 `ui/workspace/AgentPanel.vue` 承担。`WorkspacePanelDock`、`SessionInspector`、`WorkspaceFilesPanel`、`SessionDebugPanel` 都没有独立组件；调试面板是 `MessageDebugPanel.vue`，由 AgentPanel 异步加载。
 
 | 功能模块 | 自己拥有的内容 | 从外部取得的最小上下文 |
 | --- | --- | --- |
@@ -308,7 +360,7 @@ SessionWorkspace 使用一个面板停靠区，负责宽度、响应式位置、
 | AgentEditorDialog | 配置草稿、表单校验、保存、共享范围和冲突反馈 | agentId 或新建模式，保存后使对应目录缓存失效 |
 | 全局设置与任务中心 | 对应领域的数据、权限入口与 lifecycle | 登录身份和模块自己的 target |
 
-当前文件预览与导航的大量状态从 AgentChatComponent 移回文件模块。预览缓存 key 包含身份、scope 和资源身份，删除、保存、切换 scope 时由 owning 文件模块失效；同名 `/foo` 在对话目录和个人空间中不能共用缓存。Viewer 相对路径、runtime 绝对路径和对象 URL 使用有区别的资源引用，宿主路径不进入前端契约。
+当前文件预览与导航的大量状态从 AgentChatComponent 移回文件模块。预览缓存 key 包含身份、scope 和资源身份，删除、保存、切换 scope 时由 owning 文件模块失效；同名 `/foo` 在对话目录和个人空间中不能共用缓存。Viewer 相对路径、runtime 绝对路径和对象 URL 使用有区别的资源引用，宿主路径不进入前端契约。现状：前端契约区分 Viewer 相对路径、runtime 绝对路径和产物 HTTP URL，对象存储 URL 只在服务端内部使用。
 
 文件功能复用 WorkspaceView 与聊天面板所需的文件浏览/预览基础，两个容器可以使用不同布局。资源预览通过明确的资源种类选择领域 API，不以任意 URL 作为通用文件身份。HTML/Markdown/PDF 的安全处理、沙盒 iframe 和 CMap 本地资源继续由相应现有边界执行；重构不放松这些约束。
 
@@ -355,6 +407,8 @@ API 继续集中在 `src/apis`，遵守现有仓库规则。将 agent_api 的智
 
 公开入口只导出当前消费者需要的组件、命令和类型，不把所有内部文件重新导出成总 barrel。依赖边界先通过 import 规则和 Reviewer 检查，后续 lint 只为真实已出现的跨域错误加限制；不建设文件数量、行数或中央 claim ID gate。
 
+现状：目录归属和依赖边界检查已由主干决策落地，`frontend/eslint-boundaries.js` 拒绝 modules 引用 app/pages、shared 引用业务层与 API；跨模块导入只走 `@/modules/<domain>` 公开入口。提案里的 `index.ts` 入口按迁移到的消费者创建。
+
 ### 路由与全局状态
 
 URL 拥有页面选中的 Thread/Project/resource，导航列表 store 只保存列表、分页、搜索和摘要缓存。重构后的 ThreadTimeline 始终直接读取目标，不依赖列表 upsert 才能工作；列表刷新、归档和项目删除通过明确动作更新导航，实体读取失败有独立错误页面。
@@ -363,7 +417,7 @@ Pinia 保存需要跨组件共享的实体投影、目录和应用偏好。组�
 
 App bootstrap 只装配 HTTP 客户端、身份、主题和基础品牌配置。router guard 只做登录与权限体验判断；进入无权路由时导航到可访问页面，不先加载智能体目录。Agent/知识库/工具目录由需要它的模块按需加载，相同进行中请求返回共享 Promise。AppLayout 自己所需的 Project/Thread 列表与任务摘要保留加载，业务初始化不扩散回 App。
 
-用户退出与重新登录是 app 身份生命周期的一个清理点：停止全部旧 scope 订阅、清空业务缓存、取消在途请求、重置当前导航。草稿 key 包含用户身份，退出后不显示其他用户草稿；是否保留本用户文本草稿是明确产品策略，默认保留隔离后的文本和资源引用，删除 Blob/base64。当前 user store 只显式重置部分域，重构时必须对全部会话与文件缓存补齐隔离测试。
+用户退出与重新登录是 app 身份生命周期的一个清理点：停止全部旧 scope 订阅、清空业务缓存、取消在途请求、重置当前导航。草稿 key 包含用户身份，退出后不显示其他用户草稿；是否保留本用户文本草稿是明确产品策略，默认保留隔离后的文本和资源引用，删除 Blob/base64。现状：user store 退出时只清自身字段和会话 revision，各域用域内 watcher 自重置（智能体、项目、会话运行时、对话列表、反馈、后台任务、面板、文件预览）；是否覆盖全部会话与文件缓存仍要用隔离测试证明。
 
 ### 类型与 API 错误边界
 
@@ -393,18 +447,20 @@ Dashboard 的跨用户审计继续使用其独立授权入口。可以复用只�
 
 浏览器脚本收敛成可重复的测试入口，环境地址由运行槽位提供，避免脚本写死 localhost:5173。测试账号和资源由 fixture 管理，清理只针对本次资源。当前手工脚本继续作为参考，前端行为 gate 不能依赖预先登录、已有 Agent 或真实模型费用。新组件在正式重构前就具备独立验证入口，先证明可复用，再替换 AgentView。
 
+现状：浏览器脚本已改为注入 token 和路由 mock，不再要求预先登录；仍靠 `playwright-cli run-code` 手工执行，`package.json` 没有浏览器入口。
+
 ### 实施顺序与退出条件
 
-本表是后续实施建议，各阶段有可以审查和拒绝的结果。应用装配与目录主干的已实施范围见[主干决策](../implemented/2026-09-30-frontend-architecture-spine.md)；本表的消息、输入和会话数据内核尚在提案。分阶段用于验证职责与语义，最终删除旧框架表面，不长期维护两套聊天流程。
+本表是后续实施建议，各阶段有可以审查和拒绝的结果。应用装配与目录主干的已实施范围见[主干决策](../implemented/2026-09-30-frontend-architecture-spine.md)。分阶段用于验证职责与语义，最终删除旧框架表面，不长期维护两套聊天流程。
 
-| 阶段 | 交付内容 | 验证方式与退出条件 |
-| --- | --- | --- |
-| 1 契约与证据基线 | 收敛 DTO/事件/草稿类型，确认 History 结果映射与恢复位置，记录现有 DOM 与运行语义 | 最小 unit、真实协议样本及相关 integration；结果与 cursor 约束尚有缺口时先解决 Owner 契约 |
-| 2 会话读取核心 | Thread session、统一投影、ThreadTimeline 独立挂载，主/子运行范围共享基础 | 两个不同 Thread 和同 Thread 双实例、重放/resync/终态回读、隐藏释放；组件无需侧栏初始化 |
-| 3 输入与控制 | SessionComposer、完整草稿、回执结果、TurnActionPanel 和 QueuePanel | IME/图片/附件/提交期间编辑、超时同 key 确认、FIFO/steer/审批的真实链路 |
-| 4 Agent 工作区 | AgentView 改为路由组合，接入新会话和输入，移出面板功能 | 深链接、前进后退、新建/附件提前创建、双实例不串状态、浅深色与窄屏；移除主聊天重复流程 |
-| 5 全局业务模块 | AppLayout、启动 Owner、目录/表单拆分、文件/设置/扩展/知识/任务/统计迁移 | 各域最小 lint/unit/build + 风险对应浏览器；共享基础不得反向依赖页面 |
-| 6 清理与交付 | 删除旧组件、旧状态、无消费者兼容分支与旧测试装配，补齐 owning 文档 | import 和运行入口核对、完整 frontend gate、必要真实 E2E、独立 Review；所有现有能力有明确去向 |
+| 阶段 | 交付内容 | 验证方式与退出条件 | 现状 |
+| --- | --- | --- | --- |
+| 1 契约与证据基线 | 收敛 DTO/事件/草稿类型，确认 History 结果映射与恢复位置，记录现有 DOM 与运行语义 | 最小 unit、真实协议样本及相关 integration；结果与 cursor 约束尚有缺口时先解决 Owner 契约 | 部分落地：公开 item 投影与事件类型已收敛，History 恢复位置仍未闭合 |
+| 2 会话读取核心 | Thread session、统一投影、ThreadTimeline 独立挂载，主/子运行范围共享基础 | 两个不同 Thread 和同 Thread 双实例、重放/resync/终态回读、隐藏释放；组件无需侧栏初始化 | 已落地，见[会话工作区与 Thread 阅读](../implemented/2026-11-17-thread-session-reading.md) |
+| 3 输入与控制 | SessionComposer、完整草稿、回执结果、TurnActionPanel 和 QueuePanel | IME/图片/附件/提交期间编辑、超时同 key 确认、FIFO/steer/审批的真实链路 | 部分落地：冻结载荷、回执与重试已有，输入组件与等待点面板未拆 |
+| 4 Agent 工作区 | AgentView 改为路由组合，接入新会话和输入，移出面板功能 | 深链接、前进后退、新建/附件提前创建、双实例不串状态、浅深色与窄屏；移除主聊天重复流程 | 未落地 |
+| 5 全局业务模块 | AppLayout、启动 Owner、目录/表单拆分、文件/设置/扩展/知识/任务/统计迁移 | 各域最小 lint/unit/build + 风险对应浏览器；共享基础不得反向依赖页面 | 部分落地：目录归属与依赖检查已完成，其余域未迁移 |
+| 6 清理与交付 | 删除旧组件、旧状态、无消费者兼容分支与旧测试装配，补齐 owning 文档 | import 和运行入口核对、完整 frontend gate、必要真实 E2E、独立 Review；所有现有能力有明确去向 | 未落地 |
 
 第一份实现应优先交付 ThreadTimeline 与会话模块，消费场景为 AgentView 和指定子 Run 详情。输入、面板和全局组织随后围绕同一事实 Owner 收敛。全前端重构的完成范围包括上述全部业务域，其他页面须在迁移前深读其 Owner；本报告不以 AgentView 瘦身作为整个前端完成的替代验收。
 
@@ -445,7 +501,8 @@ TypeScript、组件行为测试和确定性浏览器链路需要一次建设投�
 | 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
 | --- | --- | --- | --- | --- | --- |
 | 仅传 threadId 可读取与实时观察 | 依赖 Agent/侧栏初始化，深链接失败 | ThreadTimeline / session | 独立组件 + 固定 HTTP/SSE 回放，见 [ThreadTimeline 决定](../implemented/2026-11-17-thread-session-reading.md)；真实 worker E2E 未执行 | 目标不在前 100 个列表项，侧栏未挂载 | Passed |
-| 多实例共享数据且视口隔离 | SSE 重复、A 消息写入 B、滚动串实例 | session / Timeline | 双实例 DOM、网络连接与释放结果 | A/B 响应乱序；同 Thread 第二个实例关闭 | Not run |
+| 同 Thread 多实例共用首读与 SSE | SSE 重复、A 消息写入 B | session / Timeline | 已实施记录交付时的浏览器回放，见[会话工作区与 Thread 阅读](../implemented/2026-11-17-thread-session-reading.md)；当前工作树保留 `frontend/test/unit/sessionRuntime.test.js` 的双观察者用例 | 双视口并行；卸载一个视图不停止另一个 | Passed，证据来自已实施记录，本轮未重跑 |
+| 多实例视口隔离 | 滚动串实例、隐藏视图抢焦点 | Timeline | 双实例 DOM、网络连接与释放结果 | A/B 响应乱序；同 Thread 第二个实例关闭 | Not run |
 | 重放和历史交接不重复、不漏结果 | 快照/流竞态、过期 cursor、恢复成空 | transport / reducer / 后端 events | 协议 fixture + 真实重连与持久结果 | 取快照时完成 Run、事件重复、Redis 增量过期 | Not run |
 | 最终结果归属明确 | 相邻 Run、子 Run 或模型审计替代顶层结果 | projection / 后端 turns | 持久 result_run/output_message 与 DOM 对照 | 同 Turn 存在旧 Run 和子 Run 的更晚输出 | Not run |
 | 指定子轮独立展示自己的结果与等待点 | 错用父 Turn、父完成后停止子观察、误取其他子轮结果 | session / 后端 turns、runs | child Turn/Run HTTP + worker E2E，result_run、waitpoint 与 DOM 核对 | 父已完成而子仍 waiting、子恢复后产生新 Run、同 child Thread 多个 Turn | Not run |
@@ -460,6 +517,8 @@ TypeScript、组件行为测试和确定性浏览器链路需要一次建设投�
 | 输入交互与主题可用 | IME 误发、键盘失焦、流式抢滚动 | Editor / Timeline / overlays | 真实浏览器 IME、键盘、浅深色与窄屏 | 组合输入 Enter、提及删除、粘贴危险 HTML | Not run |
 | 全局框架实现预期依赖 | 初始化重复、业务反向依赖页面、JS 类型缺口 | app / modules / apis | lint、typecheck、unit、build、import Review | 不兼容 DTO、权限拒绝时触发目录初始化 | Not run |
 
+阅读决定已验收"仅凭 Thread ID 阅读、同 Thread 共用首读与 SSE"，双视口并行是其中一条负向案例；多实例视口隔离和本表其余项仍为 `Not run`。视口隔离的已知缺口是长消息连续增量下的手动阅读位置：已实施记录记为未复验，`scrollTop` 从 700 跳到 0 的根因未定位。当时的回放脚本 `threadSession.js` 已不在工作树，只剩挂载两个同 Thread `ThreadTimeline` 的 `frontend/test/browser/fixtures/threadSession.html`。
+
 未来实施至少执行仓库[测试规范](../../testing-guidelines.md)所要求的 frontend lint/unit/build；核心接收、FIFO、SSE、审批与文件范围补真实 E2E。TS 阶段新增 typecheck 命令后纳入 CI。语义变更与新 guard 的负向案例由相应 Owner 测试证明，完整 diff 必须经过独立 Reviewer。
 
 ## 风险
@@ -473,7 +532,7 @@ TypeScript、组件行为测试和确定性浏览器链路需要一次建设投�
 
 ## 验证
 
-现状源码与 API Owner 核对：`Inspected`。下列命令实际执行，已有前端单测仅核对相关现状语义，不代表新架构已验收。
+现状源码与 API Owner 核对：`Inspected`。下表是调研阶段实际执行过的命令及其结果，已有前端单测仅核对相关现状语义，不代表新架构已验收。
 
 | 检查 / 命令 | 实际结果 |
 | --- | --- |
@@ -487,3 +546,18 @@ TypeScript、组件行为测试和确定性浏览器链路需要一次建设投�
 | 不继承开发上下文的独立 Reviewer 静态核对 | Inspected；统一阅读器的实施须以公开 item 与独立子 Turn 契约为准，静态审查不替代运行验证 |
 
 以下结果属于调研阶段：前端全量 lint/unit/build、后端 unit/integration/E2E 与真实浏览器链路为 `Not run`。该阶段仅新增提案文档，不提交产品代码，选择了相关现状 unit 与文档 gate；没有执行真实聊天、审批、断网、身份切换或视觉截图。其他任务的 gate 错误保持由其 Owner 处理，未修改这些文件。全仓文档最终构建未通过，首次构建通过也不证明产品语义，调研未执行目标架构的运行验证；主干的直接验证由已实施记录拥有。
+
+本轮只读核对源码和已有记录（`Inspected`），没有执行命令、测试或构建。
+
+| 核对内容 | 结果 |
+| --- | --- |
+| 阅读组件 | `ThreadTimeline.vue` 已能仅凭 `threadId` 读取和观察；提案的 `runId` 与 `open-resource` 未实现 |
+| 主/子阅读流程 | 主聊天由 `ThreadTimeline.vue` 渲染，协作成员会话复用 `SessionThreadView.vue`；`ThreadMessageList.vue` 与 `SubagentThreadView.vue` 已不存在 |
+| 输入 | `sessionInput.js` 拥有冻结载荷、回执与重试；`restoreImages` 仍在；API 层按 mode 剥离 steer 的模型与审批策略 |
+| 工具结束与整态 | 工具结束只产生 item 事件；Run 终态在 checkpoint 结算时写入并发出 `yuxi.session.run.settled`，Turn 终态由订阅投影 |
+| 父任务与子任务 | 父 Run 终态只暂停自身队列，不结束子任务；没有找到按委派关系自动取消在途子 Turn 的实现 |
+| 历史与订阅 | History 只提供 item 分页位置，没有恢复 cursor；Thread 订阅不随单轮结束，Last-Event-ID 与 `yuxi.session.resync` 均已使用 |
+| 回执查询 | 后端已有按 idempotency key 查询回执和按 input id 查询输入的接口；前端是否用它们重确认未核对 |
+| 等待点 | 等待点存在 Turn 行上，ID 由 Run ID 派生；过期或已消费提交返回 409，等待期间普通输入被拒 |
+| 类型检查 | `typecheck` 是 `tsc --project tsconfig.json`，build 先执行；strict 只覆盖 `src/**/*.ts`，没有 vue-tsc |
+| 调研时执行过的单测文件 | `agentThreadQueueTransition.test.js` 与 `subagentThreadLifecycle.test.js` 已并入其他用例，原命令今天不能重跑 |

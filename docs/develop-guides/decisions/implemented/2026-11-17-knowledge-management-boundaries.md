@@ -1,28 +1,46 @@
 # 知识库管理用例收敛到领域服务
 
+## 简介
+
+知识库管理操作经执行器管理器进入既有服务，改一个行为要先判断由 manager 还是 service 负责。库元数据、可见性、文件和目录操作分别归入领域服务，HTTP 层只做认证、适配和响应。manager 只留装配、检索和需要执行器的外部清理，真实 Milvus 环境未验证。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/knowledge/services/bases.py
 
 ## 问题
 
-创建、删除、列表、权限筛选和目录操作经由执行器管理器进入既有服务或 repository。读写 PostgreSQL 元数据不需要初始化检索后端，却暴露在相同对象上，修改一个管理行为需要判断 manager 与 service 哪个拥有事实。
+创建、删除、列表、权限筛选和目录操作都经由执行器管理器，进入既有服务或 repository。
+
+- 读写 PostgreSQL 元数据不需要初始化检索后端，这些操作却和检索暴露在同一个对象上。
+- 修改一个管理行为时，需要先判断 manager 与 service 哪个拥有事实。
 
 ## 决策
 
 ### 实现方案
 
-库元数据创建、更新、软删除、摘要、详情和查询参数保存由 `services/bases.py` 拥有；用户可见性由已有 `services/access.py` 拥有；文件列表、搜索、元数据和正文读取由已有 `services/documents.py` 拥有；目录创建、移动、改名由已有 `services/directories.py` 拥有。HTTP 负责认证依赖、请求适配和响应，不经 manager 读取管理事实。管理路由、工作区、图谱提交、知识工具与批处理消费同一组领域入口。
+**归属划分。**
 
-目录创建的统计收尾和文档类型检查在目录 service 内完成；删除、批量删除的类型检查只在 administration 用例入口执行，HTTP 不再提前重复检查。类型拒绝使用 `ValueError` 的特定子类，使 HTTP 能保留原能力拒绝的 400 状态与消息，同时继续区分文件缺失。数据库树锁、事务提交、tombstone/outbox 和异步外部清理不变，HTTP 成功不表示外部清理完成。操作失败或取消后仍尝试刷新统计，刷新失败不能覆盖原异常；成功操作后的统计失败继续向上传播。批量逐项提交并返回部分成功，失败响应不能用来推断删除未提交。
+| 能力 | Owner |
+|---|---|
+| 库元数据的创建、更新、软删除、摘要、详情、查询参数保存 | `services/bases.py` |
+| 用户可见性 | 已有 `services/access.py` |
+| 文件列表、搜索、元数据和正文读取 | 已有 `services/documents.py` |
+| 目录创建、移动、改名 | 已有 `services/directories.py` |
 
-manager 保留运行配置缓存与回源、执行器装配、解析索引、检索，以及需要执行器的外部清理和正文读取。查询参数定义通过运行配置与类型类合并，不读取管理详情。文档全文查找不需要执行器，直接进入 documents。工作区下载保留入口的文档类型校验；内部 `documents.get_file_download` 继续只读取已定位的文件内容，不给 Markdown 重置等已有调用者新增类型查询前提。无消费者的 accessible-info 方法和只有一次使用的名称查询转发删除，不添加兼容层。
+HTTP 负责认证依赖、请求适配和响应，不经 manager 读取管理事实。管理路由、工作区、图谱提交、知识工具与批处理消费同一组领域入口。
 
-固定执行器类型注册由 `factory.py` 拥有，`runtime.py` 只创建 Manager 单例。管理 service 冷导入可查询完整类型能力，不依赖其他消费者先导入 runtime；注册类型不创建连接或加载文档 parser。
+**类型检查与统计。** 目录创建的统计收尾和文档类型检查在目录 service 内完成；删除、批量删除的类型检查只在 administration 用例入口执行，HTTP 不再提前重复检查。类型拒绝使用 `ValueError` 的特定子类，使 HTTP 能保留原能力拒绝的 400 状态与消息，同时继续区分文件缺失。操作失败或取消后仍尝试刷新统计，刷新失败不能覆盖原异常；成功操作后的统计失败继续向上传播。
 
-documents 以一个 find_in_document 用例完成能力检查、正文读取和结果组装，纯窗口计算仍由 build_find_file_windows 提供，不保留迁移后同模块的全量参数转发。分块数量和近似 token 汇总由已有 dispatcher 提供，Milvus 不直接引用 ragflow_like 内部计数器；统计算法与持久化时机保持不变。
+**事务与外部清理。** 数据库树锁、事务提交、tombstone/outbox 和异步外部清理不变，HTTP 成功不表示外部清理完成。批量逐项提交并返回部分成功，失败响应不能用来推断删除未提交。
 
-RAGFlow 移植的 general、book、laws 只传递 Markdown 文本片段，删除空布局元组与无输入来源的位置附加、布局标题分支。原文位置仍由 SourceText 与来源定位器维护；用户正文中的 PDF 标签清理、编号标题和 token 上限保留。书籍层级合并的深度按实际正文与编号层计数，不把已经删除的空布局层算入预算，分块内容与来源范围保持等价。
+**manager 保留的职责。** 运行配置缓存与回源、执行器装配、解析索引、检索，以及需要执行器的外部清理和正文读取。查询参数定义通过运行配置与类型类合并，不读取管理详情。文档全文查找不需要执行器，直接进入 documents。工作区下载保留入口的文档类型校验；内部 `documents.get_file_download` 继续只读取已定位的文件内容，不给 Markdown 重置等已有调用者新增类型查询前提。无消费者的 accessible-info 方法和只有一次使用的名称查询转发删除，不添加兼容层。
+
+**类型注册。** 固定执行器类型注册由 `factory.py` 拥有，`runtime.py` 只创建 Manager 单例。管理 service 冷导入可查询完整类型能力，不依赖其他消费者先导入 runtime；注册类型不创建连接或加载文档 parser。
+
+**全文查找与分块统计。** documents 以一个 `find_in_document` 用例完成能力检查、正文读取和结果组装，纯窗口计算仍由 `build_find_file_windows` 提供，不保留迁移后同模块的全量参数转发。分块数量和近似 token 汇总由已有 dispatcher 提供，Milvus 不直接引用 ragflow_like 内部计数器；统计算法与持久化时机保持不变。
+
+**RAGFlow 移植的文本形态。** general、book、laws 只传递 Markdown 文本片段，删除空布局元组与无输入来源的位置附加、布局标题分支。原文位置仍由 SourceText 与来源定位器维护；用户正文中的 PDF 标签清理、编号标题和 token 上限保留。书籍层级合并的深度按实际正文与编号层计数，不把已经删除的空布局层算入预算，分块内容与来源范围保持等价。
 
 ## 替代方案
 

@@ -1,12 +1,18 @@
 # 无效工具调用与静默断线恢复
 
+## 简介
+
+write_file 参数无法解析时，图里没有合法工具调用，checkpoint 仍被当成正常完成；补入工具结果后，适配器移除了畸形调用却留下结果，供应商拒绝不配对的消息。另一次服务重建后页面读流长期不结束。结算服务不再把含无效工具调用的最终回答当作正常完成，发送时只移除同批无效调用的结果；读流 60 秒无字节就结束订阅，转入既有对账重连。无效调用明确失败，不自动重试。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/checkpoint_messages.py
 
 ## 问题
 
-演示中的模型返回参数无法解析的 `write_file`。图没有可执行的合法工具调用，最终 checkpoint 被当成正常完成。下一次输入由 PatchToolCallsMiddleware 为无效调用补入 ToolMessage，ChatCompletionsAdapter 移除畸形调用却保留其结果，供应商拒绝不配对消息。另一次服务重建后，页面读流长期不结束，未回读已经完成的持久 Turn。
+演示中的模型返回参数无法解析的 `write_file`。图里没有可执行的合法工具调用，最终 checkpoint 仍被当成正常完成。下一次输入时，PatchToolCallsMiddleware 为无效调用补入 ToolMessage，ChatCompletionsAdapter 移除畸形调用却保留它的结果，供应商拒绝不配对的消息。
+
+另一次服务重建后，页面读流长期不结束，没有回读已经完成的持久 Turn。
 
 ## 决策
 

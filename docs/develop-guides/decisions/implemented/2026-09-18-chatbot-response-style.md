@@ -1,5 +1,9 @@
 # 默认 Chatbot 使用完整段落回答
 
+## 简介
+
+默认 Chatbot 的提示只要求专业严谨和少用 Emoji，复杂问题因此常被压成缺少背景的要点。当时在默认系统提示里要求减少不必要的项目符号、优先用完整句子和段落，并给复杂问题补充解释和背景。改动只影响默认 Chatbot 的模型可见风格，不动工具、权限、引用协议和用户自定义提示；模型输出本身不确定。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/runtime/agent_backends/chatbot/prompt.py

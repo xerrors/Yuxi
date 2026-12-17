@@ -1,30 +1,62 @@
 # 知识存储装配与业务链路收敛
 
+## 简介
+
+知识检索和图谱要装配同一套 Milvus 公共字段、索引和嵌入模型，两侧各写一份容易漂移，同步查询取消时还会丢掉线程容量。决定把公共装配收进一个模块，并给每个事件循环限定查询预算。存量数据和列顺序保持兼容，已有集合不会自动重建。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/knowledge/manager.py
 
 ## 问题
 
-知识检索与图谱需要相同的 Milvus 公共字段、索引和 embedding 装配；独立维护允许单侧漂移。同步客户端查询的取消必须保留实际运行线程的容量，客户端初始化需要跨请求复用。删除与评估筛选的查询量需要受操作范围约束，文件状态与检索默认值需要一致的读取语义。
+- **公共装配重复**：知识检索与图谱需要相同的 Milvus 公共字段、索引和 embedding 装配，独立维护允许单侧漂移。
+- **取消丢容量**：同步客户端查询取消后必须保留实际运行线程的容量，客户端初始化需要跨请求复用。
+- **查询量不受约束**：删除与评估筛选的查询量需要受操作范围约束。
+- **读取语义不一致**：文件状态与检索默认值需要一致的读取语义。
 
 ## 决策
 
 ### 实现方案
 
-`knowledge/storage/milvus.py` 拥有公共正文、向量字段、BM25 函数、索引和模型编码装配，各实现提供自己的列顺序和业务字段。`storage/offload.py` 按事件循环维护 Milvus、Neo4j 各 8 个查询预算；取消等待后，线程实际完成才归还容量。Milvus 执行器持有 `KnowledgeGraphService`，首次构造在线程内赋值缓存；初始化取消先等线程落定再释放初始化锁。图服务复用基础设施 Neo4j 连接，负责 PG 事实和两类图投影。
+#### Milvus 公共装配
 
-`KnowledgeBaseRepository.mark_deleted` 在一个事务内写入 KB/文件 tombstone，通过 UPDATE 与 INSERT SELECT 批量登记幂等 outbox。外部清理完成后 `purge` 物理删除；有效名称预检使用 EXISTS，最终冲突仍由 D3 唯一索引拒绝。评估 repository 在 BackgroundJob 提供的事务中完成成功/失败写入，service 保留 registry 所需的导出；筛选分页在 SQL 中执行。
+`knowledge/storage/milvus.py` 拥有公共正文、向量字段、BM25 函数、索引和模型编码装配，各实现提供自己的列顺序和业务字段。
 
-`KnowledgeExecutor` 区分类型执行器与配置 ORM，共用 PG/MinIO 文件行为。`IngestionChunk` 拥有分块到索引的内部形状，Milvus 主键与 chunk_id 列使用同一 ID。PG 记录、向量列数组、检索 metadata、虚拟目录与公开文件列表保留明确转换和真实消费者。`file_status.py` 统一当前状态与历史读取别名；模型 JSON 归一化统一实体属性合并、别名和关系去重，payload 只转换局部 ID。
+#### 查询预算与客户端生命周期
 
-`chunking/dispatcher.py` 与 `presets.py` 拥有应用分块契约。ragflow_like 是本地修改的适配实现，依赖 source_spans 保证原文定位；不能当作未修改 vendor 替换。语义分块显式接收 embed_model_id，索引入口按现有规则补入系统 embedding spec，模型故障使索引失败。检索配置按 dataclass 默认值、存储选项、请求参数依次叠加，面板与运行时共享缺省阈值 0.0 和 BM25 数量 50；已有显式选项保持有效。
+`storage/offload.py` 按事件循环维护 Milvus、Neo4j 各 8 个查询预算；取消等待后，线程实际完成才归还容量。Milvus 执行器持有 `KnowledgeGraphService`，首次构造在线程内赋值缓存；初始化取消先等线程落定再释放初始化锁。图服务复用基础设施 Neo4j 连接，负责 PG 事实和两类图投影。
+
+#### 删除、outbox 与名称预检
+
+`KnowledgeBaseRepository.mark_deleted` 在一个事务内写入 KB/文件 tombstone，通过 UPDATE 与 INSERT SELECT 批量登记幂等 outbox。外部清理完成后 `purge` 物理删除。有效名称预检使用 EXISTS，最终冲突仍由 D3 唯一索引拒绝。
+
+#### 评估筛选
+
+评估 repository 在 BackgroundJob 提供的事务中完成成功/失败写入，service 保留 registry 所需的导出；筛选分页在 SQL 中执行。
+
+#### 执行器与文件行为
+
+`KnowledgeExecutor` 区分类型执行器与配置 ORM，共用 PG/MinIO 文件行为。`IngestionChunk` 拥有分块到索引的内部形状，Milvus 主键与 chunk_id 列使用同一 ID。PG 记录、向量列数组、检索 metadata、虚拟目录与公开文件列表保留明确转换和真实消费者。
+
+#### 状态与模型归一化
+
+`file_status.py` 统一当前状态与历史读取别名；模型 JSON 归一化统一实体属性合并、别名和关系去重，payload 只转换局部 ID。
+
+#### 分块契约
+
+`chunking/dispatcher.py` 与 `presets.py` 拥有应用分块契约。ragflow_like 是本地修改的适配实现，依赖 source_spans 保证原文定位，不能当作未修改 vendor 替换。语义分块显式接收 embed_model_id，索引入口按现有规则补入系统 embedding spec，模型故障使索引失败。
+
+#### 检索默认值
+
+检索配置按 dataclass 默认值、存储选项、请求参数依次叠加，面板与运行时共享缺省阈值 0.0 和 BM25 数量 50；已有显式选项保持有效。
 
 ## 替代方案
 
-各实现继续独立装配会保留数据契约漂移；把全部用例收进 Manager 会扩大其外部客户端职责。当前 Manager 的类型路由和文件操作入口有路由、worker、Agent 工具消费者，保留这些入口可避免重复装配。graph_utils 只承载纯转换、标识和 Cypher 模板，保留图域归属。
-
-统一为一种文件响应会改变虚拟目录与公开接口；因此只统一内部摄取形状和共用文件行为。列表使用持久统计以避免逐库聚合，详情和文件页实时聚合；两条交付路径由同一个 query_kb_file_stats 定义字段，成功、失败及 lease 收敛在事务内刷新持久投影，保留 D4。共享授权校验的跨域依赖保留最终授权职责，在结构审计 Step 9 复核。
+- **装配归属**：各实现继续独立装配会保留数据契约漂移；把全部用例收进 Manager 会扩大其外部客户端职责。当前 Manager 的类型路由和文件操作入口有路由、worker、Agent 工具消费者，保留这些入口可避免重复装配。graph_utils 只承载纯转换、标识和 Cypher 模板，保留图域归属。
+- **文件响应**：统一为一种文件响应会改变虚拟目录与公开接口，因此只统一内部摄取形状和共用文件行为。
+- **统计读取**：列表使用持久统计以避免逐库聚合，详情和文件页实时聚合；两条交付路径由同一个 query_kb_file_stats 定义字段，成功、失败及 lease 收敛在事务内刷新持久投影，保留 D4。
+- **授权职责**：共享授权校验的跨域依赖保留最终授权职责，在结构审计 Step 9 复核。
 
 ## 后果
 

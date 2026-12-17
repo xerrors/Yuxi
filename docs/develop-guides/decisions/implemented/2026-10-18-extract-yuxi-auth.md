@@ -1,12 +1,16 @@
 # 独立认证部署与真实 IdP 验证
 
+## 简介
+
+平台仓库维护多套 Keycloak 模板和考勤实验部署，混淆了认证入口、数据和运维责任。认证部署已迁到私有项目 YuxiAuth，平台只保留标准客户端和接入文档，账号按身份标识关联，不按用户名合并。认证变更此后在 YuxiAuth 执行，切换入口后旧会话和资源授权要重新建立。
+
 状态：implemented
 类型：architecture
 Owner：docs/advanced/third-party-auth.md
 
 ## 问题
 
-通用 OIDC/MCP 客户端需要真实 IdP 互通证据；在平台仓库维护多套 Keycloak 模板和考勤实验部署又会混淆认证入口、数据与运维责任。
+通用 OIDC/MCP 客户端需要真实 IdP 的互通证据。同时，平台仓库里维护着多套 Keycloak 模板和考勤实验部署，认证入口、数据与运维责任混在一起。
 
 ## 决策
 

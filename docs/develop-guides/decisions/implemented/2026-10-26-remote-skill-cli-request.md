@@ -1,5 +1,9 @@
 # 无聊天 Run 的远程 Skill 获取
 
+## 简介
+
+扩展页的远程发现和安装没有 Agent Run，容器通用执行器要求活动 Run，远程来源在 CLI 启动前就失败。改由认证 runner 的专用协议运行镜像内固定版本的 Skills CLI，只放行发现、搜索和下载；每次请求独占临时目录，不挂载其他工作区和共享 Skills，也不注入凭据。获取请求会占用 runner 的并发配额。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/extensions/skills/remote.py

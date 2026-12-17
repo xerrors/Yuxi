@@ -1,12 +1,18 @@
 # 后端启动、基础设施与 Worker 模块的局部阅读顺序
 
+## 简介
+
+读者在启动、基础设施和 Worker 文件里要跳过实现细节，才能确认启动顺序和资源创建、关闭的关系。当时只按职责做模块内等价重排并补职责说明，不做全目录机械重排，也不拆新模块；注册顺序、惰性加载、事务提交点和资源释放语义不变。代价是部分私有函数仍定义在调用点之后，出现 import-time 调用时需恢复定义时依赖优先。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/bootstrap/api.py
 
 ## 问题
 
-Bootstrap、Infrastructure 和 Workers 中的主生命周期、资源管理与私有 helper 在部分文件中交错。读者需要先跳过实现细节，才能确认启动顺序、required/optional 语义以及创建和关闭资源的关系。整理不能改变注册顺序、惰性加载、事务提交点或资源释放语义。
+Bootstrap、Infrastructure 和 Workers 中的主生命周期、资源管理与私有 helper 在部分文件中交错。读者需要先跳过实现细节，才能确认三件事：启动顺序、required/optional 语义，以及资源创建和关闭的对应关系。
+
+整理不能改变注册顺序、惰性加载、事务提交点或资源释放语义。
 
 ## 决策
 

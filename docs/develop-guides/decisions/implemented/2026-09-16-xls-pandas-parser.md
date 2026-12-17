@@ -1,5 +1,9 @@
 # 决策：.xls 旧版 Excel 使用 pandas + xlrd 解析
 
+## 简介
+
+解析引擎只支持 .xlsx，旧版 .xls 被路由到同一解析器，上传后在解析阶段失败。决定把 .xls 单独分流，用 pandas 和 xlrd 读取并按工作表输出 Markdown 表格，.xlsx 行为不变。代价是多一个依赖，嵌入图表不再保留。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/document_parsing/parser.py

@@ -1,12 +1,16 @@
 # 移除知识库思维导图
 
+## 简介
+
+思维导图能力分散在知识库详情界面、接口、智能体工具、持久化字段和文件删除联动里，是一块独立的维护面。现在整体移除导图入口、工具注册和前端组件，不做数据库迁移；旧库里的导图列可以留着，应用不再映射或读取。知识图谱和其他知识库工具不受影响。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/knowledge/manager.py
 
 ## 问题
 
-思维导图能力横跨知识库详情界面、普通与 Public API、Agent 工具、知识库持久化字段及文件删除联动，形成独立的维护面。
+思维导图能力横跨知识库详情界面、普通与 Public API、Agent 工具、知识库持久化字段及文件删除联动：前端有弹窗、组件、渲染器和 Markmap 依赖，后端有生成逻辑和响应投影，模型里有三列导图字段，删除文件时还要同步处理导图。这是一块独立的维护面，改动任何一处都要确认其余入口是否跟着变。
 
 ## 决策
 
@@ -14,7 +18,11 @@ Owner：backend/yuxi/modules/knowledge/manager.py
 
 ### 实现方案
 
-知识库路由删除导图 endpoint 与文件变更联动，KnowledgeBase Manager/read model/serializer 删除导图字段，模型不再定义这三列；不新增 Schema 迁移。知识库工具注册和 Skill 移除 `get_mindmap`。Web 删除导图 API、弹窗、组件、渲染器、Markmap 依赖和主题变量。测试只覆盖保留的知识库能力；活动说明移除当前功能描述。
+- 知识库路由删除导图 endpoint 与文件变更联动。
+- KnowledgeBase Manager、read model 和 serializer 删除导图字段，模型不再定义这三列；不新增 Schema 迁移。
+- 知识库工具注册和 Skill 移除 `get_mindmap`。
+- Web 删除导图 API、弹窗、组件、渲染器、Markmap 依赖和主题变量。
+- 测试只覆盖保留的知识库能力；活动说明移除当前功能描述。
 
 ## 替代方案
 

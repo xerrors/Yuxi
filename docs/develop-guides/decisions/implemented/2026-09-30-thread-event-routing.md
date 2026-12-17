@@ -1,5 +1,9 @@
 # 线程事件归属使用明确字段
 
+## 简介
+
+事件归属原先靠通用提取器扫描多个嵌套位置，把接入结构和业务数据混在一起，备用参数还掩盖了字段缺失。现在只认原生消息顶层的线程标识，公开入口只消费自己线程的消息，执行身份由当前运行提供，缺字段直接失败。嵌套业务数据不再参与路由，其他线程的消息不进入当前公开流。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/base.py
@@ -12,9 +16,18 @@ Owner：backend/yuxi/modules/agents/runtime/base.py
 
 ### 实现方案
 
-LangGraph 接入层保留原生消息 metadata 的顶层 thread_id 和 namespace；公开适配入口只消费属于自身 Thread 的消息。业务执行身份由当前 Run 明确提供，Redis writer 保存已经适配的公开事件。通用提取器、转发函数和 writer 的备用线程参数删除，内部缺失字段直接失败，由现有 worker 错误收敛路径处理。具体事件和独立子 Thread 的职责由[原生事件与 Agents API 决策](2026-09-30-langgraph-agents-events.md)接续。
+- LangGraph 接入层保留原生消息 metadata 的顶层 thread_id 和 namespace。
+- 公开适配入口只消费属于自身 Thread 的消息。
+- 业务执行身份由当前 Run 明确提供，Redis writer 保存已经适配的公开事件。
+- 删除通用提取器、转发函数和 writer 的备用线程参数；内部缺失字段直接失败，由现有 worker 错误收敛路径处理。
+
+### 归属
 
 线程归属由执行器的 thread_id 参数与原生消息的明确 metadata 拥有，业务 payload 不参与选择输出 Thread。子执行使用自身真实 Thread、Turn 和 Run。
+
+### 接续
+
+具体事件和独立子 Thread 的职责由[原生事件与 Agents API 决策](2026-09-30-langgraph-agents-events.md)接续。
 
 ## 替代方案
 

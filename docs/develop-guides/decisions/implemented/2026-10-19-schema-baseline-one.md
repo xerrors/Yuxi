@@ -1,5 +1,9 @@
 # PostgreSQL 基线与用户归属字段
 
+## 简介
+
+一串一次性升级分支推高了初始化入口的维护成本，用户要求直接处理已有数据库。决定只声明当前结构的版本 1 基线，删除历史增量脚本和版本分支，并把 11 个归属列放宽到 VARCHAR(128) 容纳企业 OIDC UID。已有部署要单独开维护窗口，先备份并暂停消费者，改版本号不能绕过结构缺失。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/migrations/main.py

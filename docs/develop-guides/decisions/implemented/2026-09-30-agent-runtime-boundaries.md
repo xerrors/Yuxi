@@ -1,5 +1,9 @@
 # Agent runtime 的执行后端与沙盒边界
 
+## 简介
+
+执行实现、沙盒能力和文件中间件曾聚合在通用后端目录，分不清执行后端与沙盒两个层级。决定由 agent_backends 负责执行实现与显式注册，虚拟路径归 Workspace，构图前先刷新用户侧 Skill 文件，刷新失败就阻止构图。旧 Python 包路径不做兼容转发，公开 backend ID 和已存数据保持兼容。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/runtime/agent_backends/__init__.py

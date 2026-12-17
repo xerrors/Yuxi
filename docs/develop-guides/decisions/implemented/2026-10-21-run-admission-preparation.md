@@ -1,5 +1,9 @@
 # 收敛 Run 执行准入拒绝与清单准备
 
+## 简介
+
+一次运行准入有十类拒绝原因，复制失败结算参数会把业务错误和生命周期责任拆散；上下文与运行清单的准备涉及配置读取和持久化，不是纯校验。现在十类拒绝共用一个失败结算出口，准备和固化事务归入准备模块。拒绝的优先顺序和用量约定不变。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/runner.py

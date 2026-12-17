@@ -1,12 +1,19 @@
 # 运行适配器与依赖契约清理
 
+## 简介
+
+维护者发现 Embedding 适配器接受旧别名，并在 provider 解析凭据后再次把值当环境变量名；另有无消费者入口和只供测试的 aiosqlite 生产依赖。决定按真实调用关系收窄，删除无消费者入口，aiosqlite 移入 test 依赖组；模型公开配置协议不变，旧别名不恢复。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/models/embed.py
 
 ## 问题
 
-Embedding 适配器继续接受 name/url/model_id 等旧别名，并在 provider 已完成凭据解析后再次把值当环境变量名。无生产或测试消费者的查询别名、模型信息字典函数、Agent 批量查询与 Workdir 前缀读取增加维护面。BaseAgent 的 checkpointer 异步方法只转发同步 factory。aiosqlite 只有测试消费者却属于生产依赖。
+- **旧别名与二次凭据解析。** Embedding 适配器继续接受 `name`、`url`、`model_id` 等旧别名；provider 已完成凭据解析后，适配器仍把这个值当环境变量名再解析一次。
+- **没有消费者的入口。** 查询别名、模型信息字典函数、Agent 批量查询和 Workdir 前缀读取都没有生产或测试消费者，只增加维护面。
+- **只转发的 checkpointer 方法。** BaseAgent 的 checkpointer 异步方法只把调用转给同步 factory。
+- **测试依赖登记为生产依赖。** aiosqlite 只有测试消费者，却属于生产依赖。
 
 ## 决策
 

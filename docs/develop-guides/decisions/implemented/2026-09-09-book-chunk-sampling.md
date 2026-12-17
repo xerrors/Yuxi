@@ -1,5 +1,9 @@
 # 书籍分块采用无放回抽样
 
+## 简介
+
+书籍解析器用有放回抽样判断语言和标题类型，短文档会重复抽中正文、漏掉全部标题，同一份文档可能随机退化成整块合并。改为无放回抽样，短文档全部段落参与识别，长文档仍是有界随机样本，仍可能漏掉稀疏标题。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/chunking/ragflow_like/nlp.py

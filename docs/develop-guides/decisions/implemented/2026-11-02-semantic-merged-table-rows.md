@@ -1,5 +1,9 @@
 # Semantic 分块保留 HTML 合并表格的行语义
 
+## 简介
+
+HTML 表格的横向合并单元格展开后被重复输出，跨逻辑字段的说明被当成多个字段值，行类别还会和条件在切分后分离。转换器改为保留单元格身份，Semantic 入口按完整表格行输出独立块，超长行允许超过长度目标。代价是块数量增加，来源仍只能定位到原 HTML 行区间，已有数据要重新分块才生效。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/chunking/ragflow_like/utils/table_utils.py

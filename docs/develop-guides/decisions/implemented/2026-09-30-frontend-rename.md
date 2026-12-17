@@ -1,5 +1,9 @@
 # 前端工程统一命名为 frontend
 
+## 简介
+
+前端工程的目录、Compose 服务、镜像、CI 和开发命令名称不统一，改名容易造成构建失败或文档路径失效。决定统一为 frontend：目录、Compose 服务、镜像和端口变量都改用新名，CI、版本脚本、工程检查和文档同步跟进。旧服务名和变量名不保留别名，自有部署要同步改名，替换容器期间服务会短暂中断。
+
 状态：implemented
 类型：architecture
 Owner：docker-compose.yml
@@ -12,9 +16,11 @@ Owner：docker-compose.yml
 
 ### 实现方案
 
-前端源码由 `frontend/` 拥有，开发与生产 Compose 使用 `frontend` 服务、`docker/frontend.Dockerfile` 和 frontend 镜像；端口由 `YUXI_FRONTEND_PORT` 设置。CI、Dependabot、版本脚本、工程契约检查和文档同步使用新路径。本地端口配置按原值改名，重新构建前端并替换旧服务容器。
+**名称与入口。** 前端源码由 `frontend/` 拥有，开发与生产 Compose 使用 `frontend` 服务、`docker/frontend.Dockerfile` 和 frontend 镜像；端口由 `YUXI_FRONTEND_PORT` 设置。CI、Dependabot、版本脚本、工程契约检查和文档同步使用新路径。
 
-业务协议的 web channel、网络搜索与外部资源名称保持各自语义。数据库、用户数据和后端行为不改变。历史材料只机械修正被移动源码的引用，不重写历史结论。
+**部署步骤。** 本地端口配置按原值改名，重新构建前端并替换旧服务容器。
+
+**保持不变。** 业务协议的 web channel、网络搜索与外部资源名称保持各自语义。数据库、用户数据和后端行为不改变。历史材料只机械修正被移动源码的引用，不重写历史结论。
 
 ## 替代方案
 

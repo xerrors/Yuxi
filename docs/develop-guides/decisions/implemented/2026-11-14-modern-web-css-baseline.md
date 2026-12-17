@@ -1,5 +1,9 @@
 # 现代 Web CSS 基线：滚动条标准化、color-scheme 同步与 textarea 自适应
 
+## 简介
+
+组件滚动条的前缀规则被标准属性压制，在现代浏览器上失效；主题切换只切类名，深色下原生控件仍按亮色渲染。改为标准属性为主、前缀兜底包进 @supports，color-scheme 以 .dark 类为准，审批弹窗的 textarea 交给 field-sizing，保留 JS 兜底。JS 兜底短期双轨，另有 7 处裸前缀规则不在本次范围。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/assets/css/base.css
@@ -8,11 +12,11 @@ Owner：frontend/src/assets/css/base.css
 
 ## 问题
 
-modern-web-guidance legacy-scan 全量体检（含 docs/tests，9 处发现、5 类）暴露三个真实问题：
+modern-web-guidance legacy-scan 全量体检（含 docs/tests，共 9 处发现、5 类）暴露三个真实问题：
 
-1. 全局与组件的 `::-webkit-scrollbar` 规则与标准 `scrollbar-width`/`scrollbar-color` 并存：现代浏览器（Chrome/Edge 121+、Safari 18.2+）按规范压制前缀规则，组件内声明的滚动条样式在多数用户浏览器上实际失效，两套机制冲突。
-2. 主题切换只切 `html.dark` 类，未同步 `color-scheme`：深色模式下原生表单控件、自动填充、UA 滚动条等仍按亮色渲染。
-3. HumanApprovalModal 的 textarea 用 JS 逐帧 `scrollHeight` autosize；`field-sizing: content` 已 Baseline（2026-06），浏览器原生能力可承担该职责。
+1. 滚动条有两套写法并存。全局与组件的 `::-webkit-scrollbar` 规则和标准属性 `scrollbar-width`/`scrollbar-color` 同时存在；现代浏览器（Chrome/Edge 121+、Safari 18.2+）按规范压制前缀规则，组件内声明的滚动条样式在多数用户的浏览器上实际失效。
+2. 主题切换只切 `html.dark` 类，没有同步 `color-scheme`。深色模式下，原生表单控件、自动填充和 UA 滚动条仍按亮色渲染。
+3. HumanApprovalModal 的 textarea 用 JS 逐帧读取 `scrollHeight` 做 autosize。`field-sizing: content` 已 Baseline（2026-06），浏览器原生能力可以承担这件事。
 
 ## 决策
 

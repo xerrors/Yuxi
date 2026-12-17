@@ -1,5 +1,9 @@
 # Skill 完整内容提交与编辑状态
 
+## 简介
+
+文件编辑、ZIP 替换和历史恢复各自改写有效目录并协调数据库回滚，专属保存还会撤下所有用户副本，前端只能存局部草稿。决定在资源锁内准备并校验完整包，再提交目录引用和索引，恢复也走同一入口，原有单文件与目录 HTTP 接口不变。每次变更复制整包，上限 50 MiB、2000 条目，并发编辑仍可能冲突。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/skills/content.py

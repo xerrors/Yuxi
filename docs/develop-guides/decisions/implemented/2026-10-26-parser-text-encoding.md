@@ -1,5 +1,9 @@
 # 用户上传文本解析按上传编码解码
 
+## 简介
+
+文本解析一律按 UTF-8 严格读取，上传 GBK 或 UTF-16 文件时读字节阶段就抛 UnicodeDecodeError，用户只看到编解码器信息。当时新增 decode_user_text 作为唯一解码边界，按 BOM、UTF-8、chardet 探测到替换兜底依次尝试，产物仍以 UTF-8 写回。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/document_parsing/text_encoding.py

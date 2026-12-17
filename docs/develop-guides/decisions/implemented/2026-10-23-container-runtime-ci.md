@@ -1,5 +1,9 @@
 # 常规运行链路 CI 使用 container 沙盒
 
+## 简介
+
+常规系统测试原本都要安装 KVM、Cube 和正式用户模板，业务回归依赖虚拟机环境准备。现在改用容器后端，后台作业、持久化和权限检查保留，沙盒专项换成真实 Docker 执行与隔离测试。CI 不再证明 Cube 虚拟机、模板或共享挂载可用，冷构建仍依赖镜像仓库和网络。
+
 状态：implemented
 类型：process
 Owner：.github/workflows/system-tests.yml

@@ -1,5 +1,9 @@
 # 会话阅读与文档处理入口收敛
 
+## 简介
+
+会话阅读曾等待输入配置，智能体详情迟到时路由也跟着等待，侧栏点击会在导航确认前改写恢复偏好。团队让阅读组件读完再通知工作区，路由只等授权读取，并把知识文件解析、补解析和入库收敛到一个用例。代价是历史读取不再等输入准备。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/ui/ThreadTimeline.vue

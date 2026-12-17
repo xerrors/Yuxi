@@ -1,5 +1,9 @@
 # 持久化时间与有限任务状态收敛
 
+## 简介
+
+业务模型混用无时区和带时区时间，数据库时钟查询还会丢掉 UTC，跨域比较只能靠隐含约定，Task 和清理 outbox 的未知状态会漏过恢复和清理扫描。决定统一用带时区时间列，删除无时区写入工具，限制两种状态取值。当前版本只支持全新建库，没有迁移或兼容层，现有库不会自动改写，生产不支持 SQLite。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/shared/datetime.py

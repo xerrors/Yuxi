@@ -1,5 +1,9 @@
 # Demo 暂停时仍发送公开消息
 
+## 简介
+
+独立 Demo 原来在队列暂停时丢弃发送并禁用输入框，但公开协议规定向已暂停会话发一条新的公开消息会解除暂停并优先单独执行它。现在发送不受暂停限制，仍提交 `follow_up` 的原请求体，不新增 mode 或 `resume_queue`；等待回答、审批和上传中照旧不能发送。选择题按 `options` 提交所选 `value`。
+
 状态：implemented
 类型：bug-fix
 Owner：packages/agent-demo/src/useDemo.js

@@ -1,5 +1,9 @@
 # PostgreSQL 容器显式配置 shm_size=1g
 
+## 简介
+
+postgres 没有设置 shm_size，Docker 默认 /dev/shm 只有 64MiB，高峰期并行查询申请共享内存段失败，日志报出的 DiskFullError 并非数据盘满。当时在两份 Compose 里显式声明 shm_size: 1g。这是 recreate 级变更：既有部署要重建容器才生效，期间连接会瞬断。
+
 状态：implemented
 类型：bug-fix
 Owner：docker-compose.prod.yml
@@ -12,7 +16,9 @@ postgres 服务未设置 `shm_size`，Docker 默认 `/dev/shm` 仅 64MiB。高�
 
 ### 实现方案
 
-两份 Compose（`docker-compose.yml` 与 `docker-compose.prod.yml`）的 postgres 服务显式声明 `shm_size: 1g`，附注释说明默认值根因。1g 是配额上限而非预占。属于小而完整、在同一变更内生效且无待裁决替代项的操作配置修复，故不另开 proposal，直接记录 implemented。
+两份 Compose（`docker-compose.yml` 与 `docker-compose.prod.yml`）的 postgres 服务显式声明 `shm_size: 1g`，并附注释说明默认值是根因。1g 是配额上限，不是预占。
+
+这次是操作配置修复，改动小而完整、在同一变更内生效，没有待裁决的替代项，所以直接记为 implemented，没有另开提案。
 
 ## 替代方案
 

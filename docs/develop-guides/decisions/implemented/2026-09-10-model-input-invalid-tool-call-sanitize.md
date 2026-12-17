@@ -1,5 +1,9 @@
 # 模型输入净化：invalid_tool_call 的截断 function 在发送边界降级为失败反馈
 
+## 简介
+
+模型生成的工具调用参数被截断后，langchain_openai 仍把它序列化成合法的 function 调用，DeepSeek 等接口因此报错并中断整轮。初版归因于另一种变体，实测已推翻。修复只在发送 Chat Completions 请求时按 id 移除截断调用并追加失败反馈，原始消息不动，非 OpenAI 兼容的供应商不受影响。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/models/chat.py

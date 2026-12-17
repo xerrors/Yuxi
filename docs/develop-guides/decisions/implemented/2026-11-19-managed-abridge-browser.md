@@ -1,5 +1,9 @@
 # Cube 托管 aBridge 浏览器
 
+## 简介
+
+普通 Linux 靠 Browser Device Key 启动无头浏览器，APP 终端用户要经 Agents Public API 自动绑定自己的 Cube 浏览器，供同一身份的 Run 使用。aBridge 管理浏览器专用设备、票据和绑定版本，Cube 模板与普通 Linux 装同一个客户端，首次登记用一次性票据兑换。代价是部署要配齐匹配的 aBridge v2 Server、发行物、Cube 模板和来宾可达的 HTTPS/WSS；APP 托管入口后来已移除，改走个人沙盒浏览器。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/abridge/services/personal_browser.py

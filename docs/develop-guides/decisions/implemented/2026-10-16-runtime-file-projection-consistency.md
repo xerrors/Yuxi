@@ -1,12 +1,18 @@
 # 沙盒文件展示与用户挂载保持一致
 
+## 简介
+
+VM 和 Agent 文件工具读取用户投影，HTTP 预览、下载和保存却读取 Skill 来源，两者不同步时展示的不是 Agent 实际读到的文件。RuntimeFiles 统一负责读取和文件导出，Skills 从当前用户投影逐层 no-follow 读取，投影缺失直接失败；已授权但尚未生成投影的文件按不存在返回。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/workspace/runtime_files.py
 
 ## 问题
 
-同一个 `/home/user/skills/<slug>/...` 路径，VM 和 Agent 文件工具读取用户投影，HTTP 预览、下载与保存却读取 Skill 来源。来源与投影不同步时，展示的文件不是 Agent 实际读取的文件。部署示例使用 Cube 默认白名单之外的节点路径，chat-widgets 则把 API 存储名称混入模型使用说明。
+同一个 `/home/user/skills/<slug>/...` 路径有两套读取方式：VM 和 Agent 文件工具读取用户投影，HTTP 预览、下载与保存读取 Skill 来源。来源与投影不同步时，展示的文件不是 Agent 实际读取的文件。
+
+同一批还发现两处文档问题：部署示例使用 Cube 默认白名单之外的节点路径；chat-widgets 把 API 存储名称混入模型使用说明。
 
 ## 决策
 

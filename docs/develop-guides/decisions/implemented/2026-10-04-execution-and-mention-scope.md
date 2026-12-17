@@ -1,5 +1,9 @@
 # 执行链与图谱来源关系收敛
 
+## 简介
+
+数据库当时接受同一知识库内文件与分块错配的来源引用，也接受跨会话的输入消费和回执引用。决定用复合外键把输入、回执和运行记录绑定到所属会话与轮次，并删除没有读取方的版本表和当前版本字段。错配写入会在事务内失败，不提供迁移，也不兼容历史数据。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/models/inputs.py
@@ -12,7 +16,18 @@ Owner：backend/yuxi/modules/agents/models/inputs.py
 
 ### 实现方案
 
-ORM 复合 FK 把 Run 的输入和已消费 Input 绑定所属 Thread 的 Turn，把 Receipt 的 Input 和 Turn 绑定所属 Thread，把 Run 绑定引用的 Turn。Knowledge ORM 把 Mention 的 Chunk/File/KB 绑定同一来源。删除 KnowledgeFileVersion 表、active_version_id 及其维护逻辑；文件的 generation / active_generation / building_generation 表达申请、服务和构建中的代次。保留现有代次发布、outbox 和投影锁。
+**来源约束**
+
+- ORM 复合 FK 把 Run 的输入和已消费 Input 绑定所属 Thread 的 Turn。
+- 把 Receipt 的 Input 和 Turn 绑定所属 Thread。
+- 把 Run 绑定引用的 Turn。
+- Knowledge ORM 把 Mention 的 Chunk/File/KB 绑定同一来源。
+
+**版本事实**
+
+删除 KnowledgeFileVersion 表、`active_version_id` 及其维护逻辑；文件的 `generation` / `active_generation` / `building_generation` 表达申请、服务和构建中的代次。保留现有代次发布、outbox 和投影锁。
+
+**继续队列与版本门禁**
 
 继续队列用例在原事务内读取已创建 Run，把其 Turn 写入控制回执；接收、消费、worker 和清理沿用现有流程。版本门禁要求 business=1 / knowledge=1 基线；当前版本仅支持全新建库，直接创建当前结构；不提供数据兼容或数据库迁移。
 

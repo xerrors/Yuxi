@@ -1,5 +1,9 @@
 # Chunk 原文行号与检索定位预览
 
+## 简介
+
+检索结果原先只有切块序号，没有原文行号，用户无法从命中片段定位到完整原文。决定入库时按保存的解析文本记录起止行号，来源缺失就显式失败；检索页增加原文对照和高亮。旧库会被启动检查拒绝，没有升级或回填路径，只能清库后重新导入文档。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/knowledge/chunking/dispatcher.py

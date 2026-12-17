@@ -1,5 +1,9 @@
 # 前端 SSE 重连退避
 
+## 简介
+
+主 Thread SSE 断开后固定 1 秒重连，子 Run 固定 2 秒，服务端故障或断网时多线程会按固定频率持续请求。决定让两者共用一个有界指数退避函数，基线 1 秒、上限 30 秒，收到有效事件就重置尝试次数，停止观察、终态和组件清理仍然取消 timer。cursor、快照回读和终态处理不变，退避函数本身不持有 timer。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/session/model/reconnectBackoff.js

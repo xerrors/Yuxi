@@ -1,5 +1,13 @@
 # 核心测试前提与异步等待收敛
 
+## 简介
+
+输入、附件、Skill 授权和取消恢复这几组测试各自准备用户、各自轮询等待，同一个「完成」在不同测试里含义不同，用户清理还漏掉归档会话，批次结束回读时残留记录不为零。
+
+现在统一复用已有的普通用户 fixture，由 e2e_helpers.py 独占 Input 消费、Turn 终态和阻塞点等待，调用方删掉重复轮询。
+
+只改测试，产品 API、持久状态机、权限和测试运行器都不动；共用等待只证明状态边界，业务结果仍由各测试自己的断言负责。
+
 状态：implemented
 类型：testing
 Owner：backend/test/e2e/e2e_helpers.py
@@ -12,11 +20,25 @@ Owner：backend/test/e2e/e2e_helpers.py
 
 ### 实现方案
 
-普通用户的创建、登录和按用户回收统一复用已有 `standard_user` fixture。它由根已注册的 `test/support/permission_convergence.py` 提供，供 API 与 E2E 消费；先删除本例唯一用户的会话、Input、Turn、Run、消息及 Project Workdir，再删除用户身份。普通用户 E2E 删除手写身份生命周期；跨身份 Agent 使用明确授权的 bound Skill，内置发布内容仍以正式 app-init 产物为测试对象。
+#### 身份与清理
 
-`e2e_helpers.py` 拥有 Input 消费、Turn 终态与 replay 阻塞点等待。Input 与 Turn 查询校验目标归属，HTTP 查询和轮询共用总预算，超时只报告目标 ID 与最后状态。Turn 等待返回 completed、failed 或 cancelled，由调用方断言本例结果。删除附件前复用 `live_api_cleanup.py` 的历史 Run 清理检查，并单次回读原 Run 的 completed 与清理标记；不再维护重复的清理 SQL 轮询。该清理检查的总预算覆盖数据库连接与查询。
+普通用户的创建、登录和按用户回收统一复用已有 `standard_user` fixture。它由根已注册的 `test/support/permission_convergence.py` 提供，供 API 与 E2E 消费；先删除本例唯一用户的会话、Input、Turn、Run、消息及 Project Workdir，再删除用户身份。
 
-阻塞模型复用现有 started/release 协议，文件写入先使用同目录临时文件再原子改名；释放本例阻塞信号放在 `finally`。Skill 模型准备复用已有缓存 TTL helper。保留 HTTP、不可变 Receipt、输入消费归属、取消后无正式消息、文件与对象字节等独立业务断言。
+普通用户 E2E 删除手写身份生命周期；跨身份 Agent 使用明确授权的 bound Skill，内置发布内容仍以正式 app-init 产物为测试对象。
+
+#### 等待归属
+
+`e2e_helpers.py` 拥有 Input 消费、Turn 终态与 replay 阻塞点等待。Input 与 Turn 查询校验目标归属，HTTP 查询和轮询共用总预算，超时只报告目标 ID 与最后状态。Turn 等待返回 completed、failed 或 cancelled，由调用方断言本例结果。
+
+删除附件前复用 `live_api_cleanup.py` 的历史 Run 清理检查，并单次回读原 Run 的 completed 与清理标记；不再维护重复的清理 SQL 轮询。该清理检查的总预算覆盖数据库连接与查询。
+
+#### 阻塞、文件与 Skill
+
+阻塞模型复用现有 started/release 协议，文件写入先使用同目录临时文件再原子改名；释放本例阻塞信号放在 `finally`。Skill 模型准备复用已有缓存 TTL helper。
+
+#### 保留与范围
+
+保留 HTTP、不可变 Receipt、输入消费归属、取消后无正式消息、文件与对象字节等独立业务断言。
 
 范围仅为 P0、P1：不改变产品 API、持久状态机、权限、工作流、套件选择或测试运行器。验证使用独立 Compose project、数据库、Redis、对象存储和数据子目录，复用现有 Cube 节点与正式模板。
 

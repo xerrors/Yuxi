@@ -1,5 +1,9 @@
 # 工具执行前刷新 Skill 授权快照
 
+## 简介
+
+Skill 撤权后 present_artifacts 仍在真实 worker E2E 中执行成功，违反执行前按当前授权筛选工具的契约。当时让 awrap_tool_call 在判断 tool_allowed 前复查身份、资源选择和 Skill 快照，代价是每次工具调用多一次快照查询，文件投影仍不随之重建。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/middlewares/authorization.py

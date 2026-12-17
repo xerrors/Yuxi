@@ -1,5 +1,9 @@
 # Milvus 日志轮转与 CPU 上界
 
+## 简介
+
+开发栈的 milvus 容器日志累计 4.49GB，把根分区写满，而 Compose 里的 MILVUS_LOG_LEVEL 是从未生效的死配置。当时删掉它，给 milvus 和 etcd 启用日志轮转，只给 milvus 设 CPU 上界，不设内存硬上界，因为内存随知识库数据量增长。代价是要重建容器并手工清理旧日志。
+
 状态：implemented
 类型：bug-fix
 Owner：docker-compose.yml

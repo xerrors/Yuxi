@@ -1,5 +1,9 @@
 # 知识库模块按文件行为等价优化
 
+## 简介
+
+knowledge 模块长期增量演化，主入口沉在文件底部，内部辅助穿插在公开方法之间，还有死代码和双源常量，单遍扫过容易遗漏。改为对全部 78 个文件逐文件做行为等价的整理，大文件各派一个独立子智能体，死代码经全仓引用核查后删除。发现的既有行为问题本轮不修，只做记录；测试的 monkeypatch 挂点原位保留。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/knowledge/base.py

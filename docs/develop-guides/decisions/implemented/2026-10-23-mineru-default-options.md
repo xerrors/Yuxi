@@ -1,5 +1,9 @@
 # MinerU 解析后端与强度默认配置
 
+## 简介
+
+管理员无法在 OCR 设置里选择自托管 MinerU 的解析后端和强度，请求也不带强度，Hybrid 沿用上游默认值，图片与图表分析因此关闭。决定新增两个默认项，默认 Hybrid 加 medium，任务显式参数优先；只有显式选 high 才提高解析成本。这两个字段和自托管协议已由后续接入决定替代。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/documents/options.py

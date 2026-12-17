@@ -1,5 +1,9 @@
 # 前端图标库收敛
 
+## 简介
+
+前端同时依赖两套图标库，其中一套只被 8 个文件使用，功能与另一套重叠。决定改用现有图标库替换这些文件，保留局部别名，删除多余依赖和锁文件入口，组件库注册不变。代价是线宽和默认尺寸可能略有差异，GitHub 品牌图标改成了通用分支符号。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/app/layouts/AppLayout.vue

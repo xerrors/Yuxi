@@ -1,30 +1,46 @@
 # Agents 公开资源与客户端直接消费
 
+## 简介
+
+同一 Session 的创建、列表、更新和展示原先响应形状不一，接收回执盖住业务状态，HTTP 与 SSE 的 Turn 字段也不同，客户端只能自己还原旧 Thread。现在这些资源共用一个 Session 模型，持久内容分页读取，三端直接消费公开资源。公开协议直接替换，没有旧字段和兼容路径，失败转 idle 等部分已由后续决定取代。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/api/routers/public_v1/agents/schemas.py
 
 ## 问题
 
-同一 Session 的创建、列表、更新和展示操作使用不同响应形状，接收回执覆盖业务状态，HTTP 与 SSE 的 Turn 字段不同。客户端在 HTTP 边界把 Session 扩展还原为旧 Thread，增加了需要记忆和维护的解析规则。
+同一 Session 的创建、列表、更新和展示使用不同的响应形状，接收回执覆盖业务状态，HTTP 与 SSE 的 Turn 字段也不同。客户端在 HTTP 边界把 Session 扩展还原成旧 Thread，多出一套需要记忆和维护的解析规则。
 
-本记录拥有[机制对齐方案](2026-10-09-agents-api-mechanism-alignment.md)第一步已生效的资源决定，部分取代[核心子集决定](2026-10-09-agents-session-protocol.md)。配置完整快照与取消清理由[配置及取消决定](2026-10-09-agents-session-lifecycle.md)拥有；附件由[附件提交决定](2026-10-09-agents-draft-attachments.md)、分页与恢复由[查询恢复决定](2026-10-09-agents-query-recovery.md)拥有；整体验收见[对齐交付记录](../archived/2026-10-09-agents-api-delivery.md)。
+### 本记录的范围
+
+本记录拥有[机制对齐方案](2026-10-09-agents-api-mechanism-alignment.md)第一步已生效的资源决定，部分取代[核心子集决定](2026-10-09-agents-session-protocol.md)。配置完整快照与取消清理由[配置及取消决定](2026-10-09-agents-session-lifecycle.md)拥有；附件由[附件提交决定](2026-10-09-agents-draft-attachments.md)拥有；分页与恢复由[查询恢复决定](2026-10-09-agents-query-recovery.md)拥有；整体验收见[对齐交付记录](../archived/2026-10-09-agents-api-delivery.md)。
 
 ## 决策
 
-创建、详情、列表元素、POST 更新、已读、归档及 Session 相关资源读取使用同一 Session 模型；持久内容通过 Items 分页；搜索将该资源放在命中的 session 字段，匹配片段独立返回。Session 核心表达身份、Agent、工作状态和时间；Yuxi 展示、队列、等待点与归档标记显式列入扩展。创建回执放在 yuxi.receipt，事件提交返回相同回执模型。
+### 一个 Session 模型
 
-Session 的工作状态直接表达最近 Turn 的状态；是否可以继续接收输入由等待点与队列门禁决定。该状态投影由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有，取代本记录的失败转 idle 决定。取消清理中的 Turn 核心状态保持 in_progress，Yuxi cancelling 表达清理进度。HTTP Turn 与 SSE turn 使用同一核心投影，结果归属、输出、等待点、Run 和 Yuxi 用量位于扩展。首次执行时间从该 Turn 的 Run 持久事实读取，恢复不重置起点。
+创建、详情、列表元素、POST 更新、已读、归档以及 Session 相关资源读取使用同一 Session 模型。持久内容通过 Items 分页读取；搜索把该资源放在命中的 session 字段，匹配片段独立返回。
 
-模型覆盖在创建/更新使用 agent.model，在消息事件使用 yuxi.model。内部执行直接读取完整配置快照的 model；唯一配置来源由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有。更新未提供模型时保持原值，显式 null 被拒绝。
+Session 核心表达身份、Agent、工作状态和时间；Yuxi 展示、队列、等待点与归档标记显式列入扩展。创建回执放在 `yuxi.receipt`，事件提交返回相同的回执模型。
+
+### 工作状态与 Turn 投影
+
+Session 的工作状态直接表达最近 Turn 的状态；能否继续接收输入由等待点和队列门禁决定。该状态投影由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有，取代本记录的失败转 idle 决定。
+
+取消清理期间，Turn 核心状态保持 `in_progress`，Yuxi `cancelling` 表达清理进度。HTTP Turn 与 SSE turn 使用同一核心投影；结果归属、输出、等待点、Run 和 Yuxi 用量位于扩展。首次执行时间从该 Turn 的 Run 持久事实读取，恢复不会重置起点。
+
+### 模型字段
+
+模型覆盖在创建和更新时使用 `agent.model`，在消息事件中使用 `yuxi.model`。内部执行直接读取完整配置快照里的 model；唯一配置来源由[事实归一决定](2026-10-09-agents-owner-simplification.md)拥有。更新未提供模型时保持原值，显式 null 被拒绝。
 
 ### 实现方案
 
-Public schema 与 routers 拥有 HTTP 契约和字段装配；agents services/repositories 继续拥有授权、Input/Receipt、Turn/Run 和持久结果。共享 turn_core 只投影明确的 Turn、Run 与首次开始时间，不推测相邻执行结果。创建 SSE 从独立回执读取 event_id，再输出同一 Session 资源。
-
-Session repository 按授权用户、APP、创建时间与 ID 做有界 cursor 查询；service 批量读取当前工作、队列数量和活动事实，列表不逐项加载完整历史。活动时间包含每次持久 Receipt，因此聚合 steer 也推进活动；展示更新不推进活动。is_pinned 是有当前 Web 消费者的筛选，Web 独立分页取齐置顶资源并合并展示，普通列表 cursor 不受置顶、归档或创建影响。
-
-Web、CLI 与 Demo 的 API 层返回公开资源，调用方直接读取 core 和 yuxi，持久内容通过 Items 分页。产品私有“历史目录候选”继续使用自身目录 DTO。HTTP/E2E 和客户端 fixture 按新 wire 编写，保留业务断言，不通过逆向包装旧对象维持解析。
+- **契约归属。** Public schema 与 routers 拥有 HTTP 契约和字段装配；agents services/repositories 继续拥有授权、Input/Receipt、Turn/Run 和持久结果。共享 `turn_core` 只投影明确的 Turn、Run 与首次开始时间，不推测相邻执行的结果。创建 SSE 从独立回执读取 `event_id`，再输出同一 Session 资源。
+- **列表查询。** Session repository 按授权用户、APP、创建时间和 ID 做有界 cursor 查询；service 批量读取当前工作、队列数量和活动事实，列表不逐项加载完整历史。
+- **活动时间。** 活动时间包含每次持久 Receipt，所以聚合 steer 也会推进活动；展示更新不推进活动。
+- **置顶。** `is_pinned` 是有当前 Web 消费者的筛选。Web 独立分页取齐置顶资源并合并展示，普通列表 cursor 不受置顶、归档或创建影响。
+- **三端。** Web、CLI 与 Demo 的 API 层返回公开资源，调用方直接读取 core 和 yuxi，持久内容通过 Items 分页。产品私有的“历史目录候选”继续使用自身目录 DTO。HTTP/E2E 和客户端 fixture 按新 wire 编写，保留业务断言，不通过逆向包装旧对象维持解析。
 
 ## 替代方案
 

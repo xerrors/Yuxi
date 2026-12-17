@@ -1,5 +1,9 @@
 # 知识库文件类型图例恢复单行显示
 
+## 简介
+
+文件类型达到 5 类时图例拆成两列，名称与数量、占比分两行并隐藏数量，读者会把第二行误读成独立条目。图例每项已恢复“色块、名称、数量、占比”单行，容器宽度小于 400px 用单列，不小于 400px 用两列，名称仍保留省略号和 `title`。窄卡片因此变高，最多 8 行。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/dashboard/ui/KnowledgeStatsComponent.vue

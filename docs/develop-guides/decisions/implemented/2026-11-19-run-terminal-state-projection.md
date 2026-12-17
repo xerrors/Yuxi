@@ -1,12 +1,23 @@
 # Run 终态状态投影持久化
 
+## 简介
+
+打开会话时 `/state` 都要反序列化整条 checkpoint，多人同时看历史会话时，这是首屏延迟和 API 进程 CPU 的主要来源，而面板只用警告、产物和 token 用量。Run 终态时把面板要读的状态存进 `sessions.agent_state_view`，checkpoint 版本一致就复用，否则退回全量读取并补写。代价是新增面板通道要同步通道常量和逐键守卫，API、worker 与 app-init 都会校验数据库版本，存量库须先升级才能启动。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/checkpoint_state.py
 
 ## 问题
 
-`GET /api/v1/agents/sessions/{id}/state` 每次打开会话都反序列化全量 LangGraph checkpoint；多用户并发打开历史会话时，这是首屏延迟与 API 进程突发 CPU 的主要来源之一。面板真正消费的状态通道只有 `warnings`、`artifacts` 和 `token_usage`，与 checkpoint 中的消息、文件和工具状态全量相比小数个数量级；主动压缩在同一 Run 下产生新 checkpoint。按 Run ID 识别投影时，迟到的回填可以覆盖压缩后的投影，刷新失败也会使后续读取继续看到旧用量。
+`GET /api/v1/agents/sessions/{id}/state` 每次打开会话都反序列化全量 LangGraph checkpoint。多用户并发打开历史会话时，这是首屏延迟与 API 进程突发 CPU 的主要来源之一。
+
+面板真正消费的状态通道只有 `warnings`、`artifacts` 和 `token_usage`，与 checkpoint 中的消息、文件和工具状态相比小几个数量级。主动压缩又会在同一 Run 下产生新 checkpoint。
+
+由此带来两个风险：
+
+- 按 Run ID 识别投影时，迟到的回填可以覆盖压缩后的投影。
+- 刷新失败会使后续读取继续看到旧用量。
 
 ## 决策
 
@@ -14,12 +25,30 @@ Owner：backend/yuxi/modules/agents/services/checkpoint_state.py
 
 ### 实现方案
 
+**存储**
+
 - `sessions.agent_state_view`（JSONB）进入 ORM metadata。空库初始化创建此列，正式版数据库升级在登记 business 3 的同一事务补齐此列。[数据库升级](../../../advanced/deployment.md#_3-数据库与文件目录)
 - 载荷包含 `values`、来源 `checkpoint_id`、Run 归属及可选的中断载荷。通道集固定为 `AGENT_STATE_PROJECTION_CHANNELS`，写入前按 `extract_agent_state` 的默认形态归一。
-- `agents/state_projection.py` 负责状态与等待点的载荷转换。读取和执行服务共用该转换；读取服务负责查询和投影持久化，执行服务在终态提交后传入内存快照。
-- Thread 作用域和终态 Run 条件通过后，快路径只查询最新根 checkpoint 的 ID，查询可利用现有主键索引。版本一致时复用投影。其余情况先结束请求级读事务，再读取完整 checkpoint。最新 Run 已终态且存在 checkpoint 时允许惰性回填。升级时新增的空投影也通过该路径构建。
-- Run 终态钩子复用内存快照的值和版本，在结算提交后写入。主动压缩刷新和 `/state` 懒回填各自在一次 checkpoint 读取中取得值与版本。三条写入路径失败时告警，后续读取仍按 checkpoint 版本判断。
-- `SessionRepository.save_agent_state_view` 以 checkpoint 的排序拒绝迟到旧值，只更新未删除会话的投影并保留 `updated_at`，以免回填改变排序和活跃统计。`/state` 先完成响应组装，再写入投影，因此写入失败后可以返回已读到的状态和协作关系。中断响应仍按既有 Turn、waitpoint 和 Run 的绑定关系校验。
+
+**读写分工**
+
+`agents/state_projection.py` 负责状态与等待点的载荷转换。读取和执行服务共用该转换：读取服务负责查询和投影持久化，执行服务在终态提交后传入内存快照。
+
+**快慢路径**
+
+- Thread 作用域和终态 Run 条件通过后，快路径只查询最新根 checkpoint 的 ID，查询可利用现有主键索引；版本一致时复用投影。
+- 其余情况先结束请求级读事务，再读取完整 checkpoint。
+- 最新 Run 已终态且存在 checkpoint 时允许惰性回填。升级时新增的空投影也通过该路径构建。
+
+**写入路径**
+
+- Run 终态钩子复用内存快照的值和版本，在结算提交后写入。
+- 主动压缩刷新和 `/state` 懒回填各自在一次 checkpoint 读取中取得值与版本。
+- 三条写入路径失败时告警，后续读取仍按 checkpoint 版本判断。
+
+**写入约束**
+
+`SessionRepository.save_agent_state_view` 以 checkpoint 的排序拒绝迟到旧值，只更新未删除会话的投影并保留 `updated_at`，以免回填改变排序和活跃统计。`/state` 先完成响应组装，再写入投影，因此写入失败后可以返回已读到的状态和协作关系。中断响应仍按既有 Turn、waitpoint 和 Run 的绑定关系校验。
 
 ## 替代方案
 

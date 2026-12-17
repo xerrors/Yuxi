@@ -1,5 +1,9 @@
 # 智能助手预加载对话组件与知识库技能
 
+## 简介
+
+智能助手需要首轮就带上对话组件和知识库技能的完整说明。默认助手预设的 preload_skills 固定为内置标识 chat-widgets 与 knowledge-base，Skills 范围仍按访问权限解析；只给新记录写默认值，已有配置保留用户选择，通用 Chatbot 的空预加载不变。代价是首轮提示变长、授权的依赖工具提前开放，已有部署要手动补选这两项。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/presets/default_chatbot.py

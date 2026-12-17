@@ -1,5 +1,9 @@
 # 定时任务卡片与管理页头
 
+## 简介
+
+定时任务要搜索、刷新和新建入口，选中后还要同时看列表和详情。页头控件集中到 `AgentManageHeader`，任务摘要和计划复用卡片与网格组件展示，选中后把同一筛选结果换成紧凑列表交给详情区。保存才写入计划，暂停与立即运行只作用于已保存的计划并保留草稿；窄内容区优先显示详情，详情一侧不再放卡片。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/modules/agents/ui/ScheduledAgents.vue

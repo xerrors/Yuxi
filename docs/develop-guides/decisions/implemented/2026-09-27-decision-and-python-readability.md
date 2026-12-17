@@ -1,5 +1,9 @@
 # 决策方案与 Python 阅读顺序
 
+## 简介
+
+决策记录过去常只留原则，Reviewer 无法审查实现方案；旧 Python 文件的布局又会让新增代码继续违反向下规则。现在提案或决策节要写简明的实现方案，向下规则只约束新增或实质修改的代码，并允许提取单次调用的 helper。限制：历史记录和旧代码不批量改写；方案质量由 Review 判断，机械检查只看结构、链接和预算。
+
 状态：implemented
 类型：process
 Owner：docs/develop-guides/decisions/README.md

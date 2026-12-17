@@ -1,5 +1,9 @@
 # 执行授权刷新与 Skill 文件投影分级
 
+## 简介
+
+授权中间件在模型调用前后和每次工具调用都做完整刷新，最重的是重建 Skill 文件，一轮会重复 N+2 次几乎相同的工作。改为分两级：模型轮次同步 Skill 文件，工具调用只复查身份、刷新资源配置与运行快照，并解析 MCP 策略。代价是等待期间被撤销的 Skill 文件，在下一次模型请求同步前仍可能被通用文件工具读取。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/middlewares/authorization.py

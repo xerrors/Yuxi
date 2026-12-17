@@ -1,30 +1,66 @@
 # Agents 会话配置与等待取消
 
+## 简介
+
+会话进行中，Agent 定义被修改，同一会话或已排队的输入就可能跟着变。原因是普通输入只保存模型和审批模式，提示词、资源选择和执行限制要到 worker 启动时才读取 Agent 定义。
+
+现在 Session 创建时保存一份完整配置快照，每个 Input 被接收时再冻结一份；之后更新配置只影响新接收的输入。取消等待中的轮次时，先合入已完成的工具结果，再补取消消息，已经算出的结果不会丢。
+
+代价是存储增加；取消分三个持久提交点，每个点之后失联都要能重试。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/services/inputs.py
 
 ## 问题
 
-普通输入只保存模型和审批模式，提示词、资源选择与执行限制在 worker 启动时读取 Agent 定义。同一会话或已排队输入因此可能随外部配置变化。并行工具等待的取消清理假定末条消息为 AIMessage，并可能丢弃尚在 pending writes 中的已完成工具结果。
+普通输入只保存模型和审批模式，提示词、资源选择和执行限制在 worker 启动时读取 Agent 定义。同一会话或已排队输入因此可能随外部配置变化。
 
-本记录拥有[机制对齐方案](2026-10-09-agents-api-mechanism-alignment.md)第 2 步的配置与取消决定，补充[公开资源决定](2026-10-09-agents-resource-contract.md)。附件/OCR 与分页恢复分别由[附件提交决定](2026-10-09-agents-draft-attachments.md)、[查询恢复决定](2026-10-09-agents-query-recovery.md)拥有；整体验收见[对齐交付记录](../archived/2026-10-09-agents-api-delivery.md)。
+并行工具等待的取消清理假定末条消息是 AIMessage，尚在 pending writes 里的已完成工具结果可能被丢弃。
+
+### 本记录的范围
+
+本记录拥有[机制对齐方案](2026-10-09-agents-api-mechanism-alignment.md)第 2 步的配置与取消决定，补充[公开资源决定](2026-10-09-agents-resource-contract.md)。附件/OCR 与分页恢复分别由[附件提交决定](2026-10-09-agents-draft-attachments.md)和[查询恢复决定](2026-10-09-agents-query-recovery.md)拥有；整体验收见[对齐交付记录](../archived/2026-10-09-agents-api-delivery.md)。
 
 ## 决策
 
-Session 创建时保存完整的可配置 Agent Context 与 Schema 默认值，模型按显式值、Agent 配置和系统默认值解析。空会话也要求可用聊天模型，公开 agent.model 返回有效值。显式空白模型返回 422；模型省略保持原值，POST 更新中的 null 被拒绝。更新模型和审批模式只作用于之后接收的新输入，已保存的 Agent 或系统默认值修改不改变已有会话。
+### 配置快照
 
-接收与更新持有同一个 Session 锁。新 Input 深拷贝会话配置，原子应用 follow-up 单次模型与审批覆盖；覆盖不改写会话。活动 steer 与等待恢复使用当前 Run 配置；空闲 steer 批次保存创建时的配置。排队 Input 的完整配置保持冻结，后续消息仍遵循默认 steer、显式 FIFO 和等待点限制。
+Session 创建时保存完整的可配置 Agent Context 与 Schema 默认值，模型按显式值、Agent 配置和系统默认值解析。空会话也要求有可用的聊天模型，公开 `agent.model` 返回有效值。显式空白模型返回 422；模型省略时保持原值，POST 更新中的 null 被拒绝。
 
-快照保存资源选择意图，不保存运行身份或授权结果。worker 注入当前身份、Workdir 和 lease，重新解析资源可见性；工具副作用继续在执行边界校验权限。协作默认继承派发 Run 的实际配置，显式选择其他 Agent 时冻结目标 Context；父会话更新不改变正在派发的 Run。
+### 冻结时机
 
-等待取消先用原图 END 状态改写合入已完成节点的 pending writes、清除等待任务，再为当前 AI 未配对的调用补齐取消 ToolMessage，最后清除状态改写触发的任务。完成检测只读取当前 AI 之后的结果，取消消息身份包含 AI 与 call ID。已完成消息和其他业务增量保留。任一持久提交后失联均可重试；清理不执行模型或工具，失败保持 cancelling，由恢复扫描继续处理。清理完成后才写 cancelled，最终结果仍由目标 Turn 的 result_run_id 拥有。
+接收与更新持有同一个 Session 锁。新 Input 深拷贝会话配置，原子应用 follow-up 的单次模型与审批覆盖；覆盖不改写会话。
+
+- 活动 steer 与等待恢复使用当前 Run 的配置。
+- 空闲 steer 批次保存创建时的配置。
+- 排队 Input 的完整配置保持冻结；后续消息仍遵循默认 steer、显式 FIFO 和等待点限制。
+
+更新模型和审批模式只作用于之后接收的新输入；已保存的 Agent 或系统默认值被修改，不改变已有会话。
+
+### 快照不保存什么
+
+快照保存资源选择意图，不保存运行身份或授权结果。worker 注入当前身份、Workdir 和 lease，重新解析资源可见性；工具副作用继续在执行边界校验权限。
+
+协作默认继承派发 Run 的实际配置；显式选择其他 Agent 时冻结目标 Context；父会话更新不改变正在派发的 Run。
+
+### 取消等待的清理顺序
+
+1. 用原图 END 状态改写，合入已完成节点的 pending writes，清除等待任务。
+2. 为当前 AI 未配对的调用补齐取消 ToolMessage。
+3. 清除状态改写触发的任务。
+
+完成检测只读取当前 AI 之后的结果，取消消息身份包含 AI 与 call ID。已完成的消息和其他业务增量保留。
+
+清理不执行模型或工具。任一持久提交后失联都可以重试；失败保持 cancelling，由恢复扫描继续处理。清理完成后才写 cancelled，最终结果仍由目标 Turn 的 `result_run_id` 拥有。
 
 ### 实现方案
 
-input_config 解析声明配置和默认值，Session 的既有 config_snapshot JSON 列保存会话值，Input/Run payload 保存完整 context_snapshot。inputs 拥有原子接收，threads 拥有会话锁内更新，preparation 消费冻结配置并装配当前执行资源。scheduler 继续在事务提交后派发；Receipt 幂等重放保留原 Input 与消费归属。
-
-turns 的取消用例调用原拓扑的 checkpoint-only 图，仅使用状态 API。三次状态提交分别拥有 pending writes 合入、缺失结果补齐和任务清空，真实 reducer 与崩溃重试测试证明结果没有丢失或重复。公开适配层只投影有效模型和审批值，完整 Context 不进入公开资源；Web、CLI 与 Demo 继续直接消费 agent.model 和 yuxi 配置。
+- `input_config` 解析声明配置和默认值；Session 的既有 `config_snapshot` JSON 列保存会话值，Input/Run payload 保存完整 `context_snapshot`。
+- inputs 拥有原子接收，threads 拥有会话锁内更新，preparation 消费冻结配置并装配当前执行资源。
+- scheduler 继续在事务提交后派发；Receipt 幂等重放保留原 Input 与消费归属。
+- turns 的取消用例调用原拓扑的 checkpoint-only 图，仅使用状态 API。三次状态提交分别拥有 pending writes 合入、缺失结果补齐和任务清空；真实 reducer 与崩溃重试测试证明结果没有丢失或重复。
+- 公开适配层只投影有效模型和审批值，完整 Context 不进入公开资源；Web、CLI 与 Demo 继续直接消费 `agent.model` 和 yuxi 配置。
 
 ## 替代方案
 
@@ -35,9 +71,13 @@ turns 的取消用例调用原拓扑的 checkpoint-only 图，仅使用状态 AP
 
 ## 后果
 
-复用已有 JSON 列与 payload，无新增表、状态或迁移。Session 和每个 Input 保存一份可配置 Context，增加提示词与配置的存储；资源内容、凭据和授权不被固化。已有会话要更换模型或审批模式需显式更新，其他不受支持的官方配置字段继续拒绝。
+**存储。** 复用已有 JSON 列与 payload，没有新增表、状态或迁移。Session 和每个 Input 各保存一份可配置 Context，提示词与配置的存储增加；资源内容、凭据和授权不被固化。
 
-取消维护有三个持久提交点，其崩溃恢复由同一个 cancelling Owner 负责。动态工作区提示、资源权限和文件内容继续在执行边界生效，配置快照不承诺外部模型或工具字节永久不变。
+**更新已有会话。** 已有会话要更换模型或审批模式必须显式更新；其他不受支持的官方配置字段继续拒绝。
+
+**取消的崩溃恢复。** 取消维护有三个持久提交点，崩溃恢复由同一个 cancelling Owner 负责。
+
+**执行边界。** 动态工作区提示、资源权限和文件内容继续在执行边界生效；配置快照不承诺外部模型或工具字节永久不变。
 
 ## 验证
 

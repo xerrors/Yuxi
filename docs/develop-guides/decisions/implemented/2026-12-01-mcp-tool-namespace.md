@@ -1,12 +1,18 @@
 # 外部 MCP 工具的模型名称
 
+## 简介
+
+模型按名称选工具，直连连接器、插件和文件中间件可能声明同名工具，用原名登记会让聊天构图失败或插件无法激活。管理员添加的连接器分到稳定的模型名，按调用记录来源，执行前核对，不匹配就返回工具错误让模型重选。其他外部工具名不受连接器增删和开关影响；代价是别名变长、历史 Skill 写死的名字要改，来源记录也不冻结配置。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/extensions/tools/runtime.py
 
 ## 问题
 
-模型按名称选择工具。直接选择的连接器与运行中激活的插件可以声明同名工具，文件中间件也提供 `edit_file`。使用原名登记会让普通聊天构图失败，或者让插件无法激活。本决定接替[运行图的工具身份与 checkpoint 拓扑](./2026-11-05-runtime-checkpoint-boundaries.md)中的工具重名处理，并更新[基础工具授权](./2026-10-11-feedback-web-and-base-tools.md)和[知识库 MCP 委托](./2026-10-24-knowledge-domain-mcp-ownership.md)的装配边界。
+模型按名称选择工具。直接选择的连接器与运行中激活的插件可以声明同名工具，文件中间件也提供 `edit_file`。一旦出现重名，用原名登记会让普通聊天构图失败，或者让插件无法激活。
+
+本决定接替[运行图的工具身份与 checkpoint 拓扑](./2026-11-05-runtime-checkpoint-boundaries.md)中的工具重名处理，并更新[基础工具授权](./2026-10-11-feedback-web-and-base-tools.md)和[知识库 MCP 委托](./2026-10-24-knowledge-domain-mcp-ownership.md)的装配边界。
 
 ## 决策
 

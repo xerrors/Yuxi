@@ -1,5 +1,9 @@
 # 图表字段引用契约与错误定位
 
+## 简介
+
+Chart 的 xAxis 常被当成坐标轴类型，实际要引用每条 data 记录里的字符串列；模型改了列名却保留模板值就生成无效图表，报错还把原因说成最多 60 行。解析器按 series 和 data 的实际失败位置指出条目、字段和原因，并在 chat-widgets Skill 里写明字段引用规则。这套输入格式已被统一行列协议取代。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/shared/lib/chatWidgets.js

@@ -1,5 +1,9 @@
 # 缩短 CI 反馈时间并统一拓扑准备
 
+## 简介
+
+完整 CI 约 30 分钟，各作业重复的拓扑准备容易漂移，沙盒隔离却构建了全部镜像。现在拆成五个并行作业，抽出共享的拓扑准备动作，沙盒作业只构建沙盒镜像，PowerShell 安全检查并入信任工作流。总运行分钟数上升，测试报告按作业分别上传，依赖旧位置的外部消费者需要调整。
+
 状态：implemented
 类型：testing
 Owner：.github/workflows/system-tests.yml
@@ -14,6 +18,8 @@ CI 在保留完整测试集合、真实服务边界和失败传播的前提下�
 
 ### 实现方案
 
+**作业拆分**
+
 [系统工作流](https://github.com/xerrors/Yuxi/blob/main/.github/workflows/system-tests.yml)按耗时和隔离需求运行五个并行 job：
 
 | job | 职责与运行边界 |
@@ -24,13 +30,25 @@ CI 在保留完整测试集合、真实服务边界和失败传播的前提下�
 | `runtime-contracts` | 在独立拓扑执行运行时契约、权限、Knowledge 开关、OCR 与 web 工具验证；附件 HTTP 和专属 Skill E2E 同样消费共享模型重放 |
 | `sandbox-isolation` | 在宿主验证真实容器隔离，只构建 sandbox 镜像，不启动 Compose 拓扑 |
 
+**测试入口与共享重放**
+
 [测试入口](https://github.com/xerrors/Yuxi/blob/main/backend/test/run_tests.sh)拥有确定性 E2E 集合，`e2e-cooperation` 与 `e2e-core` 的并集等于 `e2e`，保留本地完整运行入口。三个消费共享模型重放的 job 各自启动重放；运行时契约 job 先验证 Knowledge 开关，再启动重放，最后启动 web 工具叠加拓扑，避免重建 API 容器打断仍在使用的重放。每个 job 的环境准备生成独立临时加密密钥，API 与 worker 共用同一份。最终 `result` 要求五个 job 全部成功；job 成功不证明 pytest 内没有 skip。
 
-[共享拓扑 action](https://github.com/xerrors/Yuxi/blob/main/.github/actions/prepare-topology/action.yml)封装 Buildx、环境准备、分镜像缓存恢复、构建与成功后的缓存保存。四个拓扑 job 使用完整构建，沙盒 job 显式传入 `sandbox-only: 'true'`，仅使用 sandbox 构建和缓存。挂载准备与服务启动仍由各 job 拥有。动作内容与 job 接线分别受守卫约束，保持“准备 → 构建 → 缓存保存”及“共享动作 → 挂载准备 → Compose 启动”的顺序，并拒绝拓扑 job 误传 `sandbox-only`。动作路径纳入系统测试的 push 触发范围。
+**共享拓扑 action**
+
+[共享拓扑 action](https://github.com/xerrors/Yuxi/blob/main/.github/actions/prepare-topology/action.yml)封装 Buildx、环境准备、分镜像缓存恢复、构建与成功后的缓存保存。四个拓扑 job 使用完整构建，沙盒 job 显式传入 `sandbox-only: 'true'`，仅使用 sandbox 构建和缓存。挂载准备与服务启动仍由各 job 拥有。
+
+动作内容与 job 接线分别受守卫约束，保持“准备 → 构建 → 缓存保存”及“共享动作 → 挂载准备 → Compose 启动”的顺序，并拒绝拓扑 job 误传 `sandbox-only`。动作路径纳入系统测试的 push 触发范围。
+
+**前端**
 
 [前端包配置](https://github.com/xerrors/Yuxi/blob/main/frontend/package.json)以两个文件进程运行完整 Node 测试，沿用独立 Vite 临时缓存；前端 workflow 分别显示 lint、unit、build 步骤，保留原有执行顺序与失败阻断。Ruff 检出只取所需历史。
 
+**信任工作流**
+
 [信任工作流](https://github.com/xerrors/Yuxi/blob/main/.github/workflows/trust.yml)在 Ubuntu 的 pwsh 中运行初始化安全契约；Backend Unit Tests 不再包含 Windows job，工程契约入口登记与初始化配置测试同步归属。此决定取代 [Container 默认部署](2026-10-28-container-default-deployment.md)中将该契约交给 Backend Unit Tests Windows job 的声明。
+
+**真实供应商探针**
 
 [真实供应商探针](https://github.com/xerrors/Yuxi/blob/main/.github/workflows/real-provider-probe.yml)使用临时托管执行器、container 沙盒和默认知识能力所需的完整拓扑，保持手动触发与供应商密钥准入。Cube 兼容性由已有独立探针验证，不放宽 self-hosted 保护。
 

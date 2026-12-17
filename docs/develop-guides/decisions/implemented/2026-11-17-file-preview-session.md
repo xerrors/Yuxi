@@ -1,5 +1,11 @@
 # 文件预览资源归属
 
+## 简介
+
+切换 Thread 或身份后，迟到的文件读取会把旧资源重新挂回当前会话的预览。会话工作区和 AgentPanel 各自维护文件标签、缓存与对象 URL，同一套释放逻辑有两份。
+
+文件标签和缓存改由 workspace 的 `filePreviewSession` 统一管理：删除时先撤销 cache entry 所有权，再释放对象 URL；迟到的请求必须仍持有原来的 loading entry 才能发布，否则回收自己生成的 URL。AgentPanel 仍负责实际文件读取、目录刷新和预览展示。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/workspace/model/filePreviewSession.js

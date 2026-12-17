@@ -1,5 +1,9 @@
 # 知识库 URL 导入失败原因
 
+## 简介
+
+URL 导入在白名单未配置时返回 400 字符串 detail，网页请求层把它替换成“请求参数错误”，管理员分不清未启用、域名不允许和抓取失败。抓取器已改用现有 `InvalidOperationError` 和业务 code/message detail，URL 校验器和抓取器各自给出公开原因，网络与未知异常只返回固定消息，原始异常留在日志。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/utils/url_fetcher.py

@@ -1,18 +1,24 @@
 # 前端应用与业务模块主干
 
+## 简介
+
+前端页面、组件、状态和工具原先按技术种类堆放，智能体页面同时管路由、选择和配置弹窗，各入口的依赖和失败边界难以维护。现在装配、布局和路由归 app，路由入口归 pages，业务界面、状态和逻辑按领域归 modules，通用部分归 shared，接口仍集中在 HTTP 层。旧分类目录和入口已移除，原有功能不变。
+
 状态：implemented
 类型：architecture
 Owner：frontend/src/app/main.js
 
 ## 问题
 
-页面、业务组件、状态和通用工具按技术种类集中堆放，AgentView 同时管理路由、智能体选择和配置弹窗；根组件与访问守卫参与业务初始化，不同入口的依赖和失败边界难以维护。
+页面、业务组件、状态和通用工具按技术种类集中堆放。AgentView 同时管理路由、智能体选择和配置弹窗，根组件与访问守卫参与业务初始化。
+
+结果是不同入口的依赖和失败边界难以维护：改一个页面要同时理解装配、路由和业务状态，出问题时也不容易判断边界在哪一层。
 
 ## 决策
 
 ### 实现方案
 
-应用装配、布局和路由归属 app，路由入口归属 pages，业务 UI、状态和逻辑按实际领域归属 modules，通用 UI 和工具归属 shared。API 保留集中 HTTP 边界。旧技术分类目录和入口已移除，源码、动态入口、测试与 active 文档引用指向实际 Owner；历史归档保留其快照。
+**归属划分。** 应用装配、布局和路由归属 app，路由入口归属 pages，业务 UI、状态和逻辑按实际领域归属 modules，通用 UI 和工具归属 shared。API 保留集中 HTTP 边界。旧技术分类目录和入口已移除，源码、动态入口、测试与 active 文档引用指向实际 Owner；历史归档保留其快照。
 
 | Owner | 职责与运行链路 |
 |---|---|
@@ -25,13 +31,27 @@ Owner：frontend/src/app/main.js
 | frontend/eslint-boundaries.js | 检查别名、相对路径、/src 路径和静态动态导入的目标；modules 禁止引用 app/pages，shared 禁止引用业务层与 API，旧分类入口被拒绝 |
 | frontend/tsconfig.json、frontend/package.json | 新 TypeScript 核心经 strict tsc 检查，生产 build 先执行 typecheck |
 
-领域模块的 ui 保存界面，model 保存状态、composable 与领域转换。目录归属覆盖 session、agents、projects、workspace、knowledge、extensions、identity、settings、tasks、dashboard。跨领域的现有真实 consumer 保留直接引用；统一 public entry、共享 Thread Session、纯消息投影、ThreadSession 与 SessionComposer 的新契约由[完整重构提案](../proposed/2026-09-30-agent-view-frontend-refactor.md)继续收敛。
+**领域模块内部。** 领域模块的 ui 保存界面，model 保存状态、composable 与领域转换。目录归属覆盖 session、agents、projects、workspace、knowledge、extensions、identity、settings、tasks、dashboard。跨领域的现有真实 consumer 保留直接引用；统一 public entry、共享 Thread Session、纯消息投影、ThreadSession 与 SessionComposer 的新契约由[完整重构提案](../proposed/2026-09-30-agent-view-frontend-refactor.md)继续收敛。
 
-会话模块直接消费当前 Public Thread API：History 返回 thread/runs/items，SSE data 是公开事件，公开 item reducer 按 event_id 去重并保护已结束内容块，显示平滑只改变 displayText。SSE 恢复等待快照处理结束再消费后续事件，游标保存后端原值。输入和取消遵循 agent.session.input.*，业务选项位于 yuxi；消息通过 mode 指定执行方式，steer 的目标 Turn 由后端确定并沿用执行配置，客户端不提交消息 turn_id。协议与 Schema 的唯一约束由[公开事件决策](./2026-09-30-langgraph-agents-events.md)及后端 Owner 拥有。
+**会话协议。** 会话模块直接消费当前 Public Thread API。
 
-子任务拥有独立 Thread/Turn/Run。子详情先从指定 Run 定位自己的 Turn，再读取等待点与恢复结果；父会话提供的状态读取和审批入口与子详情一起装配。父完成不停止子任务观察，审批绑定可见子 Thread 的真实 waitpoint。子订阅在断流或 resync 回读到 waiting 时也恢复问答或审批，不能要求重开面板才显示。共享 Thread Session 和自洽阅读组件属于完整提案的后续阶段，当前父子状态提供仍由 SessionWorkspace 拥有。
+- History 返回 thread/runs/items。
+- SSE data 是公开事件。公开 item reducer 按 event_id 去重并保护已结束内容块，显示平滑只改变 displayText。
+- SSE 恢复等待快照处理结束再消费后续事件，游标保存后端原值。
+- 输入和取消遵循 `agent.session.input.*`，业务选项位于 yuxi。
+- 消息通过 mode 指定执行方式。steer 的目标 Turn 由后端确定并沿用执行配置，客户端不提交消息 turn_id。
 
-TypeScript 使用 6.0.x，与当前 parser 的[官方支持范围](https://typescript-eslint.io/users/dependency-versions/)一致。strict 目前覆盖新增 TypeScript 核心；既有 JavaScript 与 SFC 的全量转换和 vue-tsc 检查仍属于完整提案的后续阶段。
+协议与 Schema 的唯一约束由[公开事件决策](./2026-09-30-langgraph-agents-events.md)及后端 Owner 拥有。
+
+**子任务。** 子任务拥有独立 Thread/Turn/Run。
+
+- 子详情先从指定 Run 定位自己的 Turn，再读取等待点与恢复结果；父会话提供的状态读取和审批入口与子详情一起装配。
+- 父完成不停止子任务观察，审批绑定可见子 Thread 的真实 waitpoint。
+- 子订阅在断流或 resync 回读到 waiting 时也恢复问答或审批，不能要求重开面板才显示。
+
+共享 Thread Session 和自洽阅读组件属于完整提案的后续阶段，当前父子状态提供仍由 SessionWorkspace 拥有。
+
+**TypeScript。** TypeScript 使用 6.0.x，与当前 parser 的[官方支持范围](https://typescript-eslint.io/users/dependency-versions/)一致。strict 目前覆盖新增 TypeScript 核心；既有 JavaScript 与 SFC 的全量转换和 vue-tsc 检查仍属于完整提案的后续阶段。
 
 ## 替代方案
 
@@ -39,9 +59,11 @@ TypeScript 使用 6.0.x，与当前 parser 的[官方支持范围](https://types
 
 ## 后果
 
-业务文件有明确归属，页面通过可测试的串行协调器适配路由。并发初始化的等待结果属于 Agent store，身份重置后的旧读取不得回填当前状态。目录迁移覆盖全部前端入口，原有用户功能与当前公开事件、独立子 Turn、FIFO 和 SSE 恢复契约共同作为约束。前端与匹配协议及 Schema 的后端组合运行，开发与生产镜像从冻结锁文件安装 TypeScript/parser 等依赖。
-
-前端在独立工作树运行，通过隔离环境的当前 API 检查界面。450px 的应用最小宽度仍由现有布局与样式拥有；390px 视口下页面宽度为 450px，与原工作区的直接 DOM 对照一致。窄屏布局优化属于后续界面设计，不能把本阶段截图当作完整移动端适配。
+- 业务文件有明确归属，页面通过可测试的串行协调器适配路由。
+- 并发初始化的等待结果属于 Agent store，身份重置后的旧读取不得回填当前状态。
+- 目录迁移覆盖全部前端入口。原有用户功能与当前公开事件、独立子 Turn、FIFO 和 SSE 恢复契约共同作为约束。
+- 前端与匹配协议及 Schema 的后端组合运行，开发与生产镜像从冻结锁文件安装 TypeScript/parser 等依赖。
+- 前端在独立工作树运行，通过隔离环境的当前 API 检查界面。450px 的应用最小宽度仍由现有布局与样式拥有；390px 视口下页面宽度为 450px，与原工作区的直接 DOM 对照一致。窄屏布局优化属于后续界面设计，不能把本阶段截图当作完整移动端适配。
 
 ## 验证
 

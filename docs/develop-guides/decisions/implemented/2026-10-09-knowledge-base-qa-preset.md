@@ -1,5 +1,9 @@
 # 知识库问答预置角色
 
+## 简介
+
+用户想直接选用预加载知识库技能的问答智能体，以前只能手工配置。决定新增内置角色知识库问答，复用现有对话智能体并预加载知识库技能，默认提示词、知识库选择和授权沿用现有运行时。已有同名配置不会被覆盖，问答效果不由配置测试证明。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/presets/knowledge_base_qa.py

@@ -1,5 +1,9 @@
 # 收敛本地开发与初始化入口
 
+## 简介
+
+`reset` 把删除 Compose 状态目录和创建固定密码测试账号绑在一起，`verify-trust` 重复封装已有工程检查，造数脚本及其挂载、Langfuse 上传脚本没有消费者，前端还有多条 Vite 启动命令。Makefile 只留启动、停机、日志、格式化、lint、单测和审计入口，初始化改走网页管理员和 CI 的初始化接口，开发 Compose 与宿主共用 `pnpm run dev`。仓库外直接调用旧目标、脚本或 Vite 别名的流程要改用现有入口。
+
 状态：implemented
 类型：simplification
 Owner：Makefile

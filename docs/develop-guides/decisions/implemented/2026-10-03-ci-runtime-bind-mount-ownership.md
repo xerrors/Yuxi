@@ -1,5 +1,9 @@
 # CI 运行目录的非 root 所有权
 
+## 简介
+
+干净 runner 上 Docker 自动创建的挂载根目录归 root，普通身份的服务建不出技能同步目录，启动失败。决定在镜像构建后、首次启动前，用一次性 root 容器把三个挂载根目录改成运行身份所有，失败就阻止启动。长期进程仍非 root，开发和生产部署不自动修复归属。
+
 状态：implemented
 类型：bug-fix
 Owner：.github/workflows/system-tests.yml

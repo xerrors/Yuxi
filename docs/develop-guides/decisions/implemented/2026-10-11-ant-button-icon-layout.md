@@ -1,12 +1,18 @@
 # Ant Design 按钮统一图标布局
 
+## 简介
+
+页面上的 Ant Design 按钮只要用 Lucide 图标，图标和文字就挤在一起，因为间距规则只识别 Ant 自带图标；已有按钮又各自写了 gap 或依赖 Ant 原生 margin，两套写法并存。决定在共享样式里统一所有 Ant 按钮的居中布局和 8px 图文间距，并清掉重复的外边距。按钮的业务布局和显式尺寸仍由调用方决定，禁用和加载行为不变。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/assets/css/antd.less
 
 ## 问题
 
-Ant Design Vue 4 的按钮间距选择器识别 `.anticon`，Lucide 的 SVG 使用 `.lucide`。未添加局部 flex 样式的按钮缺少图文间距，现有按钮又分别使用 gap 与 Ant 原生 margin，无法统一对齐。
+Ant Design Vue 4 用 `.anticon` 选择器给图标加间距，Lucide 的 SVG 类名是 `.lucide`，选不中。所以只有带 Ant 原生图标的按钮有图文间距，换成 Lucide 图标的按钮只要没写局部 flex 样式，图标和文字就贴在一起。
+
+项目里已有的按钮又分别靠 gap 和 Ant 原生 margin 控制间距，两种写法混用，对齐无法统一。
 
 ## 决策
 

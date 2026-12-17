@@ -1,5 +1,9 @@
 # 应用共享初始化与运行进程分离
 
+## 简介
+
+API 和 worker 启动时各自同步配置、内置 MCP 与 Skills，共享内容的写入没有统一完成点。现在由一个初始化进程在数据库锁内顺序完成这些同步，API 和 worker 等它成功后再启动。同步不保证原子性，失败后修正重跑。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/bootstrap/app.py

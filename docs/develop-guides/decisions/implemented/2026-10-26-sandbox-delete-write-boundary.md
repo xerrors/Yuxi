@@ -1,12 +1,20 @@
 # Sandbox 删除收进与写入同界，并钉住异步文件工具的原生委托
 
+## 简介
+
+删除没有像读、写、编辑那样走本类实现，落到了基类的沙箱 rm -rf，绕过只读判定，共享 Skill 也会被删掉。删除改为与写入同一套检查：路径非法或目标只读就返回稳定错误，检查通过才交给上游。模型工具仍不暴露删除；真实容器环境下的删除行为尚未验证。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/workspace_files.py
 
 ## 问题
 
-`UserSandboxBackend` 已把 `aread`/`awrite`/`aedit`/`als`/`aglob`/`agrep`/`aupload_files`/`adownload_files` 全部委托给同名同步实现（`await_io(asyncio.to_thread(...))`），同步 `write` 按工具契约覆盖、`edit` 以原始字节匹配——旧 provisioner 后端的异步遮蔽问题在新后端已不存在。但 `delete` 未覆盖，解析到 `BaseSandbox.delete` 的沙箱 `rm -rf`：共享 Skill 投影是只读挂载（`_check_writable` 拒绝写入），删除却绕过同一判定；`adelete` 由协议默认转发到同一实现。模型工具 allowlist 仍显式排除 delete，但授权应在产生副作用的执行器处 fail-closed，而不是只靠暴露面。
+`UserSandboxBackend` 已经把 `aread`/`awrite`/`aedit`/`als`/`aglob`/`agrep`/`aupload_files`/`adownload_files` 全部委托给同名同步实现（`await_io(asyncio.to_thread(...))`）；同步 `write` 按工具契约覆盖，`edit` 以原始字节匹配。旧 provisioner 后端的异步遮蔽问题在新后端已不存在。
+
+缺口只有 `delete` 一个：它没有覆盖，解析到 `BaseSandbox.delete` 的沙箱 `rm -rf`。共享 Skill 投影是只读挂载，`_check_writable` 会拒绝写入，删除却绕过了同一判定；`adelete` 由协议默认转发到同一实现。
+
+模型工具 allowlist 仍显式排除 delete，但授权应该在产生副作用的执行器处 fail-closed，不能只靠暴露面。
 
 ## 决策
 

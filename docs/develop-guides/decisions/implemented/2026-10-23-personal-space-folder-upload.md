@@ -1,5 +1,11 @@
 # 个人空间文件夹上传
 
+## 简介
+
+个人空间此前只能多选文件上传，目录层级会丢失，而知识库已经单独支持目录上传。现在个人空间接口新增可选的 `relative_paths` 字段，服务端逐段校验并在写入前检查冲突；前端增加文件夹入口，按批上传。普通上传的行为不变。
+
+上传有三个限制：跨批没有原子性，单文件超过 20 MB 仍被 nginx 拒绝，空目录不会上传。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/workspace/services/files.py

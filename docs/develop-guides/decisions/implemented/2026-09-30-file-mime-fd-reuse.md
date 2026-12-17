@@ -1,5 +1,9 @@
 # 文件 MIME 与 fd 复制复用
 
+## 简介
+
+对象存储、知识库和文件预览各自维护媒体类型规则，工作区与共享 Skill 产物又重复实现复制和部分写入，兜底与传输限制容易漂移。决定由公共模块统一媒体类型判断，由基础设施统一有界复制和完整写入。调用方继续负责授权和清理，公共实现不授予路径权限。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/shared/files.py
@@ -12,9 +16,13 @@ MinIO、Knowledge 和 Viewer 的响应媒体类型判断各自维护后缀规则
 
 ### 实现方案
 
-`shared/files.py` 的 `detect_media_type` 拥有签名优先、Office 标准媒体类型、系统后缀识别与 fallback。MinIO 上传、Viewer 下载和 Knowledge 下载使用此入口，显式上传类型及 Knowledge 元数据类型保持优先；这些调用只传文件名，保留原有不嗅探内容的行为。预览可展示类型与 parser 的扩展名能力判断保持独立。
+**媒体类型判断。** `shared/files.py` 的 `detect_media_type` 拥有签名优先、Office 标准媒体类型、系统后缀识别与 fallback。MinIO 上传、Viewer 下载和 Knowledge 下载使用此入口；显式上传类型及 Knowledge 元数据类型保持优先。这些调用只传文件名，保留原有不嗅探内容的行为。预览可展示类型与 parser 的扩展名能力判断保持独立。
 
-`infrastructure/filesystem.py` 拥有已打开 fd 间的有界复制和完整写入。Workspace 与 Artifact 在各自授权、no-follow 普通文件打开之后调用公共复制；调用方仍拥有 fd 关闭、目标截断与失败清理。传输超限异常在基础设施定义，`workspace/errors.py` 保留当前消费者使用的导入入口，异常映射不变。复制逐块检查累计大小，单次最多读取剩余预算加一字节，源文件增长也不能绕过限额。完整写入处理短写，零进展显式失败。
+**有界复制与完整写入。** `infrastructure/filesystem.py` 拥有已打开 fd 间的有界复制和完整写入。Workspace 与 Artifact 在各自授权、no-follow 普通文件打开之后调用公共复制；调用方仍拥有 fd 关闭、目标截断与失败清理。
+
+- 传输超限异常在基础设施定义，`workspace/errors.py` 保留当前消费者使用的导入入口，异常映射不变。
+- 复制逐块检查累计大小，单次最多读取剩余预算加一字节，源文件增长也不能绕过限额。
+- 完整写入处理短写，零进展显式失败。
 
 ## 替代方案
 

@@ -1,5 +1,9 @@
 # 前端会话草稿单一 Owner
 
+## 简介
+
+线程列表和会话工作区各自创建了一份草稿 store，两份共用同一组 localStorage key，归档清理和输入框保存谁先谁后容易分叉。决定只导出一个共享草稿 store 供两处引用，创建函数只留给需要注入存储的测试和明确隔离的宿主。key、草稿切换、清理和隐私模式下的静默降级行为都不变。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/model/thread_draft.js
@@ -24,10 +28,10 @@ Owner：frontend/src/modules/session/model/thread_draft.js
 
 ## 验证
 
-旧能力不存在：`chatThreads.js` 与 `SessionWorkspace.vue` 不再调用 `createThreadDraftStore()`，仅引用 `thread_draft.js` 的共享实例。
-
-重新引入条件：只有出现不同用户/存储 scope 的明确宿主边界，且新增实例不读写当前默认 key 时，才允许通过工厂创建额外 Owner，并补充 scope 决策与测试。
-
 - `cd frontend && pnpm exec node --test test/unit/thread_draft.test.js`：Passed。
 - `cd frontend && pnpm run lint:check`：Passed。
 - `python3 scripts/verify_engineering_contracts.py`：受其他工作区的 backend bootstrap 决策记录阻塞，非本变更错误。
+
+旧能力不存在：`chatThreads.js` 与 `SessionWorkspace.vue` 不再调用 `createThreadDraftStore()`，仅引用 `thread_draft.js` 的共享实例。
+
+重新引入条件：只有出现不同用户/存储 scope 的明确宿主边界，且新增实例不读写当前默认 key 时，才允许通过工厂创建额外 Owner，并补充 scope 决策与测试。

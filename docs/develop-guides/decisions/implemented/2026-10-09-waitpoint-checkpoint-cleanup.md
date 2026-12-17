@@ -1,18 +1,26 @@
 # 等待取消的 checkpoint 清理归属
 
+## 简介
+
+取消一个正在等待的 Turn 时，业务服务要自己处理 LangGraph 节点、消息配对和 pending writes，取消用例难以阅读。决定把归属检查与业务终态提交留在 turns，把取消等待 checkpoint 的公开操作交给 runtime，并沿用原图的三阶段提交。任一阶段失败都传给调用方，业务 Turn 保持 cancelling，由现有恢复用例重试；不新增事务、状态或授权路径。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/checkpoint_cleanup.py
 
 ## 问题
 
-等待取消在业务服务中直接处理 LangGraph 节点、消息配对与 pending writes。重复的消息查找和框架状态提交混在一起，使取消用例难以阅读。
+等待取消的代码写在业务服务里，直接处理 LangGraph 节点、消息配对与 pending writes。重复的消息查找和框架状态提交混在同一段，读取消用例时要先分辨哪些是业务判断、哪些是框架细节。
 
 ## 决策
 
 ### 实现方案
 
-turns 保留 Run、Thread 与工作区归属检查、原图装配和业务终态提交；runtime 提供取消等待 checkpoint 的公开操作。当前批次由最近的 AIMessage 及其之后的 ToolMessage 确定，用同一个纯函数读取。保留原图状态 API 的三阶段提交：END 合入已完成节点结果，补齐缺失的取消结果，END 清空改写触发的任务。任何阶段失败都向调用方传播，业务 Turn 保持 cancelling，重试沿用相同操作。
+- **turns 保留什么。** Run、Thread 与工作区归属检查，原图装配，业务终态提交。
+- **runtime 提供什么。** 取消等待 checkpoint 的公开操作。
+- **批次怎么确定。** 当前批次由最近的 AIMessage 及其之后的 ToolMessage 确定，turns 与 runtime 用同一个纯函数读取。
+- **提交顺序。** 保留原图状态 API 的三阶段提交：END 合入已完成节点结果，补齐缺失的取消结果，END 清空改写触发的任务。
+- **失败怎么办。** 任何阶段失败都向调用方传播，业务 Turn 保持 cancelling，重试沿用相同操作。
 
 ## 替代方案
 

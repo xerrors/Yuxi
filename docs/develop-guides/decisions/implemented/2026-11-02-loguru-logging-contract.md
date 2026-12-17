@@ -1,5 +1,9 @@
 # 收敛 loguru 日志调用契约
 
+## 简介
+
+部分日志调用沿用了标准日志库的写法：占位符不生效，异常堆栈没有输出，排障时日志里缺关键标识。现在统一改用花括号占位符，堆栈改用 loguru 的异常参数，并加了一条静态检查阻止旧写法回归。标准日志库、沙盒运行器和工具错误守卫不在此列。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/observability/logging.py

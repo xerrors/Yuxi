@@ -1,5 +1,9 @@
 # MinerU Official 默认解析模型
 
+## 简介
+
+管理员无法在 OCR 配置里选择 MinerU Official 的默认解析模型，上传请求也不发送模型字段。决定新增默认模型选项，默认 pipeline，由统一解析入口交给解析器，任务显式值优先。表单保存空白凭据不会删除原有 Key，只有明确勾选清除才删除；旧记录继续使用 pipeline，无需迁移。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/documents/options.py

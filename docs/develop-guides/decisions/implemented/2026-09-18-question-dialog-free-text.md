@@ -1,5 +1,9 @@
 # 提问弹窗支持纯问答
 
+## 简介
+
+ask_user_question 过去只说明带选项的问题，自行填写靠特殊“其他”选项表达，Agent 提不出纯问答，逐题跳过也不清晰。当时约定 options 为空即纯问答，选项里不再注入“其他”，自行填写入口由 allow_other 单独控制，跳过只省略当前题。选择题不再默认选中第一项，关闭仍是整组拒绝。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/extensions/tools/builtin/ask_user_question.py

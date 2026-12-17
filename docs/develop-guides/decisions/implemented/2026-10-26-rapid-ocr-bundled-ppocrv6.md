@@ -1,18 +1,34 @@
 # RapidOCR 使用 rapidocr 包内自带的 PP-OCRv6 模型并在镜像内预置
 
+## 简介
+
+在不能联网的部署环境里，上传图片或 PDF 时 OCR 解析失败；而配置页里 OCR 一直显示可用，因为健康检查不会真的加载模型。原因是解析器要的 PP-OCRv5 模型不在 rapidocr 安装包里，首次加载时才去网上下载。改为请求 3.9 起随包自带的 PP-OCRv6 small 模型，并在构建 api 镜像时把这些模型放进镜像，解析不再需要联网；依赖下限同步提到 `rapidocr>=3.9.0`。已入库的文档不受影响，只有重新解析才会用新模型，识别文本与 v5 不保证逐字一致。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/document_parsing/engines/rapid_ocr.py
 
 ## 问题
 
-解析器固定请求 `OCRVersion.PPOCRV5 + ModelType.MOBILE`，但 rapidocr 任何版本的 wheel 都不含 PP-OCRv5 ONNX（3.5–3.8 捆 PP-OCRv4，3.9 起捆 PP-OCRv6 small，实测 3.8.4 既无 v5 模型也无 `PPOCRV6`/`SMALL` 枚举）。镜像里 `RAPIDOCR_MODEL_DIR` 只是一个新建空目录，因此 v5 模型只能在首次加载引擎时从 modelscope.cn 联网下载；离线部署在 `_load_model()` 失败并落为解析失败，而 `check_health()` 有意不加载引擎、配置页始终显示可用。`pyproject.toml` 的 `rapidocr>=3.0.0` 也低于代码实际要求，非 lock 安装环境会在解析时抛 AttributeError。
+解析器固定请求 `OCRVersion.PPOCRV5 + ModelType.MOBILE`，但这个模型既不在 rapidocr 的安装包里，镜像里也没有。
+
+- 包内实际带的模型：3.5–3.8 捆 PP-OCRv4，3.9 起捆 PP-OCRv6 small；实测 3.8.4 既没有 v5 模型，也没有 `PPOCRV6`/`SMALL` 枚举。
+- 镜像里的 `RAPIDOCR_MODEL_DIR` 只是一个新建的空目录，所以 v5 模型只能在首次加载引擎时从 modelscope.cn 联网下载。
+- 离线部署在 `_load_model()` 失败，落为解析失败。
+- `check_health()` 有意不加载引擎，所以配置页始终显示可用。
+- `pyproject.toml` 写的是 `rapidocr>=3.0.0`，低于代码实际要求；非 lock 安装环境会在解析时抛 AttributeError。
 
 ## 决策
 
 ### 实现方案
 
-`RapidOCRParser._get_model_params()` 请求 `PP-OCRv6` + `ModelType.SMALL`（rapidocr 3.9 wheel 自带的 det/rec 模型；cls 沿用包内 PP-OCRv2 方向分类模型），health 与日志文案同步。`docker/api.Dockerfile` 在创建运行身份时把 site-packages 内 `rapidocr/models/*.onnx` 预置到 `RAPIDOCR_MODEL_DIR` 指向目录，guard 测试同时交叉校验两份 Compose 注入的 `RAPIDOCR_MODEL_DIR` 与镜像预置目录一致（漂移即失败）。依赖下限提升为 `rapidocr>=3.9.0`（v6/SMALL 枚举自 3.9 才有）。健康检查保持"不加载引擎"的行为不变。
+- `RapidOCRParser._get_model_params()` 改为请求 `PP-OCRv6` + `ModelType.SMALL`，即 rapidocr 3.9 wheel 自带的 det/rec 模型；cls 沿用包内 PP-OCRv2 方向分类模型。
+- health 与日志文案同步。
+- `docker/api.Dockerfile` 在创建运行身份时，把 site-packages 内 `rapidocr/models/*.onnx` 预置到 `RAPIDOCR_MODEL_DIR` 指向的目录。
+- guard 测试交叉校验两份 Compose 注入的 `RAPIDOCR_MODEL_DIR` 与镜像预置目录一致，两处漂移即失败。
+- 依赖下限提升为 `rapidocr>=3.9.0`（v6/SMALL 枚举自 3.9 才有）。
+
+健康检查保持“不加载引擎”的行为不变。
 
 ## 替代方案
 

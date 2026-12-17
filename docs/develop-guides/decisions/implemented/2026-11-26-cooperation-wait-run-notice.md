@@ -1,5 +1,9 @@
 # 协作等待的对话状态提示
 
+## 简介
+
+协作等待会结束当前执行段并保留等待点，消息区只读 Run 的 `interrupted`，于是在「等待协作任务完成」上方误报「本次运行已中断」。时间线改看 Run 快照的状态和结束原因，等待原因仍显示协作状态；取消要在 Turn 详情确认，Turn ID 与当前 Run ID 都匹配才显示。续跑尚无输出时沿用旧执行段的等待原因，代价是历史页要补读可能承载取消结果的等待轮次。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/session/model/runProcessGrouping.js

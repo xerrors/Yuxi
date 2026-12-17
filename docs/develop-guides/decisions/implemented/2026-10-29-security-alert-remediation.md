@@ -1,5 +1,9 @@
 # 安全告警修复与持续扫描
 
+## 简介
+
+知识库失败响应和 OCR 健康诊断会把底层异常、服务地址和凭据发给用户，锁定的 LangGraph 版本命中一个已知漏洞。HTTP 适配层对未知异常只返回固定业务文本并保留状态码，原因记入服务端日志，同时提高 LangGraph 最低版本并持续运行 CodeQL 扫描。内部错误细节要管理员查日志，扫描成功不等于历史告警已解决。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/api/routers/knowledge/management.py
@@ -12,15 +16,21 @@ Owner：backend/yuxi/api/routers/knowledge/management.py
 
 ### 实现方案
 
-知识库 HTTP 适配层的查询、参数、问题生成、文档提交与部分文件管理分支对未知异常返回固定业务文本，保留原有状态码与响应结构。URL 抓取 helper 区分自己定义的校验拒绝与第三方故障，后者即使使用 ValueError 也只发布固定文本；批量删除保留每项身份与可公开的领域错误。文档提交的领域拒绝穿透到既有 HTTP 错误 handler。
+**响应边界。** 知识库 HTTP 适配层的查询、参数、问题生成、文档提交与部分文件管理分支，对未知异常返回固定业务文本，保留原有状态码与响应结构。
 
-Documents service 将健康检查投影为已知状态与固定说明，保持 `details` 为空。引擎直接返回的 message/details 与配置或调用异常都不能进入登录用户响应；未知健康状态显式归为 error。Models service 和 HTTP 适配层保留模型身份、类型与可用性，对提供者异常和探针返回文本使用固定说明。抛出的异常原因记录在服务端日志，不依赖正则猜测哪些内容敏感。
+- URL 抓取 helper 区分自己定义的校验拒绝与第三方故障；后者即使使用 ValueError 也只发布固定文本。
+- 批量删除保留每项身份与可公开的领域错误。
+- 文档提交的领域拒绝穿透到既有 HTTP 错误 handler。
 
-后端 manifest 将 LangGraph 最低版本提高到 1.2.14，锁文件定向更新到 LangGraph 1.2.14 与 SDK 0.4.6。SDK 的安全下限由修复版 LangGraph 的依赖约束拥有，不新增没有直接调用者的顶层依赖。
+**诊断边界。** Documents service 把健康检查投影为已知状态与固定说明，`details` 保持为空。引擎直接返回的 message/details，以及配置或调用异常，都不能进入登录用户响应；未知健康状态显式归为 error。Models service 和 HTTP 适配层保留模型身份、类型与可用性，对提供者异常和探针返回文本使用固定说明。
 
-独立 CodeQL workflow 在 PR、主分支和开发分支更新、版本 tag、每周计划与手工触发时分析 Python、JavaScript/TypeScript 和 Actions。上传权限限定在扫描 job，保持历史语言 category，不排除安全规则。既有 trust workflow 执行的 release workflow 检查拥有触发、语言与上传接线的负控；service integration 显式执行真实 HTTP 信息边界回归，接线负控拒绝遗漏该测试。
+抛出的异常原因记录在服务端日志，不依赖正则猜测哪些内容敏感。
 
-历史路径代码不重新实现，当前 fd-relative no-follow 与 Argon2 边界继续由 Workspace、Identity 与负向测试拥有。历史告警的最终状态由当前提交的新扫描结果确认，不在修复提交中批量关闭。
+**依赖下限。** 后端 manifest 把 LangGraph 最低版本提高到 1.2.14，锁文件定向更新到 LangGraph 1.2.14 与 SDK 0.4.6。SDK 的安全下限由修复版 LangGraph 的依赖约束拥有，不新增没有直接调用者的顶层依赖。
+
+**持续扫描。** 独立 CodeQL workflow 在 PR、主分支和开发分支更新、版本 tag、每周计划与手工触发时分析 Python、JavaScript/TypeScript 和 Actions。上传权限限定在扫描 job，保持历史语言 category，不排除安全规则。既有 trust workflow 执行的 release workflow 检查拥有触发、语言与上传接线的负控；service integration 显式执行真实 HTTP 信息边界回归，接线负控拒绝遗漏该测试。
+
+**历史路径。** 历史路径代码不重新实现，当前 fd-relative no-follow 与 Argon2 边界继续由 Workspace、Identity 与负向测试拥有。历史告警的最终状态由当前提交的新扫描结果确认，不在修复提交中批量关闭。
 
 ## 替代方案
 

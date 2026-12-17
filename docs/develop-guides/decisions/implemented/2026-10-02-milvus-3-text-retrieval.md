@@ -1,5 +1,9 @@
 # Milvus 3 全新部署与文本检索
 
+## 简介
+
+知识库要在全新的 Milvus 3 上支持向量、关键词和混合检索，并提供词项、短语约束和命中高亮。决定改用内嵌 Woodpecker 的对象存储模式；混合检索因客户端不返回高亮，在已召回结果内补一次向量检索。代价是部署从空状态开始，PostgreSQL、对象存储和索引都要重置，不承诺旧数据升级。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/knowledge/implementations/milvus.py

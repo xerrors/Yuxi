@@ -1,5 +1,9 @@
 # 镜像权限与统一存储初始化
 
+## 简介
+
+宿主源码为 600/700 时，镜像里的非 root API 读不到配置和源码，可写目录靠手工准备，Milvus 另有一套权限初始化器。镜像改为构建时固定 root 属主和权限，两套 Compose 共用 storage-init 镜像，按固定数字身份准备五个挂载根，不递归改已有文件。宿主 bind mount 会覆盖镜像权限，历史数据的权限错误要离线处理。
+
 状态：implemented
 类型：simplification
 Owner：docker/storage-init.sh

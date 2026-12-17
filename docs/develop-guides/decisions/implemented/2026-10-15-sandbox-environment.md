@@ -1,12 +1,18 @@
 # Cube 用户沙盒环境、模板与文件边界
 
+## 简介
+
+用户希望装好的软件和配置跨对话保留：休眠时仍能编辑 Workspace，同一用户的多个 Agent 可以并发执行命令，保存的环境变量能在新命令里确认生效。旧 Docker 容器随会话创建和回收，做不到这些。
+
+本决定改用固定普通账号的持久 Cube VM：Workspace 与获授权的 Skills 走宿主文件边界，其余文件和命令进入 VM。旧后端随切换删除，旧环境数据不迁移。验证只在嵌套 KVM 节点上完成，原生部署、资源压力和节点异常恢复尚未验证。
+
+本记录描述 Cube 后端。当前默认部署和常规系统测试都使用 `SANDBOX_BACKEND=container`；需要跨对话保留软件与配置的部署显式选择 `cube`，节点准备见[沙盒配置与运维](../../../advanced/sandbox-operations.md)。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/sandbox/cube/provider.py
 
 ## 问题
-
-用户环境需要保留软件与配置、支持共享 Workspace、并发命令、变量生效验证和可观察休眠状态；共享挂载故障还要求保留现有 VM 与文件恢复。
 
 ### Cube 用户环境与共享文件接入
 
@@ -36,97 +42,121 @@ Agent 环境设置只能显示状态和固定五分钟说明，无法判断何�
 
 普通用户 VM 需要直接执行现代 Node CLI、Python Skill、网页与文档处理。远程 CLI 在临时 HOME 生成的缓存链接必须能安全清理，否则下载成功也无法进入个人技能发布。默认模板既要提供真实可用的依赖，也要保留已有用户 VM 与持久路径。
 
-常规系统 CI 的沙盒选择及 Cube 探针触发策略由[container 运行链路决定](2026-10-23-container-runtime-ci.md)部分取代；本记录的真实 Cube 验证结果仅对应其指定提交与环境。
-
 ## 决策
 
-当前沙盒决策覆盖持久用户环境、后端装配、文件边界、模板依赖、运行与休眠状态、共享挂载恢复、命令验证和空间展示。每个事实仍由对应源码、数据库、Compose、机制文档和测试拥有；本记录归并其取舍与证据入口。
+### 范围与事实归属
 
-旧 Docker provisioner 曾在 daemon 创建边界配置容器内存、CPU 和进程数上限；该后端随 Cube 执行路径切换删除。历史限制不构成 Cube VM 的配额承诺，也不应据此推断当前环境具有相同上限。
+- 本记录覆盖持久用户环境、后端装配、文件边界、模板依赖、运行与休眠状态、共享挂载恢复、命令验证和空间展示。每个事实仍由对应源码、数据库、Compose、机制文档和测试拥有；本记录归并其取舍与证据入口。
+- 常规系统 CI 的沙盒选择及 Cube 探针触发策略由[container 运行链路决定](2026-10-23-container-runtime-ci.md)部分取代；本记录的真实 Cube 验证结果仅对应其指定提交与环境。
+- 旧 Docker provisioner 曾在 daemon 创建边界配置容器内存、CPU 和进程数上限；该后端随 Cube 执行路径切换删除。历史限制不构成 Cube VM 的配额承诺，也不应据此推断当前环境具有相同上限。
+- 当前部署用 `SANDBOX_BACKEND` 在 `cube` 与 `container` 之间选择后端，默认 `container`，默认值由[默认部署决定](2026-10-28-container-default-deployment.md)拥有。container 后端是另一套实现，其资源限制与生命周期由[container 后端决定](2026-10-22-container-sandbox-backend.md)拥有；本记录描述的是 Cube 用户环境，本记录的验证结果只在 Cube 上取得，不覆盖默认的 container 部署。
 
 ### Cube 用户环境与共享文件接入
 
-#### 实现方案
+**文件与命令路由**
 
-统一工具 Backend 将 Workspace 和获授权 Skills 路径交给宿主 no-follow 文件边界，将其他文件和命令交给固定普通账号的 Cube VM 进程。Cube HTTP 文件接口实际可读 root 文件，即使传入 username=user 仍不满足权限要求，因此删除该通道；所有 VM 文件操作进入持久命令句柄与进程组清理。`CubeAdapter` 位于 `modules/sandbox/cube/adapter.py`，实验 sandbox-lab 已删除。旧环境数据直接清除，不迁移软件与 Home。个人 Skills 属于 Workspace，共享 Skills 只挂用户授权投影且只读。远程 Skill CLI 在操作者的同一环境运行，只清理请求临时目录。
+- 统一工具 Backend 将 Workspace 和获授权 Skills 路径交给宿主 no-follow 文件边界，将其他文件和命令交给固定普通账号的 Cube VM 进程。
+- Cube HTTP 文件接口实际可读 root 文件，即使传入 username=user 仍不满足权限要求，因此删除该通道；所有 VM 文件操作进入持久命令句柄与进程组清理。
+- `CubeAdapter` 位于 `modules/sandbox/cube/adapter.py`，实验 sandbox-lab 已删除。
+- 旧环境数据直接清除，不迁移软件与 Home。
+- 个人 Skills 属于 Workspace，共享 Skills 只挂用户授权投影且只读。远程 Skill CLI 在操作者的同一环境运行，只清理请求临时目录。
 
-用户环境和活动命令句柄由 PostgreSQL repository 拥有。用户生命周期锁协调首次创建、恢复、空闲暂停、重建与执行领取，命令不串行。Run/attempt 仍拥有执行租约、结果、取消与失联收尾。待清理命令阻止暂停和重建；旧代次取消不能影响新实例。进程关闭不销毁环境，失联不自动重建。
+**生命周期与并发**
 
-需要继续使用指定 VM 的操作在用户生命周期锁内核对代次和实例 ID，若来自 Run 还须核对执行租约，再创建或唤醒环境。调用方只获得代次和实例 ID。平台在指定的运行实例里执行受信程序时，在用户锁内核对代次和执行身份，将参数与私有标准输入分开发送，读取退出码及有界输出。状态读取不唤醒实例，也不延长空闲计时。来宾应用的安装和协议由镜像及对应接入模块维护，Cube 直接按实例执行休眠。
+- 用户环境和活动命令句柄由 PostgreSQL repository 拥有。
+- 用户生命周期锁协调首次创建、恢复、空闲暂停、重建与执行领取，命令不串行。
+- Run/attempt 仍拥有执行租约、结果、取消与失联收尾。
+- 待清理命令阻止暂停和重建；旧代次取消不能影响新实例。进程关闭不销毁环境，失联不自动重建。
 
-进程启用标准输入时，Cube 适配器分块发送字节，再调用 `CloseStdin` 发送 EOF，空输入直接关闭。输入管道已关闭或对应进程已退出时，适配器继续读取原 `Start` 流确认退出码和输出。协议由[默认模板的 envd](https://github.com/e2b-dev/infra/blob/2026.16/packages/envd/internal/services/process/input.go)提供。
+**指定实例上的执行**
 
-故障恢复沿用设置里的“重建环境”。只有持久故障或已中断的生命周期操作支持按故障代次重建。页面将用户确认的代次交给后端，后端在同一把锁内复核，代次已变或故障已解除时返回冲突。节点暂时查不到实例时只提示查询失败。
+- 需要继续使用指定 VM 的操作在用户生命周期锁内核对代次和实例 ID，若来自 Run 还须核对执行租约，再创建或唤醒环境。调用方只获得代次和实例 ID。
+- 平台在指定的运行实例里执行受信程序时，在用户锁内核对代次和执行身份，将参数与私有标准输入分开发送，读取退出码及有界输出。
+- 状态读取不唤醒实例，也不延长空闲计时。
+- 来宾应用的安装和协议由镜像及对应接入模块维护，Cube 直接按实例执行休眠。
 
-Web 用户设置只增加状态和重建操作。正在使用环境的 Run 和其他 VM 操作阻止重建；重建清除 Home 软件与配置，保留 Workspace 与 Skills。单节点挂载同一份宿主文件，不增加同步、备份、历史版本或多环境选择。用户 Workspace 直接挂载普通用户 Home 下的固定目录，路径与删除兼容的决定见[工作区路径清理](./2026-10-15-workspace-path-cleanup.md)。
+**标准输入**
+
+- 进程启用标准输入时，Cube 适配器分块发送字节，再调用 `CloseStdin` 发送 EOF，空输入直接关闭。
+- 输入管道已关闭或对应进程已退出时，适配器继续读取原 `Start` 流确认退出码和输出。
+- 协议由[默认模板的 envd](https://github.com/e2b-dev/infra/blob/2026.16/packages/envd/internal/services/process/input.go)提供。
+
+**重建**
+
+- 故障恢复沿用设置里的“重建环境”。只有持久故障或已中断的生命周期操作支持按故障代次重建。
+- 页面将用户确认的代次交给后端，后端在同一把锁内复核，代次已变或故障已解除时返回冲突。
+- 节点暂时查不到实例时只提示查询失败。
+
+**Web 设置**
+
+- Web 用户设置只增加状态和重建操作。
+- 正在使用环境的 Run 和其他 VM 操作阻止重建；重建清除 Home 软件与配置，保留 Workspace 与 Skills。
+- 单节点挂载同一份宿主文件，不增加同步、备份、历史版本或多环境选择。
+- 用户 Workspace 直接挂载普通用户 Home 下的固定目录，路径与删除兼容的决定见[工作区路径清理](./2026-10-15-workspace-path-cleanup.md)。
 
 ### 用户环境变量生效验证
 
-#### 实现方案
-
-环境配置 service 拥有 POST /api/user/agent-env/verify 用例，认证上下文决定用户身份。验证经既有持久执行器进入用户 VM 的普通 shell 命令，预期值只经 stdin 传入，响应仅含变量名、匹配结果、配置更新时间和验证时间。执行前后回读 PostgreSQL，期间配置改变返回 409。验证由用户点击触发，允许创建或唤醒环境，不改变现有 Run 的执行、取消与归属。
-
-普通命令使用[Run 执行配置快照](./2026-10-15-run-environment-snapshot.md)，手动验证使用最新保存值。设置页通过按需说明展示新运行生效与当前执行保持快照的边界。未保存编辑禁止验证；编辑、刷新和保存开始就使未完成的验证失效，结果与当前已加载配置时间一致才展示。验证后刷新环境状态。不提供保留 Home 的重启入口。
-
-取消清理直接通过既有普通用户 Python 进程通道执行，不读取用户 shell profile。用户 profile 可阻塞自己的 shell 命令，但不能阻断所属进程组清理或文件工具；代次与进程组归属验证保持。
+- 环境配置 service 拥有 POST /api/user/agent-env/verify 用例，认证上下文决定用户身份。
+- 验证经既有持久执行器进入用户 VM 的普通 shell 命令，预期值只经 stdin 传入，响应仅含变量名、匹配结果、配置更新时间和验证时间。
+- 执行前后回读 PostgreSQL，期间配置改变返回 409。
+- 验证由用户点击触发，允许创建或唤醒环境，不改变现有 Run 的执行、取消与归属。
+- 普通命令使用[Run 执行配置快照](./2026-10-15-run-environment-snapshot.md)，手动验证使用最新保存值。设置页通过按需说明展示新运行生效与当前执行保持快照的边界。
+- 未保存编辑禁止验证；编辑、刷新和保存开始就使未完成的验证失效，结果与当前已加载配置时间一致才展示。验证后刷新环境状态。
+- 不提供保留 Home 的重启入口。
+- 取消清理直接通过既有普通用户 Python 进程通道执行，不读取用户 shell profile。用户 profile 可阻塞自己的 shell 命令，但不能阻断所属进程组清理或文件工具；代次与进程组归属验证保持。
 
 ### 嵌套 Cube 共享挂载恢复与压力验证
 
-#### 实现方案
-
-外层 QEMU 的 virtiofs 设备显式使用 `queue-size=1024`，与[上游 standalone 示例](https://virtio-fs.gitlab.io/howto-qemu.html)一致；共享目录、文件身份能力、`cache=never` 与子挂载通告策略保持原配置。这个值是启动配置选择，尚无证据证明默认 128 就是历史阻塞的必要原因。
-
-现场恢复先停止新任务并确认空闲，保存私有环境引用、共享文件归档与哈希，在节点停止后备份并检查 qcow2。恢复同一节点磁盘后，provider 重连原实例；不调用 rebuild/destroy 操作现有用户。两个原环境的实例标识、代次及 2547 个共享文件/链接校验一致，原 Home 在三轮命令、休眠和恢复间保持一致。
-
-`test/integration/sandbox/conftest.py` 复用原真实用户资源 fixture，每个场景仅回收自己创建的用户、VM 和文件。固定 seed fuzz 覆盖 1/2/4/8 并发、4 KiB 至 1 MiB 文件、特殊合法文件名、fsync 与原子替换、宿主字节回读；恢复后先核对上一阶段字节再覆写。命令 fuzz 核对普通用户命令的准确输出、正常及非零退出和持久句柄清理。丢失旧文件的负向用例验证恢复 oracle 会在覆写前失败。现有系统 workflow 执行整个 sandbox integration 子树。
+- 外层 QEMU 的 virtiofs 设备显式使用 `queue-size=1024`，与[上游 standalone 示例](https://virtio-fs.gitlab.io/howto-qemu.html)一致；共享目录、文件身份能力、`cache=never` 与子挂载通告策略保持原配置。这个值是启动配置选择，尚无证据证明默认 128 就是历史阻塞的必要原因。
+- 现场恢复先停止新任务并确认空闲，保存私有环境引用、共享文件归档与哈希，在节点停止后备份并检查 qcow2。恢复同一节点磁盘后，provider 重连原实例；不调用 rebuild/destroy 操作现有用户。两个原环境的实例标识、代次及 2547 个共享文件/链接校验一致，原 Home 在三轮命令、休眠和恢复间保持一致。
+- `test/integration/sandbox/conftest.py` 复用原真实用户资源 fixture，每个场景仅回收自己创建的用户、VM 和文件。
+- 固定 seed fuzz 覆盖 1/2/4/8 并发、4 KiB 至 1 MiB 文件、特殊合法文件名、fsync 与原子替换、宿主字节回读；恢复后先核对上一阶段字节再覆写。命令 fuzz 核对普通用户命令的准确输出、正常及非零退出和持久句柄清理。丢失旧文件的负向用例验证恢复 oracle 会在覆写前失败。
+- 现有系统 workflow 执行整个 sandbox integration 子树。
 
 ### 运行环境设置的信息层级
 
-#### 实现方案
-
-`frontend/src/modules/settings/ui/AgentEnvSettingsCard.vue` 拥有保存与验证流程，变量编辑器复用草稿同步、已保存键锁定和值显隐。验证成功仅在变量名后显示勾号，结果不一致时显示对应状态。
-
-页面入口与信息层级由[个人空间设备与运行环境决定](./2026-11-29-workspace-devices-environment.md)维护。
-
-`frontend/src/shared/ui/ActionDropdown.vue` 拥有菜单定位，`align="end"` 根据触发器右边缘定位并在视口边缘钳制，默认起端对齐行为保持。环境操作只消费该定位能力，继续复用键盘关闭、焦点归还和重建确认。账户配置与沙盒 API、持久状态和生效范围不变。
+- `frontend/src/modules/settings/ui/AgentEnvSettingsCard.vue` 拥有保存与验证流程，变量编辑器复用草稿同步、已保存键锁定和值显隐。
+- 验证成功仅在变量名后显示勾号，结果不一致时显示对应状态。
+- `frontend/src/shared/ui/ActionDropdown.vue` 拥有菜单定位，`align="end"` 根据触发器右边缘定位并在视口边缘钳制，默认起端对齐行为保持。环境操作只消费该定位能力，继续复用键盘关闭、焦点归还和重建确认。
+- 账户配置与沙盒 API、持久状态和生效范围不变。
+- 页面入口与信息层级由[个人空间设备与运行环境决定](./2026-11-29-workspace-devices-environment.md)维护。
 
 ### 用户环境磁盘用量简要查询
 
-#### 实现方案
-
-复用现有普通用户执行通道读取 /home/user 所在文件系统的 statvfs。Web 认证 POST 只接收当前用户上下文，等待已有 executor 完成执行和句柄清理，返回已用、可用字节；非零退出、截断或不合法数值显式失败。沿用执行通道的恢复与空闲计时行为，不增加后台采集、缓存或持久字段。
-
-查询成功后显示容量数字和用量条。容量条按已用占“已用 + 当前用户可用”空间的比例绘制，数字复用文件大小格式。未查询、读取失败或空间合计为零时不画比例条。重建代次变化、状态断线和卸载作废旧结果及在途请求。状态轮询不触发磁盘查询，磁盘读取失败清除旧数值并重新读取环境状态。用户操作及统计范围由[沙盒运维参考](../../../advanced/sandbox-operations.md#运维与验证)拥有。
+- 复用现有普通用户执行通道读取 /home/user 所在文件系统的 statvfs。
+- Web 认证 POST 只接收当前用户上下文，等待已有 executor 完成执行和句柄清理，返回已用、可用字节；非零退出、截断或不合法数值显式失败。
+- 沿用执行通道的恢复与空闲计时行为，不增加后台采集、缓存或持久字段。
+- 查询成功后显示容量数字和用量条。容量条按已用占“已用 + 当前用户可用”空间的比例绘制，数字复用文件大小格式。
+- 未查询、读取失败或空间合计为零时不画比例条。重建代次变化、状态断线和卸载作废旧结果及在途请求。
+- 状态轮询不触发磁盘查询，磁盘读取失败清除旧数值并重新读取环境状态。
+- 用户操作及统计范围由[沙盒运维参考](../../../advanced/sandbox-operations.md#运维与验证)拥有。
 
 ### 用户环境休眠时间与空闲倒计时
 
-#### 实现方案
-
-user_sandboxes 的 nullable paused_at 拥有平台确认休眠完成的时间，app-init 从当前 ORM 直接创建该列，数据库初始化遵循[首个 Schema 基线决策](2026-10-19-schema-baseline-one.md)。CubeAdapter.pause 返回是否由本次操作确认休眠，provider 仅在确实执行休眠后记录确认时间，观察到既有外部休眠时保留未知，创建或成功恢复后清除旧时间。Web 状态查询返回 UTC 时间、实际空闲阈值和服务端观察时间；仅运行空闲且无错误时给出预计休眠阈值时间。休眠与命令策略沿用原 Owner。
-
-设置卡片复用现有上海时区日期格式与状态标签，在状态区域展示休眠确认时间和时长，或已空闲时长与预计剩余时间。浏览器时间按服务端快照校正，每秒本地更新时长、每 15 秒重新读取真实状态，卸载清理定时器和迟到查询。阈值到达只显示等待休眠，忙碌状态不提供倒计时；历史时间为空则显示记录未知。接受重建结果时清除旧刷新资格及 loading，旧请求无法覆盖新环境。当前用户文案和运维行为由[沙盒运维参考](../../../advanced/sandbox-operations.md#运维与验证)拥有。
+- user_sandboxes 的 nullable paused_at 拥有平台确认休眠完成的时间，app-init 从当前 ORM 直接创建该列，数据库初始化遵循[首个 Schema 基线决策](2026-10-19-schema-baseline-one.md)。
+- CubeAdapter.pause 返回是否由本次操作确认休眠，provider 仅在确实执行休眠后记录确认时间，观察到既有外部休眠时保留未知，创建或成功恢复后清除旧时间。
+- Web 状态查询返回 UTC 时间、实际空闲阈值和服务端观察时间；仅运行空闲且无错误时给出预计休眠阈值时间。休眠与命令策略沿用原 Owner。
+- 设置卡片复用现有上海时区日期格式与状态标签，在状态区域展示休眠确认时间和时长，或已空闲时长与预计剩余时间。
+- 浏览器时间按服务端快照校正，每秒本地更新时长、每 15 秒重新读取真实状态，卸载清理定时器和迟到查询。
+- 阈值到达只显示等待休眠，忙碌状态不提供倒计时；历史时间为空则显示记录未知。
+- 接受重建结果时清除旧刷新资格及 loading，旧请求无法覆盖新环境。
+- 当前用户文案和运维行为由[沙盒运维参考](../../../advanced/sandbox-operations.md#运维与验证)拥有。
 
 ### 后端装配、文件搜索与 CI 准备
 
-#### 实现方案
-
-`sandbox/backend.py` 直接从已准备 Context 装配 `CompositeBackend`，显式要求用户身份与 Workdir，产物根保持当前 Project 的 `outputs`。文件与摘要 middleware 共用构图时创建的 backend，构造不创建或唤醒 VM。runtime scope 只表达协作树上下文，持久 VM 的身份仅由 uid 决定；不从 checkpoint thread 猜测环境身份，也不恢复独立 composite 模块和一次性 scope 类。
-
-文件搜索沿当前文件路由执行：Workspace 与授权 Skills 由 `RuntimeFiles` 的宿主 no-follow 边界读取，其他目录由普通用户 VM 的可取消命令返回结构化路径、行号与文本。旧 AIO `/v1/file/grep`、agent-sandbox SDK 与 provisioner 凭据随旧后端删除，其隐藏文件、链接、限额和异步超时语义不构成 Cube 契约。
-
-系统测试使用具有 KVM、Cube 控制面、数据代理和已配置模板的专用 runner，配置准备由 `scripts/ci_prepare_system_tests_env.sh` 拥有，真实 sandbox integration 由 `system-tests.yml` 执行。旧 Docker 镜像预拉取步骤随 provisioner 删除；环境准备与 Run 执行预算仍分开，不能通过延长 Run 超时或 mock execute 掩盖环境未就绪。远程 runner 的实际执行状态单独记录。
+- 文件与摘要 middleware 共用构图时创建的 backend，构造不创建或唤醒 VM；产物根保持当前 Project 的 `outputs`。装配入口显式要求用户身份与 Workdir，当前位于 `modules/agents/runtime/workspace_files.py` 的 `create_agent_file_backend`。
+- runtime scope 只表达协作树上下文，持久 VM 的身份仅由 uid 决定；不从 checkpoint thread 猜测环境身份，也不恢复独立 composite 模块和一次性 scope 类。
+- 文件搜索沿当前文件路由执行：Workspace 与授权 Skills 由 `RuntimeFiles` 的宿主 no-follow 边界读取，其他目录由普通用户 VM 的可取消命令返回结构化路径、行号与文本。当前文件工具范围见[沙盒机制](../../../mechanisms/sandbox.md)。
+- 旧 AIO `/v1/file/grep`、agent-sandbox SDK 与 provisioner 凭据随旧后端删除，其隐藏文件、链接、限额和异步超时语义不构成 Cube 契约。
+- 系统测试使用具有 KVM、Cube 控制面、数据代理和已配置模板的专用 runner，配置准备由 `scripts/ci_prepare_system_tests_env.sh` 拥有，真实 sandbox integration 由 `system-tests.yml` 执行。
+- 旧 Docker 镜像预拉取步骤随 provisioner 删除；环境准备与 Run 执行预算仍分开，不能通过延长 Run 超时或 mock execute 掩盖环境未就绪。远程 runner 的实际执行状态单独记录。
 
 ### 默认模板工具链与浏览器、文档能力
 
-#### 实现方案
-
-`docker/cube/Dockerfile.user` 在官方 Cube 基础镜像上提供 Node 24、Python 3.13 和 uv/uvx。Node 来自官方 24 系列镜像，uv 复用 API 的 0.12.6；uv 在构建时安装固定 Python 3.13.15，并将默认命令发布到 `/usr/local/bin`。Ubuntu 的 `/usr/bin/python3` 继续由系统管理，用户可通过 uv 创建项目环境和安装其他解释器；构建专用安装目录只在该命令内设置。
-
-模板预装基础 CLI `curl wget jq ripgrep file zip unzip`、Git、CA 证书、中文字体 `fonts-noto-cjk`、PDF 工具 `poppler-utils`，以及固定版本的 Python Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL。Playwright 1.64.0 的安装器提供配套 Chromium 与系统依赖，浏览器缓存位于普通账号 Home，并在构建末尾交给该账号。具体包版本由 Dockerfile 拥有。
-
-`/home/user/workspace` 是唯一持久工作区挂载，`/home/user/skills` 是只读授权投影，实际 Home 为 `/home/user`。路径与清理边界由[工作区路径清理](./2026-10-15-workspace-path-cleanup.md)及 `runtime_paths.py` 拥有；旧挂载和旧引用没有兼容读取。
-
-独立模板通过普通用户验收后，按维护请求将默认 `yuxi-user` 别名指向新模板。新建或显式重建的 VM 使用新模板，已有 VM 保留原实例。范围不包含桌面、VNC、VS Code、常驻浏览器服务、新浏览器 API、编译工具、多媒体和全部数据科学库。
+- `docker/cube/Dockerfile.user` 在官方 Cube 基础镜像上提供 Node 24、Python 3.13 和 uv/uvx。Node 来自官方 24 系列镜像，uv 复用 API 的 0.12.6；uv 在构建时安装固定 Python 3.13.15，并将默认命令发布到 `/usr/local/bin`。Ubuntu 的 `/usr/bin/python3` 继续由系统管理，用户可通过 uv 创建项目环境和安装其他解释器；构建专用安装目录只在该命令内设置。
+- 模板预装基础 CLI `curl wget jq ripgrep file zip unzip`、Git、CA 证书、中文字体 `fonts-noto-cjk`、PDF 工具 `poppler-utils`，以及固定版本的 Python Playwright、httpx、BeautifulSoup、Pillow、openpyxl、PyMySQL。Playwright 1.64.0 的安装器提供配套 Chromium 与系统依赖，浏览器缓存位于普通账号 Home，并在构建末尾交给该账号。具体包版本由 Dockerfile 拥有。
+- `/home/user/workspace` 是唯一持久工作区挂载，`/home/user/skills` 是只读授权投影，实际 Home 为 `/home/user`。路径与清理边界由[工作区路径清理](./2026-10-15-workspace-path-cleanup.md)及 `runtime_paths.py` 拥有；旧挂载和旧引用没有兼容读取。
+- 独立模板通过普通用户验收后，按维护请求将默认 `yuxi-user` 别名指向新模板。新建或显式重建的 VM 使用新模板，已有 VM 保留原实例。范围不包含桌面、VNC、VS Code、常驻浏览器服务、新浏览器 API、编译工具、多媒体和全部数据科学库。
 
 #### 官方镜像比较
 
@@ -141,14 +171,11 @@ user_sandboxes 的 nullable paused_at 拥有平台确认休眠完成的时间，
 
 AIO 的[环境变量](https://sandbox.agent-infra.com/zh/guide/advanced/env-config)与[工作目录](https://sandbox.agent-infra.com/zh/guide/advanced/workspace)说明没有要求 `/home/user/workspace`。该完整路径属于 Yuxi 自有文件契约。官方[沙盒信息页](https://sandbox.agent-infra.com/zh/guide/basic/sandbox)中的 Python 3.12.11、Node 22.19.0、uv 0.8.9 是旧版 `v1.0.0.93` 示例，不作为 1.11.0 或 Yuxi 当前运行版本的证据。
 
-
 ### 远程 Skill 临时目录清理
 
-#### 实现方案
-
-`Workspace` 删除边界使用父目录文件描述符和 `unlink` 删除符号链接目录项，保持父目录遍历与子目录打开的 no-follow 约束。CLI 临时 HOME 可以包含指向请求外部或用户文件的任意链接；删除只移除链接本身，读取、写入和复制仍受原有链接限制。
-
-`remote.py` 拥有请求临时目录与清理时序，`personal.py` 拥有安装发布。模板提供 Node/npm、Git 与 CA 证书，避免每次安装再升级工具链。清理失败显式返回错误，不忽略异常，不扫描或删除历史失败目录，不因安装失败自动重建已有 VM。
+- `Workspace` 删除边界使用父目录文件描述符和 `unlink` 删除符号链接目录项，保持父目录遍历与子目录打开的 no-follow 约束。CLI 临时 HOME 可以包含指向请求外部或用户文件的任意链接；删除只移除链接本身，读取、写入和复制仍受原有链接限制。
+- `remote.py` 拥有请求临时目录与清理时序，`personal.py` 拥有安装发布。模板提供 Node/npm、Git 与 CA 证书，避免每次安装再升级工具链。
+- 清理失败显式返回错误，不忽略异常，不扫描或删除历史失败目录，不因安装失败自动重建已有 VM。
 
 ## 替代方案
 
@@ -246,7 +273,7 @@ Node 24 系列标签随上游维护更新，构建验收记录实际 patch；Pyt
 - 两个真正 ARQ worker 的执行 owner 由数据库核对：同用户命令由不同 worker 并行；SIGKILL 其中一个后，加速它所属 Run 租约过期，活着的 worker 将 Run 收敛为 worker_lease_expired 并清理原命令。无关 Run 的文件完成，恢复后的新 Run 继续产生文件。
 - Compose 全 unit 2575 passed、55 skipped；Schema 18 passed；Cube integration 10 passed（包含 45 秒休眠后软件与共享文件恢复）；两进程首次创建和终态标记清理包含在完整 integration 中，另以 Provider 启动断连后迟到请求的真实退出码和无文件写入证明取消墓碑保留；Agent E2E 与两 worker 恢复模式各 1 passed。frontend 的设置行为 2 passed，lint/build、文档 build 和工程契约检查通过；全 frontend unit 有一个既有 messageDebug 断言失败，不以设置测试替代该失败。独立 Review 批准当前文件、生命周期、取消及测试资源清理。API/worker 重启已实测重连原 VM，Home 配置与最新 Workspace 文件保留。
 
-旧能力不存在：shipping 不再引用旧 provisioner、agent-sandbox SDK、Docker socket 或双 provider 配置，实验包已删除。CI 与部署使用 Cube，原生 KVM CI runner 尚未执行，不作为验证通过。
+旧能力不存在：当时的旧 provisioner、agent-sandbox SDK 与实验包已删除。当前仓库另有 container 后端，属于不同实现，Docker socket 只归 container runner。实施当时 CI 与部署使用 Cube；现在常规系统测试与默认部署都使用 container，Cube 只保留手动探针，见[container 运行链路决定](2026-10-23-container-runtime-ci.md)和[默认部署决定](2026-10-28-container-default-deployment.md)。原生 KVM CI runner 尚未执行，不作为验证通过。
 
 重新引入条件：需要新的部署兼容承诺且有明确 consumer 时另行裁决，不以自动 fallback 引入。
 

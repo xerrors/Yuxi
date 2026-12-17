@@ -1,5 +1,13 @@
 # 后台作业命名与提交、执行边界
 
+## 简介
+
+知识库构建、评估这类后台工作当时叫作 Task，容易被读成包含智能体运行的全局任务；提交端和后台执行端还在同一个目录里，进程边界也说不清。
+
+决定统一改用后台作业的名称，接口、前端和表名一起改；提交端不再导入执行模块，事务提交后才投递。
+
+代价是接口和数据库不兼容，旧库会被拒绝。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/background_jobs/service.py
@@ -12,11 +20,33 @@ Task 容易被理解为包含 AgentRun 的全局任务，workers 中混合 API �
 
 ### 实现方案
 
-使用 BackgroundJob、JobTracker 和 background_jobs 表；modules/background_jobs 拥有模型、repository、观察 service、作业定义与提交投递入口。workers/background_jobs.py 与 workers/background_job_context.py 拥有领取、执行、heartbeat、取消检查、失联收敛和 pending 补发。Handler 元数据由作业定义提供，业务处理器保持在知识库、图谱和评估模块。提交端不导入 workers 模块，ARQ 通知只携带 job_id，投递始终发生在 owning transaction 提交之后。
+**命名与目录**
 
-HTTP 使用 /api/background-jobs，业务回执与资源执行关联使用 job_id，前端模块和“后台作业”页面采用对应名称。数据库更新表、约束、索引与知识文件 owner 关联字段；用户明确允许不兼容的数据模型变更，采用新的 fresh baseline、business schema 3 与 knowledge schema 2，拒绝旧库，不复制或兼容旧 tasks 表。旧表仍纳入非空库检测，避免被误认为可新建的空库。测试使用新的隔离运行槽位，保留旧环境。
+- 使用 BackgroundJob、JobTracker 和 `background_jobs` 表。
+- `modules/background_jobs` 拥有模型、repository、观察 service、作业定义与提交投递入口。
+- `workers/background_jobs.py` 与 `workers/background_job_context.py` 拥有领取、执行、heartbeat、取消检查、失联收敛和 pending 补发。
+- Handler 元数据由作业定义提供，业务处理器保持在知识库、图谱和评估模块。
+- 提交端不导入 workers 模块；ARQ 通知只携带 `job_id`，投递始终发生在 owning transaction 提交之后。
 
-开发与生产 Compose 默认执行预算为二十四小时（86400 秒）；Python 未配置时的六小时兜底仅适用于未通过 Compose 装配的直接调用。显式覆盖仍由配置正数/有限性校验限制。保留状态 pending/running/success/failed/cancelled、管理员授权、结果摘要、合作式取消与业务失败判定。AgentRun 的模型和执行入口保持独立，Worker 共享进程与 ARQ 消费机制。 普通用户从文件状态和评估运行查看业务结果，提交提示不引导其访问管理员页面。前端回执仅携带 job_id 并读取权威详情，不构造未消费的参数或乐观快照。评估结果查询要求所属知识库的 EvaluationRun 存在；作业 ID 与评估运行 ID 格式不同，旧作业兜底没有当前 consumer，因此删除该路径。
+**HTTP 与前端**
+
+HTTP 使用 `/api/background-jobs`，业务回执与资源执行关联使用 `job_id`，前端模块和“后台作业”页面采用对应名称。普通用户从文件状态和评估运行查看业务结果，提交提示不引导其访问管理员页面。前端回执仅携带 `job_id` 并读取权威详情，不构造未消费的参数或乐观快照。
+
+**数据库**
+
+数据库更新表、约束、索引与知识文件 owner 关联字段。用户明确允许不兼容的数据模型变更，采用新的 fresh baseline、business schema 3 与 knowledge schema 2，拒绝旧库，不复制或兼容旧 `tasks` 表。旧表仍纳入非空库检测，避免被误认为可新建的空库。测试使用新的隔离运行槽位，保留旧环境。
+
+**执行预算**
+
+开发与生产 Compose 默认执行预算为二十四小时（86400 秒）；Python 未配置时的六小时兜底仅适用于未通过 Compose 装配的直接调用。显式覆盖仍由配置正数/有限性校验限制。
+
+**保留的语义**
+
+保留状态 pending/running/success/failed/cancelled、管理员授权、结果摘要、合作式取消与业务失败判定。AgentRun 的模型和执行入口保持独立，Worker 共享进程与 ARQ 消费机制。
+
+**评估结果归属**
+
+评估结果查询要求所属知识库的 EvaluationRun 存在。作业 ID 与评估运行 ID 格式不同，旧作业兜底没有当前 consumer，因此删除该路径。
 
 ## 替代方案
 

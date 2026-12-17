@@ -1,5 +1,9 @@
 # 收敛知识库 MCP 工具与调用边界
 
+## 简介
+
+用户明确不需要知识库原件下载工具，它的专用协议、二进制传输和沙盒写入只增加维护面。决定删除该工具，Agent 与外部客户端共用同样的五个只读查询工具，权限和会话选择保持不变。引用旧工具的自定义 Skill 需要自行移除依赖，历史配置和消息不会被改写。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/api/routers/public_v1/knowledge_mcp.py

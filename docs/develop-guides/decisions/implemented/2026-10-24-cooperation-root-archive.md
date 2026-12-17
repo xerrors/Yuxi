@@ -1,5 +1,11 @@
 # 会话归档统一未结束工作的判定
 
+## 简介
+
+根会话是协作树的导航入口，归档它要等整棵树的工作都结束；归档单个成员只等它自己；删除项目要覆盖项目下的全部会话。这三种操作过去各自查询"还有没有没结束的工作"，以后再加一类清理责任，很容易漏掉其中一处。现在由 Thread service 统一决定检查哪些会话、按什么顺序加锁，归档和删除共用同一套未结束工作判断。
+
+检查只看事务当下已经受理的工作：根会话归档后，仍在活动的成员可以继续接收新工作，根会话不会自动恢复为活动。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/threads.py
@@ -12,9 +18,17 @@ Owner：backend/yuxi/modules/agents/services/threads.py
 
 ### 实现方案
 
-[Thread service](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/threads.py)决定检查范围和锁序。根归档先锁 Project，再按 Thread ID 锁同用户、APP 的树成员。成员归档只锁自身。检查通过后归档指定 Thread，保留执行历史。
+[Thread service](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/threads.py)决定每个入口检查哪些会话、按什么顺序加锁：
 
-项目删除同样先锁 Project。[Session repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/sessions.py)按 Thread ID 锁定该项目在各 APP 下的成员，检查这些会话及使用其运行环境的 Run。两个入口共用对待处理 Input、活跃 Turn、未终态 Run、Run 清理和命令清理责任的判断。项目通过检查后，Agent 归档空闲会话，Workspace 在同一事务提交项目软删除。
+| 入口 | 检查范围 | 加锁顺序 |
+| --- | --- | --- |
+| 根会话归档 | 整棵树的成员 | 先锁 Project，再按 Thread ID 锁同用户、同 APP 的树成员 |
+| 成员归档 | 自身 | 只锁自身 |
+| 项目删除 | 项目在各 APP 下的成员会话，以及使用这些会话运行环境的 Run | 先锁 Project；[Session repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/sessions.py)按 Thread ID 锁定成员 |
+
+归档和删除共用同一套未结束工作判断：待处理 Input、活跃 Turn、未终态 Run、Run 清理和命令清理责任。
+
+检查通过后归档指定的 Thread，保留执行历史。项目删除通过检查后，Agent 归档空闲会话，Workspace 在同一事务提交项目软删除。
 
 ## 替代方案
 
@@ -24,9 +38,10 @@ Owner：backend/yuxi/modules/agents/services/threads.py
 
 ## 后果
 
-根归档保留后代入口，空闲成员则可以在其他成员仍有工作时独立归档。Project → 有序 Session 锁序与创建成员、项目删除保持一致，输入受理不能越过归档判定。
-
-归档检查覆盖事务当下已受理的工作，不冻结后代。根归档后仍为 active 的成员可以接收新的用户工作，根不会自动恢复为 active；这类树通过归档入口重新访问。若产品要求任何后代工作都持续出现在活动导航，需要另行确定根恢复或整树归档的行为，不能由未结束工作查询暗中改变。
+- 根归档保留后代入口；空闲成员可以在其他成员仍有工作时独立归档。
+- Project → 有序 Session 的锁序与创建成员、项目删除保持一致，输入受理不能越过归档判定。
+- 归档检查覆盖事务当下已受理的工作，不冻结后代。根归档后仍为 active 的成员可以接收新的用户工作，根不会自动恢复为 active，这类树通过归档入口重新访问。
+- 若产品要求任何后代有工作时都持续出现在活动导航，需要另行确定根恢复或整树归档的行为，不能由未结束工作查询暗中改变。
 
 ## 验证
 

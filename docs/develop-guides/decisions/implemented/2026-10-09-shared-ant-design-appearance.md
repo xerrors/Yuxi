@@ -1,5 +1,9 @@
 # Ant Design 基础外观与重复样式收敛
 
+## 简介
+
+前端各页面各自定义通用控件、空状态和弹窗皮肤，改一次主题色要逐页同步，深浅色切换后个别控件的颜色和键盘焦点圈还会与全局不一致。决定把颜色、字体、圆角和浮层阴影集中到 CSS 色板，由 theme Store 读取实际色值装配 Ant Design token；全局样式不再重复定义反馈皮肤，只保留字重和间距；空状态改用转发原组件契约的共享 AntEmpty。改主题入口即可传播到现有控件和静态反馈。组件库升级时需要复核静态反馈的 token 继承。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/shared/model/theme.js
@@ -12,13 +16,17 @@ Owner：frontend/src/shared/model/theme.js
 
 ### 实现方案
 
-CSS 色板拥有颜色、字体、圆角和浮层阴影。theme Store 在根节点完成主题切换后读取实际 CSS 色值，装配 Ant Design token 与组件 token。当前 Ant Design Vue 4.2.6 的全局设计 token 同时服务静态 message、notification 和确认弹窗；静态调用保留原接口。全局样式维护固定字重、说明文字、弹窗间距和底部按钮排列，不重复定义反馈皮肤。基础外观的用法见[贡献指南](../../contributing.md#前端)。
+**颜色从哪里来。** 颜色、字体、圆角和浮层阴影只在 CSS 色板里定义。theme Store 在根节点完成主题切换后读取实际 CSS 色值，装配 Ant Design token 与组件 token。当前 Ant Design Vue 4.2.6 的全局设计 token 同时服务静态 message、notification 和确认弹窗；静态调用保留原接口。
 
-按钮的文字与普通反色文字使用不同语义色。主按钮和危险按钮的 hover、active 使用现有色阶；带文字的 Switch 使用自己的组件 token，避免按钮文字色影响其他组件。
+**全局样式保留什么。** 全局样式维护固定字重、说明文字、弹窗间距和底部按钮排列，不重复定义反馈皮肤。基础外观的用法见[贡献指南](../../contributing.md#前端)。
 
-Alert 的四种状态通过组件 token 共用中性背景、柔和边框与圆角，以语义色图标区分状态。说明文字在共享样式中使用次级文字色；banner、隐藏图标、关闭按钮及内容和操作 slot 继续遵循原组件契约。
+**按钮与 Switch。** 按钮的文字与普通反色文字使用不同语义色。主按钮和危险按钮的 hover、active 使用现有色阶；带文字的 Switch 使用自己的组件 token，避免按钮文字色影响其他组件。
 
-共享 AntEmpty 只替换默认图像，并转发原 Empty 的 props、attrs、slots、自定义图像和显式隐藏配置。应用入口集中注册现有 a-empty 标签，根 ConfigProvider 的 renderEmpty 使用同一组件，覆盖表格、列表和菜单的默认空状态；业务引导继续使用 ResourceEmptyState。管理页按钮、表单说明和刷新动画使用共享样式，原组件保留尺寸、业务布局、自绘标题、定高面板和透明标题选择器。
+**Alert。** 四种状态通过组件 token 共用中性背景、柔和边框与圆角，以语义色图标区分状态。说明文字在共享样式中使用次级文字色；banner、隐藏图标、关闭按钮及内容和操作 slot 继续遵循原组件契约。
+
+**空状态。** 共享 AntEmpty 只替换默认图像，并转发原 Empty 的 props、attrs、slots、自定义图像和显式隐藏配置。应用入口集中注册现有 a-empty 标签，根 ConfigProvider 的 renderEmpty 使用同一组件，覆盖表格、列表和菜单的默认空状态；业务引导继续使用 ResourceEmptyState。
+
+**哪些局部样式保留。** 管理页按钮、表单说明和刷新动画使用共享样式；原组件保留尺寸、业务布局、自绘标题、定高面板和透明标题选择器。
 
 ## 替代方案
 

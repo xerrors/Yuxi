@@ -1,5 +1,9 @@
 # 知识、会话与测试宿主的职责收敛
 
+## 简介
+
+知识暂存与图谱提交的步骤在多个路由重复编写；前端上传把并发、XHR 与渲染混在一个弹窗，同步失败提示被丢弃，取消误报失败；SSR 测试宿主启动多余的客户端预构建，缓存耗尽已造成共享宿主磁盘事故。现按使用方需要的最小接口拆分，入口只校验权限并调用用例；不提供跨存储原子提交，图谱预检竞态仍在。
+
 状态：implemented
 类型：architecture
 Owner：ARCHITECTURE.md
@@ -20,17 +24,46 @@ HTTP 入口校验权限、调用领域用例并投影响应；各用例保留自
 
 #### 知识原件暂存
 
-`knowledge/services/uploads.py` 的 `stage_document` 消费安全取得的字节，依次计算哈希、查询现有未删除 PG 文件、写入 MinIO、查询同名文件。普通上传与工作区保留原 basename、毫秒时间戳和后缀的对象键、小写展示名；URL 保留 hash.html、HTML MIME、原始 URL 展示名与 final_url。没有 kb_id 时使用 unknown 前缀，Manager 的相关查询直接返回且不访问 PG。API 响应层复用普通上传和工作区的共同字段，各入口保留自己的成功包装与重复内容 409 文案。
+`knowledge/services/uploads.py` 的 `stage_document` 消费安全取得的字节，按固定次序执行：
 
-路由校验管理员和知识库 manage 权限及能力门禁；HTTP 上传在请求期内限量消费流，URL fetcher 拥有白名单、SSRF、重定向和 10 MB 上限，Workspace filesystem 拥有 no-follow 和 100 MB 有界读取。后续添加、解析用例拥有正式文件、Job 登记、事务及提交后投递，延续[知识存储决定](2026-10-13-knowledge-storage-usecases.md)；当前流程由[知识库机制](../../../mechanisms/knowledge-base.md)说明。
+1. 计算哈希。
+2. 查询现有未删除的 PG 文件。
+3. 写入 MinIO。
+4. 查询同名文件。
+
+不同来源保留各自的对象键和展示名：
+
+| 来源 | 对象键 | 展示名与其他字段 |
+|---|---|---|
+| 普通上传、工作区 | 原 basename、毫秒时间戳和后缀 | 小写展示名 |
+| URL | `hash.html` | 原始 URL 展示名、HTML MIME、`final_url` |
+
+- 没有 kb_id 时使用 unknown 前缀，Manager 的相关查询直接返回且不访问 PG。
+- API 响应层复用普通上传和工作区的共同字段，各入口保留自己的成功包装与重复内容 409 文案。
+
+入口与来源各自的安全边界：
+
+- 路由校验管理员和知识库 manage 权限及能力门禁。
+- HTTP 上传在请求期内限量消费流。
+- URL fetcher 拥有白名单、SSRF、重定向和 10 MB 上限。
+- Workspace filesystem 拥有 no-follow 和 100 MB 有界读取。
+
+后续添加、解析用例拥有正式文件、Job 登记、事务及提交后投递，延续[知识存储决定](2026-10-13-knowledge-storage-usecases.md)；当前流程由[知识库机制](../../../mechanisms/knowledge-base.md)说明。
 
 #### 图谱提交
 
-`knowledge/services/graph_build.py` 拥有 start、reconcile 与 reset 的请求准入和唯一 Job 登记。构建按活动 Job、知识库存在、配置锁定的次序判断；修复先验证 mode，再查活动 Job 与知识库。持久唯一登记继续裁决预检后的重复提交，提交后才投递。路由保留权限、响应和错误协议；worker 消费已有 action，直接调用拥有配置校验、构建和投影锁的 `KnowledgeGraphService`，不会再次提交自己。
+- `knowledge/services/graph_build.py` 拥有 start、reconcile 与 reset 的请求准入和唯一 Job 登记。
+- 构建按活动 Job、知识库存在、配置锁定的次序判断；修复先验证 mode，再查活动 Job 与知识库。
+- 持久唯一登记继续裁决预检后的重复提交，提交后才投递。
+- 路由保留权限、响应和错误协议。
+- worker 消费已有 action，直接调用拥有配置校验、构建和投影锁的 `KnowledgeGraphService`，不会再次提交自己。
 
 #### 队列暂停与恢复
 
-`agents/services/queue_control.py` 只在调用方已经锁定的 Thread 和事务中，按持久待办派生 queue_paused。取消待办仅在队列已暂停时刷新。Thread 锁、恢复意图、整树门禁、commit 和 dispatch 继续由各调用用例拥有。Input model 拥有恢复标记的 JSON 编码与 Python/SQL 表达，repository 拥有优先排序、附件阻挡、单独消费及恢复序号边界。
+- `agents/services/queue_control.py` 只在调用方已经锁定的 Thread 和事务中，按持久待办派生 queue_paused。
+- 取消待办仅在队列已暂停时刷新。
+- Thread 锁、恢复意图、整树门禁、commit 和 dispatch 继续由各调用用例拥有。
+- Input model 拥有恢复标记的 JSON 编码与 Python/SQL 表达；repository 拥有优先排序、附件阻挡、单独消费及恢复序号边界。
 
 [停止与恢复决定](2026-10-17-agent-stop-and-queue-recovery.md)的 FIFO、steer、waiting、幂等重放和整树恢复范围保持。SQL 沿用原布尔 cast，不扩大为对历史异常 JSON 的严格布尔治理。完整协议见[输入队列与调度](../../../mechanisms/agent-request-queue.md)。
 
@@ -40,17 +73,38 @@ HTTP 入口校验权限、调用领域用例并投影响应；各用例保留自
 
 #### 浏览器文件上传
 
-`useKnowledgeUploadQueue` 接收原文件列表与组件的格式判定函数，派生有效文件列表，拥有最多十个并发的文件/目录队列、XHR、UID 状态、进度、聚合与列表清理。`FileUploadModal` 使用现有 fileApi、认证头和目录模式装配，拥有过滤规则、表单、同名提示及正式提交。URL 抓取和个人空间提交时批量导入保持各自时序。
+分工：
 
-模式切换丢弃未开始任务并清空统计，已发出的 XHR 仍占并发槽位；失败释放槽位并继续 FIFO。`customRequest` 同步返回 Ant Upload 保存的 abort 句柄，主动删除调用原生 XHR 中止并静默结束等待。单请求闭包以 settled 标记阻止结束后的进度和终态回调，保留取消统计，避免改写列表清理或同 UID 重传。
+- `useKnowledgeUploadQueue` 接收原文件列表与组件的格式判定函数，派生有效文件列表，拥有最多十个并发的文件/目录队列、XHR、UID 状态、进度、聚合与列表清理。
+- `FileUploadModal` 使用现有 fileApi、认证头和目录模式装配，拥有过滤规则、表单、同名提示及正式提交。
+- URL 抓取和个人空间提交时批量导入保持各自时序。
 
-同步准备和发送异常、缺少知识库 ID 在 Vue `nextTick` 后复用失败路径，使 Ant Upload 的受控文件列表完成刷新后接收错误；实际 XHR 异步事件直接通知。Promise 先结束再通知消费者，异步事件中的消费回调异常保持可观察，既定请求状态和后继发送不受影响。真正的网络、HTTP 和解析失败继续提示，用户可删除错误条目后重新上传。
+调度与取消：
+
+- 模式切换丢弃未开始任务并清空统计，已发出的 XHR 仍占并发槽位；失败释放槽位并继续 FIFO。
+- `customRequest` 同步返回 Ant Upload 保存的 abort 句柄；主动删除调用原生 XHR 中止并静默结束等待。
+- 单请求闭包以 settled 标记阻止结束后的进度和终态回调，保留取消统计，避免改写列表清理或同 UID 重传。
+
+失败通知的时点：
+
+- 同步准备和发送异常、缺少知识库 ID 在 Vue `nextTick` 后复用失败路径，使 Ant Upload 的受控文件列表完成刷新后接收错误。
+- 实际 XHR 异步事件直接通知。
+- Promise 先结束再通知消费者；异步事件中的消费回调异常保持可观察，既定请求状态和后继发送不受影响。
+- 真正的网络、HTTP 和解析失败继续提示，用户可删除错误条目后重新上传。
 
 #### 测试宿主
 
-`frontend/test/helpers/createTestServer.js` 只服务 SSR 与静态资源测试，设置 `optimizeDeps: { noDiscovery: true, include: [] }` 关闭不需要的客户端 depsOptimizer，保留真实 Vite plugin、alias、SSR 与 PDF CMap HTTP；shipping Vite 配置不变。有真实客户端的 agent-demo 常驻入口和 Node HTTP fixture 不适用此缓存协议。
+- `frontend/test/helpers/createTestServer.js` 只服务 SSR 与静态资源测试，设置 `optimizeDeps: { noDiscovery: true, include: [] }` 关闭不需要的客户端 depsOptimizer，保留真实 Vite plugin、alias、SSR 与 PDF CMap HTTP；shipping Vite 配置不变。
+- 有真实客户端的 agent-demo 常驻入口和 Node HTTP fixture 不适用此缓存协议。
 
-helper 通过早期 configureServer hook 保存已构造的 server。后续初始化失败时先等待 close，再在 finally 回收自己的 cacheDir；正常创建也包装 close，关闭抛错仍执行缓存回收。关闭和缓存清理成功时保留原初始化错误，两者自身失败时显式传播其错误。生命周期 unit 读取真实生产模块、optimizer 与 watcher 状态及目录；既有 PDF 用例独立证明 CMap HTTP 和构建字节。
+资源回收：
+
+- helper 通过早期 configureServer hook 保存已构造的 server。
+- 后续初始化失败时先等待 close，再在 finally 回收自己的 cacheDir。
+- 正常创建也包装 close，关闭抛错仍执行缓存回收。
+- 关闭和缓存清理成功时保留原初始化错误，两者自身失败时显式传播其错误。
+
+生命周期 unit 读取真实生产模块、optimizer 与 watcher 状态及目录；既有 PDF 用例独立证明 CMap HTTP 和构建字节。
 
 ## 替代方案
 

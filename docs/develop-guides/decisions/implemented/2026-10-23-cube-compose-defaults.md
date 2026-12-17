@@ -1,5 +1,9 @@
 # Cube 部署默认参数归 Compose
 
+## 简介
+
+Quick Start 重复列出端口、模板和标准共享目录，生产初始化也要求填写目录，用户无法只配置后端与节点连接。共享目录默认值交给 Compose，留空即用默认，显式路径继续覆盖，生产初始化只要求节点地址。默认值不会建立共享挂载，也不迁移文件；默认目录必须已映射为同一份 Workspace 与 Skills，自定义数据槽位仍需显式指定。
+
 状态：implemented
 类型：simplification
 Owner：docker-compose.yml

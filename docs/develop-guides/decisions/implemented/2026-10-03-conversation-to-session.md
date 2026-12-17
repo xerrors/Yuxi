@@ -1,5 +1,9 @@
 # Conversation 统一为 Session 并保留 Thread 执行身份
 
+## 简介
+
+业务会话、执行线程和消息展示组当时混用同一套名称，整数主键与事件里的字符串会话标识容易撞义。决定让会话与执行线程保持一对一：会话持有长期业务记录，线程保留运行身份和队列，整数关联和管理员路由一并改名。旧字段和旧路由不保留，也不提供数据迁移，旧库无法通过启动校验。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/agents/models/sessions.py
@@ -16,7 +20,7 @@ Schema 初始化入口只接受空库或精确当前版本；已有版本不会�
 
 ### 实现方案
 
-保持业务 Session 与 Thread 一对一。Session 拥有长期交互的业务记录；Thread 保持运行身份、checkpoint、FIFO、安全边界、SSE 订阅和子线程语义。创建 Thread 的现有用例继续创建一条业务 Session，输入事务提交后再发布 ARQ，Turn 的最终输出继续通过 `result_run_id` 读取。
+**命名映射。** 保持业务 Session 与 Thread 一对一。Session 拥有长期交互的业务记录；Thread 保持运行身份、checkpoint、FIFO、安全边界、SSE 订阅和子线程语义。创建 Thread 的现有用例继续创建一条业务 Session，输入事务提交后再发布 ARQ，Turn 的最终输出继续通过 `result_run_id` 读取。
 
 | 当前含义 | 当前名称 | 事实 Owner |
 | --- | --- | --- |
@@ -27,15 +31,15 @@ Schema 初始化入口只接受空库或精确当前版本；已有版本不会�
 | 会话界面与侧栏 | session 模块及 Session 组件命名 | frontend modules、pages 与导航 |
 | 单次运行或连续执行展示组 | 按实际粒度使用 `runGroups`、`messageGroups` | messageProcessor、连续执行分组与 workspace |
 
-数据库连接继续使用 `db`、`db_session` 和 `AsyncSession`；业务实体变量使用 `agent_session` 等明确名称，避免覆盖数据库事务变量。数据库主键类型、Thread ID 值与 checkpoint key 保持现有定义。
+**变量与类型。** 数据库连接继续使用 `db`、`db_session` 和 `AsyncSession`；业务实体变量使用 `agent_session` 等明确名称，避免覆盖数据库事务变量。数据库主键类型、Thread ID 值与 checkpoint key 保持现有定义。
 
-管理员接口统一为 `/dashboard/sessions`，统计与定时任务返回值同步使用 Session 字段。公开 Run 快照使用 `thread_id`；旧字段、旧路由不保留。测试直接请求旧管理员路由，必须返回 404。
+**路由与字段。** 管理员接口统一为 `/dashboard/sessions`，统计与定时任务返回值同步使用 Session 字段。公开 Run 快照使用 `thread_id`。旧字段、旧路由不保留：测试直接请求旧管理员路由，必须返回 404。
 
-业务 Schema 版本升为 2，知识库版本保持 1。启动入口拒绝旧版本与包含未版本化旧 `conversations` 表的数据库；新环境创建 `sessions`、复合外键与索引。本任务不提供数据迁移。
+**Schema 版本。** 业务 Schema 版本升为 2，知识库版本保持 1。启动入口拒绝旧版本与包含未版本化旧 `conversations` 表的数据库；新环境创建 `sessions`、复合外键与索引。本任务不提供数据迁移。
 
-摘要文件目录沿用 DeepAgents 默认的 `outputs/conversation_history`，媒体目录与文件工具结果路径继续由依赖初始化。本次仅统一业务实体和字段，不重命名第三方文件目录，不覆盖 `_history_path_prefix`、`_media_prefix` 或 `_conversation_history_prefix`。Yuxi 的路径常量与测试保留对应目录名；文件访问继续由 Workdir 授权和路径校验执行，不按摘要目录名新增拒绝。
+**不改动的第三方目录。** 摘要文件目录沿用 DeepAgents 默认的 `outputs/conversation_history`，媒体目录与文件工具结果路径继续由依赖初始化。本次仅统一业务实体和字段，不重命名第三方文件目录，不覆盖 `_history_path_prefix`、`_media_prefix` 或 `_conversation_history_prefix`。Yuxi 的路径常量与测试保留对应目录名；文件访问继续由 Workdir 授权和路径校验执行，不按摘要目录名新增拒绝。
 
-冻结的 archived 决策、历史发布说明及历史验证命令保留当时的词汇；当前源码、契约、机制说明与仍存续的 Owner 路径使用新术语。
+**历史文本。** 冻结的 archived 决策、历史发布说明及历史验证命令保留当时的词汇；当前源码、契约、机制说明与仍存续的 Owner 路径使用新术语。
 
 ### 已确认边界
 

@@ -1,5 +1,9 @@
 # 沙盒审查修复：搜索预算、传输错误与清理收敛
 
+## 简介
+
+审查发现本地 grep 没有单文件上限，与 Guest 脚本跳过 10MB 的做法不一致，传输失败被统一报成权限错误，取消脚本留下的标记文件越积越多。决定两条路径共用 10MB 预算，按类型回传传输错误，确认进程组终止后再移除标记。无法证明命令包装进程已启动时仍保留标记。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/sandbox/cube/adapter.py
@@ -10,15 +14,29 @@ Owner：backend/yuxi/modules/sandbox/cube/adapter.py
 
 ## 决策
 
-本地 grep 与 Guest 脚本共用模块常量 `_SEARCH_MAX_FILE_BYTES`（10MB），经 `SEARCH_MAX_FILE_BYTES` 环境变量传入脚本，两条路径对超过预算的文件一致跳过。传输错误按类型回传：路径与大小校验的 ValueError 返回原始受控消息，缺失返回 `file_not_found`，其余保持 `permission_denied`。
+### 搜索预算
 
-取消脚本在能证明 wrapper 已启动的三种证据下——登记的 pgid 来自 start 事件、扫描到带执行标识的进程、取得真实 end——且进程组确认终止后移除 tombstone；无法证明启动时保留 tombstone 继续拦截可能迟到的 wrapper。启动证明成立后同一次执行不存在第二次启动，删除不影响竞态保护。
+本地 grep 与 Guest 脚本共用模块常量 `_SEARCH_MAX_FILE_BYTES`（10MB），经 `SEARCH_MAX_FILE_BYTES` 环境变量传入脚本，两条路径对超过预算的文件一致跳过。
+
+### 传输错误
+
+传输错误按类型回传：路径与大小校验的 ValueError 返回原始受控消息，缺失返回 `file_not_found`，其余保持 `permission_denied`。
+
+### 取消标记（tombstone）
+
+取消脚本在能证明 wrapper 已启动的三种证据下——登记的 pgid 来自 start 事件、扫描到带执行标识的进程、取得真实 end——且进程组确认终止后移除 tombstone；无法证明启动时保留 tombstone，继续拦截可能迟到的 wrapper。启动证明成立后同一次执行不存在第二次启动，删除不影响竞态保护。
+
+### 残留句柄
 
 `_cleanup_command` 在环境行缺失或代次不匹配时移除句柄而不发送取消：重建先销毁旧 VM 再递增代次，旧句柄的 uuid 标识不可能命中新环境，"不作用于新 VM"的安全语义由不发送取消保持。
 
-同一审查的两处对齐顺带修正：`_guest_io` 与 `_guest_search` 的内嵌脚本提取为模块常量并接受编译断言（脚本编辑引入的语法缺陷曾在测试盲区让 VM Home 文件工具整体失效）；grep 的单文件路径回退改为经 `stat_authorized_path` 取大小后按同一预算跳过；VM 侧 `ls` 结果补 `modified_at`，与本地路由的 FileInfo 形状一致。
+### 同一审查的顺带对齐
 
-本变更为小而完整的缺陷修复集，同一变更内生效，无待裁决的替代设计，因此未走 proposal 流程；取舍理由与负向验证在本文记录。
+- `_guest_io` 与 `_guest_search` 的内嵌脚本提取为模块常量并接受编译断言（脚本编辑引入的语法缺陷曾在测试盲区让 VM Home 文件工具整体失效）。
+- grep 的单文件路径回退改为经 `stat_authorized_path` 取大小后按同一预算跳过。
+- VM 侧 `ls` 结果补 `modified_at`，与本地路由的 FileInfo 形状一致。
+
+本变更是小而完整的缺陷修复集，同一变更内生效，没有待裁决的替代设计，因此不写提案；取舍理由与负向验证记录在本文。
 
 ## 替代方案
 

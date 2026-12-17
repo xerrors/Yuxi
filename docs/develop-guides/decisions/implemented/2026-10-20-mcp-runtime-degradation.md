@@ -1,5 +1,9 @@
 # MCP 故障隔离与状态警告
 
+## 简介
+
+MCP 密钥缺失、凭据无法解密或远程服务故障，会在工具发现阶段直接终止整个 Agent Run，页面只显示一个 TaskGroup 包装错误，用户连普通聊天都用不了。决定把异常限制在单个 MCP 服务的发现边界内：普通聊天继续，失败的 MCP 及其 Skill 工具在本 Run 关闭，用户在状态面板看到具体哪项能力不可用。数据库、身份和授权查询失败不在这个边界内，仍会让运行失败。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/mcp/service.py

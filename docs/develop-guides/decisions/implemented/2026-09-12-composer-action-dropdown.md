@@ -1,5 +1,9 @@
 # 输入区操作弹层统一
 
+## 简介
+
+模型选择要等目录和元数据请求完成才展开，慢请求没有反馈；Agent、模型、审批、附件和项目五类入口各自维护弹层和按钮样式，输入区还允许向下翻转。现在统一由 ActionDropdown 负责搜索、定位和关闭，展开方向按场景指定，模型选择先展开再发请求。选项仍由各处提供，共享组件不接管接口、权限和持久化。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/shared/ui/ActionDropdown.vue
@@ -10,11 +14,32 @@ Owner：frontend/src/shared/ui/ActionDropdown.vue
 
 ## 决策
 
-`ActionDropdown` 拥有搜索、滚动区域、底部操作、外部点击关闭、Escape 和定位。默认根据空间自适应；`AgentChatComponent` 给模型、审批、项目选择器传入 `upward`，`AgentView` 与 `MessageInputComponent` 的输入区弹层直接设置 `upward`，显式禁止向下翻转。设置和定时任务等表单保持默认自适应。
+`ActionDropdown` 拥有搜索、滚动区域、底部操作、外部点击关闭、Escape 和定位。
 
-`upward` 弹层以零高度定位容器对齐触发器上沿，内容绝对定位在容器底边；加载和筛选改变高度时直接向上增减，不等待组件库二次测量。自适应弹层保持普通文档流。高度受触发器附近的可视区域与 420px 上限约束，水平位置按可视宽度限制；可用高度不足 240px 时整个面板滚动，避免搜索和底部说明挤掉选项。可视区域移动和窗口变化重新计算边界。
+**展开方向**
 
-`ActionTrigger` 拥有两种外观：`plain` 为输入区的 30px 无边框按钮，`field` 为表单中等宽的 32px 选择框。附加检查和清空操作通过兄弟节点插槽呈现，不嵌套按钮。`ModelSelectorComponent` 按 `modelType` 统一对话、Embedding 与 Re-ranker 目录，两个表单包装器保留 `value`、`update:value` 与 `change` 契约；Embedding 维度和状态检查保留。旧模型选择器公共 LESS 的消费者全部迁移后删除该文件。
+- 默认根据空间自适应。
+- `AgentChatComponent` 给模型、审批、项目选择器传入 `upward`。
+- `AgentView` 与 `MessageInputComponent` 的输入区弹层直接设置 `upward`，显式禁止向下翻转。
+- 设置和定时任务等表单保持默认自适应。
+
+**定位与尺寸**
+
+- `upward` 弹层以零高度定位容器对齐触发器上沿，内容绝对定位在容器底边；加载和筛选改变高度时直接向上增减，不等待组件库二次测量。
+- 自适应弹层保持普通文档流。
+- 高度受触发器附近的可视区域与 420px 上限约束，水平位置按可视宽度限制。
+- 可用高度不足 240px 时整个面板滚动，避免搜索和底部说明挤掉选项。
+- 可视区域移动和窗口变化重新计算边界。
+
+**触发器外观**
+
+`ActionTrigger` 拥有两种外观：`plain` 为输入区的 30px 无边框按钮，`field` 为表单中等宽的 32px 选择框。附加检查和清空操作通过兄弟节点插槽呈现，不嵌套按钮。
+
+**模型选择器**
+
+`ModelSelectorComponent` 按 `modelType` 统一对话、Embedding 与 Re-ranker 目录，两个表单包装器保留 `value`、`update:value` 与 `change` 契约；Embedding 维度和状态检查保留。旧模型选择器公共 LESS 的消费者全部迁移后删除该文件。
+
+**加载与失败**
 
 模型选择先展开再请求，显式显示加载、失败重试和空状态。可选模型元数据在目录显示后独立补齐。已关闭弹层不会在请求完成时重新打开，权限与会话绑定仍由现有业务入口执行。
 

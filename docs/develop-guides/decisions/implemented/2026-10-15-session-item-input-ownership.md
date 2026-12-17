@@ -1,5 +1,9 @@
 # Session 输入、工具结果和执行收尾收敛
 
+## 简介
+
+会话历史、进行中分组和展示消息重复维护，输入提交分散在页面、命令和 API，工具结果存两份，完成和取消各有一套收尾。现在每个 Thread 只留一份 item，输入冻结与重试归 sessionInput，工具结果只存一份，收尾合并为一条路径；business 版本升到 4 并拒绝旧库，时序要靠分层测试证明。
+
 状态：implemented
 类型：simplification
 Owner：ARCHITECTURE.md

@@ -1,5 +1,9 @@
 # 移除智能体待办中间件
 
+## 简介
+
+待办工具会让已给出完整回答的智能体继续更新内部清单，随后产生无法独立回答问题的收尾消息，用户明确要求去掉。现在从 ChatbotAgent 装配里移除待办中间件和专用提示词，状态与响应不再发布待办字段，前端删除待办状态区、专用渲染器和事件传递；持久消息和 checkpoint 保留历史事实。已有自定义提示词可能仍要求调用这个工具，用户配置和历史数据不会被静默改写。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/agent_backends/chatbot/graph.py

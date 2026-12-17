@@ -1,5 +1,9 @@
 # Milvus 按活动代次绑定文件清单
 
+## 简介
+
+Milvus 检索截取 top-k 前要限定文件和活动代次：文件 ID 写成表达式字面量会随文件数变长，只留代次条件又会让已删除文件的残留排在首位。改为按代次构造成员条件，文件 ID 走表达式模板参数，空集合用恒假条件。现有集合无需迁移；代价是表达式随代次数变长，绑定值传输量仍受 RPC 消息大小限制。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/implementations/milvus.py

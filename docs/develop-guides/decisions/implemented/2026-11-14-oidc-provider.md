@@ -1,5 +1,9 @@
 # 独立的 OIDC 身份提供端
 
+## 简介
+
+外部应用要用 Yuxi 账户做标准身份认证，又不能复用登录 JWT 或共享管理员凭据。Identity 提供显式启用的 OIDC Provider，只信任部署时登记的一个机密客户端；授权码要求准确回调、S256 PKCE、state 和 nonce，兑换时原子消费；令牌用独立密钥，按 audience 和 purpose 隔离。Yuxi 由此成为身份信任根，私钥必须独立保管。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/identity/services/provider.py
@@ -12,9 +16,12 @@ Owner：backend/yuxi/modules/identity/services/provider.py
 
 ### 实现方案
 
-Identity 提供显式启用的 OIDC Provider，仅信任部署时登记的一个机密客户端。授权码流程要求准确回调、S256 PKCE、state 与 nonce；浏览器登录确认页调用独立的 Provider API。客户端必须显式配置，协议与前端不依赖设备集成。
-
-授权用例统一校验浏览器绑定并签发授权码，HTTP 路由只调用完整用例。授权码和浏览器会话存于短期 Redis，兑换在客户端、PKCE 和当前用户验证后原子消费授权码；PostgreSQL 拥有用户有效状态。ID Token 与 userinfo 访问令牌使用独立持久 RSA 密钥签发，以 audience 和 purpose 隔离。API/worker 启动校验已启用的配置，缺失时失败；关闭时不要求私钥。不增加动态客户端注册、refresh token 或认证数据库。
+- **启用与信任范围**：Identity 提供显式启用的 OIDC Provider，仅信任部署时登记的一个机密客户端。客户端必须显式配置，协议与前端不依赖设备集成。
+- **授权码流程**：要求准确回调、S256 PKCE、state 与 nonce；浏览器登录确认页调用独立的 Provider API。授权用例统一校验浏览器绑定并签发授权码，HTTP 路由只调用完整用例。
+- **存储与兑换**：授权码和浏览器会话存于短期 Redis，兑换在客户端、PKCE 和当前用户验证后原子消费授权码；PostgreSQL 拥有用户有效状态。
+- **令牌**：ID Token 与 userinfo 访问令牌使用独立持久 RSA 密钥签发，以 audience 和 purpose 隔离。
+- **启动校验**：API/worker 启动校验已启用的配置，缺失时失败；关闭时不要求私钥。
+- **不做的事**：不增加动态客户端注册、refresh token 或认证数据库。
 
 ## 替代方案
 

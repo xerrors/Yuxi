@@ -1,12 +1,20 @@
 # Runtime 构建缓存回收无引用层
 
+## 简介
+
+Runtime System Tests 导入沙盒镜像时耗尽 runner 的 72 GB 根盘，因为恢复了旧缓存，而外部导出的无引用层不在 BuildKit 回收范围内。当时给有本地缓存的导出加上 reset=true，并升级缓存 key 与 Buildx 版本。首次运行要重建三组缓存，回收也不保证任意镜像适配容量。
+
 状态：implemented
 类型：bug-fix
 Owner：scripts/ci/build_topology_images.sh
 
 ## 问题
 
-Runtime System Tests 在导入 sandbox 镜像时耗尽托管 runner 的 72 GB 根盘。该 job 从旧缓存命名恢复了约 5.12 GB 的 API 缓存归档；日志不能证明解压后的体积或其中无引用层的比例。local cache 默认保留旧 manifest 使用过的 blob，BuildKit 内部 GC 不管理这些外部导出文件，旧缓存与构建器、Docker 镜像同时占用磁盘。
+Runtime System Tests job 在导入 sandbox 镜像时耗尽托管 runner 的 72 GB 根盘。
+
+- 该 job 从旧缓存命名恢复了约 5.12 GB 的 API 缓存归档。日志不能证明解压后的体积，也无法说明其中无引用层占多少。
+- local cache 默认保留旧 manifest 用过的 blob。BuildKit 内部 GC 不管理这些外部导出文件。
+- 旧缓存、构建器和 Docker 镜像同时占用磁盘。
 
 ## 决策
 

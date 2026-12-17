@@ -1,5 +1,9 @@
 # 用户管理表头多选确认
 
+## 简介
+
+角色和部门筛选支持多选后，逐项立即生效会反复刷新列表，菜单内点击关闭还会打断选择。改为打开菜单时复制已生效的值作草稿，勾选和清空只改草稿，确认才提交查询，取消或点外部关闭时放弃。结果为空时保留表头，部门搜索只隐藏不匹配项，不丢弃已选值。用户需确认一次才更新结果。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/settings/ui/UserManagementComponent.vue

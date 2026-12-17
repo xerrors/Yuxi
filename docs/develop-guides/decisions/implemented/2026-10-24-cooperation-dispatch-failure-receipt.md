@@ -1,5 +1,9 @@
 # 已提交 Run 的队列发布由调度器统一裁决
 
+## 简介
+
+命令提交后发布失败不能改变已接受的命令，但此前只有协作工具捕获专用异常，其他入口对同一故障结果不同。现在发布失败统一由调度器记录并返回失败标记，专用异常已删除。发布失败只延迟执行，由恢复扫描补投；目录和领取错误仍然显式失败。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/scheduler.py

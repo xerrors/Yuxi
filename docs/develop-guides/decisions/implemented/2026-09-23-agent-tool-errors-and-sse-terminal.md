@@ -1,5 +1,9 @@
 # Agent 工具异常隔离与 SSE 终态投递
 
+## 简介
+
+工具里的普通异常会打断整次 Run，模型读不到失败原因。当时在主 Agent 与 SubAgent 的最外层工具包装上，把普通异常转成绑定原 tool-call ID 的错误 ToolMessage，只给异常类型，不暴露可能含凭据的正文。取消和进程控制异常照旧传播，工具失败不再打断 Run，错误消息仍要关联原调用并接受审计。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/middlewares/tool_error_guard.py

@@ -1,5 +1,9 @@
 # 前端扩展样式单次全局装配
 
+## 简介
+
+扩展样式文件被多个组件的 scoped style 重复导入，同一套扩展页面样式在构建产物里出现多份。决定只在全局样式入口导入一次，组件删掉重复的 scoped import，局部用到的字体值直接展开。构建 CSS 从约 773.6 kB 降到 592.4 kB；代价是扩展公共 class 变成全局规则，将来可能与同名 class 冲突。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/assets/css/main.css

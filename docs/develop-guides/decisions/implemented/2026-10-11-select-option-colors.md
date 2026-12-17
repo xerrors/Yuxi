@@ -1,5 +1,9 @@
 # Select 选项采用中性状态背景
 
+## 简介
+
+Select 下拉里选中的那一项，背景默认由主色算法派生，在现有色板下是一块较深的蓝灰色，把选项文字的层级压住了。决定在根主题配置里把选中背景和悬停背景改成中性的灰阶，主题切换仍沿用现有色板。影响范围是所有继承根主题的 Select；Dropdown 和 Menu 不受影响。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/shared/model/theme.js

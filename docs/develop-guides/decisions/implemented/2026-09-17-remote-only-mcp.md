@@ -1,12 +1,16 @@
 # MCP 仅连接远程服务
 
+## 简介
+
+内置图表 MCP 用 stdio 启动进程，内置例外和直接传入的配置让远程限制管不到所有执行入口。当时移除系统图表 MCP，只允许 sse 与 streamable_http，并加入默认停用的固定 DeepWiki 远程定义。历史 stdio 服务停用后要管理员迁移，角色和 Skill 对退役服务的引用不会自动改写。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/mcp/service.py
 
 ## 问题
 
-原内置图表 MCP 通过 stdio 启动进程，内置例外与直接传入配置使管理接口的远程限制不能覆盖所有执行入口。
+内置的图表 MCP 通过 stdio 在服务器上启动进程，属于本地执行而不是远程连接。管理接口的远程限制只管得到它自己的入口：内置项是例外，直接传入的配置也不在限制范围内，因此限制之外仍有入口可以在服务器上启动进程。
 
 ## 决策
 

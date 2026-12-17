@@ -1,5 +1,9 @@
 # 远程 MCP 清单与内置定义
 
+## 简介
+
+MCP 管理表单和内置连接当时格式不同，连接与展示字段混在一起，启动还要处理已退役配置。决定统一用一份清单，展示字段移出连接配置，后端在缓存前拒绝非远程传输和进程字段。代价是只支持两种远程传输，旧数据库拒绝启动，新增内置项默认停用。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/mcp/service.py

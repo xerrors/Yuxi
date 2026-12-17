@@ -1,5 +1,9 @@
 # 0.8.0 beta3 的 CI 验收与 main 切换边界
 
+## 简介
+
+开发分支要出 beta3 候选，但远端检查暴露初始化、补投和 MCP 故障测试的契约漂移，文档也没写完。当时选择修齐测试、同步候选版本，等同一提交的远端检查全绿后才打标签；main 由维护者直接替换为最终验收提交，不合并。代价是旧 main 的独有提交不带入，替换前要处理 force-push 保护规则。
+
 状态：implemented
 类型：process
 Owner：scripts/bump-version.sh
@@ -27,11 +31,21 @@ Owner：scripts/bump-version.sh
 
 ## 后果
 
-候选版本与正式发布分离。main 切换后的源码以最终验收提交为准，旧 main 的独有提交不通过合并带入。准备阶段读取的旧 main 为 `928141ce`；实际替换前仍需重新读取远端 SHA，并按该值使用 lease 保护，避免覆盖并发提交。远端 force-push 保护的允许范围须在执行替换前核对。
+候选版本与正式发布分离。
 
-只读检查确认仓库规则 `Protect main from force push`（21189549）对 `refs/heads/main` 启用 non-fast-forward 与删除保护，当前没有 bypass actor；当前凭据为 ADMIN 也不等于已配置绕过。直接替换前需要单独处理该规则的允许范围；候选准备没有修改保护规则或 main。
+### main 直接替换
 
-直接替换不需要处理合并预演中的 13 个冲突。文档发布页仍明确截至 `97e04174`，其中历史 Schema 说明不覆盖当前 knowledge v2；正式 release 前需补齐文档。main push 会部署文档站，切换准备需要考虑这一外部副作用。
+- 切换后的源码以最终验收提交为准，旧 main 的独有提交不通过合并带入。
+- 准备阶段读取的旧 main 为 `928141ce`。实际替换前要重新读取远端 SHA，并按该值使用 lease 保护，避免覆盖并发提交。
+- 直接替换不需要处理合并预演中的 13 个冲突。
+
+### force-push 保护
+
+只读检查确认仓库规则 `Protect main from force push`（21189549）对 `refs/heads/main` 启用 non-fast-forward 与删除保护，当前没有 bypass actor；当前凭据为 ADMIN 也不等于已配置绕过。直接替换前需要单独处理该规则的允许范围。候选准备阶段没有修改保护规则，也没有修改 main。
+
+### 文档与部署副作用
+
+文档发布页仍明确截至 `97e04174`，其中历史 Schema 说明不覆盖当前 knowledge v2；正式 release 前需补齐文档。main push 会部署文档站，切换准备需要考虑这一外部副作用。
 
 ## 验证
 

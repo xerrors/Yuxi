@@ -1,5 +1,9 @@
 # 公开资源的错误、媒体识别与临时文件生命周期
 
+## 简介
+
+普通会话的公开错误会带出对象地址或 traceback，没有准确扩展名的音视频产物无法识别，产物复制线程在协程取消后仍会写临时文件。当时让公开投影共用错误文本解释，媒体识别补上音视频签名，复制改为等线程结束再传播取消并删除临时文件。错误解释只覆盖对象转储和 traceback，上传阶段不在取消保证内。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/artifacts.py

@@ -1,5 +1,9 @@
 # Agents Public API 的凭据与终端用户隔离
 
+## 简介
+
+外部应用要用受限 API Key 调用 Agent，并在同一个应用内区分不同终端用户。客户端自己上报的身份不可信，所以服务端改为从已认证的 Key 读出所属应用，再解析出真实用户；Thread、运行和工作目录都归该用户。产品登录令牌不接受这个声明。限制：持有 APP Key 就能声明该应用内的任意终端用户。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/api/routers/public_v1/agents/auth.py
@@ -27,7 +31,11 @@ Public Thread 是唯一 Agent 对话主协议；Session 路径仅在 HTTP 边界
 
 ## 后果
 
-持有 APP Key 的调用方可声明该 APP 内的任意终端用户；该 Header 是 APP 的声明，不是终端用户的独立认证。首次出现的外部 ID 会创建 User。撤销 Key 阻止后续认证，不改写已接收的输入与运行来源。跨 APP、跨用户查询返回 404；模型与工具审计仍要求超级管理员 JWT，不随 Public Key 扩权。
+- 持有 APP Key 的调用方可以声明该 APP 内的任意终端用户；该 Header 是 APP 的声明，不是终端用户的独立认证。
+- 首次出现的外部 ID 会创建 User。
+- 撤销 Key 阻止后续认证，不改写已接收的输入与运行来源。
+- 跨 APP、跨用户查询返回 404。
+- 模型与工具审计仍要求超级管理员 JWT，不随 Public Key 扩权。
 
 ## 验证
 

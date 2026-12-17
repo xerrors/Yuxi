@@ -1,5 +1,9 @@
 # 个人 Skill 文件用例由专用服务拥有
 
+## 简介
+
+个人 Skill 的草稿确认在业务服务里，列举、安装、读取和删除却在工作区模块里，同一来源的流程散在两处。决定把这些用例统一交给一个专用服务，文件字节仍存放在用户工作区。工程门禁按精确路径放行这个服务访问用户根，其他服务和仓储层仍被拒绝。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/extensions/skills/personal.py

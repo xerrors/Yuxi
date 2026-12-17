@@ -1,5 +1,9 @@
 # 协作工具副作用与来源执行身份在持久边界串行化
 
+## 简介
+
+协作工具只在入口检查整树停止状态，停止扫描落在检查与写入之间时，迟到的提交会进入未暂停的成员队列；来源 Run 在等待锁期间也可能被取消或换 Owner。改为写入前重读停止状态，并锁定来源 Run 直到提交；恢复入口要求整树没有活动 Turn、非终态 Run 和未完成清理。模型会收到停止错误，不再静默排队。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/cooperation.py

@@ -1,5 +1,9 @@
 # HTML 显式正文提取
 
+## 简介
+
+离线 HTML 引用未上传的站点图片，严格的图片完整性检查会拒绝这类文件。管理员可显式选择只提取正文：解析器把图片换成替代文本并去掉视频封面，不下载图片，默认转换照旧检查完整性。正文不含图片里的文字和图表，原 HTML 不变。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/infrastructure/document_parsing/parser.py

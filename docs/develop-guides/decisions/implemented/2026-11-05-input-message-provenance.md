@@ -1,5 +1,9 @@
 # 正式消息的附件、来源与可见性边界
 
+## 简介
+
+一次输入可以包含多条消息，附件却可能从其他历史输入补进当前消息，来源字段也能由用户元数据伪造。当时由持久 Input 决定消息来源，附件只按当前已消费的消息追加，Memory 只读来源这一子字段，输入快照沿用会话的用户、APP 和删除边界。代价是历史消息的来源不回填，也不迁移旧数据。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/repositories/input.py
@@ -12,9 +16,10 @@ Owner：backend/yuxi/modules/agents/repositories/input.py
 
 ### 实现方案
 
-Input repository 在消费时以持久 Input 的 source、channel、external_id 覆盖正式 Message 的 input_source。原始 Input 正文保持不变，不迁移历史 Message。Memory repository 只额外选择该 JSON 子字段，service 在非空时透传，继续执行现有可见性和字节预算。
-
-执行 service 按当前已消费 Message ID 读取附件，逐条追加模型上下文，不重新扫描历史附件，也不修改原始消息。Input 快照复用 require_thread，只允许所属用户和 APP 的 active、archived 会话。附件 replay 的禁入 oracle 检查所有上下文片段，不把没有附件视为违反禁入条件。
+- **来源**：Input repository 在消费时以持久 Input 的 `source`、`channel`、`external_id` 覆盖正式 Message 的 `input_source`。原始 Input 正文保持不变，不迁移历史 Message。
+- **Memory**：Memory repository 只额外选择该 JSON 子字段，service 在非空时透传，继续执行现有可见性和字节预算。
+- **附件**：执行 service 按当前已消费 Message ID 读取附件，逐条追加模型上下文，不重新扫描历史附件，也不修改原始消息。附件 replay 的禁入 oracle 检查所有上下文片段，不把没有附件视为违反禁入条件。
+- **快照**：Input 快照复用 `require_thread`，只允许所属用户和 APP 的 active、archived 会话。
 
 ## 替代方案
 

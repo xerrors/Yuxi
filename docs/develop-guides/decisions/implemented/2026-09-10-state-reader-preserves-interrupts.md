@@ -1,18 +1,18 @@
 # state 查询的中断恢复：由 checkpoint 原始写入保障
 
+## 简介
+
+state 查询必须返回待审批的中断，否则用户等待工具批准时刷新页面，就失去继续操作的入口。原先从 state.tasks 提取中断，但 LangGraph 会按读取方的图重建 tasks，换一张图读 checkpoint 就得到空结果。现在直接读 checkpoint 的原始写入，不再依赖图对象，代价是多一次索引读。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/checkpoint_state.py
 
 ## 问题
 
-`get_agent_state_view` 必须返回待审批的中断，否则用户在等待工具批准 / 回答问题时
-刷新页面，会丢失继续操作的入口。
+`get_agent_state_view` 必须返回待审批的中断，否则用户在等待工具批准或回答问题时刷新页面，会丢失继续操作的入口。
 
-中断原先从 `state.tasks[*].interrupts` 提取。而 LangGraph 的 `aget_state` 不只按 schema
-读 `values`——它还依据**当前执行图的节点定义**重建 `tasks`。因此若 state 查询用一张与
-原图不同的图去读同一份 checkpoint，停在审批节点上的 checkpoint 会得到空 `tasks`，
-中断随之丢失，且这个差异不依赖模型或 MCP（可用真实 LangGraph + `interrupt(...)` 直接复现）。
+中断原先从 `state.tasks[*].interrupts` 提取。LangGraph 的 `aget_state` 不只按 schema 读 `values`，还会依据当前执行图的节点定义重建 `tasks`。因此 state 查询若用一张与原图不同的图去读同一份 checkpoint，停在审批节点上的 checkpoint 会得到空 `tasks`，中断随之丢失。这个差异不依赖模型或 MCP，可用真实 LangGraph + `interrupt(...)` 直接复现。
 
 ## 决策
 

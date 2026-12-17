@@ -1,5 +1,9 @@
 # 后台作业内部实体与观察投影收敛
 
+## 简介
+
+后台作业登记和取消时，持久记录要先序列化再重建对象，状态、租约和默认时间重复，列表还会先算结果详情再删掉。决定内部直接返回持久记录，删除重复对象和转换，接口响应只按公开字段生成。对外字段和脱敏不变，持久结构不改。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/background_jobs/service.py

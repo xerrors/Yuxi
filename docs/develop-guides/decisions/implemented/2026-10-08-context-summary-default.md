@@ -1,5 +1,9 @@
 # 默认上下文压缩阈值为 256K
 
+## 简介
+
+长任务要在自动压缩前保留更多原始上下文，而缺省阈值会直接改变模型可见的输入长度。决定让没有显式配置的 Context 使用 256K 压缩阈值，已有的显式配置保持原值。没有保存阈值的 Agent 会更晚压缩、请求更长，小窗口模型需要管理员显式调低；真实 provider 的长上下文表现尚未验证。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/runtime/context.py
@@ -10,11 +14,15 @@ Owner：backend/yuxi/modules/agents/runtime/context.py
 
 ## 决策
 
-未显式配置的 Context 使用 256K 压缩阈值，已有显式配置保持原值。决定仅调整单一缺省值，无需新增运行时策略或配置迁移，因此直接记录为 implemented。
+未显式配置的 Context 使用 256K 压缩阈值；已有显式配置保持原值，不做迁移。决定仅调整单一缺省值，无需新增运行时策略或配置迁移，因此直接记录为 implemented。
 
 ### 实现方案
 
-Context 拥有默认值与表单 schema；摘要 middleware 将配置乘以 1024，使用 262144 token 作为缺省触发阈值。手动压缩建议仍使用配置阈值的 85%。当前机制与管理员配置说明由[上下文压缩](../../../mechanisms/context-compression.md)拥有。
+- Context 拥有默认值与表单 schema。
+- 摘要 middleware 将配置乘以 1024，缺省触发阈值为 262144 token。
+- 手动压缩建议仍使用配置阈值的 85%。
+
+当前机制与管理员配置说明由[上下文压缩](../../../mechanisms/context-compression.md)拥有。
 
 ## 替代方案
 

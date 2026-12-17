@@ -1,12 +1,16 @@
 # 质量检查支持指定分支手动补跑
 
+## 简介
+
+Fork 的 Actions 恢复后，停用期间推送的提交没有检查记录，前端、后端单测和 Ruff 工作流只有推送和 PR 入口。三个工作流各加 workflow_dispatch，沿用原有 job、权限、依赖版本和检查命令，自动触发与路径过滤不变。手动运行按指定 ref 执行，仍依赖 Actions 可用。
+
 状态：implemented
 类型：testing
 Owner：.github/workflows/frontend.yml
 
 ## 问题
 
-Fork 的 Actions 恢复后，停用期间的 push 没有检查记录。前端、后端单测和 Ruff 工作流只有 push/PR 入口，无法对当前分支直接补跑。
+前端、后端单测和 Ruff 三个工作流只在 push 和 PR 时触发。Fork 的 Actions 被停用期间推送的提交不会留下检查记录，恢复后也没有入口对当前分支直接补跑。
 
 ## 决策
 

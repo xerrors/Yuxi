@@ -1,12 +1,24 @@
 # 重排失败占位与块数上限
 
+## 简介
+
+一批重排失败时，`acompute_score` 用 0.5 占位再与成功分数一起做 sigmoid，排名会盖过真实低分；`_build_payload` 还把表示文本长度的 `max_length` 写进了 `max_chunks_per_doc`。占位原始分已改为负无穷并走同一条 sigmoid，OpenAI 兼容请求只发送模型、查询和文档。失败文档因此排在真实分数之后。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/models/rerank.py
 
 ## 问题
 
-一批重排失败时，`acompute_score` 用 0.5 占住每个文档的槽位，再与成功分数一起做 sigmoid。sigmoid(0.5) 约为 0.622，会排在真实低分之前。与此同时，`OpenAIReranker._build_payload` 把 `max_length`（默认 512，含义是文本长度）写入 `max_chunks_per_doc`。Dashscope 忽略该参数。调用方和测试都没有独立的每文档块数配置。索引对齐的其余契约见 [重排响应保持输入文档索引对应](2026-09-12-rerank-response-alignment.md)。
+### 占位分盖过真实低分
+
+一批重排失败时，`acompute_score` 用 0.5 占住每个文档的槽位，再与成功分数一起做 sigmoid。sigmoid(0.5) 约为 0.622，会排在真实低分之前。
+
+### 文本长度被当成块数上限
+
+`OpenAIReranker._build_payload` 把 `max_length`（默认 512，含义是文本长度）写入 `max_chunks_per_doc`。Dashscope 忽略该参数。调用方和测试都没有独立的每文档块数配置。
+
+索引对齐的其余契约见 [重排响应保持输入文档索引对应](2026-09-12-rerank-response-alignment.md)。
 
 ## 决策
 

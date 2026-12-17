@@ -1,5 +1,9 @@
 # 镜像准备命令按实际结果退出
 
+## 简介
+
+Windows 脚本里 Docker 的非零退出码会绕过 PowerShell 异常处理，拉取或打包失败后仍显示成功，CI 把 Compose 中缺失的镜像名读成 null。团队改为按退出码判断结果，镜像站失败再试原仓库，构建前先校验所需镜像名。本地已有镜像仍可参与归档，由归档命令核对是否齐全。
+
 状态：implemented
 类型：bug-fix
 Owner：scripts/pull_image.ps1

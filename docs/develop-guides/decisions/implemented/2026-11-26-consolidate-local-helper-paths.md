@@ -1,5 +1,9 @@
 # 收敛闲置前端封装与重复配置读取
 
+## 简介
+
+前端还留着逐页拉全量用户的入口，全局样式里有浏览器无法解析的 `:deep()`，引用栏自己处理复制，构建脚本为四个镜像重复解析同一份 Compose 配置。全量列表封装和无效规则已删除，引用栏改用共享剪贴板工具，写入确认后才提示成功；构建脚本只读一次 Compose，缺配置就失败。分页接口和共享工具的降级复制路径不变。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/identity/model/user.js

@@ -1,5 +1,9 @@
 # 智能体配置 auth 仅限制修改
 
+## 简介
+
+管理员保存的最大执行步数等参数，在普通用户读取和运行时被角色过滤，执行退回默认值。现在 metadata.auth 只管配置写入和可编辑字段，有读取权限的用户能读到已保存的值，运行时规范化保留这些参数。auth 不再保密，凭据不能放进这份配置，资源列表仍按用户权限取交集。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/context.py

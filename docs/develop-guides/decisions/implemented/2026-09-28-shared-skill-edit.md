@@ -1,5 +1,9 @@
 # 共享 Skill 在线编辑
 
+## 简介
+
+共享 Skill 的根说明、元数据和依赖要同步，切换文件不能丢草稿，保存失败不能让文件和数据库索引分叉。edit.py 负责读取、导出和现有文件级 HTTP 写入，详情页维护跨文件、跨页签的完整草稿，显式保存全部修改，冲突时保留草稿。整包修订和不可变目录已由完整内容提交的决定接手，物理损坏不再承诺自动恢复。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/extensions/skills/edit.py

@@ -1,12 +1,24 @@
 # 后端边界收敛与网页供应商目录
 
+## 简介
+
+数据库迁移为取模型元数据反向导入启动模块，启动模块又调用迁移，两者成环；网页供应商的凭据变量和端点散落在后端选项、运行时和前端。现在元数据由基础设施层的单一清单提供，供应商目录统一到一处，前端卡片由配置派生。新增模型必须同步登记，否则建表和测试装配会缺映射。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/infrastructure/postgres/models.py
 
 ## 问题
 
-架构审计列出的反向依赖和重复目录在当前分支真实存在：`migrations` 为了取得 ORM metadata 反向导入 `bootstrap.models`，而 `bootstrap/app.py` 又调用 migrations；`system/options.py` 汇总 `extensions.options`，同时 extensions 的网页服务读取 system 配置；`infrastructure/oidc/client.py` 从 `modules.identity` 取协议常量。网页供应商的身份、凭据变量、端点和启用的抓取能力分散在后端 Option 定义、运行时分支和前端常量表。知识文档解析/入库作业的提交在路由内维护两份近似 helper，identity、departments、API Key、agent 和 evaluation 的若干读路由直接构造 repository。前端容器使用 Node 24，而 CI 门禁使用 Node 22。
+架构审计列出的反向依赖和重复目录在当前分支真实存在：
+
+- `migrations` 为了取得 ORM metadata 反向导入 `bootstrap.models`，而 `bootstrap/app.py` 又调用 migrations。
+- `system/options.py` 汇总 `extensions.options`，同时 extensions 的网页服务读取 system 配置。
+- `infrastructure/oidc/client.py` 从 `modules.identity` 取协议常量。
+- 网页供应商的身份、凭据变量、端点和启用的抓取能力分散在后端 Option 定义、运行时分支和前端常量表。
+- 知识文档解析/入库作业的提交在路由内维护两份近似 helper。
+- identity、departments、API Key、agent 和 evaluation 的若干读路由直接构造 repository。
+- 前端容器使用 Node 24，而 CI 门禁使用 Node 22。
 
 范围边界：`PostgresManager.async_check_first_run` 在当前 HEAD 已不存在；文件、URL 与工作区导入已共用 `services/uploads.py` 的 `stage_document`，不再各自重复哈希、去重和对象写入。本轮不重新引入这两项。
 

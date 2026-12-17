@@ -1,5 +1,9 @@
 # MinerU Tasks 接入与可选 OCR 部署收敛
 
+## 简介
+
+自托管 MinerU 停在 3.4.4，旧协议调不通社区 4.1，项目还在维护 PaddleX 镜像。现在 MinerU 固定 4.1.3 并改用 Tasks 协议，移除内置 PaddleX，仍选旧引擎的解析会明确失败。GPU 镜像默认不启用，任务索引重启后不保证恢复。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/infrastructure/document_parsing/engines/mineru.py
@@ -12,13 +16,35 @@ Owner：backend/yuxi/infrastructure/document_parsing/engines/mineru.py
 
 ### 实现方案
 
-Compose 保留按需启用的 MinerU，固定安装 4.1.3 并使用官方 Torch/vLLM 模型与新命令。移除内置 PaddleX 服务、构建材料、旧 `/layout-parsing` 适配器和 `PADDLEX_URI`。PP-StructureV3 通过现有 PaddleOCR 官网 Jobs 流程提交与下载版面产物，与 PaddleOCR-VL、PP-OCRv6 共用 `paddleocr_api_opts`。
+**部署与引擎**
 
-云端 PP-StructureV3 使用新引擎 ID `paddleocr_pp_structure_v3`；旧 ID 不注册为别名，保留旧选择的解析会明确失败。正式 0.8.0 的 `app-init` 在配置事务中删除失效的 `pp_structure_v3_ocr_host_opts`，保留已有云端配置和默认引擎值。管理员重新选择后才改变文件去向。
+- Compose 保留按需启用的 MinerU，固定安装 4.1.3，使用官方 Torch/vLLM 模型与新命令。
+- 移除内置 PaddleX 服务、构建材料、旧 `/layout-parsing` 适配器和 `PADDLEX_URI`。
+- PP-StructureV3 通过现有 PaddleOCR 官网 Jobs 流程提交与下载版面产物，与 PaddleOCR-VL、PP-OCRv6 共用 `paddleocr_api_opts`。
+- 云端 PP-StructureV3 使用新引擎 ID `paddleocr_pp_structure_v3`。旧 ID 不注册为别名，保留旧选择的解析会明确失败。
+- 正式 0.8.0 的 `app-init` 在配置事务中删除失效的 `pp_structure_v3_ocr_host_opts`，保留已有云端配置和默认引擎值。管理员重新选择后才改变文件去向。
 
-MinerU 引擎按单文件执行 Tasks 创建、原始字节上传、状态查询和 ZIP 下载。仅完整成功产物进入既有 Markdown 与图片发布边界。创建不自动重试；创建、上传、查询和下载共享 asyncio 总时限，持续缓慢响应也会中断；超时尝试取消已知非终态任务并明确报错，清理另限 10 秒。业务状态仍归 Yuxi，跨 worker 重启恢复、即时取消传播和多文件批处理不在范围内。
+**旧设置迁移**
 
-在[全局默认配置决定](./2026-10-23-mineru-default-options.md)之上，正式 0.8.0 的初始化器仅迁移数据库中 `mineru_ocr_host_opts` 的旧设置：已保存的 Hybrid high 转为 advanced，其余已支持组合转为 standard；显式新 tier 优先，保留地址和其他字段。正式版在配置同步事务中幂等执行转换。后续版本的启动边界见[正式版兼容决策](./2026-11-25-formal-release-compatibility.md)。单次解析只读取新协议参数。该政策保留计算投入意图，不宣称新旧质量等价。官网云端适配和默认 RapidOCR 保持独立。
+在[全局默认配置决定](./2026-10-23-mineru-default-options.md)之上，正式 0.8.0 的初始化器仅迁移数据库中 `mineru_ocr_host_opts` 的旧设置：
+
+- 已保存的 Hybrid high 转为 advanced，其余已支持组合转为 standard。
+- 显式新 tier 优先，保留地址和其他字段。
+- 正式版在配置同步事务中幂等执行转换。
+
+单次解析只读取新协议参数。后续版本的启动边界见[正式版兼容决策](./2026-11-25-formal-release-compatibility.md)。该政策保留计算投入意图，不宣称新旧质量等价。官网云端适配和默认 RapidOCR 保持独立。
+
+**MinerU 执行边界**
+
+- 引擎按单文件执行 Tasks 创建、原始字节上传、状态查询和 ZIP 下载。
+- 只有完整成功的产物进入既有 Markdown 与图片发布边界。
+- 创建不自动重试。
+- 创建、上传、查询和下载共享一个 asyncio 总时限，持续缓慢响应也会中断。
+- 超时尝试取消已知非终态任务并明确报错，清理另限 10 秒。
+
+业务状态仍归 Yuxi。跨 worker 重启恢复、即时取消传播和多文件批处理不在范围内。
+
+**文档与范围**
 
 用户文档优先介绍云端配置，再说明可选私有部署。首次范围限于现有 PDF/图片，Office 路由与结构化引用不扩展。
 

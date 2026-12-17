@@ -1,5 +1,9 @@
 # BaseAgent 构图契约在实例化期生效
 
+## 简介
+
+BaseAgent 按普通类声明，构图方法却标了抽象，标注并不生效，漏实现的后端要到构图调用时才报错。现在 BaseAgent 继承抽象基类，漏实现的类在实例化时就失败，不再拖到运行期。仓库外漏实现的自定义后端升级后会提前失败；抽象基类只保证方法存在，不保证返回可用的图。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/base.py

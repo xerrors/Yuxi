@@ -1,5 +1,9 @@
 # 个人空间与智能体管理共用侧栏布局
 
+## 简介
+
+个人空间导航在左侧，智能体管理也要左侧的切换入口，并统一宽度、选中态和键盘焦点。两栏尺寸和内容区宽度交给 `SidebarPageLayout`，标题、导航项和页脚外观交给 `PageSidebar`，侧栏样式只维护一处。智能体管理并入扩展页后不再用侧栏切换，助理页只剩定时任务，离开路由时由编辑器确认草稿怎么处理。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/shared/ui/SidebarPageLayout.vue

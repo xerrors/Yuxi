@@ -1,5 +1,9 @@
 # Agent 面板文件树轮询间隔 1s→5s
 
+## 简介
+
+流式期间每个打开的 Agent 面板页签都按 1 秒轮询线程目录，内网压测 40 个面板约 39 次每秒扫描，是最大的请求扇出源，而用户并不需要秒级感知新文件。间隔改为 5 秒，轮询方式和去重门不变，新文件的即时性仍靠 Run 终态触发的面板刷新。代价是手动写入工作区文件时，面板列出最长延迟从 1 秒变为 5 秒，终态刷新和展开即读不受影响。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/model/agentPanelFilesystemPolling.js

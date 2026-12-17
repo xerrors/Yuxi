@@ -1,5 +1,11 @@
 # 使用 npm 重构 Public v1 CLI
 
+## 简介
+
+普通用户想在终端里和智能体对话、查知识库，以前要装一个独立的 Python 包。现在改成 npm 包：需要 Node.js 22 以上，用 npm 安装，本地配置换成 JSON。
+
+第一阶段保留登录、查看智能体目录、线程对话与流式输出、知识库查询。评测、追踪、旧网页聊天和知识库上传不进第一阶段。旧配置不自动迁移，用户要在新 CLI 里重新登录。
+
 状态：implemented
 类型：feature
 Owner：packages/yuxi-cli/src/chat.ts
@@ -10,13 +16,26 @@ Owner：packages/yuxi-cli/src/chat.ts
 
 ## 决策
 
-CLI 使用 npm 包 `@xerrors/yuxi`，要求 Node.js 22+，使用 TypeScript、ESM 和 JSON 本地配置。保留 remote、API Key/浏览器登录、身份状态、Agent 目录、Thread 对话与 SSE、知识库查询和 JSON 输出；`chat` 使用纯终端交互。HTTP 客户端拥有认证、错误、幂等键和 SSE 解析边界，命令层负责参数与呈现。
+CLI 发布为 npm 包 `@xerrors/yuxi`，要求 Node.js 22 以上，使用 TypeScript、ESM，本地配置为 `~/.yuxi/config.json`。
 
-配置使用 `~/.yuxi/config.json`。eval、Langfuse、旧本地 HTML Chat、知识库上传和非 Public v1 管理接口不进入第一阶段。
+保留的能力：remote、API Key 和浏览器登录、身份状态、Agent 目录、Thread 对话与 SSE、知识库查询、JSON 输出；`chat` 使用纯终端交互。
+
+不进第一阶段：eval、Langfuse、旧本地 HTML Chat、知识库上传，以及非 Public v1 的管理接口。
+
+分工：HTTP 客户端负责认证、错误、幂等键和 SSE 解析；命令层负责参数和呈现。
 
 ### 实现方案
 
-入口为 `yuxi` bin。Public Agent 使用 `/api/v1/agents`，会话使用 `/api/v1/agents/sessions`（见[Session 协议决定](2026-10-09-agents-session-protocol.md)） 及其事件、快照和 SSE 路由，知识库使用 `/api/v1/knowledge/tools` 的列库、文件搜索、检索、打开和查找接口（见[接口收敛决定](2026-10-09-remove-knowledge-external-api.md)）；系统 discovery、health 和 CLI auth 使用现有公开系统/认证路由。`ChatSession` 拥有 Thread cursor、Turn 过滤、逻辑事件去重和有限断线恢复，正常输出消费 `output_text.delta`，流中断、EOF 或 resync 时回读指定 Turn 的持久结果；该观察行为由[查询与恢复决定](2026-10-09-agents-query-recovery.md)拥有。网络失败、非 JSON 响应、SSE 解析失败和服务端错误转换为非零退出与可读错误。
+入口是 `yuxi` bin，路由如下：
+
+- Public Agent：`/api/v1/agents`。
+- 会话：`/api/v1/agents/sessions`（见[Session 协议决定](2026-10-09-agents-session-protocol.md)）及其事件、快照和 SSE 路由。
+- 知识库：`/api/v1/knowledge/tools` 的列库、文件搜索、检索、打开和查找接口（见[接口收敛决定](2026-10-09-remove-knowledge-external-api.md)）。
+- 系统 discovery、health 和 CLI auth：使用现有公开系统/认证路由。
+
+`ChatSession` 拥有 Thread cursor、Turn 过滤、逻辑事件去重和有限断线恢复。正常输出消费 `output_text.delta`；流中断、EOF 或 resync 时回读指定 Turn 的持久结果。这个观察行为由[查询与恢复决定](2026-10-09-agents-query-recovery.md)拥有。
+
+网络失败、非 JSON 响应、SSE 解析失败和服务端错误都转换为非零退出码和可读错误。
 
 ## 替代方案
 

@@ -1,5 +1,9 @@
 # 移除个人 Skill 专用安装工具，使用沙盒标准 CLI
 
+## 简介
+
+个人 Skill 专用安装工具的来源下载和文件复制，与沙盒命令执行重复。现在删除该工具，Agent 改用沙盒标准命令行安装，网页的个人与共享安装入口、权限和草稿确认不变。已有 Cube 虚拟机不随模板更新，要按运维说明补建链接。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/extensions/tools/builtin/__init__.py
@@ -12,11 +16,27 @@ Owner：backend/yuxi/modules/extensions/tools/builtin/__init__.py
 
 ### 实现方案
 
-删除 `install_skill` 工具、注册、导出与仅供该工具调用的来源安装和沙盒下载函数。Agent 通过已有 `execute` 执行 `npx -y skills add <source> -g -y`；沙盒的 `~/.agents/skills` 链接到 `/home/user/workspace/agents/skills`，直接写入原有个人持久目录。运行时仍由个人 Skill 扫描器发现文件。
+**删除范围**
+
+删除 `install_skill` 工具、注册、导出，以及仅供该工具调用的来源安装和沙盒下载函数。
+
+**Agent 侧安装方式**
+
+Agent 通过已有 `execute` 执行 `npx -y skills add <source> -g -y`。沙盒的 `~/.agents/skills` 链接到 `/home/user/workspace/agents/skills`，直接写入原有个人持久目录，运行时仍由个人 Skill 扫描器发现文件。
+
+**网页安装保持不变**
 
 网页个人与共享安装保持现有入口、权限、草稿确认和发布服务，不修改前端。个人安装 API 继续复用 `personal.py` 的包校验、创建型原子发布与同名拒绝；个人列表、读取、删除、同名覆盖及运行时发现继续有效。草稿获取和远程下载仍有网页消费者，保留这些能力。
 
-Cube 模板建立标准链接；已有 VM 依运维说明补建，不覆盖已有目录。Container 镜像提供 Node/npm；runner 单独挂载经过 no-follow 校验的当前用户个人目录，在 HOME tmpfs 挂载完成后建立链接，成功后才接受用户命令。HOME tmpfs 允许执行 npm 缓存中的 CLI，`/tmp` 保持 noexec。挂载或链接建立失败明确拒绝创建并清理容器。
+**沙盒准备**
+
+- Cube 模板建立标准链接；已有 VM 依运维说明补建，不覆盖已有目录。
+- Container 镜像提供 Node/npm。
+- runner 单独挂载经过 no-follow 校验的当前用户个人目录，在 HOME tmpfs 挂载完成后建立链接，成功后才接受用户命令。
+- HOME tmpfs 允许执行 npm 缓存中的 CLI，`/tmp` 保持 noexec。
+- 挂载或链接建立失败明确拒绝创建并清理容器。
+
+**范围**
 
 本记录仅取代[安装草稿契约](./2026-09-29-skill-draft-contract.md)中的 Agent 专用直接安装流程。网页安装与来源发布规则继续由原服务拥有。不增加安装包装器、目录同步服务、路径配置或数据迁移。
 

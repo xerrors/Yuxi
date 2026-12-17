@@ -1,5 +1,9 @@
 # 智能体编辑弹窗单页展示
 
+## 简介
+
+编辑智能体时要一起看基本信息、运行配置和专属 Skill，标签切换和分类标题会打断顺序阅读。编辑弹窗改为同一滚动区依次展示这三部分，配置字段沿用 Schema 顺序，专属 Skill 在弹窗打开时读取，重新打开从页首开始，保存和头像上传沿用已有的忙碌状态协调。配置和专属 Skill 同时可达，读取失败由独立面板显示并重试。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/agents/ui/AgentEditModal.vue

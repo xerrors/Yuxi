@@ -1,5 +1,9 @@
 # 会话引用候选使用会话快照
 
+## 简介
+
+改过智能体的共享 Skill 或知识库选择后，旧会话的引用候选跟着当前智能体变，实际运行却用会话快照。Web 改从 `GET /api/mention/resources` 取候选，服务按会话归属和智能体运行权限校验，用会话快照筛出当前可访问的资源；已有会话用服务结果，草稿用当前智能体配置。三类候选共用一次请求和同一套授权，知识库查询超时只记告警，插件与共享 Skill 候选照常返回。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/mentions.py

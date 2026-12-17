@@ -1,5 +1,9 @@
 # 移除消息反馈能力
 
+## 简介
+
+消息点赞和点踩原先写入数据库并同步 Langfuse，管理面板还展示统计和详情。功能不再提供后，保留入口只会继续承诺无效的产品行为。现在删除旧的消息级反馈接口、点踩原因弹窗和满意度统计；旧库不迁移，遗留表和列留着，应用不再访问。最终回答的赞踩由反馈采集决定接续。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/checkpoint_messages.py
@@ -12,11 +16,15 @@ Owner：backend/yuxi/modules/agents/services/checkpoint_messages.py
 
 消息级旧反馈 API、点踩原因弹窗和满意度统计保持移除。基于最终 Run 的赞/踩、Agent 改进标记及平台管理员只读列表由[反馈采集决定](2026-10-11-agent-feedback-collection.md)拥有；该决定部分取代此处的聊天按钮占位与产品列表范围。
 
-后端删除消息反馈路由与 service、MessageFeedback ORM、ConversationStats 中无调用方的 user_feedback 字段、消息 History 反馈字段、Langfuse 用户评分 helper，以及 Dashboard 反馈查询、统计和响应字段。ORM fresh schema 因此不再创建 `message_feedbacks` 表。没有旧库数据迁移；已有部署中的相关表或列可继续留存，但应用不再访问。
-
 ### 实现方案
 
-Public Agent capabilities 不注册旧消息反馈路由，agent service、Message/ConversationStats 映射及 Langfuse 评分入口不包含旧写入、读取和序列化。旧反馈统计和对应响应字段保持移除。聊天和管理列表的当前采集行为由新的 feedback service/repository 及[反馈采集决定](2026-10-11-agent-feedback-collection.md)维护。
+- 后端删除消息反馈路由与 service、MessageFeedback ORM、ConversationStats 中无调用方的 user_feedback 字段、消息 History 反馈字段、Langfuse 用户评分 helper，以及 Dashboard 反馈查询、统计和响应字段。
+- Public Agent capabilities 不注册旧消息反馈路由；agent service、Message/ConversationStats 映射及 Langfuse 评分入口不包含旧写入、读取和序列化。
+- 聊天和管理列表的当前采集行为由新的 feedback service/repository 及[反馈采集决定](2026-10-11-agent-feedback-collection.md)维护。
+
+### 数据
+
+ORM fresh schema 因此不再创建 `message_feedbacks` 表。没有旧库数据迁移；已有部署中的相关表或列可继续留存，但应用不再访问。
 
 ## 替代方案
 

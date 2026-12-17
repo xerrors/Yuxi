@@ -1,5 +1,9 @@
 # Skill 模块按运行时、用例与仓储分层
 
+## 简介
+
+Skill 的安装和管理用例原先散在 Agent 目录和顶层服务，数据库查询也留在 Agent 目录，调用方要跨几处才找得到同一条流程。决定统一收进一个 Skill 模块，按运行时、用例、仓储和包格式分工。旧模块路径不提供兼容转发，仓库外的使用者需要一起迁移。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/extensions/skills/shared.py

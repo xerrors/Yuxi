@@ -1,5 +1,9 @@
 # 决策：检索侧过滤已删除文件的孤儿向量
 
+## 简介
+
+删除知识库文件时先删 Milvus 向量再删 PostgreSQL 分片，流程中途崩溃会留下孤儿向量，检索又不校验文件是否还在，已删除内容因此仍被返回。当时在检索侧用已有的来源查询结果过滤掉 file_id 不在 PostgreSQL 中的分片。孤儿向量不会被主动清理，只是不再出现在检索结果里。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/implementations/milvus.py

@@ -1,5 +1,9 @@
 # 前端服务端错误文案边界
 
+## 简介
+
+API 基础层把 docker compose logs api 这类内部运维指令拼进 5xx 用户文案，浏览器用户会看到部署拓扑和容器命令。决定 5xx 只展示通用、可行动且不含部署信息的文案，脱敏请求路径、状态码和服务端日志只留在开发者控制台。排障仍由 Compose 日志和后端观测负责，错误状态和抛错行为不变。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/apis/base.js

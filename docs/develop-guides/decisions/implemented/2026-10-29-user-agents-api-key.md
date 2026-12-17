@@ -1,5 +1,9 @@
 # 本人身份的受限 Agent API Key
 
+## 简介
+
+个人集成要以本人身份访问 Agent 会话和 Workspace，又不能拿到完整产品 API 面。实现复用 APIKey 现有字段，允许 access_level=agents 且 app_id 为空，由认证依赖限制访问面，业务层照旧检查资源可见性。本人 Key 与网页共用同一用户范围，既不是只读，也不限于单个 Agent。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/identity/services/public_auth.py

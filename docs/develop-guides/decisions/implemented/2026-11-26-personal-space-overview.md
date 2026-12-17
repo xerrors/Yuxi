@@ -1,5 +1,9 @@
 # 个人空间概览与文件阅读
 
+## 简介
+
+用户回到个人空间要继续读打开过的文件，也要找回 Agent 在会话里交付的原件，两者时间和来源不同；宽屏并排会压缩正文，窄屏弹窗盖住导航。概览把打开的路径和时间按用户写入 PostgreSQL，只留最近五项；交付物从可见会话里成功完成的 `present_artifacts` 审计取最近路径，并带来源会话。历史从启用后才积累，移动文件后旧路径可能失效。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/pages/WorkspaceView.vue

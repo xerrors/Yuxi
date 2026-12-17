@@ -1,5 +1,9 @@
 # 语义切分要求每条句子都有对应向量
 
+## 简介
+
+语义切分按位置配对句子与簇标签，而标签长度等于向量行数而非句子数，条数不等时后面的句子被静默丢弃，既不进分块也不报错。当时在聚类前校验向量与句子条数相等，不符即整批失败，两处 zip 同时改为严格模式；校验在切分工具内部，调用方注入的嵌入函数同样受约束。条数一致时的聚类质量不在保证范围内。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/knowledge/chunking/ragflow_like/utils/semantic_utils.py

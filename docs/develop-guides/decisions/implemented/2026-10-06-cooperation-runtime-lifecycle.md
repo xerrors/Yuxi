@@ -1,5 +1,9 @@
 # 协作树的维护沙盒与空闲收敛
 
+## 简介
+
+主动上下文压缩没有 Run 租约，复用会话沙盒后直接释放，会毁掉其他协作成员还在用的临时文件和进程。决定主动压缩只用已授权的 Workdir 和原 Session checkpoint，成员是否已读还要看父级实际可见。维护沙盒的范围和空闲回收已由后续决定接替，成员可见性与 Session 加锁顺序仍按本记录执行。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/leases.py

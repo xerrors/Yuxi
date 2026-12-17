@@ -1,5 +1,9 @@
 # 账户设置的个人消息活动热力图
 
+## 简介
+
+账户设置页缺少个人使用概览，Token 用量又依赖 Provider 回报，部分模型缺 usage_metadata，总量不可靠。当时改为统计持久化的用户、模型和工具消息行，按上海日历日分组返回固定 365 天并补零，端点只按登录态过滤本人数据。代价是总量包含审计行，Dashboard 的 120 天口径不变。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/repositories/messages.py

@@ -1,12 +1,18 @@
 # 产品品牌配置收敛为单一来源
 
+## 简介
+
+站点配置同时有 organization 和 branding，首页、登录页和侧栏各读一份组织名、产品名与头像。品牌模板只保留 branding 和 footer，三个界面改从同一个 Info Store 读取产品名称和 Logo。没有兼容层和迁移，自定义 YAML 要按新结构调整，后台用户头像不在清理范围内。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/system/static/info.template.yaml
 
 ## 问题
 
-站点配置同时定义 organization 与 branding，首页、登录页和侧栏分别读取组织名、产品名与头像，造成重复概念和不一致展示。用户要求只保留产品名称与 Logo，删除无价值的组织头像及全部副标题，并统一品牌文字与首页黑白主按钮。
+站点配置同时定义 organization 与 branding，首页、登录页和侧栏分别读取组织名、产品名与头像：同一份配置里存在两套名称和图标事实，改一处另一处不变，三个界面可能显示不一致。
+
+用户要求只保留产品名称与 Logo，删除无价值的组织头像及全部副标题，并统一品牌文字与首页黑白主按钮。
 
 ## 决策
 

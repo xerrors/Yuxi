@@ -1,20 +1,32 @@
 # Chat Completions 思考展示与工具续答
 
+## 简介
+
+用 DeepSeek、百炼等 OpenAI 兼容接口对话时，模型的思考文本在独立字段里返回，界面上看不到；DeepSeek 和百炼还要求工具续答时把保存的推理原文一起发回去。
+
+适配器读取 `reasoning_content` 或 `reasoning`（优先前者）生成思考事件，思考和正文分开保存；内置的 `deepseek`、`alibaba-cn`、`alibaba` 列入回传名单，续答时经 `reasoning_content` 发回原文。
+
+代价：只能回传当时存下的原文；百炼 `qwen3.8-flash` 默认保留历史思考，回传内容计入后续输入用量。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/models/chat.py
 
 ## 问题
 
-DeepSeek 官方接口、百炼和其他 OpenAI 兼容接口可在独立字段返回思考。Agent 需要显示这些文本。DeepSeek 和百炼的工具续答还需要使用消息中保存的推理原文。
+- DeepSeek 官方接口、百炼和其他 OpenAI 兼容接口可在独立字段返回思考，Agent 需要显示这些文本。
+- DeepSeek 和百炼的工具续答需要使用消息中保存的推理原文。
+- 普通网关没有这些字段，正文仍要照常工作。
 
 ## 决策
 
 ### 实现方案
 
-模型适配器从简单文本响应或流式帧读取非空字符串 `reasoning_content` 或 `reasoning`，优先使用前者，并补充标准思考块。结构化内容由 SDK 解析。普通网关没有这些字段时，正文使用 SDK 的结果。Agent 经 v3 事件展示思考，思考和正文分别保存。界面沿用[当前思考段展示](./2026-10-31-live-reasoning-display.md)。
+**读取与展示。** 模型适配器从简单文本响应或流式帧读取非空字符串 `reasoning_content` 或 `reasoning`，优先使用前者，并补充标准思考块。结构化内容由 SDK 解析。普通网关没有这些字段时，正文使用 SDK 的结果。Agent 经 v3 事件展示思考，思考和正文分别保存。界面沿用[当前思考段展示](./2026-10-31-live-reasoning-display.md)。
 
-模型工厂把内置 `deepseek`、`alibaba-cn` 和 `alibaba` 纳入既有回传名单。发给名单内供应商的 Chat Completions 请求通过 `reasoning_content` 回传已保存的历史原文，供工具续答使用。Responses 请求排除没有原生 ID 的思考项。思考开关由供应商默认值和现有请求参数决定。参见 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
+**回传名单。** 模型工厂把内置 `deepseek`、`alibaba-cn` 和 `alibaba` 纳入既有回传名单。发给名单内供应商的 Chat Completions 请求通过 `reasoning_content` 回传已保存的历史原文，供工具续答使用。
+
+**其他协议与开关。** Responses 请求排除没有原生 ID 的思考项。思考开关由供应商默认值和现有请求参数决定。参见 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
 
 ## 替代方案
 

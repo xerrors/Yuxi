@@ -1,5 +1,9 @@
 # Dashboard 会话用量与图表可读性
 
+## 简介
+
+会话状态字段 active 只表示未归档，界面照此展示，看不出 Agent 是否正在执行；会话统计里的 Token 数不随运行用量更新，审计拿到的不是实际消耗；图表在半宽布局下标签被挤压、图例与圆环重叠。现在状态显示为“未归档”，Token 改从同一会话的运行记录汇总并标明是否完整，工具统计换成全宽表格。没有持久化用量的历史运行只能显示已记录的下界。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/system/repositories/dashboard.py
@@ -10,11 +14,36 @@ Owner：backend/yuxi/modules/system/repositories/dashboard.py
 
 ## 决策
 
-会话列表、筛选和详情将 active 展示为“未归档”。DashboardRepository 从同 conversation_id 的 AgentRun.token_usage 汇总已报告的实测 Token，用 complete 标记识别部分统计；列表先分页，再聚合当前页 Run，详情只聚合对应会话。无 Run 的历史会话保留非零 ConversationStats 汇总，旧汇总的零值无法证明已采集用量，显示未知。
+### 状态展示
 
-列表与详情共享读取口径：完整统计显示数值，部分统计显示“≥ 已知值”，全部缺失显示“未记录”；真正报告的零仍显示 0。会话统计概览和智能体分组使用同一来源，求和含义为已记录用量。各子会话独立统计，不重复累加父子用量。
+会话列表、筛选和详情把 active 展示为“未归档”。
 
-ToolStatsComponent 使用全宽名称、次数和占比表，替代重复且受宽度限制的错误饼图；最常用工具按调用量取最高十项。KnowledgeStatsComponent 将圆环与可换行的 DOM 明细分开，圆心固定显示文件总数，明细显示每类数量和比例；非零且不足 0.1% 的比例保留“小于”提示。图表监听容器大小，卸载时释放实例和观察器。
+### Token 汇总
+
+DashboardRepository 从同一 conversation_id 的 AgentRun.token_usage 汇总已报告的实测 Token，用 complete 标记识别部分统计。列表先分页，再聚合当前页的 Run；详情只聚合对应会话。
+
+无 Run 的历史会话保留非零的 ConversationStats 汇总。旧汇总的零值无法证明已采集过用量，显示未知。
+
+### 列表与详情的显示
+
+两者共享同一读取口径：
+
+| 统计情况 | 显示 |
+|---|---|
+| 完整 | 数值 |
+| 部分 | ≥ 已知值 |
+| 全部缺失 | 未记录 |
+| 实际报告为零 | 0 |
+
+会话统计概览和智能体分组使用同一来源，求和含义是已记录用量。各子会话独立统计，不重复累加父子用量。
+
+### 工具统计
+
+ToolStatsComponent 使用全宽名称、次数和占比表，替代重复且受宽度限制的错误饼图；最常用工具按调用量取最高十项。
+
+### 文件类型统计
+
+KnowledgeStatsComponent 把圆环和可换行的 DOM 明细分开：圆心固定显示文件总数，明细显示每类数量和比例；非零且不足 0.1% 的比例保留“小于”提示。图表监听容器大小，卸载时释放实例和观察器。
 
 ## 替代方案
 

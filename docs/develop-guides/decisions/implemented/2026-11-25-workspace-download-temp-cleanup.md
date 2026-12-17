@@ -1,5 +1,9 @@
 # 下载临时文件随复制和响应生命周期回收
 
+## 简介
+
+Viewer 复制文件时若被取消，准备中的副本会留在磁盘；已经进入 HTTP 响应的副本，遇到拒绝 Range 或传输中断也会留下。取消要等已开始的复制退出后再删除副本，复制成功后由文件响应在退出时清理，无效 Range 和传输中断的早退同样处理。代价是取消要等这次复制停下；响应沿用原有文件名和 Range 行为，源文件仍归 Workdir。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/api/responses/files.py

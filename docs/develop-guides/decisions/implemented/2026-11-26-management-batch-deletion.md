@@ -1,5 +1,9 @@
 # 用户管理批量删除
 
+## 简介
+
+管理员要逐个勾选要删除的用户并逐项看结果，目标可能分散在不同页。当前筛选范围内保留跨页勾选并显示累计数量，确认时固定选中的 ID，由身份接口逐项授权、各自提交；读取期间或失败时禁用勾选，换筛选或登录凭据会清空选择。批次允许部分完成，结果未确认的记录保留勾选，由管理员逐页核查。
+
 状态：implemented
 类型：feature
 Owner：frontend/src/modules/settings/model/confirmManagementBatchDeletion.js

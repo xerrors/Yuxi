@@ -1,5 +1,9 @@
 # 移除 Fluxion AI 内置供应商
 
+## 简介
+
+用户要求去掉 README 里的赞助位，以及 Fluxion AI 作为内置供应商的痕迹。当时删除赞助章节和内置模板，设置页的注册链接与专用图标一并撤掉，初始化只补缺失模板，不覆盖也不删除已有行。已初始化实例里保存过的同名行、密钥和模型保持原样，需要管理员自己删除；自定义供应商仍可手工使用相同地址。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/models/providers/builtin.py

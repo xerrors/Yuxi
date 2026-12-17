@@ -1,5 +1,9 @@
 # 移除重复的 Knowledge external API
 
+## 简介
+
+知识库外部接口与工具接口重复提供列库、搜索、检索、打开和查找，输入参数却不一致，命令行依赖外部接口。决定移除外部接口及其授权，五个知识库命令改用工具接口，按编号查找仍受用户和会话权限约束。旧调用方必须迁移，没有兼容路由。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/api/routers/public_v1/knowledge.py
@@ -36,8 +40,16 @@ Knowledge external 与 Public 工具接口重复提供列库、文件搜索、�
 
 ## 后果
 
-这是公开 API 的破坏性删除；旧 external 调用方必须迁移。真实 HTTP 与检索 E2E 尚未验证。当前运行环境知识库 Schema 为 v3，独立提交快照要求 v2，HTTP integration 在 Schema 前置检查被拒绝；不修改运行环境版本或绕过门禁。
+### 对调用方
+
+这是公开 API 的破坏性删除，旧 external 调用方必须迁移。
+
+### 取代与更新
 
 本决定取代 [Knowledge Public v1 边界](2026-09-28-knowledge-public-v1.md)中的 external 双入口与兼容窗口，并更新 [npm CLI](2026-10-01-npm-cli-public-v1.md)的知识库调用路径。CLI 列库直接返回工具的数组结果，不再返回 external 的 `databases` 包装及类型能力字段；文件列表采用工具的文件字段，不额外返回 external 的文件夹字段。
+
+### 未验证范围与提交快照
+
+真实 HTTP 与检索 E2E 尚未验证。当前运行环境知识库 Schema 为 v3，独立提交快照要求 v2，HTTP integration 在 Schema 前置检查被拒绝；不修改运行环境版本或绕过门禁。
 
 提交快照验证：后端 unit 使用已有容器依赖与快照 PYTHONPATH，2518 passed、55 skipped；标准 uv 同步被容器 yuxi.egg-info 时间戳权限阻断。CLI 执行 `npm run typecheck`、`npm test`（9 项通过）与 `npm run pack:check`。工程契约及其 64 项测试、文档 build 与补丁空白检查通过。HTTP integration 实际执行后在前置检查报 `knowledge=3 (required 2)`，未进入业务断言；worker/Milvus E2E 因相同版本不兼容未执行。

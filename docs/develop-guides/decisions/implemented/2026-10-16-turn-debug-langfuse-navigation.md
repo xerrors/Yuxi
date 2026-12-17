@@ -1,5 +1,9 @@
 # 调试分组与反馈观测统一使用 Turn
 
+## 简介
+
+调试面板按 Run 分组，Langfuse 却按 Turn 记录，恢复和引导的执行段因此显示成多个轮次，管理员也无法跨用户复盘反馈。现在统一按 Turn 展示并保留 Run 明细，跳转只对超级管理员开放，未配置 Langfuse 时无法跳转。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/services/trace_links.py

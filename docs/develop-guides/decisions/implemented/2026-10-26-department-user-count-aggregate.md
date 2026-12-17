@@ -1,5 +1,9 @@
 # 单位目录用户计数改为单次聚合查询
 
+## 简介
+
+GET /api/departments 给每个单位单独执行一次 COUNT，查询随单位数线性放大，6k 用户实测约 200ms，高频调用的共享弹窗打开明显变慢。当时改为追加一次按单位分组的聚合查询，在内存里回填 user_count，查询固定为两次；计数口径、字段和排序都不变，完整拓扑回归仍待 CI 执行。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/identity/repositories/departments.py
@@ -12,7 +16,22 @@ Owner：backend/yuxi/modules/identity/repositories/departments.py
 
 ### 实现方案
 
-`DepartmentRepository.list_with_user_count` 保持部门列表查询与 `created_at desc` 排序不变，改为追加一次 `SELECT department_id, COUNT(id) ... WHERE is_deleted = 0 AND department_id IS NOT NULL GROUP BY department_id` 聚合，在内存中按部门 id 回填 `user_count`（无用户部门计 0）。总计固定 2 次查询，与部门数无关。真实 HTTP 回归由 `system-tests.yml` 的部门 HTTP 步骤运行，回读新增与删除用户后的部门计数。计数口径不变：仅统计有效用户；响应字段、结构与排序不变，前端与管理端无需同步变更。
+`DepartmentRepository.list_with_user_count` 的部门列表查询与 `created_at desc` 排序保持不变，在它之后追加一次聚合查询，再在内存里回填：
+
+1. 部门列表：照旧取出全部部门。
+2. 人数聚合：`SELECT department_id, COUNT(id) ... WHERE is_deleted = 0 AND department_id IS NOT NULL GROUP BY department_id`。
+3. 回填：按部门 id 写入 `user_count`，没有用户的部门计 0。
+
+总计固定 2 次查询，与部门数无关。
+
+### 不变项
+
+- 计数口径不变：仅统计有效用户。
+- 响应字段、结构与排序不变，前端与管理端无需同步变更。
+
+### 回归归属
+
+真实 HTTP 回归由 `system-tests.yml` 的部门 HTTP 步骤运行，回读新增与删除用户后的部门计数。
 
 ## 替代方案
 

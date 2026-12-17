@@ -1,5 +1,9 @@
 # DOCX 无图片引用的 VML 图形分类
 
+## 简介
+
+部分 DOCX 的 VML 图形只带标题元数据，没有图片关系或资源引用，Docling 生成无图像数据的图形，资源完整性检查因此拒绝整篇文档。现在只对无子元素、无正文且属性为空或只有标题元数据的节点免除图片资源要求，其余照原流程处理。真实图片缺失仍失败，升级 Docling 须重跑真实文档回归。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/infrastructure/document_parsing/parser.py
@@ -12,9 +16,15 @@ Owner：backend/yuxi/infrastructure/document_parsing/parser.py
 
 ### 实现方案
 
-DOCX backend 在 VML 输入分类处采用窄适配：无子元素、无正文且属性为空或仅有 Office 标题元数据的 `v:imagedata` 不作为图片资源提交给 Docling，并记录分类数量。任何其他属性、内容或子元素仍进入原有图片处理；空值、无效或无法解析的资源引用不等于无引用图形。
+DOCX backend 在 VML 输入分类处做一处窄适配。同时满足以下条件的 `v:imagedata` 不作为图片资源提交给 Docling，并记录分类数量：
 
-其余格式、图片顺序、Markdown 图片引用及资源完整性校验保持原有流程。适配使用固定版本 Docling 的 backend 方法，不修改第三方包，不改写原件，不添加解析选项、依赖或自动重试。API 和 worker 的文件状态与产物发布流程保持原样。
+- 没有子元素；
+- 没有正文；
+- 属性为空，或只有 Office 标题元数据。
+
+任何其他属性、内容或子元素仍进入原有图片处理；空值、无效或无法解析的资源引用不等于无引用图形。
+
+其余格式、图片顺序、Markdown 图片引用和资源完整性校验保持原流程。适配使用固定版本 Docling 的 backend 方法，不修改第三方包，不改写原件，不添加解析选项、依赖或自动重试。API 和 worker 的文件状态与产物发布流程保持原样。
 
 ## 替代方案
 

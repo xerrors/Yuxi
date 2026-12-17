@@ -1,12 +1,16 @@
 # 移除对话内 HTML Preview
 
+## 简介
+
+对话里的可视化已由一批专用组件承担，用户要求去掉另一条 HTML 预览路径。决定删除内置预览 Skill、围栏渲染和高度同步，旧围栏改按普通代码块显示。独立 HTML 文件预览保留，旧环境的安装副本不会自动清理，需要重建环境。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/shared/lib/markdown_preview.js
 
 ## 问题
 
-用户要求移除 HTML Preview。对话可视化由有限widget承担，旧Skill、Markdown围栏与iframe执行/高度同步构成另一条生成和渲染路径。用户明确将重建环境，旧安装状态不需要应用内迁移。
+用户要求移除对话内的 HTML Preview。当时对话可视化已经由有限的 widget 承担，但还并存另一条生成和渲染路径：内置 Skill 产出 HTML 围栏，Markdown 渲染器把围栏执行成 iframe，并同步 iframe 高度。用户明确说明会重建环境，旧安装状态不需要应用内迁移。
 
 ## 决策
 

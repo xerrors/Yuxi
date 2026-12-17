@@ -1,5 +1,9 @@
 # Thread Input 观察生命周期收敛
 
+## 简介
+
+Thread 队列观察共用一个轮询器，每个 Input 仍重复持有 controller 和 timer，API 丢弃取消信号；重置后旧恢复可能清掉接替的观察。决定让每个 Thread 的 inputQueueMonitor 独占这些资源，API 转发请求选项，恢复结束先核对自身信号。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/model/useAgentInputQueue.js

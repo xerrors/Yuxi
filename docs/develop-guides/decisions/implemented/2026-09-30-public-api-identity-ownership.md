@@ -1,5 +1,9 @@
 # Public API 凭据与终端用户身份归属
 
+## 简介
+
+API Key 校验和 App 终端用户解析原先分散在 HTTP 依赖和 Agent 目录服务里，其他业务入口要复用终端用户身份就得依赖智能体模块。现在两处都归到身份模块，HTTP 层只读请求头、映射错误和限制路径，身份行为、错误响应和事务提交点不变。App Key 声明的终端用户标识没有独立凭据验证。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/identity/services/public_auth.py
@@ -14,9 +18,21 @@ API Key 校验原位于 HTTP dependency，App 终端用户解析原位于 Agent 
 
 ### 实现方案
 
-identity 的 `public_auth.py` 校验 Key 的有效性与所属用户，并按 JWT、无 App full Key、App Key 解析资源用户。`APIKeyRepository` 拥有摘要查询，`UserRepository` 拥有用户查询与终端用户并发创建。身份服务使用领域错误，API dependency 读取 Header、映射 HTTP 错误并执行 API 面路径限制。Public Agent context 保留 ActorScope 转换，Agent 资源可见性继续由 agents 拥有。
+identity 的 `public_auth.py` 校验 Key 的有效性与所属用户，并按 JWT、无 App full Key、App Key 解析资源用户。`APIKeyRepository` 拥有摘要查询，`UserRepository` 拥有用户查询与终端用户并发创建。
 
-保持当前身份行为、错误响应、默认终端用户规则和事务提交点：Key 最近使用时间在 API 面授权后提交；App 身份在 identity service 解析后提交。不增加 App 实体、配置、依赖或通用认证框架。App Key 的调用方声明 end_user_id，该标识没有独立终端用户凭据验证。
+**职责边界**
+
+- 身份服务使用领域错误；API dependency 读取 Header、映射 HTTP 错误并执行 API 面路径限制。
+- Public Agent context 保留 ActorScope 转换，Agent 资源可见性继续由 agents 拥有。
+
+**保持不变**
+
+- 身份行为、错误响应、默认终端用户规则和事务提交点：Key 最近使用时间在 API 面授权后提交；App 身份在 identity service 解析后提交。
+- 不增加 App 实体、配置、依赖或通用认证框架。
+
+**限制**
+
+App Key 的调用方声明 end_user_id，该标识没有独立终端用户凭据验证。
 
 ## 替代方案
 

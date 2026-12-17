@@ -1,5 +1,9 @@
 # CI 脚本归位并收敛选择层级
 
+## 简介
+
+CI 的准备、校验、探针和测试混在用户初始化、拉镜像和版本脚本之间，系统专项选择又多出第二套输入和汇总，而远端收益还没测过。CI 脚本集中到 scripts/ci/，根目录只留用户入口，旧路径不再转发；系统专项的二级选择撤销，两个系统 job 恢复完整执行。少数局部 PR 因此要跑全量系统测试。
+
 状态：implemented
 类型：simplification
 Owner：docs/develop-guides/testing-guidelines.md

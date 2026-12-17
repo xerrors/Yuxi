@@ -1,5 +1,9 @@
 # 协作中的 Agent 发现与选择
 
+## 简介
+
+模型能建协作会话、查整树成员，却不能发现可调用的智能体，也不能把工作交给另一份配置。决定新增只给名称和描述的智能体目录，创建子会话时可指定目标智能体，不指定时沿用派发方配置。指定时按当前用户校验权限并冻结配置，重放不会更换目标智能体。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/services/cooperation.py

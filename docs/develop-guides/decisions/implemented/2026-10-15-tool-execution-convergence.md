@@ -1,5 +1,9 @@
 # 工具执行事实与迁移冗余收敛
 
+## 简介
+
+同一工具执行结果既写审计消息又写独立表，检查点还按模型声明预造未执行记录，终态、记忆和统计各读旧表。决定声明归模型消息、执行归审计消息，删除独立表和预生成记录。数据库版本升到 3 并拒绝旧库，旧数据不在线迁移，统计只算已执行的调用。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/repositories/tool_audit.py

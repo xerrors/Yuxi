@@ -1,22 +1,32 @@
 # 运行读取与事务边界的局部简化
 
+## 简介
+
+运行快照已有类型，消费者仍按任意字典兜底，环境与路径只剩转发包装，模型前提交藏在可选追踪 helper 里，终态服务重复查询已锁定对象。决定按类型直读快照，删除无消费者的包装和兜底，主流程有唯一提交点，追踪 helper 只准备写入，终态结算复用同事务已锁定的事实。持久锁不可省略，已裁决的 steer 不可跨事务复用，生产部署和真实外部模型未运行。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/checkpoint_messages.py
 
 ## 问题
 
-运行快照已经声明类型，但消费者仍按任意字典重复兜底；沙盒环境与路径迁移留下透明转发。普通 Skill 权限读取因顶层导入而牵入 MCP 运行链。模型前事务提交隐藏在可选追踪 helper 中，checkpoint 服务通过 SessionRepository 传递整个事务，终态服务又重复查询调用方已经锁定的 Thread/Turn 和 steer 就绪状态。
+- 运行快照已经声明类型，消费者仍按任意字典重复兜底，字段缺失要到运行期才暴露。
+- 沙盒环境与路径迁移后留下透明转发，没有消费者，只增加阅读层级。
+- 普通 Skill 的权限读取因顶层导入牵入 MCP 运行链，没有用到 MCP 的调用也要承担加载成本。
+- 模型执行前的提交隐藏在可选追踪 helper 中，追踪开不开，事务结束位置不同，主流程看不出来。
+- checkpoint 服务通过 SessionRepository 传递整个事务；终态服务又重复查询调用方已经锁定的 Thread/Turn 和 steer 就绪状态。
 
 ## 决策
 
 ### 实现方案
 
-按当前类型直接读取完整 Skill 快照，在各消费入口明确区分尚未准备的 None；保留授权缺装配拒绝与有效/激活 Skill 交集。删除无消费者的环境规整及仅转发的环境/路径包装，消费者直接使用 owning repository 或路径边界。MCP service 仅在实际校验依赖时加载。
+**快照读取**。按当前类型直接读取完整 Skill 快照，在各消费入口明确区分尚未准备的 None；保留授权缺装配拒绝与有效/激活 Skill 交集。
 
-模型执行主流程准备追踪记录后拥有唯一提交点，关闭追踪也在同一位置结束读取事务。追踪 helper 只准备写入；主流程提交失败或取消时回滚并关闭 observation，再进入既有失败/取消收敛。
+**环境与路径**。删除无消费者的环境规整及仅转发的环境/路径包装，消费者直接使用 owning repository 或路径边界。MCP service 仅在实际校验依赖时加载。
 
-checkpoint 用例直接接收 AsyncSession，并在局部复用仓储。终态结算消费同一事务中已经锁定的 Session/Turn 和已经裁决的 steer；就绪查询由共同的 lock_ready_steer 拥有，取消/失联仍保留取得 Input 行锁的既有位置。保留 Session→Turn→Input→Run 锁序、current Run 与 lease guards、消息对账、事务内接管和提交后投递/发布，不添加状态机或仓储装配容器。
+**提交点**。模型执行主流程准备追踪记录后拥有唯一提交点，关闭追踪也在同一位置结束读取事务。追踪 helper 只准备写入；主流程提交失败或取消时回滚并关闭 observation，再进入既有失败/取消收敛。
+
+**终态结算**。checkpoint 用例直接接收 AsyncSession，并在局部复用仓储。终态结算消费同一事务中已经锁定的 Session/Turn 和已经裁决的 steer；就绪查询由共同的 lock_ready_steer 拥有，取消/失联仍保留取得 Input 行锁的既有位置。保留 Session→Turn→Input→Run 锁序、current Run 与 lease guards、消息对账、事务内接管和提交后投递/发布，不添加状态机或仓储装配容器。
 
 本决定局部取代[事务与生命周期决定](2026-10-12-agent-transaction-lifecycle.md)中追踪准备的事务归属及终态重复读取策略，其他幂等、消息和治理契约继续由原决定及对应源码拥有。
 

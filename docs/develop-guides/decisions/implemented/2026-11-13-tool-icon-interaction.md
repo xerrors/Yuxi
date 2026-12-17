@@ -1,5 +1,9 @@
 # 前端图标一致性与工具状态反馈
 
+## 简介
+
+read_file 图标颜色由基础卡片固定，查看图片的图标却继承标题颜色；MCP 目录按连接器选图案，提及处固定用插头。BaseToolCall 增加状态图标容器统一颜色，已完成的时间线工具在 hover 和键盘焦点时加深，摘要工具不显示；连接器图案复用现有映射，未知连接器回退 Plug。颜色规则只覆盖基础卡片的标题图标。
+
 状态：implemented
 类型：bug-fix
 Owner：frontend/src/modules/session/ui/tools/BaseToolCall.vue
@@ -12,11 +16,19 @@ Owner：frontend/src/modules/session/ui/tools/BaseToolCall.vue
 
 ### 实现方案
 
-BaseToolCall 在默认图标和 icon 插槽外提供共同的状态图标容器，颜色由容器按现有 effectiveStatus 与 appearance 维护，内部 SVG 继承颜色。保留原有默认状态图案和加载动画，工具插槽只负责自定义图案。
+#### 状态图标
 
-时间线中的已完成可交互工具在 hover 和 focus-visible 时由 gray-600 加深到 gray-700；仅摘要工具没有展开交互，不显示该反馈。卡片保留成功、错误、加载的语义色；时间线保留已有中性风格及错误红色。状态颜色规则只覆盖 BaseToolCall 的标题图标，不把品牌、文件类型或整站导航纳入同一颜色规则。
+BaseToolCall 在默认图标和 icon 插槽外提供共同的状态图标容器，颜色由容器按现有 effectiveStatus 与 appearance 维护，内部 SVG 继承颜色。原有默认状态图案和加载动画保留，工具插槽只负责自定义图案。
 
-连接器图案由 `shared/lib/skill_icon_utils.js` 的现有名称与 slug 映射拥有。`mention_icon_utils.js` 对 MCP 使用与 `McpCardList.vue` 相同的 slug 加显示名称选择方式，未知连接器回退到 Plug；`MentionResourceAvatar.vue` 和 `MentionToken.vue` 传入显示名称。Skill 保持既有 slug 映射，候选尺寸、正文尺寸与颜色保持各入口原有职责。这与工具卡片的状态颜色是独立规则，不把连接器身份色纳入工具状态配色。
+#### 时间线 hover
+
+时间线中已完成的可交互工具，在 hover 和 focus-visible 时由 gray-600 加深到 gray-700；摘要工具没有展开交互，不显示该反馈。卡片保留成功、错误、加载的语义色；时间线保留已有的中性风格和错误红色。状态颜色规则只覆盖 BaseToolCall 的标题图标，不把品牌、文件类型或整站导航纳入同一颜色规则。
+
+#### 连接器图案
+
+连接器图案由 `shared/lib/skill_icon_utils.js` 的现有名称与 slug 映射拥有。`mention_icon_utils.js` 对 MCP 使用与 `McpCardList.vue` 相同的 slug 加显示名称选择方式，未知连接器回退到 Plug；`MentionResourceAvatar.vue` 和 `MentionToken.vue` 传入显示名称。
+
+Skill 保持既有 slug 映射，候选尺寸、正文尺寸与颜色保持各入口原有职责。这与工具卡片的状态颜色是独立规则，不把连接器身份色纳入工具状态配色。
 
 ## 替代方案
 

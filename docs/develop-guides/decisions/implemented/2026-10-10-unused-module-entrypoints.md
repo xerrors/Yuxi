@@ -1,18 +1,32 @@
 # 收窄无消费者的模块入口
 
+## 简介
+
+从 runtime 包导入函数的人分不清哪些导出真有消费者：包里重导出了多个不同领域的函数，还有一个空的入口，看起来像可运行程序；后台作业仓储里还留着一个没人调用、也不限量取全部记录的查询。决定只保留开发文档引用的三个导出，其余没有消费者的导出、空入口和这个不限量查询一并删除，实际在用的有界查询保留。影响：依赖未文档化导出的代码要改为从实际模块导入。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/runtime/__init__.py
 
 ## 问题
 
-runtime 包重导出多个不同域的函数，空 chatbot main 伪装可运行入口，后台作业 repository 存在无调用且无限量的 list_all。审计仅搜索生产代码会遗漏文档化的 Agent 扩展接口。
+runtime 包重导出多个不同域的函数；空的 chatbot main 伪装成可运行入口；BackgroundJobRepository 存在无调用且无限量的 `list_all`。
+
+判断有没有消费者不能只搜索生产代码：开发文档里写明的 Agent 扩展接口也是消费者，只搜源码会把它们一起删掉。
 
 ## 决策
 
 ### 实现方案
 
-保留开发文档引用的 BaseAgent、BaseContext、load_chat_model 导出。内建 chatbot 和性能探针从实际 base Owner 导入。删除无源码/测试/文档消费者的 BaseState、resolve_chat_model_spec、get_tool_info、get_enabled_mcp_tools 包重导出；模型解析、状态及 MCP 的对应实现保持原处；未消费的工具信息旧实现由[模块死代码清理](./2026-10-12-dead-code-cleanup.md)删除。删除空 main 和后台作业 list_all，保留实际使用的有界 list 与 summarize。
+**保留**
+
+开发文档引用的 `BaseAgent`、`BaseContext`、`load_chat_model` 导出。内建 chatbot 和性能探针从实际的 base Owner 导入。
+
+**删除**
+
+- 无源码、测试、文档消费者的包重导出：`BaseState`、`resolve_chat_model_spec`、`get_tool_info`、`get_enabled_mcp_tools`。模型解析、状态及 MCP 的对应实现保持原处；未消费的工具信息旧实现由[模块死代码清理](./2026-10-12-dead-code-cleanup.md)删除。
+- 空 main 入口。
+- 后台作业 repository 的 `list_all`；实际使用的有界 `list` 与 `summarize` 保留。
 
 ## 替代方案
 

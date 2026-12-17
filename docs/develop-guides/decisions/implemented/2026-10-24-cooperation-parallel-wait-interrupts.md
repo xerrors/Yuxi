@@ -1,5 +1,9 @@
 # 并行协作等待按中断 ID 保存与恢复
 
+## 简介
+
+执行器允许模型在同一轮并行发起多个等待工具，LangGraph 会留下多个未决中断。原实现只保存第一个，恢复时整轮报错。改为保存全部中断，按中断 ID 逐项恢复；混合或重复的人工等待无法统一恢复，直接失败。升级前没有等待列表的旧等待不再保证恢复，部署时要先结束它们。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/execution.py

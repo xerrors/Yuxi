@@ -1,16 +1,26 @@
 # /state 读取在 checkpoint 反序列化前结束请求级读事务
 
+## 简介
+
+打开历史很长的会话时，状态面板要等很久：接口先查会话和 Run，再把整条 checkpoint 拉回来还原，线程越长越慢。这段等待期间，这个请求的事务一直占着数据库连接，还挡住相关表的 autovacuum，也就是回收过期行版本的后台任务。
+
+现在在拉取 checkpoint 之前先提交这个请求的只读事务，把连接还回连接池；会话工厂关闭了「提交即过期」，已经读出的对象可以继续用。
+
+代价：会话、Run 和 Turn 不再从同一份快照读取；测试替身必须支持 `commit`。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/checkpoint_state.py
 
 ## 问题
 
-`GET /api/v1/agents/sessions/{id}/state` 注入请求级 `Depends(get_db)`。`get_agent_state_view`
-先执行两条业务 SELECT，再调用 `_read_checkpoint_state`：这一步走 LangGraph saver 的独立连接池，
-在 api 进程内拉取并反序列化整条 checkpoint，线程越大耗时越长。请求级会话自第一条 SELECT 起持有事务，直到
-响应结束才提交，因此这段非 DB await 期间连接停在 `idle in transaction`：连接池被长读请求占住，
-且该快照会阻塞其所覆盖表的 autovacuum；历史线程越多，单次读取越长，占用越久。
+`GET /api/v1/agents/sessions/{id}/state` 注入请求级 `Depends(get_db)`，一次请求按下面的顺序执行：
+
+1. `get_agent_state_view` 先执行两条业务 SELECT。
+2. 再调用 `_read_checkpoint_state`：这一步走 LangGraph saver 的独立连接池，在 api 进程内拉取并反序列化整条 checkpoint，线程越大耗时越长。
+3. 请求级会话自第一条 SELECT 起持有事务，直到响应结束才提交。
+
+第 2 步不是数据库操作，请求级会话却仍停在事务里，连接状态是 `idle in transaction`：连接池被长读请求占住，该快照还会阻塞它所覆盖表的 autovacuum。历史线程越多，单次读取越长，占用越久。
 
 ## 决策
 

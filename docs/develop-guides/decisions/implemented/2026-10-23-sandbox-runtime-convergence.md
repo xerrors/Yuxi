@@ -1,12 +1,24 @@
 # 沙盒运行环境入口与清理责任收敛
 
+## 简介
+
+接续上一段执行的 Run 可能在旧环境还没清理时就开始执行：yielded 终态此前不登记清理责任。现在所有 Run 终态都登记清理责任，统一由沙盒后端清理，确认成功后才解除。
+
+runner 只在执行内创建容器，并在创建锁内只读核对归属，迟到的旧请求会被拒绝。清理失败时，接续的 Run 保持等待。
+
 状态：implemented
 类型：simplification
 Owner：backend/yuxi/modules/agents/services/run_lifecycle.py
 
 ## 问题
 
-每 Run 容器同时使用持久 runtime cleanup 与终态尽力释放，yielded 不登记清理责任，接续 Run 可能先于旧环境清理开始执行。公共 provider 入口混合 Cube 实现，runner 存在无生产调用者的显式创建协议，镜像与 TTL 策略由多个进程重复解释。
+### 清理责任缺口
+
+每 Run 容器同时使用持久 runtime cleanup 和终态尽力释放。yielded 终态不登记清理责任，接续的 Run 可能先于旧环境清理开始执行。
+
+### 入口与策略分散
+
+公共 provider 入口混着 Cube 实现。runner 上有一个没有生产调用者的显式创建协议。镜像和 TTL 策略由多个进程重复解释。
 
 ## 决策
 

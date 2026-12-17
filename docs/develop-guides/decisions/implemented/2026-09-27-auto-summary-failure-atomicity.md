@@ -1,5 +1,9 @@
 # 自动摘要失败保持 checkpoint 原子性
 
+## 简介
+
+自动摘要失败时曾把模型异常转成错误文本并记警告，主模型会把它当成历史继续运行，checkpoint 还可能存下读不回原文的摘要事件。现在历史文件写入失败、摘要报错或摘要为空，当前模型调用直接失败，不调用主模型，也不写新摘要事件。压缩失败走既有错误通道，异步摘要不再与文件写入并行。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/runtime/middlewares/summary.py

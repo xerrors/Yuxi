@@ -1,12 +1,20 @@
 # 知识库工具收敛为内置 MCP 装配
 
+## 简介
+
+知识库查询已经改走 MCP，Agent 侧仍留着五个本地工具包装。现在这五个只读工具只由 Knowledge 服务端定义：内置连接使用平台委托鉴权，`knowledge-base` Skill 通过 MCP 依赖加载服务，本地包装全部删除。工具定义只在服务端维护一处。
+
+限制是知识工具没有本地检索兜底，也不提供 Agent 原件下载工具。
+
 状态：implemented
 类型：architecture
 Owner：backend/yuxi/modules/knowledge/mcp/client.py
 
 ## 问题
 
-知识库查询经 HTTP MCP 后，本地五个工具包装仍复制工具目录、参数 Schema 和结果契约。知识能力需要使用与其他 MCP 相同的 server 粒度装配及 Skill 依赖。
+知识库查询经 HTTP MCP 提供后，本地五个工具包装仍各自复制工具目录、参数 Schema 和结果契约。同一份契约有两处来源，改动时容易只改一处。
+
+同时，知识能力的装配方式和其他 MCP 不一致：它需要与其他 MCP 相同的 server 粒度装配及 Skill 依赖。
 
 ## 决策
 

@@ -1,5 +1,9 @@
 # Run SSE 补发终态与事件游标
 
+## 简介
+
+流式输出结束时，如果 end 通知是从数据库补发的并沿用普通事件 ID，前端按游标去重会把它丢掉，用户只能等断流后再查一次状态收尾。现在只有空批次、数据库终态和 runtime cleanup 都完成时才补发；补发的 end 不带 ID，客户端按终态通知处理，重连仍使用最后消费的 Redis 游标。限制：Redis 发布与数据库事务不原子，迟到事件不保证全部投递。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/subscriptions.py
@@ -20,7 +24,10 @@ Owner：backend/yuxi/modules/agents/services/subscriptions.py
 
 ## 后果
 
-补发通知允许重连后重发；PostgreSQL 终态与结果是最终事实。Redis 发布和数据库事务没有原子性，不承诺终态后的任意迟到事件全部投递。普通事件继续按实际 ID 去重。SSE 心跳属于注释行，不会刷新 Web 的业务事件看门狗。
+- 补发通知允许在重连后重发；PostgreSQL 的终态与结果是最终事实。
+- Redis 发布和数据库事务没有原子性，不承诺终态之后的任意迟到事件全部投递。
+- 普通事件继续按实际 ID 去重。
+- SSE 心跳属于注释行，不会刷新 Web 的业务事件看门狗。
 
 ## 验证
 

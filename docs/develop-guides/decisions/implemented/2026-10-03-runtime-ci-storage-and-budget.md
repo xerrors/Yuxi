@@ -1,5 +1,9 @@
 # Runtime CI 存储身份、独立测试装配与逐 job 构建预算
 
+## 简介
+
+运行时 CI 当时在存储目录权限、构建预算、独立测试装配和退役路由上都有失配。决定预先调整存储目录的属主，按任务逐个检查预算，统一注册全部模型，退役路由改为真实 404。默认 CI 只验证核心 worker 链路，不再声称验证可选的追踪导出。
+
 状态：implemented
 类型：bug-fix
 Owner：.github/workflows/system-tests.yml
@@ -8,23 +12,38 @@ Owner：.github/workflows/system-tests.yml
 
 ## 问题
 
-Runtime CI 使用全新 bind mount，Docker 创建的目录归 root 所有，UID 1000 的 API 与 worker 无法创建共享 Skill 源目录。冷构建预算检查只匹配任意一个 job，另一 job 缩短或删除预算仍可通过。
+**存储目录权限。** Runtime CI 使用全新 bind mount，Docker 创建的目录归 root 所有，UID 1000 的 API 与 worker 无法创建共享 Skill 源目录。
 
-独立执行 后台作业 integration selector 时，部分 ORM 关系指向尚未导入的类，查询无法配置 mapper。完整测试收集时其他文件的导入会掩盖该缺陷。
+**构建预算。** 冷构建预算检查只匹配任意一个 job，另一 job 缩短或删除预算仍可通过。
 
-知识统计 integration 仍要求已经退役的历史统计修复路由返回 200，导致当前 404 契约被判为失败。Runtime selector 还引用随旧 Session alias 一起删除的测试文件，pytest 因不存在的路径无法收集。归档与 lease 用例仍创建父子共享 Turn/runtime 的旧数据，并从 runner 调用已经移入 leases 的 reconciler。CORS 测试把显式空配置当作 Origin，Redis 用例仍依赖已经退役的事件封套与 key。环境准备还把仅支持 OpenAI 的 replay 配成 Langfuse，等待恢复 E2E 回读观察时收到 404。Workdir 用例使用不受支持的 UUID 目录名，文件边界按当前托管格式拒绝。
+**独立测试装配。** 独立执行后台作业 integration selector 时，部分 ORM 关系指向尚未导入的类，查询无法配置 mapper。完整测试收集时其他文件的导入会掩盖该缺陷。
+
+**退役路由与失效引用。** 知识统计 integration 仍要求已经退役的历史统计修复路由返回 200，当前 404 契约被判为失败。Runtime selector 还引用随旧 Session alias 一起删除的测试文件，pytest 因不存在的路径无法收集。
+
+**用例数据与调用入口过时。**
+
+- 归档与 lease 用例仍创建父子共享 Turn/runtime 的旧数据，并从 runner 调用已经移入 leases 的 reconciler。
+- CORS 测试把显式空配置当作 Origin。
+- Redis 用例仍依赖已经退役的事件封套与 key。
+- Workdir 用例使用不受支持的 UUID 目录名，文件边界按当前托管格式拒绝。
+
+**环境准备与外部服务。** 环境准备把仅支持 OpenAI 的 replay 配成 Langfuse，等待恢复 E2E 回读观察时收到 404。
 
 ## 决策
 
 ### 实现方案
 
-两个 Runtime job 在构建镜像后、启动服务前，使用一次性的 root API 容器把三个测试存储根目录设置为 UID/GID 1000、模式 0700。API、worker 和 schema-init 保持原有运行身份与权限。准备只作用于 CI 的隔离目录，无递归迁移或生产目录修改。
+**存储目录准备。** 两个 Runtime job 在构建镜像后、启动服务前，使用一次性的 root API 容器把三个测试存储根目录设置为 UID/GID 1000、模式 0700。API、worker 和 schema-init 保持原有运行身份与权限。准备只作用于 CI 的隔离目录，无递归迁移或生产目录修改。
 
-`scripts/ci/test_release_workflows.py` 按顶层 job 分别检查至少 60 分钟的预算；负向测试逐个缩短或删除预算。Runtime workflow 以 readiness、HTTP、数据库与 worker 链路形成运行后果。
+**构建预算。** `scripts/ci/test_release_workflows.py` 按顶层 job 分别检查至少 60 分钟的预算；负向测试逐个缩短或删除预算。Runtime workflow 以 readiness、HTTP、数据库与 worker 链路形成运行后果。
 
-`backend/test/integration/conftest.py` 在 session fixture 中调用现有 `bootstrap.models.load_models`，为独立测试进程显式注册全部 ORM；fixture 不连接服务、不建表，实际 Schema 与连接仍由原 fixture 和迁移入口拥有。单个文件和完整 integration 使用相同的模型装配。
+**测试装配。** `backend/test/integration/conftest.py` 在 session fixture 中调用现有 `bootstrap.models.load_models`，为独立测试进程显式注册全部 ORM。fixture 不连接服务、不建表，实际 Schema 与连接仍由原 fixture 和迁移入口拥有。单个文件和完整 integration 使用相同的模型装配。
 
-知识统计 integration 保留当前刷新与行锁回归，把退役修复路由用例改为真实 HTTP 404 与 PostgreSQL/Redis 无写入的负向契约。当前统计继续由现有刷新流程产生。Runtime workflow 与信任检查同步移除已删除的 alias 测试引用，保留当前认证、Key、Input、归档与 Redis 边界检查及其逐项删除负控。归档与 lease integration 按[现有子任务决策](2026-09-30-langgraph-agents-events.md)创建独立子 Turn/runtime，验证父失败不取消子任务、父 Thread 可独立归档而 Project 在子任务活跃时拒绝删除；lease 回归直接调用当前 leases Owner。CORS 用例使用当前开发默认 Origin 或显式配置；Redis 用例回读 v2 key、版本字段和完整公开事件，不恢复旧封套。CI 移除伪 Langfuse 凭据与地址；取消 E2E 无条件验证请求时间、数据库审计与终态，trace 断言与等待恢复中的 Langfuse 观察回读都只在配置真实服务时执行。Workdir fixture 使用现行时间戳加8位标识格式，并准确声明自身的 SQLite/真实目录证据范围。
+**退役路由与失效引用。** 知识统计 integration 保留当前刷新与行锁回归，把退役修复路由用例改为真实 HTTP 404 与 PostgreSQL/Redis 无写入的负向契约。当前统计继续由现有刷新流程产生。Runtime workflow 与信任检查同步移除已删除的 alias 测试引用，保留当前认证、Key、Input、归档与 Redis 边界检查及其逐项删除负控。
+
+**用例数据与调用入口。** 归档与 lease integration 按[现有子任务决策](2026-09-30-langgraph-agents-events.md)创建独立子 Turn/runtime，验证父失败不取消子任务、父 Thread 可独立归档而 Project 在子任务活跃时拒绝删除；lease 回归直接调用当前 leases Owner。CORS 用例使用当前开发默认 Origin 或显式配置。Redis 用例回读 v2 key、版本字段和完整公开事件，不恢复旧封套。Workdir fixture 使用现行时间戳加8位标识格式，并准确声明自身的 SQLite/真实目录证据范围。
+
+**外部服务。** CI 移除伪 Langfuse 凭据与地址。取消 E2E 无条件验证请求时间、数据库审计与终态；trace 断言与等待恢复中的 Langfuse 观察回读都只在配置真实服务时执行。
 
 ## 替代方案
 

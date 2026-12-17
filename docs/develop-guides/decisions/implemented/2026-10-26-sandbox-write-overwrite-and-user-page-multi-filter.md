@@ -1,5 +1,9 @@
 # 沙盒 write_file 覆盖写入与用户分页多选筛选
 
+## 简介
+
+沙盒 write_file 遇到已存在文件就报错，与 deepagents 工具说明承诺的整体替换不符，模型重写文件时被反复打断。写入改为整体覆盖，先写临时文件再 rename 发布，父目录仍逐层拒绝链接。用户分页接口新增逗号分隔的部门与角色多选，非超级管理员仍只看本部门。模型也能覆盖没读过的文件。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/runtime/workspace_files.py
@@ -14,9 +18,17 @@ Owner：backend/yuxi/modules/agents/runtime/workspace_files.py
 
 ### 实现方案
 
-`UserSandboxBackend.write` 改为 `overwrite=True` 整体写入，与 deepagents 工具描述对齐。覆盖经 `upload_authorized_file_from_stream` 的临时文件 + `os.rename(dir_fd)` 发布：rename 不跟随目标组件的 symlink，父目录逐层 no-follow（ELOOP 拒绝），跨用户越权与共享 Skills 只读拒绝路径不变。VM guest 路径的最终组件 symlink 仍会跟随（`edit()` 既有行为）：VM 内进程即用户本人，权限由内核拥有，该差异记录于此。
+#### 沙盒写入
 
-`/api/auth/users/page` 在保留 `department_id`/`role` 单值参数的基础上新增 `department_ids`/`roles` 逗号分隔多选参数；`parse_csv_ints`/`parse_csv_roles` 解析并收敛合法取值，空值或全部非法视为未筛选。非超级管理员的可见部门仍强制为本部门，多选只作用于角色。前端用户管理页把顶部"全部部门/全部权限"两个单选下拉移入表头筛选按钮（多选复选弹层），保留搜索与用户类型筛选；APP 终端用户视图隐藏表头筛选并清空已选值。
+`UserSandboxBackend.write` 改为 `overwrite=True` 整体写入，与 deepagents 工具描述对齐。覆盖经 `upload_authorized_file_from_stream` 的临时文件加 `os.rename(dir_fd)` 发布：rename 不跟随目标组件的 symlink，父目录逐层 no-follow（ELOOP 拒绝）。跨用户越权与共享 Skills 只读拒绝路径不变。
+
+例外：VM guest 路径的最终组件 symlink 仍会跟随，与 `edit()` 的既有行为一致。VM 内进程即用户本人，权限由内核拥有，该差异记录于此。
+
+#### 用户分页多选
+
+`/api/auth/users/page` 在保留 `department_id`/`role` 单值参数的基础上，新增 `department_ids`/`roles` 逗号分隔多选参数。`parse_csv_ints`/`parse_csv_roles` 解析并收敛合法取值，空值或全部非法视为未筛选。非超级管理员的可见部门仍强制为本部门，多选只作用于角色。
+
+前端用户管理页把顶部“全部部门/全部权限”两个单选下拉移入表头筛选按钮（多选复选弹层），保留搜索与用户类型筛选；APP 终端用户视图隐藏表头筛选并清空已选值。
 
 ## 替代方案
 

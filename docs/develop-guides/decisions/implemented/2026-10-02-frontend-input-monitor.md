@@ -1,5 +1,9 @@
 # 前端 Input 监视器收敛
 
+## 简介
+
+队列同步为同一 Thread 的每条 pending Input 各建 1 秒 timer 和 AbortController，多条输入排队时连接和清理线性增长。决定改为每个 Thread 一个共享监视循环，登记待观察身份并顺序读取精确状态，全部完成或最后一个使用者释放时中止。代价是仍逐条读取，前端也不能把 pending 快照当成已消费。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/model/useAgentInputQueue.js
@@ -10,7 +14,14 @@ Owner：frontend/src/modules/session/model/useAgentInputQueue.js
 
 ## 决策
 
-每个 Thread 使用一个共享 Input 监视循环，`inputQueueMonitor.inputIds` 登记待观察身份，循环顺序读取各 Input 的精确状态。已消费或取消的 Input 只移除自身登记；全部登记完成或 Thread 最后一个使用者释放时中止循环。临时错误延长下一轮退避。队列快照只登记服务端返回的 pending Input，不猜测已消费记录。
+每个 Thread 使用一个共享的 Input 监视循环，规则如下：
+
+- `inputQueueMonitor.inputIds` 登记待观察的 Input 身份。
+- 循环顺序读取各 Input 的精确状态。
+- 某条 Input 已消费或已取消，只移除它自己的登记。
+- 登记全部完成，或 Thread 最后一个使用者释放时，中止循环。
+- 临时错误不结束循环，只延长下一轮退避。
+- 队列快照只登记服务端返回的 pending Input，不猜测已消费记录。
 
 ## 替代方案
 

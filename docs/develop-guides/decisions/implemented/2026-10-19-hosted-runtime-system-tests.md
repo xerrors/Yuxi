@@ -1,5 +1,9 @@
 # 完整系统测试迁往 GitHub 托管执行器
 
+## 简介
+
+完整系统测试需要 Cube、共享目录和业务服务拓扑，托管探针只证明沙盒能执行。决定把两个 job 迁到托管执行器，复用 Cube 安装与模板脚本后跑原有 Compose 和全部测试，不加降级或跳过。用户不必再自备服务器，代价是安装的网络与磁盘开销，且不承诺未来执行器或 Cube 版本兼容。
+
 状态：implemented
 类型：process
 Owner：.github/workflows/system-tests.yml

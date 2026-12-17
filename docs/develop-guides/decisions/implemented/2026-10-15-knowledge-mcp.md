@@ -1,5 +1,9 @@
 # API 内置知识库 MCP
 
+## 简介
+
+外部客户端要用 API Key 检索知识库，另起容器加转发会多出端口、连接池和重复鉴权。决定在 API 进程内注册无状态 HTTP 适配器，与接口共用端口、认证入口和只读服务。其中只接受 API Key 和始终挂载两条已被后续决定部分取代。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/api/routers/public_v1/knowledge_mcp.py
@@ -12,13 +16,23 @@ Owner：backend/yuxi/api/routers/public_v1/knowledge_mcp.py
 
 ### 实现方案
 
+#### 注册与生命周期
+
 Knowledge 启用时，FastAPI main 在 `/api/mcp` 注册无状态 Streamable HTTP 适配器，API lifespan 管理 MCP manager 的启动和关闭。MCP 进入失败阻止 API 接流量，并执行既有资源清理。使用后端已有 MCP SDK，无新增依赖或独立包。
+
+#### 源码归属与地址
 
 协议适配器位于 `api/routers/public_v1/knowledge_mcp.py`，与 Knowledge Public HTTP 入口并列，统一对外知识库协议的源码归属。ASGI 路由与 lifespan 在 API 入口装配，MCP 地址为 `/api/mcp`。
 
+#### 认证与权限
+
 每次外部 API Key 请求复用 `get_current_user` 和 `get_required_user`，knowledge Key 的精确路径允许集合增加 `/api/mcp`；外部客户端仍使用 Yuxi API Key；内部 Agent 另使用短期用户委托。绑定用户、部门要求、Key 权限与撤销检查由原认证入口拥有。每次工具调用重新查询该身份的可见知识库，复用现有 Knowledge Schema 和五个只读服务。SDK 默认将异常内容返回客户端，适配层把业务错误和底层异常转换为稳定的 MCP isError 与状态码，避免公开内部诊断。
 
+#### Host 白名单与测试
+
 Host 白名单由 API 环境变量 `YUXI_MCP_ALLOWED_HOSTS` 拥有，默认允许本机与 Compose api 主机，拒绝浏览器 Origin。部署和客户端配置见[知识库 MCP 接入](../../../advanced/knowledge-mcp.md)。测试位于 backend 既有 unit/integration 目录，并由既有后端 CI 选择；没有专属依赖锁文件、Compose 或 workflow。
+
+#### 后续决定
 
 仅 API Key 与始终挂载的条款由[Agent MCP 与可选 Knowledge](./2026-10-23-knowledge-mcp-optional.md)部分取代；内部委托、会话范围与关闭行为由该决定拥有。
 

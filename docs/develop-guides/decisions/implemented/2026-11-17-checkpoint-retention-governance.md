@@ -1,5 +1,9 @@
 # checkpoint 线程历史保留：Run 终态裁剪、worker 每日兜底清扫与运维脚本
 
+## 简介
+
+LangGraph 每步都写入新的 checkpoint 版本，Yuxi 只读每个线程命名空间的最新版，历史版本无人回读且不断增长。Run 结束后单独裁剪，保留最近 5 个版本，worker 每日再清扫一次。窗口外的历史不可回读，有在途 Run 的线程整轮跳过，运行停机脚本前要先停 api 和 worker。
+
 状态：implemented
 类型：feature
 Owner：backend/yuxi/modules/agents/services/checkpoint_retention.py
@@ -18,42 +22,19 @@ checkpoint_ns)` 的最新版本：审批与 resume 走 `aget_tuple` 的 latest�
 
 ### 实现方案
 
-- 增量裁剪（主路径）：`run_lifecycle.finish_run_lifecycle` 在 Run 进入终态后调用
-  `purge_thread_checkpoint_history`，对每个 `(thread_id, checkpoint_ns)` 保留最近 K=5 个
-  checkpoint 版本及其独占的 writes 与 blob；仍被保留版本 `channel_versions` 引用的 blob 版本
-  必须留下。存在 `pending`/`running`/`cancel_requested` Run 的线程整体跳过，避免裁剪与在途
-  执行竞争删掉尚未收敛的 writes。
-- 每日兜底：`bootstrap/worker` 的 `_sweep_checkpoint_garbage_forever` 启动即追一次（补停机欠账），
-  之后每 24h 一次；Redis 日槽位锁（`yuxi:checkpoint-sweep:slot:<槽>` + `WORKER_ID`）保证多副本
-  只有一个实例执行。`sweep_checkpoint_garbage` 两桶各限 500 线程/轮，跑不完留给下一轮：超 K 线程复用
-  同一裁剪、无会话且最后写入超过 7 天宽限的孤儿线程整删。目标线程的"超 K"筛选与裁剪同维
-  （逐 `thread_id, checkpoint_ns`），否则各命名空间都未超 K 而总和超 K 的线程会被计入处理量却零删除；
-  运维脚本的目标线程枚举使用同一口径。
-- 在线裁剪按 writes → blobs → checkpoints 的顺序删除，每条 DELETE 都重新计算保留集。新版本可能把旧版本
-  挤出保留窗口，先前为它留下的 writes 可以在下一轮回收。活跃 Run 探测不阻止新 Run 启动；
-  若 `finish_run_lifecycle` 先派发的 steer/follow-up 已提交 pending Run，本轮跳过，由每日清扫兜底。
-- 停机脚本同样不缓存保留集，但这不替代停写：预检只能看到当时是否有未终态 Run，
-  执行 `retain` 的整个窗口内必须保持 API 和 worker 停止。
-- 在线裁剪必须有界：`purge_thread_checkpoint_history` 在同一事务内先 `SET LOCAL lock_timeout=2s` 与
-  `statement_timeout=10s` 再删除。终态后处理不能变成无界等待；超时只回滚记日志，残留由每日清扫与
-  脚本兜底。
-- 结果三态而非布尔：`PURGE_TRIMMED` / `PURGE_SKIPPED_ACTIVE` / `PURGE_FAILED`。清扫据此分别计入
-  `trimmed_threads`（按保留策略处理完成，不保证实际删行）与 `skipped_active_threads`（因在途执行跳过），
-  失败不计入两者。
-- 停机维护：`scripts/checkpoint-cleanup.sh` 提供 `report` / `retain` / `vacuum-full`，分批事务、
-  阻塞预检、锁超时重试与批次心跳。`retain` 先做**写入静止预检**：非终态 Run 不为 0 就直接中止并提示
-  先停 api/worker；`report` 同步输出该计数，让操作者在动手前看到同一事实。清理后
-  归还磁盘需要 VACUUM FULL 窗口。
-- 保留量入参必须合法：`purge_thread_checkpoint_history` 对 `keep < 1` 直接 `ValueError`（在触库之前），
-  脚本的 `K` 也必须是正整数——`K=0` 或负数会把非活跃线程的历史全部清空，那是销毁数据而不是治理
+- **增量裁剪（主路径）**：`run_lifecycle.finish_run_lifecycle` 在 Run 进入终态后调用 `purge_thread_checkpoint_history`，对每个 `(thread_id, checkpoint_ns)` 保留最近 K=5 个 checkpoint 版本及其独占的 writes 与 blob；仍被保留版本 `channel_versions` 引用的 blob 版本必须留下。存在 `pending`/`running`/`cancel_requested` Run 的线程整体跳过，避免裁剪与在途执行竞争删掉尚未收敛的 writes。
+- **每日兜底**：`bootstrap/worker` 的 `_sweep_checkpoint_garbage_forever` 启动即追一次（补停机欠账），之后每 24h 一次；Redis 日槽位锁（`yuxi:checkpoint-sweep:slot:<槽>` + `WORKER_ID`）保证多副本只有一个实例执行。`sweep_checkpoint_garbage` 两桶各限 500 线程/轮，跑不完留给下一轮：超 K 线程复用同一裁剪、无会话且最后写入超过 7 天宽限的孤儿线程整删。目标线程的"超 K"筛选与裁剪同维（逐 `thread_id, checkpoint_ns`），否则各命名空间都未超 K 而总和超 K 的线程会被计入处理量却零删除；运维脚本的目标线程枚举使用同一口径。
+- **删除顺序与保留集**：在线裁剪按 writes → blobs → checkpoints 的顺序删除，每条 DELETE 都重新计算保留集。新版本可能把旧版本挤出保留窗口，先前为它留下的 writes 可以在下一轮回收。活跃 Run 探测不阻止新 Run 启动；若 `finish_run_lifecycle` 先派发的 steer/follow-up 已提交 pending Run，本轮跳过，由每日清扫兜底。
+- **在线裁剪有界**：`purge_thread_checkpoint_history` 在同一事务内先 `SET LOCAL lock_timeout=2s` 与 `statement_timeout=10s` 再删除。终态后处理不能变成无界等待；超时只回滚记日志，残留由每日清扫与脚本兜底。
+- **结果三态而非布尔**：`PURGE_TRIMMED` / `PURGE_SKIPPED_ACTIVE` / `PURGE_FAILED`。清扫据此分别计入 `trimmed_threads`（按保留策略处理完成，不保证实际删行）与 `skipped_active_threads`（因在途执行跳过），失败不计入两者。
+- **停机维护**：`scripts/checkpoint-cleanup.sh` 提供 `report` / `retain` / `vacuum-full`，分批事务、阻塞预检、锁超时重试与批次心跳。`retain` 先做**写入静止预检**：非终态 Run 不为 0 就直接中止并提示先停 api/worker；`report` 同步输出该计数，让操作者在动手前看到同一事实。清理后归还磁盘需要 VACUUM FULL 窗口。脚本同样不缓存保留集，但这不替代停写：预检只能看到当时是否有未终态 Run，执行 `retain` 的整个窗口内必须保持 API 和 worker 停止。
 
-- 边界：checkpoint 是执行内部状态而非业务事实，因此裁剪运行在 Run 终态事务之外的独立会话，失败只
-  告警并返回 `PURGE_FAILED`，不阻塞终态；清扫计数只统计成功处理，观测不把失败虚报为已处理。
-- K=5 取常量而非配置项：恢复与审批只需最新版本，`interrupted`/`yielded` 虽属终态但续跑同样只读
-  最新，留 5 版已覆盖排查需要，当前没有需要不同保留量的 consumer。
-- 会话删除级联钩子不存在：当前基线只有把会话
-  置为 `archived` 的写主，没有任何入口写 `sessions.status='deleted'`，因此整删分支当前不会命中任何线程。
-  等删除与数据保留语义定下来后，连同脚本的对应子命令一起再补；在此之前删除类残留由 K 上限封顶。
+### 取值与边界
+
+- **保留量必须合法**：`purge_thread_checkpoint_history` 对 `keep < 1` 直接 `ValueError`（在触库之前），脚本的 `K` 也必须是正整数。`K=0` 或负数会把非活跃线程的历史全部清空，那是销毁数据而不是治理。
+- **失败不阻塞终态**：checkpoint 是执行内部状态而非业务事实，因此裁剪运行在 Run 终态事务之外的独立会话，失败只告警并返回 `PURGE_FAILED`，不阻塞终态；清扫计数只统计成功处理，观测不把失败虚报为已处理。
+- **K=5 取常量而非配置项**：恢复与审批只需最新版本，`interrupted`/`yielded` 虽属终态但续跑同样只读最新，留 5 版已覆盖排查需要，当前没有需要不同保留量的 consumer。
+- **会话删除级联钩子不存在**：当前基线只有把会话置为 `archived` 的写主，没有任何入口写 `sessions.status='deleted'`，因此整删分支当前不会命中任何线程。等删除与数据保留语义定下来后，连同脚本的对应子命令一起再补；在此之前删除类残留由 K 上限封顶。
 
 ## 替代方案
 

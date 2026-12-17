@@ -1,5 +1,9 @@
 # 会话工具调用投影边界
 
+## 简介
+
+会话消息分组为了归一化工具调用反向导入 UI 层的工具 registry，让数据层依赖展示层。决定把工具调用的校验、归一化、状态派生和子智能体关联移到 model 的纯模块，UI registry 只保留图标和展示名称并转出纯函数，现有 renderer 的导入不变。代价是多一个需要同步维护的模块。
+
 状态：implemented
 类型：architecture
 Owner：frontend/src/modules/session/model/toolCallProjection.js

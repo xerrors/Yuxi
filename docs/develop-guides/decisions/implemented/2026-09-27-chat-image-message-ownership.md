@@ -1,5 +1,9 @@
 # 排队图片消息的前端归属
 
+## 简介
+
+多图输入提交后可能排队，而队列快照只有轻量文本，用它替换本地消息会让图片在领取 Run 之前从页面消失。前端现在在发送时建一条带 image_contents 的本地消息，和 Input ID 一起留在当前 Thread 的 queuedInputs 里，领取后交给当前 Run，取消或失败按 Input ID 清理。图片只在同一浏览器会话内不丢，刷新后以持久历史为准。
+
 状态：implemented
 类型：simplification
 Owner：frontend/src/modules/session/ui/SessionWorkspace.vue

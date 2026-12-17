@@ -1,12 +1,18 @@
 # 会话命令与上下文面板职责
 
+## 简介
+
+会话工作区一个文件里同时装着页面装配、草稿、接收回执与等待点协议的解释，以及上下文用量面板的模板和计算；而历史、SSE 和队列这些运行状态已经在共享的 sessionRuntime 里。决定把输入重试、回执恢复和等待点校验交给会话命令模块，用量面板交给独立组件，工作区只留草稿、附件和页面装配。其余拆分留到后续阶段。
+
 状态：implemented
 类型：architecture
 Owner：frontend/src/modules/session/model/sessionCommands.js
 
 ## 问题
 
-SessionWorkspace 同时装配页面、管理草稿、解释 Input Receipt 与等待点协议，以及计算和展示完整上下文用量面板。现有 sessionRuntime 已共享历史、SSE 和队列，重复建设运行状态会增加双重事实。
+SessionWorkspace 同时承担四件事：装配页面、管理草稿、解释 Input Receipt 与等待点协议、计算并展示完整的上下文用量面板。
+
+历史、SSE 和队列已经由 sessionRuntime 共享。再在页面里建设一份运行状态，同一个事实就会有两个来源。
 
 ## 决策
 
@@ -45,6 +51,22 @@ SessionWorkspace 同时装配页面、管理草稿、解释 Input Receipt 与等
 
 ## 上下文面板职责收敛
 
-将 Token 用量面板的模板、展开状态、展示计算与样式收敛到 ContextUsagePanel；输入环和面板共用用量计算。组件只接收 usage、compressing、compressionDisabled，并发出 compress，网络操作和运行状态仍由 SessionWorkspace 拥有。保留 1024 展示单位、未知上限和缺失遥测的语义。验证包含前端 unit、lint/build 与真实页面的展开、禁用和用量展示。
+**组件职责**
 
-最新 main bf9130f7 上重新运行完整前后端测试、工程 verifier/64 unit 和 docs build。真实浏览器再次完成问答及审批恢复；contextUsagePanel.js 验证真实回复用量展示，并用显式组件夹具验证模型累计/缓存、禁用/压缩中、compress事件、缺失遥测及展开状态保持。浅色、深色与375px响应式截图见 PR 交付材料。Workspace 从5496行减少到4587行；总代码量并非等量减少，收益是完整展示职责及其依赖从页面移出。
+Token 用量面板的模板、展开状态、展示计算与样式收敛到 ContextUsagePanel；输入环和面板共用用量计算。
+
+**接口**
+
+组件只接收 `usage`、`compressing`、`compressionDisabled`，并发出 `compress`；网络操作和运行状态仍由 SessionWorkspace 拥有。
+
+**保持不变**
+
+1024 展示单位、未知上限和缺失遥测的语义不变。
+
+**验证**
+
+前端 unit、lint/build，以及真实页面的展开、禁用和用量展示。
+
+**最新复核**
+
+最新 main bf9130f7 上重新运行完整前后端测试、工程 verifier/64 unit 和 docs build。真实浏览器再次完成问答及审批恢复；contextUsagePanel.js 验证真实回复用量展示，并用显式组件夹具验证模型累计/缓存、禁用/压缩中、compress 事件、缺失遥测及展开状态保持。浅色、深色与 375px 响应式截图见 PR 交付材料。Workspace 从 5496 行减少到 4587 行；总代码量并非等量减少，收益是完整展示职责及其依赖从页面移出。

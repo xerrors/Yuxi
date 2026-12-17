@@ -1,12 +1,20 @@
 # Run 终态沙盒清理移出数据库事务
 
+## 简介
+
+一次 Run 结束时销毁沙盒要几十秒，这段等待原先发生在持有 Run 行锁的数据库事务里：用户取消和 retry 领取排在后面，整条会话会跟着串行停摆。团队把销毁挪到事务和行锁之外，清理责任用持久标志加短事务确认，并按领取代次区分新旧清理者。代价是并发的清理者可能各发一次幂等销毁请求；迟到的销毁只作用于它自己那一代，不会误删新一代的资源。
+
 状态：implemented
 类型：bug-fix
 Owner：backend/yuxi/modules/agents/services/run_lifecycle.py
 
 ## 问题
 
-`complete_run_runtime_cleanup` 在持 `AgentRun` 行 FOR NO KEY UPDATE 锁的事务内调用 `get_sandbox_provider().cleanup_run`——那是阻塞式 runner HTTP（生产现场实测单次数十秒，idle in transaction 归因均为 worker 侧、末条 SQL 停在会话查询）。期间 worker 连接空闲在事务中、Run 行锁被钉住，取消释放与 retry 领取一并排队；`settle_waiting_cancel` 更在持有 Thread/Turn 锁的事务内嵌套该调用，慢清理同时放大为整条会话串行停摆。
+`complete_run_runtime_cleanup` 在持有 `AgentRun` 行 FOR NO KEY UPDATE 锁的事务内调用 `get_sandbox_provider().cleanup_run`，这是阻塞式 runner HTTP：
+
+- 生产现场实测单次数十秒；`idle in transaction` 的归因都在 worker 侧，末条 SQL 停在会话查询。
+- 期间 worker 连接空闲在事务中，Run 行锁被钉住，取消释放与 retry 领取一并排队。
+- `settle_waiting_cancel` 更在持有 Thread/Turn 锁的事务内嵌套这个调用，一次慢清理就放大成整条会话串行停摆。
 
 ## 决策
 
@@ -14,9 +22,11 @@ Owner：backend/yuxi/modules/agents/services/run_lifecycle.py
 
 ### 实现方案
 
-- `complete_run_runtime_cleanup` 在 Run 行锁内读清理标志及最新 Attempt 的 `(attempt_no, worker_id)`。领取使用同一行锁并在同一事务写入新 Attempt。锁外按该 owner 销毁资源，随后重新取得 Run 行锁。责任已解除时返回 True；仍待清理时，仅在两次读取的 Attempt 相同（含均为空）时清除标志，否则返回 False，留给新一代清理者。retry 释放后用户取消仍属于原 Attempt，首次销毁成功即可结束 Turn。
+- `complete_run_runtime_cleanup` 在 Run 行锁内读清理标志及最新 Attempt 的 `(attempt_no, worker_id)`。领取使用同一行锁，并在同一事务写入新 Attempt。
+- 锁外按该 owner 销毁资源，随后重新取得 Run 行锁。责任已解除时返回 True；仍待清理时，仅在两次读取的 Attempt 相同（含均为空）时清除标志，否则返回 False，留给新一代清理者。
+- retry 释放后用户取消仍属于原 Attempt，首次销毁成功即可结束 Turn。
 - `settle_waiting_cancel` 先在无行锁的短事务中校验 Thread、Turn 和 Run 的用户与应用作用域，再销毁等待点所属的 Run 环境。持有 Thread/Turn 锁后，复查同一 Run 仍绑定到待取消的等待点且清理责任已解除，再清除 checkpoint 并结束 Turn。
-- 调用方（runner 终态收尾、`reconcile_pending_runtime_cleanups`、取消落点）不变；`runtime_cleanup_pending` 仍是"外部清理未完成"的唯一事实，中途崩溃由 lease 过期与恢复扫描兜底重试。
+- 调用方（runner 终态收尾、`reconcile_pending_runtime_cleanups`、取消落点）不变。`runtime_cleanup_pending` 仍是"外部清理未完成"的唯一事实，中途崩溃由 lease 过期与恢复扫描兜底重试。
 
 ## 替代方案
 
