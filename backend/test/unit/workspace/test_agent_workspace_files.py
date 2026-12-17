@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,6 +14,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel, F
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from yuxi.infrastructure.file_preview import prepare_file_preview
 from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
@@ -162,6 +164,32 @@ async def test_file_middleware_preserves_external_tools_when_archiving_messages(
     saved = response.command.update["messages"][0].additional_kwargs["lc_evicted_to"]
     assert saved.startswith(backend.artifacts_root + "/")
     assert (workdir / "outputs" / saved.removeprefix(backend.artifacts_root + "/")).read_text() == content
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_wait_result_files_survive_reused_tool_call_id(workspace_backend, asynchronous):
+    """两轮 wait 复用调用 ID 后，从各自的预览路径仍能读回原轮的完整答复。"""
+    backend = create_agent_file_backend(uid="test-user", workdir_path="projects/demo")
+    files = create_agent_filesystem_middleware(backend=backend, tool_token_limit_before_evict=3072)
+    request = SimpleNamespace(tool_call={"id": "wait-0", "name": "wait", "args": {}})
+    paths = []
+    outputs = ["正向情绪" * 4000, "帖子修订" * 4000]
+    for index, output in enumerate(outputs):
+        content = json.dumps({"reason": "results_ready", "results": [{"output": output}]}, ensure_ascii=False)
+        message = ToolMessage(content=content, name="wait", tool_call_id="wait-0")
+        reported = {"turn_id": f"parent-{index}", "result_keys": [f"turn:child-{index}"]}
+        result = Command(update={"messages": [message], "reported_cooperation_results": reported})
+        if asynchronous:
+            response = await files.awrap_tool_call(request, AsyncMock(return_value=result))
+        else:
+            response = files.wrap_tool_call(request, lambda _: result)
+        assert response.update["reported_cooperation_results"] == reported
+        [preview] = response.update["messages"]
+        assert preview.tool_call_id == "wait-0"
+        paths.append(preview.content.splitlines()[0].split("at this path: ", 1)[1])
+
+    saved = await backend.adownload_files(paths)
+    assert [json.loads(item.content)["results"][0]["output"] for item in saved] == outputs
 
 
 @pytest.mark.asyncio

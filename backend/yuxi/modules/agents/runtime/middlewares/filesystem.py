@@ -1,9 +1,11 @@
 """Agent 文件工具注册与大结果处理策略。"""
 
 import base64
+import hashlib
+from dataclasses import dataclass
 
 from deepagents.backends import CompositeBackend
-from deepagents.backends.protocol import BackendProtocol
+from deepagents.backends.protocol import BackendProtocol, WriteResult
 from deepagents.middleware.filesystem import FilesystemMiddleware, FsToolName
 from deepagents.middleware.summarization import SUMMARIZATION_EVENT_KEY, _resolve_cutoff_index
 from langchain_core.messages import ToolMessage
@@ -64,8 +66,35 @@ def _active_request(request):
     return request.override(messages=request.messages[cutoff:], state=state), request.messages[:cutoff]
 
 
+@dataclass
+class ToolResultWriter(BackendProtocol):
+    """仅用于 SDK 转存大结果。跨轮或跨会话复用调用 ID 时，按正文区分文件。"""
+
+    backend: BackendProtocol
+
+    @staticmethod
+    def _path(file_path: str, content: str) -> str:
+        directory, name = file_path.rsplit("/", 1)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return f"{directory}/{digest}/{name}"
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        """由原后端校验路径并返回预览要引用的实际文件。"""
+        return self.backend.write(self._path(file_path, content), content)
+
+    async def awrite(self, file_path: str, content: str) -> WriteResult:
+        """异步转存和同步转存使用相同的路径规则。"""
+        return await self.backend.awrite(self._path(file_path, content), content)
+
+
 class YuxiFilesystemMiddleware(FilesystemMiddleware):
     """在进入模型上下文前处理大工具结果。"""
+
+    def _process_large_message(self, message, resolved_backend):
+        return super()._process_large_message(message, ToolResultWriter(resolved_backend))
+
+    async def _aprocess_large_message(self, message, resolved_backend):
+        return await super()._aprocess_large_message(message, ToolResultWriter(resolved_backend))
 
     def wrap_tool_call(self, request, handler):
         # 知识库文档工具已有分页及引用语义。

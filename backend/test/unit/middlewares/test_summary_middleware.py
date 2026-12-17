@@ -52,6 +52,39 @@ async def test_overflow_compacts_recent_tool_result_and_keeps_full_file(tmp_path
 
 
 @pytest.mark.unit
+async def test_overflow_does_not_replace_earlier_tool_result(tmp_path, monkeypatch):
+    """模型超限后转存末尾工具结果时，旧预览指向的同名文件仍可回读。"""
+    (tmp_path / "project").mkdir()
+    monkeypatch.setattr(filesystem, "user_workspace_dir", lambda uid: tmp_path)
+    backend = create_agent_file_backend(uid="test", workdir_path="project")
+    previous = f"{backend.artifacts_root}/large_tool_results/wait-0"
+    assert (await backend.awrite(previous, "earlier result")).error is None
+    model = FakeListChatModel(responses=["summary"], profile={"max_input_tokens": 128000})
+    middleware = YuxiSummarizationMiddleware(
+        model=model, backend=backend, trigger=("tokens", 100_000), keep=("messages", 2), tool_result_offload_token_limit=None
+    )
+    content = "new result " * 2500
+    messages = [
+        HumanMessage(content="previous"),
+        AIMessage(content="answer"),
+        HumanMessage(content="next"),
+        AIMessage(content="", tool_calls=[{"id": "wait-0", "name": "wait", "args": {}}]),
+        ToolMessage(content=content, name="wait", tool_call_id="wait-0"),
+    ]
+
+    async def handler(request):
+        tail = request.messages[-1]
+        if tail.content == content:
+            raise ContextOverflowError("request too large")
+        path = tail.content.splitlines()[0].split("at this path: ", 1)[1]
+        saved = await backend.adownload_files([previous, path])
+        assert [item.content for item in saved] == [b"earlier result", content.encode()]
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    await middleware.awrap_model_call(ModelRequest(model=model, messages=messages, state={"messages": messages}), handler)
+
+
+@pytest.mark.unit
 async def test_summary_keeps_recent_messages_after_earlier_message_removed(tmp_path, monkeypatch):
     """旧消息被移除后，连续压缩仍保留最近一轮，并追加到同一份历史文件。"""
     (tmp_path / "project").mkdir()
