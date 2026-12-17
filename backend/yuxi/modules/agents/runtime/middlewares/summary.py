@@ -35,6 +35,7 @@ from yuxi.modules.agents.runtime.context import (
     DEFAULT_SUMMARY_TOOL_RESULT_TOKEN_LIMIT,
     DEFAULT_YUXI_SUMMARY_PROMPT,
 )
+from yuxi.modules.agents.runtime.middlewares.filesystem import ToolResultWriter
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records, media_blob_path
 from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
 
@@ -156,7 +157,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         if overflow_triggered:
             clipped_messages, clipped_tail = await _aclip_overflow_tail(
                 preserved_messages,
-                self._backend,
+                ToolResultWriter(self._backend),
                 keep=self._lc_helper.keep,
                 max_input_tokens=self._get_profile_limits(),
                 token_counter=self.token_counter,
