@@ -12,7 +12,6 @@ import sys
 from contextlib import asynccontextmanager, suppress
 
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
 MAX_FRAME = 65536
@@ -111,7 +110,6 @@ class Viewer:
     def __init__(self, key):
         self.key = key
         self.windows = {}
-        self.writer = asyncio.Lock()
 
     async def websocket(self, ws):
         if ws.request.path != "/view" or ws.request.headers.get_all("Origin"):
@@ -120,14 +118,9 @@ class Viewer:
         try:
             async with asyncio.timeout(5):
                 writable = await authenticate(ws, self.key)
-            if writable:
-                if self.writer.locked():
-                    raise ValueError
-                async with self.writer:
-                    await self.stream(ws, True)
-            else:
-                await self.stream(ws, False)
-        except (ValueError, TimeoutError, OSError, ConnectionClosed):
+            await self.stream(ws, writable)
+        except Exception:
+            # 任何失败都只结束本条连接，不影响其它窗口和显示进程。
             await ws.close(1008)
 
     async def accept_window(self, ws):

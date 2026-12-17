@@ -1,4 +1,4 @@
-"""仅为沙盒浏览器创建的私有显示和 VNC 服务。"""
+"""仅为沙盒浏览器创建的私有显示。"""
 
 from __future__ import annotations
 

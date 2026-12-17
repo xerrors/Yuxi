@@ -160,7 +160,8 @@ async def check():
 
     try:
         for writable in (False, True):
-            async with vnc(writable) as (sock, _):
+            expected = {"ready", "input"} if writable else {"ready"}
+            async with vnc(writable) as (sock, events):
                 reader, writer = await asyncio.open_connection(sock=sock)
                 assert await reader.readexactly(12) == b"RFB 003.008\n"
                 writer.write(b"RFB 003.008\n")
@@ -173,6 +174,15 @@ async def check():
                 writer.write(bytes.fromhex("040100000000ffe1 050100500050 03000000000000010001"))
                 assert (await reader.readexactly(1)) == b"\x00"
                 assert pressed() == (0x101 if writable else 0)
+                # 窗口交接和空闲计时都依赖 x11vnc 写回私有管道的事件行，核对真实格式。
+                seen = set()
+                async with asyncio.timeout(5):
+                    while seen != expected and (line := await events.readline()):
+                        if line == b"ready\n":
+                            seen.add("ready")
+                        elif line.startswith((b"Keysym ", b"Pointer ")):
+                            seen.add("input")
+                assert seen == expected, seen
                 writer.close()
                 await writer.wait_closed()
             assert pressed() == 0

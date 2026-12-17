@@ -111,6 +111,7 @@ const requiresConnection = ref(false)
 const requiresCube = ref(false)
 const unsupported = typeof WebSocket === 'undefined'
 const writable = ref(false)
+const identity = ref('')
 const idleTitle = computed(() => {
   if (unsupported || requiresCube.value) return '浏览器画面不可用'
   return requiresConnection.value ? '浏览器未就绪' : '观看已断开'
@@ -121,7 +122,6 @@ const statusText = computed(() => {
 let generation = 0
 let transport = null
 let rfb = null
-let identity
 let connectDeadline = null
 let requestAbort = null
 function syncFullscreen() {
@@ -152,7 +152,7 @@ function disconnect(keepFullscreen = false) {
   }
   transport?.disconnect()
   transport = null
-  identity = undefined
+  identity.value = ''
   phase.value = 'idle'
   provisioning.value = false
   requiresConnection.value = false
@@ -180,8 +180,8 @@ async function connect(provision = false, takeover) {
   const signal = requestAbort.signal
   try {
     if (provision) {
-      // 首次连接可能还需要创建沙盒。
-      connectDeadline = setTimeout(() => fail('连接浏览器超时，请重试', true), 260000)
+      // 首次连接可能还需要创建沙盒。后端最坏耗时 260 秒，这里留出余量让真实错误先返回。
+      connectDeadline = setTimeout(() => fail('连接浏览器超时，请重试', true), 300000)
       const result = await sandboxBrowserApi.start({ signal })
       if (result?.status !== 'ready') throw new Error('浏览器尚未就绪，请重试')
     }
@@ -192,7 +192,7 @@ async function connect(provision = false, takeover) {
       takeover,
       onReady(socket, id, accepted) {
         if (!current()) return
-        identity = id
+        identity.value = id
         // 网关确认连接后，仍需等待 RFB 协议握手完成。
         connectDeadline = setTimeout(() => fail('浏览器画面连接超时，请重新连接'), 35000)
         // noVNC 在握手回调内同步接管 socket，不能在此 await 丢失首个 RFB 帧。

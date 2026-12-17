@@ -106,7 +106,8 @@ class Browser:
 
     def dispatch(self, message):
         """在实际启动和激活前再次校验交接，不能用持久绑定推断扩展已加载。"""
-        if message.get("action") == "viewer":
+        action = message.get("action")
+        if action == "viewer":
             key = bytes.fromhex(message["key"])
             if len(key) != 32:
                 raise ValueError
@@ -114,15 +115,15 @@ class Browser:
                 self.launch()
             self.display.ensure_viewer(key)
             return {"status": "ready"}
-        if message == {"action": "binding"}:
+        if action == "binding":
             return bridge.adapter().describe(self.home, self.context if self.origin else None)
-        if message.get("action") != "authorize":
-            raise ValueError
-        handoff = message["handoff"]
-        origin = bridge.validate_handoff(self.home, handoff)
-        if self.origin != origin:
-            self.launch(origin)
-        return bridge.adapter().activate(self.context, self.home, handoff)
+        if action == "authorize":
+            handoff = message["handoff"]
+            origin = bridge.validate_handoff(self.home, handoff)
+            if self.origin != origin:
+                self.launch(origin)
+            return bridge.adapter().activate(self.context, self.home, handoff)
+        raise ValueError
 
 
 def serve(home: Path) -> None:
@@ -139,6 +140,29 @@ def serve(home: Path) -> None:
         with closing(start_display(home)) as display, sync_playwright() as playwright:
             browser = Browser(home, display, playwright.chromium)
             deadline = time.monotonic() + 30
+
+            def handle(connection):
+                """读取一次限长请求并回写结果。"""
+                connection.settimeout(2)
+                with connection.makefile("rb") as reader:
+                    raw = reader.readline(MAX_MESSAGE + 1)
+                if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
+                    raise ValueError
+                message = json.loads(raw)
+                if not isinstance(message, dict):
+                    raise ValueError
+                connection.sendall(json_bytes(browser.dispatch(message)))
+
+            def finished():
+                """Chromium 退出即结束宿主；尚未启动时只等首个请求。"""
+                if not browser.context:
+                    return time.monotonic() >= deadline
+                try:
+                    browser.context.wait_for_event("close", timeout=100)
+                    return True
+                except PlaywrightTimeout:
+                    return False
+
             endpoint = home / "runtime.sock"
             try:
                 endpoint.unlink(missing_ok=True)
@@ -151,27 +175,14 @@ def serve(home: Path) -> None:
                         try:
                             connection, _ = listener.accept()
                         except TimeoutError:
-                            if not browser.context:
-                                if time.monotonic() >= deadline:
-                                    break
-                                continue
-                            try:
-                                browser.context.wait_for_event("close", timeout=100)
+                            if finished():
                                 break
-                            except PlaywrightTimeout:
-                                continue
+                            continue
                         with connection:
                             try:
-                                connection.settimeout(2)
-                                with connection.makefile("rb") as reader:
-                                    raw = reader.readline(MAX_MESSAGE + 1)
-                                if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
-                                    raise ValueError
-                                message = json.loads(raw)
-                                if not isinstance(message, dict):
-                                    raise ValueError
-                                connection.sendall(json_bytes(browser.dispatch(message)))
+                                handle(connection)
                             except Exception:
+                                # 浏览器不可用时结束宿主，让下一次请求重新拉起；其余失败只结束本次连接。
                                 if not browser.context or not browser.context.browser.is_connected():
                                     break
                                 continue

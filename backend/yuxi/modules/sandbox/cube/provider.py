@@ -252,7 +252,7 @@ class CubeSandboxProvider:
             if connection is None:
                 raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
             row = self.repository.environment(connection, uid)
-            if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running" or not row["sandbox_id"]:
+            if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running":
                 raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
             require_owner = partial(self._require_run_owner, connection, uid, owner)
             require_owner()

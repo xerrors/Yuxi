@@ -77,7 +77,7 @@ Skills 页的推荐区提供“浏览器与网页自动化”分组，可按需�
 
 按[停机与数据库升级步骤](deployment.md#_3-数据库与文件目录)让旧 Runner 排空命令并确认清理。若旧服务名为 `sandbox-runner-cube`，停机后在旧版目录沿用原 Compose 配置，执行 `docker compose --profile cube rm -sf sandbox-runner-cube`。新旧 Runner 不能同时接手命令。
 
-重新构建并发布模板只影响新建 VM。已有 VM 缺少 Skills CLI 时，管理员可单独更新程序。
+重新构建并发布模板只影响新建 VM。已有 VM 缺少 Skills CLI 时，管理员可单独更新程序。旧 VM 的浏览器来宾程序没有新的观看握手和授权命令，观看与授权都会失败，需要重建 VM 才能继续使用浏览器。
 
 ### 个人 Skill 标准目录
 
