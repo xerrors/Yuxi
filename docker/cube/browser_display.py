@@ -1,4 +1,4 @@
-"""仅为沙盒浏览器创建的私有显示和 VNC 服务。"""
+"""仅为沙盒浏览器创建的私有显示。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ import sys
 import time
 from pathlib import Path
 
-from browser_rfb import ViewError
+
+class ViewError(Exception):
+    """浏览器或显示未就绪。"""
+
 
 X11_LOCK_DIRECTORY = Path("/tmp")
 X11_SOCKET_DIRECTORY = Path("/tmp/.X11-unix")
@@ -49,7 +52,7 @@ class Display:
         """保存本次启动资源，不操作浏览器档案。"""
         self.home = home
         self.children = []
-        self.viewer = []
+        self.viewer = None
         self.lock = None
         self.number = free_display_number()
         self.environment = {"DISPLAY": f":{self.number}", "XAUTHORITY": str(home / "view.xauth")}
@@ -63,8 +66,7 @@ class Display:
             os.close(self.lock)
             self.lock = None
             raise ViewError("display already running") from None
-        for name in ("view.xauth", "view.rfb", "view.sock"):
-            (self.home / name).unlink(missing_ok=True)
+        (self.home / "view.xauth").unlink(missing_ok=True)
 
         # FamilyWild 避免主机名差异；cookie 只写私有文件，不放命令行或日志。
         fields = [b"", str(self.number).encode(), b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16)]
@@ -136,81 +138,58 @@ class Display:
             umask=0o077,
         )
 
-    def ensure_viewer(self):
-        """仅 Viewer 请求启动 VNC。转发进程故障不影响正在使用的 Chromium。"""
-        if self.viewer and all(child.poll() is None for child in self.viewer):
-            return
-        self.stop(self.viewer)
-        for name in ("view.rfb", "view.sock"):
-            (self.home / name).unlink(missing_ok=True)
-        try:
-            self.start_viewer()
-        except BaseException:
+    def running(self):
+        """显示或窗口管理器退出时结束本次运行。"""
+        return all(child.poll() is None for child in self.children)
+
+    def stop_viewer(self):
+        """重启浏览器前先断开原有观看连接。"""
+        if self.viewer:
             self.stop(self.viewer)
+            self.viewer = None
+
+    def ensure_viewer(self, key):
+        """只在显式启动时装配常驻转发进程，密钥和就绪回执均走私有管道。"""
+        if self.viewer and self.viewer.poll() is None:
+            return
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).with_name("browser_view.py")), str(os.getpid())],
+            env=dict(os.environ, **self.environment, HOME=str(self.home)),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.viewer = process
+        try:
+            with process.stdin, process.stdout:
+                process.stdin.write(key)
+                process.stdin.flush()
+                if not select.select([process.stdout], [], [], 8)[0] or process.stdout.read(1) != b"1":
+                    raise ViewError("viewer unavailable")
+        except BaseException:
+            self.stop_viewer()
             raise
 
-    def start_viewer(self):
-        """在当前显示上建立本地 VNC 和受控 WebSocket。"""
-        for command in (
-            [
-                "/usr/bin/x11vnc",
-                "-norc",
-                "-display",
-                self.environment["DISPLAY"],
-                "-auth",
-                self.environment["XAUTHORITY"],
-                "-rfbport",
-                "0",
-                "-unixsock",
-                str(self.home / "view.rfb"),
-                "-nopw",
-                "-forever",
-                "-shared",
-                "-nosel",
-                "-no6",
-                "-rfbportv6",
-                "0",
-                "-rfbversion",
-                "3.8",
-            ],
-            [
-                sys.executable,
-                "-I",
-                str(Path(__file__).with_name("browser_view.py")),
-                "serve",
-                str(os.getpid()),
-            ],
-        ):
-            self.viewer.append(self.spawn(command))
-        deadline = time.monotonic() + 10
-        while not all((self.home / name).is_socket() for name in ("view.rfb", "view.sock")):
-            if time.monotonic() >= deadline or any(child.poll() is not None for child in self.viewer):
-                raise ViewError("viewer unavailable")
-            time.sleep(0.05)
-        if any(child.poll() is not None for child in self.viewer):
-            raise ViewError("viewer unavailable")
-
     @staticmethod
-    def stop(children):
-        """按启动的反向顺序回收子进程。"""
-        for child in reversed(children):
-            if child.poll() is None:
+    def stop(child):
+        """停止本次创建的进程组，超时后强制退出。"""
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-        children.clear()
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
 
     def close(self):
         """先关闭观看通道，再结束显示。"""
-        self.stop(self.viewer)
-        self.stop(self.children)
+        self.stop_viewer()
+        while self.children:
+            self.stop(self.children.pop())
         if self.lock is not None:
-            for name in ("view.xauth", "view.rfb", "view.sock"):
-                (self.home / name).unlink(missing_ok=True)
+            (self.home / "view.xauth").unlink(missing_ok=True)
             os.close(self.lock)
             self.lock = None

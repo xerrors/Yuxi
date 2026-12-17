@@ -136,7 +136,8 @@ async def test_browser_delegation_rechecks_account_after_inspection(monkeypatch,
         assert result.status_code == 403
 
 
-async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issuer_key):
+@pytest.mark.parametrize("lost_receipt", [None, "before_binding", "after_binding"])
+async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issuer_key, lost_receipt):
     """个人授权、直连和委托保留原实例与租约检查，APP 入口和旧配置均不可用。"""
     key = issuer_key
     bridge = FastAPI()
@@ -282,29 +283,27 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issue
 
             backend = "cube"
 
-            def run_guest_program(self, uid, generation, *, owner, user, command, arguments, timeout, stdin_data=None, touch_idle=False):
+            def run_guest_program(self, uid, expected, *, owner, user, command, arguments, timeout, stdin_data=None, touch_idle=False):
                 """单独记录本地进程存活和 aBridge 设备在线。"""
-                assert uid == "owner" and generation == 1 and owner is None
-                if command == "/usr/bin/test":
-                    if arguments == ["-f", "/opt/yuxi-browser/browser_abridge.py"]:
-                        assert user == "user" and not touch_idle
-                        return 0, b""
-                    assert user == "user" and arguments == ["-x", "/opt/yuxi-managed-browser/abridge-client-browser"] and not touch_idle
-                    return 0, b""
+                assert uid == "owner" and expected == (1, "personal-guest") and owner is None
                 assert command == "/usr/local/bin/python3" and user == "yuxi-browser"
-                assert arguments[:2] == ["-I", "/opt/yuxi-browser/browser_abridge.py"]
+                assert arguments[:2] == ["-I", "/opt/yuxi-browser/browser_runtime.py"]
                 nonlocal guest_bound
-                if revoke_on_check and arguments[-1] == "status":
+                if revoke_on_check and arguments[-1] == "binding":
                     registration["status"] = "revoked"
-                if arguments[-1] == "start":
+                if arguments[-1] == "authorize":
                     assert touch_idle and registration is not None and not guest_bound
                     assert json.loads(stdin_data) == dict(
                         bootstrap_token="a" * 43, browser_origin=PUBLIC_ORIGIN, revision=1, device_id="personal"
                     )
                     registration.update(key_issued=True, status="online")
+                    if lost_receipt == "before_binding":
+                        return 1, b""
                     guest_bound = True
+                    if lost_receipt == "after_binding":
+                        return 1, b""
                 else:
-                    assert arguments[-1] == "status" and stdin_data is None and not touch_idle
+                    assert arguments[-1] == "binding" and stdin_data is None and not touch_idle
                 if not guest_bound:
                     return 0, b'{"status":"unbound"}'
                 guest = dict(status="running", browser_origin=PUBLIC_ORIGIN, device_id="personal", revision=1, connected=True)
@@ -364,6 +363,11 @@ async def test_personal_browser_and_host_without_agent_plugin(monkeypatch, issue
                 assert (await http.get(endpoint, headers=owner_header)).json() == {"status": "not_authorized"}
                 assert registration is None
                 approved = await http.post(authorize, headers=owner_header, json=target_token)
+                if lost_receipt == "before_binding":
+                    # 已兑换但本地未确认绑定，不能只凭服务端登记报告成功。
+                    assert approved.status_code == 409
+                    assert approved.json()["detail"]["code"] == "abridge_managed_browser_stale"
+                    return
                 assert approved.status_code == 200 and approved.json() == {"status": "authorized"}
                 registration["status"] = "offline"
                 assert (await http.get(endpoint, headers=owner_header)).json() == {"status": "authorized"}

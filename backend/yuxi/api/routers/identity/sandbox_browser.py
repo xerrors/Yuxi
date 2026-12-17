@@ -14,15 +14,15 @@ from yuxi.api.dependencies.auth import get_current_user, get_required_user, requ
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.identity.models import User
+from yuxi.modules.sandbox.browser import BrowserIdentity
 from yuxi.modules.sandbox.client import SandboxClient
-from yuxi.modules.sandbox.viewer import BrowserStatus, ConnectionState, relay
+from yuxi.modules.sandbox.viewer import BrowserStarted, ConnectionState, relay
 from yuxi.shared.errors import DomainError
 
 router = APIRouter(prefix="/user/sandbox/browser", tags=["user"])
 RECHECK_SECONDS = 5
 _VIEW_ERRORS = {
     "browser_view_not_ready": "请先启动沙盒浏览器",
-    "browser_view_upgrade_required": "当前沙盒需要升级浏览器组件，请联系管理员",
     "browser_view_requires_cube": "当前沙盒不支持浏览器画面",
     "browser_view_changed": "浏览器已更换，请重新连接",
     "browser_view_unavailable": "浏览器画面暂不可用，请稍后重试",
@@ -30,28 +30,17 @@ _VIEW_ERRORS = {
 
 
 class ViewerLogin(BaseModel):
-    """客户端握手仅携带产品登录令牌。"""
+    """客户端握手携带产品登录令牌和可选的原实例接管请求。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     token: str = Field(min_length=1, repr=False)
-
-
-@router.get("")
-async def browser_status(user: User = Depends(require_product_user)) -> BrowserStatus:
-    """查询本人浏览器，不唤醒沙盒。"""
-    return await SandboxClient().viewer_status(str(user.uid))
+    takeover: BrowserIdentity | None = None
 
 
 @router.post("/start")
-async def start_browser(user: User = Depends(require_product_user)) -> BrowserStatus:
+async def start_browser(user: User = Depends(require_product_user)) -> BrowserStarted:
     """启动或恢复本人的沙盒浏览器。"""
     return await SandboxClient().start_viewer_browser(str(user.uid))
-
-
-@router.post("/control")
-async def set_input(state: ConnectionState, user: User = Depends(require_product_user)) -> ConnectionState:
-    """切换当前观看连接的键鼠权限。"""
-    return await SandboxClient().set_viewer_input(str(user.uid), state)
 
 
 def _allowed_origin(websocket: WebSocket) -> bool:
@@ -74,7 +63,7 @@ async def _authenticate(websocket: WebSocket, token: str) -> str:
         return str(user.uid)
 
 
-async def _login(websocket: WebSocket) -> tuple[str, str]:
+async def _login(websocket: WebSocket) -> tuple[ViewerLogin, str]:
     """只接收有界的登录首帧，不能附加目标沙盒或用户身份。"""
     frame = await websocket.receive()
     if frame["type"] == "websocket.disconnect":
@@ -82,8 +71,8 @@ async def _login(websocket: WebSocket) -> tuple[str, str]:
     raw = frame.get("text")
     if not raw or len(raw) > 8192:
         raise ValueError
-    token = ViewerLogin.model_validate_json(raw).token
-    return token, await _authenticate(websocket, token)
+    login = ViewerLogin.model_validate_json(raw)
+    return login, await _authenticate(websocket, login.token)
 
 
 async def _send_error(websocket: WebSocket, code: str) -> None:
@@ -104,11 +93,11 @@ async def view_browser(websocket: WebSocket) -> None:
     code = 1008
     try:
         async with asyncio.timeout(5):
-            token, uid = await _login(websocket)
+            login, uid = await _login(websocket)
 
         async def recheck():
             async with asyncio.timeout(5):
-                if await _authenticate(websocket, token) != uid:
+                if await _authenticate(websocket, login.token) != uid:
                     raise HTTPException(status_code=403)
 
         async def maintain():
@@ -116,8 +105,9 @@ async def view_browser(websocket: WebSocket) -> None:
                 await asyncio.sleep(RECHECK_SECONDS)
                 await recheck()
 
-        async with SandboxClient().open_viewer(uid) as upstream:
-            async with asyncio.timeout(25):
+        async with SandboxClient().open_viewer(uid, login.takeover) as upstream:
+            # 覆盖 Runner 定位实例、打开来宾连接、认证及 API 最后的登录复核。
+            async with asyncio.timeout(30):
                 raw = await upstream.recv()
                 if not isinstance(raw, str):
                     raise ValueError
@@ -126,7 +116,7 @@ async def view_browser(websocket: WebSocket) -> None:
                     await _send_error(websocket, ready["error"].get("code"))
                     return
                 state = ConnectionState.model_validate(ready)
-                if state.input_enabled:
+                if state.input_enabled != (login.takeover is not None) or (state.input_enabled and state.identity != login.takeover):
                     raise ValueError
                 await recheck()
                 await websocket.send_json(state.model_dump())

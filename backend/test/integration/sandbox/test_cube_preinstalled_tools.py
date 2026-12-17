@@ -131,3 +131,69 @@ PY''',
             assert (width, height) == (900, 600)
         (tmp_path / name).write_bytes(content)
     (tmp_path / "browser.pdf").write_bytes((root / "browser.pdf").read_bytes())
+
+
+def test_private_display_enforces_read_only_and_releases_held_inputs(resources):
+    """绕过页面向真实 x11vnc 发送相同输入，从独立 X11 连接核对键鼠状态。"""
+    uid, _, provider, _ = resources
+    expected = provider.start_environment(uid)
+    probe = r"""
+import asyncio, ctypes, os, sys, tempfile
+from contextlib import closing
+from pathlib import Path
+sys.path.insert(0, "/opt/yuxi-browser")
+from browser_display import start_display
+from browser_view import vnc
+
+async def check():
+    x = ctypes.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    display = ctypes.c_void_p(x.XOpenDisplay(None))
+    assert display
+    root = x.XDefaultRootWindow(display)
+
+    def pressed():
+        coords = [ctypes.c_long() for _ in range(6)]
+        mask = ctypes.c_uint()
+        assert x.XQueryPointer(display, root, *map(ctypes.byref, coords), ctypes.byref(mask))
+        return mask.value & 0x101
+
+    try:
+        for writable in (False, True):
+            expected = {"ready", "input"} if writable else {"ready"}
+            async with vnc(writable) as (sock, events):
+                reader, writer = await asyncio.open_connection(sock=sock)
+                assert await reader.readexactly(12) == b"RFB 003.008\n"
+                writer.write(b"RFB 003.008\n")
+                assert await reader.readexactly(2) == b"\x01\x01"
+                writer.write(b"\x01\x01")
+                assert await reader.readexactly(4) == bytes(4)
+                header = await reader.readexactly(24)
+                await reader.readexactly(int.from_bytes(header[20:]))
+                # 按住左 Shift 和鼠标左键，再请求一个像素的画面，确保服务端已处理前面的输入。
+                writer.write(bytes.fromhex("040100000000ffe1 050100500050 03000000000000010001"))
+                assert (await reader.readexactly(1)) == b"\x00"
+                assert pressed() == (0x101 if writable else 0)
+                # 窗口交接和空闲计时都依赖 x11vnc 写回私有管道的事件行，核对真实格式。
+                seen = set()
+                async with asyncio.timeout(5):
+                    while seen != expected and (line := await events.readline()):
+                        if line == b"ready\n":
+                            seen.add("ready")
+                        elif line.startswith((b"Keysym ", b"Pointer ")):
+                            seen.add("input")
+                assert seen == expected, seen
+                writer.close()
+                await writer.wait_closed()
+            assert pressed() == 0
+    finally:
+        x.XCloseDisplay(display)
+
+with tempfile.TemporaryDirectory() as home, closing(start_display(Path(home))) as stack:
+    os.environ.update(stack.environment)
+    asyncio.run(asyncio.wait_for(check(), 15))
+"""
+    code, _ = provider.run_guest_program(
+        uid, expected, user="yuxi-browser", command="/usr/local/bin/python3", arguments=["-I", "-"], timeout=35, stdin_data=probe.encode()
+    )
+    assert code == 0

@@ -1,7 +1,7 @@
 """沙盒浏览器测试共享真实 Runner、隔离 PostgreSQL 和模拟的 Cube 来宾。"""
 
 import asyncio
-import json
+import hmac
 import secrets
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from test.integration.support.module_audit import isolated_audit_store, serve_http
 from yuxi.modules.identity.models import Department, User
+from yuxi.modules.sandbox.browser import browser_identity
 from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.sandbox.cube.adapter import CubeAdapter, CubeConfig
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
@@ -27,65 +28,62 @@ async def viewer_runner(monkeypatch, tmp_path):
     """只替换外部 Cube 节点，真实经过 Runner 鉴权、私有代理、用户锁与条件更新。"""
     monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     calls = []
-    state = SimpleNamespace(
-        started=True, input_enabled=False, connection_id=None, disconnected=asyncio.Event(), wire_headers=[], token=None
-    )
-    instance = secrets.token_urlsafe(24)
-    loop = asyncio.get_running_loop()
+    state = SimpleNamespace(started=True, input_enabled=False, disconnected=asyncio.Event(), wire_headers=[], on_connect=None)
+    identity = browser_identity("owner", 7, "cube-owner")
+    key = hmac.digest(b"fixture-envd", b"yuxi-viewer-v1:" + identity.encode(), "sha256")
 
     def guest(environment, **options):
-        """来宾只接受本人的固定程序，并拒绝重连前的输入请求。"""
+        """只允许显式启动经 envd 进入来宾。"""
         assert environment.sandbox_id == "cube-owner"
         options["before_start"]()
         assert options["user"] == "yuxi-browser" and options["command"] == "/usr/local/bin/python3"
-        if options["arguments"][1] == "/opt/yuxi-browser/browser_runtime.py":
-            action = options["arguments"][-1]
-            assert action in {"start", "status"}
-            assert options.get("stdin_data") is None
-            calls.append({"action": action})
-            if action == "start":
-                state.started = True
-            return 0, json.dumps({"status": "ready" if state.started else "stopped"}).encode()
-        assert options["arguments"] == ["-I", "/opt/yuxi-browser/browser_view.py", "request"]
-        request = json.loads(options["stdin_data"])
-        calls.append(request)
-        action = request["action"]
-        if not state.started:
-            return 1, b'{"status":"failed","error":{"code":"browser_not_started"}}'
-        if action == "connect":
-            state.connection_id = secrets.token_urlsafe(24)
-            state.token = secrets.token_urlsafe(32)
-            state.input_enabled = False
-        elif (request["instance_id"], request["connection_id"]) != (instance, state.connection_id):
-            return 1, b'{"status":"failed","error":{"code":"stale_connection"}}'
-        elif action in {"takeover", "release", "disconnect"}:
-            state.input_enabled = action == "takeover"
-        result = {"instance_id": instance, "connection_id": state.connection_id, "input_enabled": state.input_enabled}
-        if action == "connect":
-            result["token"] = state.token
-        elif action == "disconnect":
-            state.connection_id = None
-            loop.call_soon_threadsafe(state.disconnected.set)
-        return 0, json.dumps(result).encode()
+        assert options["arguments"] == ["-I", "/opt/yuxi-browser/browser_runtime.py", "start"]
+        assert options["stdin_data"] == key
+        calls.append({"action": "start"})
+        state.started = True
+        return 0, b'{"status":"ready"}'
 
     proxy = FastAPI()
 
     @proxy.websocket("/view")
     async def upstream(websocket: WebSocket):
-        """真实私有 WS 检查路由头、票据与控制面凭据隔离。"""
+        """模拟配套显示通道，确认内部路由、单次连接签名和可操作模式。"""
         headers = dict(websocket.headers)
         state.wire_headers.append(headers)
-        assert headers["authorization"] == f"Bearer {state.token}"
         assert headers["e2b-sandbox-id"] == "cube-owner" and headers["e2b-sandbox-port"] == "6081"
         assert headers["e2b-traffic-access-token"] == "fixture-traffic"
-        assert not websocket.query_params and "x-api-key" not in headers and "x-access-token" not in headers
+        assert not websocket.query_params and not {"x-api-key", "x-access-token", "authorization"} & headers.keys()
+        if not state.started:
+            await websocket.close()
+            return
         await websocket.accept()
+        salt = secrets.token_bytes(32)
+        challenge = await websocket.receive_bytes() + salt
+        await websocket.send_bytes(salt + hmac.digest(key, b"guest" + challenge, "sha256"))
+        proof = await websocket.receive_bytes()
+        assert proof == proof[:1] + hmac.digest(key, proof[:1] + challenge, "sha256")
+        state.input_enabled = proof[:1] == b"w"
+        state.disconnected.clear()
+        if state.on_connect:
+            state.on_connect()
         try:
             await websocket.send_bytes(b"RFB 003.008\n")
             while True:
-                await websocket.send_bytes(await websocket.receive_bytes())
+                data = await websocket.receive()
+                if data["type"] == "websocket.disconnect":
+                    break
+                if data["bytes"] == b"handshake":
+                    await websocket.send_text("ready")
+                    continue
+                if data["bytes"] == b"idle":
+                    await websocket.close()
+                    return
+                await websocket.send_bytes(data["bytes"])
         except WebSocketDisconnect:
-            return
+            pass
+        finally:
+            state.input_enabled = False
+            state.disconnected.set()
 
     async with isolated_audit_store(monkeypatch) as (_, sessions), serve_http(proxy) as proxy_http:
         async with sessions() as db:
