@@ -51,6 +51,7 @@ def example_tool(text: str) -> str:
 
 - `search_thread_messages(query)` 默认返回 5 条匹配摘要，最多 10 条。
 - `read_thread_messages(thread_id)` 默认返回最近一条用户消息或未调用工具的助手消息。`limit` 可设为 1–20，`message_id` 用于定位搜索命中。需要查看工具调用和结果时传 `include_tools=true`。
+- 读取多条消息时，内容超限会优先保留指定的 `message_id` 及其附近的消息。未指定时优先保留最近的消息。结果仍按时间从早到晚排列，发生截断时返回 `truncated=true`。
 - 普通读取限活跃会话。传 `turn_id` 或 `input_id` 可定位指定任务，包括已归档会话中的任务。默认返回该轮最终答复与任务状态，尚无答复时消息列表为空。详见[会话协作](./session-cooperation.md#工具与用户操作)。
 
 ## 内置工具：向用户提问
