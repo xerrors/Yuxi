@@ -681,6 +681,48 @@ async def test_thread_history_read_enforces_utf8_and_final_response_budget(sessi
     assert len(b"".join(item["content"].encode("utf-8") for item in result["messages"])) <= 32 * 1024
 
 
+@pytest.mark.parametrize("use_anchor", [False, True], ids=["latest", "anchor"])
+async def test_thread_history_reserves_body_budget_for_requested_message(session, use_anchor):
+    """四条长消息已能耗尽总额度，目标在窗口中间或末尾时仍应读到正文。"""
+    agent_session = await _session(session, thread_id="window")
+    contents = ["x" * 8192] * (9 if use_anchor else 5)
+    contents[4] = "目标消息"
+    rows = [Message(session_record_id=agent_session.id, role="assistant", content=text, message_type="text") for text in contents]
+    session.add_all(rows)
+    await session.commit()
+
+    result = await ThreadHistoryService(session).read_messages(
+        uid="user-1", thread_id="window", message_id=rows[4].id if use_anchor else None, limit=len(rows)
+    )
+
+    messages = result["messages"]
+    assert [item["message_id"] for item in messages] == [row.id for row in rows]
+    assert messages[4]["content"] == "目标消息"
+    assert "truncated" not in messages[4]
+    assert messages[3]["content"] == contents[3]
+    if use_anchor:
+        assert messages[5]["content"] == contents[5]
+    assert messages[0]["truncated"] is True
+    assert result["truncated"] is True
+
+
+async def test_thread_history_keeps_anchor_after_json_escaping(session):
+    """反斜杠转义后完整响应超限，不能从窗口开头直接删掉指定消息。"""
+    agent_session = await _session(session, thread_id="escaped")
+    anchor = Message(session_record_id=agent_session.id, role="user", content="目标消息", message_type="text")
+    session.add(anchor)
+    session.add_all(
+        [Message(session_record_id=agent_session.id, role="assistant", content="\\" * 8192, message_type="text") for _ in range(4)]
+    )
+    await session.commit()
+
+    result = await ThreadHistoryService(session).read_messages(uid="user-1", thread_id="escaped", message_id=anchor.id, limit=5)
+
+    assert result["messages"][0] == {"message_id": anchor.id, "role": "user", "content": "目标消息"}
+    assert result["truncated"] is True
+    assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= HISTORY_READ_RESPONSE_MAX_BYTES
+
+
 async def test_thread_history_read_pins_archived_turn_within_its_app(session):
     """授权后的历史查询可定位归档轮次，同用户的其他 APP 无权读取。"""
     agent_session = await _session(session, thread_id="archived")

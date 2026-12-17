@@ -76,5 +76,6 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 - [在浏览器控制会话结束后允许 Cube 休眠](./implemented/2026-12-14-cube-browser-session.md)：打开已登记的浏览器时按需唤醒原虚拟机，代价是两次操作之间也占用资源。
 - [由 Sandbox Runner 统一管理沙盒执行](./implemented/2026-12-14-cube-sandbox-09.md)：应用统一通过 Runner 访问沙盒，代价是 Runner 重启期间用户暂时查不到环境状态。
 - [分开维护 aBridge 业务和智能体插件](./implemented/2026-12-15-plugin-organization.md)：设备页、系统配置和沙盒不再从智能体插件目录加载代码。
+- [每条观看连接固定一种权限](./implemented/2026-12-16-cube-viewer.md) 说明切换时为什么要重连，以及输入和画面分别如何回收。
 
 完整记录按文件名里的日期在四个状态目录里查。

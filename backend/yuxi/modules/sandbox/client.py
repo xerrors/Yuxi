@@ -19,7 +19,7 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.sandbox import skills
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest
 from yuxi.modules.sandbox.timeouts import BROWSER_START, BROWSER_STATUS, DISK_USAGE, SCHEDULE_CHECK, SKILL_FETCH, VERIFY_ENV, VIEWER_START
-from yuxi.modules.sandbox.viewer import BrowserStatus, ConnectionState, connect_viewer
+from yuxi.modules.sandbox.viewer import BrowserStarted, connect_viewer
 from yuxi.modules.schedules.check_transport import SCHEDULE_CHECK_ROUTE
 from yuxi.modules.workspace.paths import get_user_skills_root_dir
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -167,39 +167,24 @@ class SandboxClient:
             raise UpstreamError("沙盒返回了无效检查结果")
         return output, exit_code, truncated
 
-    async def viewer_status(self, uid: str) -> BrowserStatus:
-        """只读查询，不创建或恢复用户环境。"""
-        data = await self._request("GET", _VIEWER, params={"uid": uid})
-        try:
-            return BrowserStatus.model_validate(data)
-        except ValidationError:
-            raise UpstreamError("沙盒浏览器状态无效") from None
-
-    async def start_viewer_browser(self, uid: str) -> BrowserStatus:
+    async def start_viewer_browser(self, uid: str) -> BrowserStarted:
         """只有显式启动可创建或唤醒沙盒，已有浏览器复用原窗口。"""
         await self.start(uid)
         data = await self._request("POST", _VIEWER + "/start", payload={"uid": uid}, timeout=VIEWER_START.http)
         if data != {"status": "ready"}:
             raise UpstreamError("沙盒浏览器尚未就绪")
-        return BrowserStatus(status="ready")
+        return BrowserStarted(status="ready")
 
-    async def set_viewer_input(self, uid: str, state: ConnectionState) -> ConnectionState:
-        """必须由 Runner 确认原连接已切换到目标状态。"""
-        data = await self._request("POST", _VIEWER + "/control", payload={"uid": uid, **state.model_dump()})
-        try:
-            if ConnectionState.model_validate(data) == state:
-                return state
-        except ValidationError:
-            pass
-        raise UpstreamError("未能确认浏览器输入状态")
-
-    def open_viewer(self, uid: str) -> connect:
-        """只连接部署指定的 Runner，私有地址和凭据始终留在 Runner。"""
+    def open_viewer(self, uid: str, takeover: str | None = None) -> connect:
+        """接管仅限刚才观看的原实例，普通连接不传接管请求。"""
+        params = {"uid": uid}
+        if takeover:
+            params["takeover"] = takeover
         self._check_token()
         url = httpx.URL(self._url)
         scheme = {"http": "ws", "https": "wss"}[url.scheme]
         base = str(url.copy_with(scheme=scheme)).rstrip("/")
-        return connect_viewer(f"{base}{_VIEWER}/view?{urlencode({'uid': uid})}", self._token)
+        return connect_viewer(f"{base}{_VIEWER}/view?{urlencode(params)}", self._token)
 
     async def inspect_browser(self, uid: str) -> BrowserInstance | None:
         """后端不支持时返回业务冲突，尚无实例时返回空。查询不访问来宾。"""

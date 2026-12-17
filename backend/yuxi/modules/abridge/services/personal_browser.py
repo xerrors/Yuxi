@@ -16,7 +16,7 @@ from yuxi.modules.identity.repositories.users import UserRepository
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest, RunOwner
 from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.shared.datetime import utc_now
-from yuxi.shared.errors import PermissionDeniedError, StateConflictError
+from yuxi.shared.errors import PermissionDeniedError, StateConflictError, UpstreamError
 
 
 class PersonalBrowserStatus(BaseModel):
@@ -130,7 +130,11 @@ async def authorize_personal_browser(uid: str, *, browser_token: str) -> Persona
         binding = await register_browser(uid, settings, instance.installation_id, binding, replace=replace)
         await _running_instance(client, target)
         await _require_access(uid)
-        guest = await start_browser(client, target, settings, binding, token=binding.bootstrap_token)
+        try:
+            guest = await start_browser(client, target, settings, binding, token=binding.bootstrap_token)
+        except UpstreamError:
+            # 交接可能已生效但丢了回执。只回读原实例，与下方服务端登记交叉核对，不重发票据。
+            guest = await browser_status(client, target)
     # 客户端负责交接和握手。只核对一次已生效的版本，不能把候选绑定当作成功。
     current = await read_binding(uid, settings)
     if current is not None:

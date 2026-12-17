@@ -1,4 +1,4 @@
-"""新建 Cube 模板和原地升级共用的 aBridge 发行包检查。"""
+"""Cube 模板的 aBridge 发行包检查。"""
 
 import importlib.metadata
 import re
@@ -8,21 +8,11 @@ from pathlib import Path
 
 def validate(bundle: Path, playwright_version: str) -> None:
     """只接受当前 Cube 能满足的依赖，不执行发行包代码或安装额外软件。"""
-    files = [
-        "abridge-client-browser",
-        "extension/manifest.json",
-        "extension/connection.html",
-    ]
-    # 旧版启动器是单文件，新版将浏览器适配和连接流程拆成同目录模块。
-    if (bundle / "adapter_api").is_file():
-        files.extend(("abridge_browser.py", "abridge_connect.py"))
-    for name in files:
+    for name in ("adapter_api", "abridge_browser.py", "abridge_connect.py", "extension/manifest.json", "extension/connection.html"):
         if not (bundle / name).is_file():
             raise ValueError(f"aBridge 浏览器发行物缺少 {name}")
-
-    # 升级和镜像构建都用 a+rX，只会扩展已有执行位。
-    if not (bundle / "abridge-client-browser").stat().st_mode & 0o111:
-        raise ValueError("aBridge 浏览器启动器缺少执行权限")
+    if (bundle / "adapter_api").read_text().strip() != "1":
+        raise ValueError("aBridge 浏览器适配器版本不匹配")
 
     required = []
     for line in (bundle / "requirements.txt").read_text().splitlines():

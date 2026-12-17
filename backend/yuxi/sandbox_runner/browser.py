@@ -12,8 +12,7 @@ from yuxi.modules.sandbox.timeouts import BROWSER_START, BROWSER_STATUS
 from yuxi.shared.errors import StateConflictError, UpstreamError
 
 router = APIRouter(prefix="/v1/browser")
-_SHARED = "/opt/yuxi-browser/browser_abridge.py"
-_CLIENT = "/opt/yuxi-managed-browser/abridge-client-browser"
+_CLIENT = "/opt/yuxi-browser/browser_runtime.py"
 
 
 class RestoreBrowser(BrowserRequest):
@@ -48,7 +47,7 @@ def _instance(uid: str, generation: int, sandbox_id: str, state: str) -> Browser
 def _target(provider, body: BrowserRequest) -> tuple[int, str]:
     """先核对安装身份，执行时在用户锁内再次核验代次和租约。"""
     row = provider.repository.registered_sandbox(body.uid)
-    if not row or not row["sandbox_id"] or _instance(body.uid, **row).identity != body.identity:
+    if not row or not row["sandbox_id"] or browser_identity(body.uid, row["generation"], row["sandbox_id"]) != body.identity:
         raise StateConflictError("运行环境已替换，请重试", code="sandbox_changed")
     return row["generation"], row["sandbox_id"]
 
@@ -103,36 +102,18 @@ def start_browser(request: Request, body: StartBrowser) -> dict:
 def _client(request: Request, body: BrowserRequest, handoff: Handoff | None = None) -> dict:
     """只允许镜像发布的固定程序和参数，失败时不返回来宾原始输出。"""
     provider = _provider(request)
-    generation, _ = _target(provider, body)
-    # 旧模板继续使用原有绑定。共享模板交接失败时禁止退回另一套浏览器。
-    probe, _ = provider.run_guest_program(
-        body.uid, generation, owner=body.owner, user="user", command="/usr/bin/test", arguments=["-f", _SHARED], timeout=4
+    expected = _target(provider, body)
+    code, output = provider.run_guest_program(
+        body.uid,
+        expected,
+        owner=body.owner,
+        user="yuxi-browser",
+        command="/usr/local/bin/python3",
+        arguments=["-I", _CLIENT, "authorize" if handoff else "binding"],
+        timeout=BROWSER_START.execution if handoff else BROWSER_STATUS.execution,
+        stdin_data=handoff.model_dump_json(exclude_none=True).encode() + b"\n" if handoff else None,
+        touch_idle=handoff is not None,
     )
-    if probe not in (0, 1):
-        raise UpstreamError("无法确认浏览器组件", code="sandbox_service_unavailable")
-    shared = probe == 0
-    try:
-        code, output = provider.run_guest_program(
-            body.uid,
-            generation,
-            owner=body.owner,
-            user="yuxi-browser" if shared else "managed-browser",
-            command="/usr/local/bin/python3",
-            arguments=["-I", _SHARED if shared else _CLIENT, "start" if handoff else "status"],
-            timeout=BROWSER_START.execution if handoff else BROWSER_STATUS.execution,
-            stdin_data=handoff.model_dump_json(exclude_none=True).encode() + b"\n" if handoff else None,
-            touch_idle=handoff is not None,
-        )
-        if code:
-            raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
-    except UpstreamError:
-        if shared or handoff or body.owner:
-            raise
-        # 旧模板可能连专用账号都没有，来宾程序启动前就会失败。
-        missing, _ = provider.run_guest_program(
-            body.uid, generation, user="user", command="/usr/bin/test", arguments=["-x", _CLIENT], timeout=5
-        )
-        if missing == 1:
-            raise StateConflictError("运行环境需要升级浏览器客户端", code="sandbox_service_unsupported")
-        raise
+    if code:
+        raise UpstreamError("浏览器客户端未确认操作结果", code="sandbox_service_unavailable")
     return verified_status(output).model_dump(exclude_unset=True)

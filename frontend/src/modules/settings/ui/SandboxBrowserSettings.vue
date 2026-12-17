@@ -31,6 +31,7 @@
       @ok="authorize"
     >
       <p v-if="startLabel">确认后将先{{ startLabel }}，运行环境就绪后再授权。</p>
+      <p>首次授权可能重启沙盒浏览器。已保存的浏览器资料会保留，请先保存页面中未提交的内容。</p>
       <p>
         将此浏览器绑定到你的 aBridge
         账号。已获访问权限的智能体可以唤醒沙盒、读取页面并操作已登录的网站。
@@ -141,10 +142,7 @@ async function authorize() {
     status.value = (await devicesApi.authorizeSandboxBrowser(token, request)).status
   } catch (failure) {
     if (controller.signal.aborted) return
-    error.value =
-      failure.response?.data?.detail?.code === 'sandbox_service_unsupported'
-        ? '此环境需要升级浏览器客户端，请联系管理员'
-        : failure.message || '沙盒浏览器授权失败'
+    error.value = failure.message || '沙盒浏览器授权失败'
   } finally {
     saving.value = false
     emit('busy', false)

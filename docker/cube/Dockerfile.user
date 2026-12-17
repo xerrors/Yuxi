@@ -36,10 +36,8 @@ RUN uv pip install --python /usr/local/bin/python3 --break-system-packages \
 RUN --mount=type=bind,from=abridge-client,source=/client.tar.gz,target=/tmp/client.tar.gz \
     --mount=type=bind,source=check_abridge_client.py,target=/tmp/check_abridge_client.py \
     tar --no-same-owner -xzf /tmp/client.tar.gz --strip-components=1 -C /opt/yuxi-managed-browser \
-    && python3 -I /tmp/check_abridge_client.py /opt/yuxi-managed-browser \
-    && sha256sum /tmp/client.tar.gz | cut -d' ' -f1 > /opt/yuxi-managed-browser/.archive.sha256 \
-    && test "$(cat /opt/yuxi-managed-browser/adapter_api)" = 1
-COPY --chmod=0644 browser_runtime.py browser_host.py browser_abridge.py browser_display.py browser_view.py browser_rfb.py /opt/yuxi-browser/
+    && python3 -I /tmp/check_abridge_client.py /opt/yuxi-managed-browser
+COPY --chmod=0644 browser_runtime.py browser_abridge.py browser_display.py browser_view.py /opt/yuxi-browser/
 RUN useradd --system --create-home --home-dir /var/lib/yuxi-browser --shell /usr/sbin/nologin yuxi-browser \
     && chmod 0700 /var/lib/yuxi-browser \
     && mkdir -p /home/user/.cache \

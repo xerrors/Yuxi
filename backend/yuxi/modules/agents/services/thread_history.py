@@ -111,7 +111,11 @@ class ThreadHistoryService:
             include_tools=include_tools,
         )
 
-        messages = self._serialize_messages(rows)
+        # 正文和最终 JSON 共用保留顺序。离目标越近越优先，等距时先保留较新的消息。
+        positions = {row.id: index for index, row in enumerate(rows)}
+        anchor = positions[message_id] if message_id is not None else len(rows) - 1
+        prioritized = sorted(reversed(rows), key=lambda row: abs(positions[row.id] - anchor))
+        messages = self._serialize_messages(prioritized)
         tool_calls, tools_truncated = [], False
         if include_tools:
             tool_message_ids = [row.id for row in rows if row.message_type == MODEL_AUDIT_MESSAGE_TYPE]
@@ -140,6 +144,7 @@ class ThreadHistoryService:
                     payload["truncated"] = True
             payload.update(input_id=result["input_id"], turn_id=result["turn_id"], task_status=result["status"], error=error)
         self._fit_read_response(payload)
+        messages.sort(key=lambda item: positions[item["message_id"]])
         return payload
 
     @staticmethod
@@ -203,12 +208,12 @@ class ThreadHistoryService:
 
     @staticmethod
     def _fit_read_response(payload: dict) -> None:
-        """确保历史读取最终 JSON 响应不超过协议预算。"""
+        """JSON 超限时先移除工具记录，再从优先级最低的消息开始裁剪。"""
         while _json_size(payload) > HISTORY_READ_RESPONSE_MAX_BYTES and payload["tool_calls"]:
             payload["tool_calls"].pop()
             payload["truncated"] = True
         while _json_size(payload) > HISTORY_READ_RESPONSE_MAX_BYTES and payload["messages"]:
-            payload["messages"].pop(0)
+            payload["messages"].pop()
             payload["truncated"] = True
 
 

@@ -15,31 +15,52 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.self_man
 _PATH = "/v1/browser-viewer"
 
 
-async def test_runner_requires_auth_and_status_does_not_wake_or_extend_idle(viewer_runner, monkeypatch):
+async def test_runner_requires_auth_and_view_does_not_wake_or_extend_idle(viewer_runner, monkeypatch):
     """认证边界覆盖 HTTP 与 WS；未启动和容器后端均不触发来宾操作。"""
     env = viewer_runner
     with pytest.raises(InvalidStatus) as rejected:
         async with connect(env.url, proxy=None):
             pytest.fail("Runner 未验证内部身份")
     assert rejected.value.response.status_code in {401, 403}
-    assert (await env.http.get(_PATH, params={"uid": "owner"})).status_code == 401
-    for uid, expected in (("missing", "stopped"), ("owner", "ready")):
-        with env.repository.connect() as db:
+    assert (await env.http.post(_PATH + "/start", json={"uid": "owner"})).status_code == 401
+    assert (await env.http.get(_PATH, params={"uid": "owner"}, headers=env.auth)).status_code == 404
+    with env.repository.connect() as db:
+        db.execute("UPDATE user_sandboxes SET state='paused' WHERE uid='owner'")
+        for uid in ("missing", "owner"):
             before = env.repository.environment(db, uid)
-            response = await env.http.get(_PATH, params={"uid": uid}, headers=env.auth)
-            assert response.json() == {"status": expected}
+            async with connect(env.url.replace("owner", uid), additional_headers=env.auth, proxy=None) as ws:
+                assert json.loads(await ws.recv())["error"]["code"] == "browser_view_not_ready"
             assert env.repository.environment(db, uid) == before
-    assert env.calls == [{"action": "status"}]
+    assert not env.state.wire_headers
     monkeypatch.setattr(main.app.state, "provider", object())
-    assert (await env.http.get(_PATH, params={"uid": "owner"}, headers=env.auth)).json() == {"status": "unsupported"}
     assert (await env.http.post(_PATH + "/start", json={"uid": "owner"}, headers=env.auth)).status_code == 409
-    assert env.calls == [{"action": "status"}]
+    assert not env.calls
+
+
+async def test_start_rejects_replaced_vm_even_if_generation_matches(viewer_runner, monkeypatch):
+    """读取观看密钥后、执行命令前替换实例，不能把旧密钥交付给新 VM。"""
+    env = viewer_runner
+    running = env.provider.running_environment
+
+    def replace(uid):
+        original = running(uid)
+        with env.repository.connect() as db:
+            db.execute("UPDATE user_sandboxes SET sandbox_id='replacement' WHERE uid=%s", (uid,))
+        return original
+
+    monkeypatch.setattr(env.provider, "running_environment", replace)
+    with env.repository.connect() as db:
+        before = env.repository.environment(db, "owner")["last_active_at"]
+        response = await env.http.post(_PATH + "/start", json={"uid": "owner"}, headers=env.auth)
+        assert response.status_code == 409
+        assert env.repository.environment(db, "owner")["last_active_at"] == before
+    assert not env.calls
 
 
 async def test_active_view_survives_lifecycle_lock_but_ends_on_rebuild(viewer_runner, monkeypatch):
     """持锁期间仍可观看并刷新活动时间，重建后的新实例拒绝旧连接请求。"""
     env = viewer_runner
-    monkeypatch.setattr(browser_viewer, "_HEARTBEAT_SECONDS", 0.15)
+    monkeypatch.setattr(browser_viewer, "_ACTIVITY_SECONDS", 0.15)
     with env.repository.user_lock("owner") as db:
         async with connect(env.url, additional_headers=env.auth, proxy=None) as ws:
             ready = json.loads(await ws.recv())
@@ -51,10 +72,9 @@ async def test_active_view_survives_lifecycle_lock_but_ends_on_rebuild(viewer_ru
             await ws.send(b"probe")
             assert await ws.recv() == b"probe"
             changed = db.execute("UPDATE user_sandboxes SET generation=generation+1 WHERE uid='owner' RETURNING last_active_at").fetchone()
-            body = {"uid": "owner", "connection_id": ready["connection_id"], "input_enabled": True}
-            response = await env.http.post(_PATH + "/control", headers=env.auth, json=body)
-            assert response.status_code == 409 and response.json()["code"] == "browser_view_changed"
-            assert not any(call["action"] == "takeover" for call in env.calls)
+            async with connect(env.url + "&takeover=" + ready["identity"], additional_headers=env.auth, proxy=None) as stale:
+                assert json.loads(await stale.recv())["error"]["code"] == "browser_view_changed"
+            assert not env.calls and len(env.state.wire_headers) == 1
             with pytest.raises(ConnectionClosed):
                 await asyncio.wait_for(ws.recv(), 4)
             assert env.repository.environment(db, "owner")["last_active_at"] == changed["last_active_at"]
@@ -64,67 +84,32 @@ async def test_active_view_survives_lifecycle_lock_but_ends_on_rebuild(viewer_ru
 async def test_guest_response_cannot_publish_or_refresh_a_changed_vm(viewer_runner, monkeypatch, change):
     """来宾执行与回执之间发生休眠或代次更换，条件更新必须失败。"""
     env = viewer_runner
-    guest = env.provider.adapter.run_guest_program
 
-    def race(environment, **options):
-        result = guest(environment, **options)
+    def race():
         with env.repository.connect() as db:
             db.execute(f"UPDATE user_sandboxes SET {change} WHERE uid='owner'")
-        return result
 
-    monkeypatch.setattr(env.provider.adapter, "run_guest_program", race)
+    env.state.on_connect = race
     with env.repository.connect() as db:
         before = env.repository.environment(db, "owner")["last_active_at"]
         async with connect(env.url, additional_headers=env.auth, proxy=None) as ws:
-            assert json.loads(await ws.recv())["error"]["code"] == "sandbox_changed"
+            assert json.loads(await ws.recv())["error"]["code"] == "browser_view_changed"
         assert env.repository.environment(db, "owner")["last_active_at"] == before
-        assert not env.state.wire_headers
+        assert not env.calls
 
 
-async def test_old_template_without_viewer_account_reports_upgrade(viewer_runner, monkeypatch):
-    """缺少专用账号可能在执行 Python 前报错，只有确认组件文件也不存在才提示升级。"""
+async def test_activity_failure_disconnects_stream_without_guest_cli(viewer_runner, monkeypatch):
+    """不能确认原 VM 时立即断流，不再运行远程清理命令。"""
     env = viewer_runner
-
-    def legacy_guest(environment, **options):
-        options["before_start"]()
-        if options["user"] == "yuxi-browser":
-            raise RuntimeError("no such user")
-        assert options["user"] == "user" and options["command"] == "/usr/bin/test"
-        assert options["arguments"] in (["-f", "/opt/yuxi-browser/browser_runtime.py"], ["-f", "/opt/yuxi-browser/browser_view.py"])
-        return 1, b""
-
-    monkeypatch.setattr(env.provider.adapter, "run_guest_program", legacy_guest)
-    assert (await env.http.get(_PATH, params={"uid": "owner"}, headers=env.auth)).json() == {"status": "unsupported"}
-    response = await env.http.post(_PATH + "/start", json={"uid": "owner"}, headers=env.auth)
-    assert response.status_code == 409 and response.json()["code"] == "browser_view_upgrade_required"
+    monkeypatch.setattr(browser_viewer, "_ACTIVITY_SECONDS", 0.1)
     async with connect(env.url, additional_headers=env.auth, proxy=None) as ws:
-        assert json.loads(await ws.recv())["error"]["code"] == "browser_view_upgrade_required"
-    assert not env.state.wire_headers
-
-
-async def test_heartbeat_loss_disconnects_stream_and_releases_input(viewer_runner, monkeypatch):
-    """转发中的连接连续无法续租时，清理输入并关闭画面。"""
-    env = viewer_runner
-    guest = env.provider.adapter.run_guest_program
-    failures = []
-
-    def unreliable_guest(environment, **options):
-        if env.state.input_enabled and json.loads(options["stdin_data"])["action"] == "heartbeat":
-            failures.append("heartbeat")
-            raise TimeoutError
-        return guest(environment, **options)
-
-    monkeypatch.setattr(browser_viewer, "_HEARTBEAT_SECONDS", 0.1)
-    monkeypatch.setattr(env.provider.adapter, "run_guest_program", unreliable_guest)
-    async with connect(env.url, additional_headers=env.auth, proxy=None) as ws:
-        ready = json.loads(await ws.recv())
+        await ws.recv()
         assert await ws.recv() == b"RFB 003.008\n"
-        response = await env.http.post(_PATH + "/control", headers=env.auth, json={**ready, "uid": "owner", "input_enabled": True})
-        assert response.status_code == 200 and env.state.input_enabled
+        monkeypatch.setattr(env.repository, "touch_running_environment", lambda *_: False)
         with pytest.raises(ConnectionClosed):
-            await asyncio.wait_for(ws.recv(), 4)
+            await asyncio.wait_for(ws.recv(), 3)
     await asyncio.wait_for(env.state.disconnected.wait(), 2)
-    assert len(failures) == 2 and not env.state.input_enabled
+    assert not env.calls
 
 
 async def test_new_view_prevents_pause_during_idle_check(viewer_runner, monkeypatch):

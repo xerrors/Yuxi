@@ -682,7 +682,9 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
     assert provider.adapter.state(replacement).lower() == "paused"
 
     with pytest.raises(StateConflictError) as asleep:
-        provider.run_guest_program(uid, generation + 1, user="user", command="/usr/bin/true", arguments=[], timeout=5)
+        provider.run_guest_program(
+            uid, (generation + 1, replacement.sandbox_id), user="user", command="/usr/bin/true", arguments=[], timeout=5
+        )
     assert asleep.value.code == "sandbox_changed"
     assert provider.adapter.state(replacement).lower() == "paused"
 
@@ -704,7 +706,7 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
     assert provider.restore_external_session(uid, expected=expected, owner=None, online=False)
     code, output = provider.run_guest_program(
         uid,
-        generation + 1,
+        expected,
         user="user",
         command="/usr/bin/python3",
         arguments=["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.readline()); sys.exit(3)"],
@@ -719,12 +721,12 @@ def test_abandoned_lifecycle_can_be_rebuilt_and_stale_generation_handle_converge
 def test_guest_program_receives_stdin_eof(resources):
     """在同一真实 VM 核对流末尾、完整数据和提前退出的退出码。"""
     uid, _, provider, _ = resources
-    generation, _ = provider.start_environment(uid)
+    expected = provider.start_environment(uid)
     multi_chunk_input = bytes(range(256)) * 520
     for stdin_data in (None, b"", b"binary\0input", multi_chunk_input):
         code, output = provider.run_guest_program(
             uid,
-            generation,
+            expected,
             user="user",
             command="/usr/bin/python3",
             arguments=["-I", "-c", "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()); sys.exit(3)"],
@@ -735,7 +737,7 @@ def test_guest_program_receives_stdin_eof(resources):
 
     code, output = provider.run_guest_program(
         uid,
-        generation,
+        expected,
         user="user",
         command="/usr/bin/python3",
         arguments=["-I", "-c", "import sys; print(sys.stdin.buffer.read(3).hex()); sys.exit(24)"],
@@ -747,7 +749,7 @@ def test_guest_program_receives_stdin_eof(resources):
     fixed_length_reader = f"import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read({len(multi_chunk_input)})).hexdigest())"
     code, output = provider.run_guest_program(
         uid,
-        generation,
+        expected,
         user="user",
         command="/usr/bin/python3",
         arguments=["-I", "-c", fixed_length_reader],

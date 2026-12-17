@@ -1,4 +1,4 @@
-"""沙盒浏览器连接协议。每次握手从只读开始，连接仅代表本窗口的键鼠权限。"""
+"""沙盒浏览器连接协议。连接期间权限固定，切换模式重新握手。"""
 
 import asyncio
 import logging
@@ -6,9 +6,11 @@ from collections.abc import Awaitable, Callable
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
+
+from yuxi.modules.sandbox.browser import BrowserIdentity
 
 FRAME_LIMIT = 65536
 # websockets 调试日志会记录私有握手头和画面内容。
@@ -16,13 +18,15 @@ _WIRE_LOGGER = logging.Logger(__name__ + ".wire")
 _WIRE_LOGGER.disabled = True
 
 
-def connect_viewer(uri: str, token: str, headers: dict[str, str] | None = None) -> connect:
+def connect_viewer(uri: str, token: str | None, headers: dict[str, str] | None = None) -> connect:
     """两段内部观看连接使用相同的传输限制，调用方分别提供本段凭据。"""
     return connect(
         uri,
         # 显式固定主机，禁止 websockets 将 CubeProxy 私有路由头转发到跨来源重定向目标。
         host=urlsplit(uri).hostname,
-        additional_headers={**(headers or {}), "Authorization": f"Bearer {token}"},
+        additional_headers={**(headers or {}), **({"Authorization": f"Bearer {token}"} if token else {})},
+        ping_interval=5,
+        ping_timeout=6,
         proxy=None,
         compression=None,
         open_timeout=5,
@@ -33,23 +37,23 @@ def connect_viewer(uri: str, token: str, headers: dict[str, str] | None = None) 
     )
 
 
-class BrowserStatus(BaseModel):
-    """浏览器可用性与观看连接相互独立。"""
+class BrowserStarted(BaseModel):
+    """启动成功不代表已经完成观看握手。"""
 
     model_config = ConfigDict(extra="forbid")
-    status: Literal["ready", "stopped", "unsupported", "unavailable"]
+    status: Literal["ready"]
 
 
 class ConnectionState(BaseModel):
-    """只允许切换当前连接的输入，不让客户端选择沙盒目标。"""
+    """可操作连接必须仍属于用户刚才观看的原 VM。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    connection_id: str = Field(min_length=1, max_length=160, pattern=r"^[A-Za-z0-9_.-]+$")
+    identity: BrowserIdentity
     input_enabled: bool
 
 
 async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Callable[[], Awaitable[None]]) -> None:
-    """握手结束后仅透传有界二进制帧。任一方向断开或授权失效就终止整条链路。"""
+    """仅允许上游确认一次交接，其他流量限于有界二进制帧。任一方向断开或授权失效就终止整条链路。"""
 
     async def send_input():
         while True:
@@ -62,7 +66,12 @@ async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Call
             await upstream.send(data)
 
     async def send_display():
+        accepted = False
         async for data in upstream:
+            if data == "ready" and not accepted:
+                accepted = True
+                await websocket.send_text(data)
+                continue
             if not isinstance(data, bytes) or len(data) > FRAME_LIMIT:
                 raise ValueError("无效的浏览器画面帧")
             await websocket.send_bytes(data)

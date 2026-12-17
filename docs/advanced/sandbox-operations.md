@@ -32,21 +32,25 @@ sudo bash docker/cube/setup-node.sh
 
 Runner 启动时检查控制面、模板别名和数据代理，任一不可用则启动失败。API 照常接流量并报告沙盒降级，新命令拒绝登记，见[沙盒与文件系统机制](../mechanisms/sandbox.md#执行后端)。管理密钥不要放进[用户环境变量](configuration.md#用户-agent-环境变量)或 Skill。
 
-模板构建时校验 [aBridge 浏览器客户端](abridge.md#托管浏览器部署条件)，与 Viewer 共用 `yuxi-browser` 账号的 Chromium。旧模板的浏览器资料目录不会自动合并，切换模板要重建 VM 并重新授权。
+模板构建时自动下载并校验 [aBridge 浏览器客户端](abridge.md#托管浏览器部署条件)。客户端和 Viewer 共用专用账号下的同一个 Chromium 实例，与普通命令执行账号隔离。
 
 ## 打开沙盒浏览器
 
 在个人空间「设备与运行环境」点「打开浏览器」，或从聊天侧栏选「浏览器」。首次点「连接浏览器」会启动或唤醒个人 Cube 并打开专用账号下的 Chromium，不需要创建对话或授权 aBridge。授权后 aBridge 的任务标签页显示在同一窗口，共用网站登录状态。
 
-初次连接仅观看，点「操作浏览器」启用键鼠，点「停止操作」回到观看，90 秒无操作自动切回。一个浏览器只保留一个观看连接。关闭观看窗口只断开画面和输入，浏览器留在沙盒里，重新连接默认仅观看。手动接管不会暂停 aBridge。
+打开或重新连接时默认仅观看。点击「操作浏览器」会重新连接并启用键盘和鼠标。点击「停止操作」会立即停止输入并重新以只读方式连接。切换时画面会短暂中断，浏览器和当前页面保持打开。手动接管不会暂停 aBridge。
 
-自定义反向代理要为 `/api/user/sandbox/browser/view` 启用 WebSocket 升级，并在 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 配置页面来源。Runner 经 CubeProxy 访问私有端口 `6081`，不要向公网开放。旧 VM 缺显示组件或专用账号时需管理员升级。
+操作时连续 90 秒没有键鼠输入，沙盒会释放按下的键和鼠标按钮并断开观看。页面保持断开，点击「重新连接」后恢复只读观看。画面刷新、心跳和 aBridge 操作不会重置计时。仅观看时没有这项超时限制。
+
+同一浏览器只保留一个观看窗口。新窗口完成画面握手后，原窗口才会断开。关闭观看窗口不会关闭 Chromium。
+
+使用自定义反向代理时，为 `/api/user/sandbox/browser/view` 启用 WebSocket 升级，并在 `YUXI_PUBLIC_URL` 或 `YUXI_CORS_ORIGINS` 中明确配置页面来源。Runner 经 CubeProxy 访问沙盒私有端口 `6081`，无需向公网开放此端口。请配套发布前端、API、Runner 和 Cube 模板。
 
 ## 升级已有部署
 
 按[停机与数据库升级步骤](deployment.md#_3-数据库与文件目录)让旧 Runner 排空命令并确认清理。旧服务名为 `sandbox-runner-cube` 时，停机后在旧版目录沿用原 Compose 配置执行 `docker compose --profile cube rm -sf sandbox-runner-cube`；新旧 Runner 不能同时接手命令。
 
-重新发布模板只影响新建 VM，已登记的托管浏览器沿用原 VM，见[浏览器升级步骤](abridge.md#升级已有登记和-cube)。
+重新构建并发布模板只影响新建 VM。已有 VM 缺少 Skills CLI 时，管理员可单独更新程序。旧 VM 的浏览器来宾程序没有新的观看握手和授权命令，观看与授权都会失败，需要重建 VM 才能继续使用浏览器。
 
 ### 个人 Skill 标准目录
 
