@@ -16,7 +16,7 @@ from yuxi.infrastructure.runtime_settings import get_public_url
 from yuxi.modules.identity.models import User
 from yuxi.modules.sandbox.browser import BrowserIdentity
 from yuxi.modules.sandbox.client import SandboxClient
-from yuxi.modules.sandbox.viewer import BrowserStatus, ConnectionState, relay
+from yuxi.modules.sandbox.viewer import BrowserStarted, ConnectionState, relay
 from yuxi.shared.errors import DomainError
 
 router = APIRouter(prefix="/user/sandbox/browser", tags=["user"])
@@ -37,14 +37,8 @@ class ViewerLogin(BaseModel):
     takeover: BrowserIdentity | None = None
 
 
-@router.get("")
-async def browser_status(user: User = Depends(require_product_user)) -> BrowserStatus:
-    """查询本人浏览器，不唤醒沙盒。"""
-    return await SandboxClient().viewer_status(str(user.uid))
-
-
 @router.post("/start")
-async def start_browser(user: User = Depends(require_product_user)) -> BrowserStatus:
+async def start_browser(user: User = Depends(require_product_user)) -> BrowserStarted:
     """启动或恢复本人的沙盒浏览器。"""
     return await SandboxClient().start_viewer_browser(str(user.uid))
 
@@ -127,7 +121,8 @@ async def view_browser(websocket: WebSocket) -> None:
                 await recheck()
                 await websocket.send_json(state.model_dump())
                 streaming = True
-            code = await relay(websocket, upstream, maintain)
+            await relay(websocket, upstream, maintain)
+            code = 1000
     except WebSocketDisconnect:
         return
     except (HTTPException, ValueError):

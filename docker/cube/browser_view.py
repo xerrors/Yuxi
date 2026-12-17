@@ -13,10 +13,10 @@ from contextlib import asynccontextmanager, suppress
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 MAX_FRAME = 65536
 IDLE_SECONDS = 90
-IDLE_CLOSE = 4001
 QUIET = logging.Logger("browser-view")
 QUIET.disabled = True
 
@@ -110,7 +110,7 @@ class Viewer:
 
     def __init__(self, key):
         self.key = key
-        self.windows = []
+        self.windows = {}
         self.writer = asyncio.Lock()
 
     async def websocket(self, ws):
@@ -130,12 +130,25 @@ class Viewer:
         except (ValueError, TimeoutError, OSError, ConnectionClosed):
             await ws.close(1008)
 
+    async def accept_window(self, ws):
+        """按接入顺序交接，等旧进程退出并释放键鼠后才通知新窗口。"""
+        if ws.state is not State.OPEN:
+            raise ValueError
+        windows = list(self.windows)
+        older = windows[: windows.index(ws)]
+        # 由各连接在清理完成后自行移除。即使本次交接中断，后续窗口仍须等待它们。
+        pending = [self.windows[old] for old in older]
+        await asyncio.gather(*(old.close() for old in older))
+        await asyncio.gather(*(done.wait() for done in pending))
+        await ws.send("ready")
+
     async def stream(self, ws, writable):
         """透明转发二进制流。超时只看显示进程报告的输入事件，不保存内容。"""
         loop = asyncio.get_running_loop()
         idle = asyncio.timeout(None)
-        handshake = asyncio.timeout(12)
-        self.windows.append(ws)
+        # Runner 复核实例、API 复核登录后，客户端才能收到 RFB 版本并回应。
+        handshake = asyncio.timeout(15)
+        finished = self.windows[ws] = asyncio.Event()
         try:
             async with vnc(writable) as (sock, events):
 
@@ -144,26 +157,28 @@ class Viewer:
                         await ws.send(data)
 
                 async def forward():
+                    first = True
                     async for data in ws:
-                        if not isinstance(data, bytes) or ws not in self.windows:
+                        if not isinstance(data, bytes) or ws.state is not State.OPEN:
                             raise ValueError
+                        if first:
+                            handshake.reschedule(loop.time() + 12)
+                            first = False
                         await loop.sock_sendall(sock, data)
 
                 async def activity():
                     while line := await events.readline():
                         if line == b"ready\n":
-                            index = self.windows.index(ws)
-                            older = self.windows[:index]
-                            del self.windows[:index]
                             handshake.reschedule(None)
-                            await asyncio.gather(*(old.close() for old in older))
+                            await self.accept_window(ws)
+                            if writable:
+                                idle.reschedule(loop.time() + IDLE_SECONDS)
                         elif writable and line.startswith((b"Keysym ", b"Pointer ")):
                             idle.reschedule(loop.time() + IDLE_SECONDS)
 
                 async with handshake, idle:
-                    if writable:
-                        idle.reschedule(loop.time() + IDLE_SECONDS)
-                    tasks = [asyncio.create_task(job()) for job in (display, forward, activity)]
+                    # 即使显示进程停止读取，也要让断流打断正在等待的输入写入。
+                    tasks = [asyncio.create_task(job()) for job in (display, forward, activity, ws.wait_closed)]
                     try:
                         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                         for task in done:
@@ -172,13 +187,9 @@ class Viewer:
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
-        except TimeoutError:
-            if not idle.expired():
-                raise
-            await ws.close(IDLE_CLOSE)
         finally:
-            if ws in self.windows:
-                self.windows.remove(ws)
+            del self.windows[ws]
+            finished.set()
 
 
 async def run(parent_pid):

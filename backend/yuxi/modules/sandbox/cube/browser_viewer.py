@@ -4,12 +4,12 @@ import hmac
 import json
 import secrets
 from dataclasses import dataclass
-from typing import Literal
 
 import httpx
 from websockets.asyncio.client import ClientConnection
 
 from yuxi.modules.sandbox.browser import browser_identity
+from yuxi.modules.sandbox.cube.adapter import Environment
 from yuxi.modules.sandbox.cube.provider import CubeSandboxProvider
 from yuxi.modules.sandbox.timeouts import VIEWER_START
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -21,45 +21,41 @@ class CubeBrowser:
 
     provider: CubeSandboxProvider
     uid: str
-    expected: tuple[int, str]
+    generation: int
+    environment: Environment
 
     @classmethod
     def current(cls, provider, uid: str) -> "CubeBrowser":
         """从已授权的用户定位当前运行实例。"""
         if not isinstance(provider, CubeSandboxProvider):
             raise StateConflictError("当前沙盒不支持浏览器", code="browser_view_requires_cube")
-        row = provider.repository.registered_sandbox(uid)
-        if row is None or row["state"] != "running":
-            raise StateConflictError("请先启动沙盒浏览器", code="browser_view_not_ready")
-        return cls(provider, uid, (row["generation"], row["sandbox_id"]))
+        return cls(provider, uid, *provider.running_environment(uid))
 
     @property
     def identity(self) -> str:
         """接管请求只允许连接用户刚才看到的实例。"""
-        return browser_identity(self.uid, *self.expected)
+        return browser_identity(self.uid, self.generation, self.environment.sandbox_id)
 
-    def _key(self, environment) -> bytes:
+    def _key(self) -> bytes:
         # 只向浏览器专用账号交付此用途、此代次的派生值，绝不交付 envd 凭据。
-        return hmac.digest(environment.envd_token.encode(), b"yuxi-viewer-v1:" + self.identity.encode(), "sha256")
+        return hmac.digest(self.environment.envd_token.encode(), b"yuxi-viewer-v1:" + self.identity.encode(), "sha256")
 
-    def runtime(self, action: Literal["start", "status"]) -> dict:
-        """显式启动可以修复显示通道。状态查询不启动或延长空闲时间。"""
-        start = action == "start"
-        data = self._key(self.provider.running_environment(self.uid, self.expected)) if start else None
+    def start(self) -> dict:
+        """仅显式启动才交付密钥并允许修复显示通道。"""
         code, output = self.provider.run_guest_program(
             self.uid,
-            self.expected[0],
+            (self.generation, self.environment.sandbox_id),
             user="yuxi-browser",
             command="/usr/local/bin/python3",
-            arguments=["-I", "/opt/yuxi-browser/browser_runtime.py", action],
-            stdin_data=data,
-            timeout=VIEWER_START.execution if start else 4,
-            touch_idle=start,
+            arguments=["-I", "/opt/yuxi-browser/browser_runtime.py", "start"],
+            stdin_data=self._key(),
+            timeout=VIEWER_START.execution,
+            touch_idle=True,
         )
         if not code:
             try:
                 result = json.loads(output)
-                if result == {"status": "ready"} or (not start and result == {"status": "stopped"}):
+                if result == {"status": "ready"}:
                     return result
             except (ValueError, RecursionError):
                 pass
@@ -67,18 +63,15 @@ class CubeBrowser:
 
     def endpoint(self) -> tuple[str, dict[str, str], bytes]:
         """控制面只在接入时查询。私有端点及握手密钥不出 Runner。"""
-        environment = self.provider.running_environment(self.uid, self.expected)
         try:
-            uri, headers = self.provider.adapter.browser_view_endpoint(environment)
+            uri, headers = self.provider.adapter.browser_view_endpoint(self.environment)
         except (OSError, ValueError, RuntimeError, httpx.HTTPError):
             raise UpstreamError("沙盒浏览器连接失败", code="browser_view_unavailable") from None
-        return uri, headers, self._key(environment)
+        return uri, headers, self._key()
 
     def touch(self) -> None:
         """一条条件更新同时确认代次和运行状态，避免读后再写的竞态。"""
-        with self.provider.repository.connect() as db:
-            if not self.provider.repository.touch_running_environment(db, self.uid, self.expected):
-                raise StateConflictError("运行环境已更换", code="browser_view_changed")
+        self.provider.touch_running_environment(self.uid, (self.generation, self.environment.sandbox_id))
 
 
 async def authenticate_viewer(upstream: ClientConnection, key: bytes, writable: bool) -> None:

@@ -19,7 +19,7 @@ from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.sandbox import skills
 from yuxi.modules.sandbox.browser import BrowserInstance, BrowserRequest
 from yuxi.modules.sandbox.timeouts import BROWSER_START, BROWSER_STATUS, DISK_USAGE, SCHEDULE_CHECK, SKILL_FETCH, VERIFY_ENV, VIEWER_START
-from yuxi.modules.sandbox.viewer import BrowserStatus, connect_viewer
+from yuxi.modules.sandbox.viewer import BrowserStarted, connect_viewer
 from yuxi.modules.schedules.check_transport import SCHEDULE_CHECK_ROUTE
 from yuxi.modules.workspace.paths import get_user_skills_root_dir
 from yuxi.shared.errors import StateConflictError, UpstreamError
@@ -167,21 +167,13 @@ class SandboxClient:
             raise UpstreamError("沙盒返回了无效检查结果")
         return output, exit_code, truncated
 
-    async def viewer_status(self, uid: str) -> BrowserStatus:
-        """只读查询，不创建或恢复用户环境。"""
-        data = await self._request("GET", _VIEWER, params={"uid": uid})
-        try:
-            return BrowserStatus.model_validate(data)
-        except ValidationError:
-            raise UpstreamError("沙盒浏览器状态无效") from None
-
-    async def start_viewer_browser(self, uid: str) -> BrowserStatus:
+    async def start_viewer_browser(self, uid: str) -> BrowserStarted:
         """只有显式启动可创建或唤醒沙盒，已有浏览器复用原窗口。"""
         await self.start(uid)
         data = await self._request("POST", _VIEWER + "/start", payload={"uid": uid}, timeout=VIEWER_START.http)
         if data != {"status": "ready"}:
             raise UpstreamError("沙盒浏览器尚未就绪")
-        return BrowserStatus(status="ready")
+        return BrowserStarted(status="ready")
 
     def open_viewer(self, uid: str, takeover: str | None = None) -> connect:
         """接管仅限刚才观看的原实例，普通连接不传接管请求。"""

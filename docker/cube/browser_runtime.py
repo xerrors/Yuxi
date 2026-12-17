@@ -1,4 +1,4 @@
-"""个人沙盒浏览器的启动、只读状态查询和进程回收。"""
+"""个人沙盒浏览器的显示、授权请求和 Chromium 生命周期。"""
 
 import fcntl
 import json
@@ -15,14 +15,16 @@ from pathlib import Path
 
 # -I 不加入当前工作目录，只从镜像内加载脚本和 Chromium。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import browser_abridge as bridge
 from browser_display import ViewError, start_display
 
 RUNTIME_READY = "runtime.ready"
 MAX_RESPONSE = 4096
+MAX_MESSAGE = 8192
 
 
 def browser_ready(home: Path) -> bool:
-    """仅运行中的 Chromium 持有就绪锁，异常退出遗留的文件不会误报。"""
+    """仅监听私有请求的宿主持有就绪锁，异常退出遗留的文件不会误报。"""
     try:
         with (home / RUNTIME_READY).open("rb") as marker:
             fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -58,12 +60,73 @@ def call(home, message, timeout):
         sock.connect(str(home / "runtime.sock"))
         sock.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
         with sock.makefile("rb") as reader:
-            return json.loads(reader.readline(8193))
+            return json.loads(reader.readline(MAX_MESSAGE + 1))
+
+
+class Browser:
+    """按首次请求启动 Chromium，扩展来源只跟随本次成功启动的上下文。"""
+
+    def __init__(self, home, display, chromium):
+        self.home = home
+        self.display = display
+        self.chromium = chromium
+        self.context = None
+        self.origin = None
+
+    def close(self):
+        """先撤销观看，再关闭使用同一 Profile 的上下文。"""
+        if self.context:
+            self.display.stop_viewer()
+            self.context.close()
+            self.context = self.origin = None
+
+    def launch(self, origin=None):
+        """普通观看允许独立于 aBridge 启动，授权时必须加载指定来源的扩展。"""
+        if origin:
+            args = bridge.extension_args(self.home, origin)
+        else:
+            try:
+                origin = bridge.bound_origin(self.home)
+                args = bridge.extension_args(self.home, origin) if origin else []
+            except (ImportError, OSError, ValueError, KeyError):
+                origin, args = None, []
+        self.close()
+        self.context = self.chromium.launch_persistent_context(
+            self.home / "profile",
+            channel="chromium",
+            headless=False,
+            no_viewport=True,
+            chromium_sandbox=True,
+            env=dict(os.environ, **self.display.environment),
+            timeout=15000,
+            args=["--start-maximized", "--restore-last-session", *args],
+            ignore_default_args=["--disable-extensions"] if args else None,
+        )
+        self.origin = origin
+
+    def dispatch(self, message):
+        """在实际启动和激活前再次校验交接，不能用持久绑定推断扩展已加载。"""
+        if message.get("action") == "viewer":
+            key = bytes.fromhex(message["key"])
+            if len(key) != 32:
+                raise ValueError
+            if not self.context:
+                self.launch()
+            self.display.ensure_viewer(key)
+            return {"status": "ready"}
+        if message == {"action": "binding"}:
+            return bridge.adapter().describe(self.home, self.context if self.origin else None)
+        if message.get("action") != "authorize":
+            raise ValueError
+        handoff = message["handoff"]
+        origin = bridge.validate_handoff(self.home, handoff)
+        if self.origin != origin:
+            self.launch(origin)
+        return bridge.adapter().activate(self.context, self.home, handoff)
 
 
 def serve(home: Path) -> None:
-    """独占 Profile。首次授权才允许重启当前上下文并从固定目录加载扩展。"""
-    from browser_abridge import adapter, extension_args
+    """独占 Profile，收到第一个启动请求后再选择扩展并打开 Chromium。"""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
 
@@ -74,53 +137,8 @@ def serve(home: Path) -> None:
     with (home / "profile.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(start_display(home)) as display, sync_playwright() as playwright:
-
-            def launch(args):
-                return playwright.chromium.launch_persistent_context(
-                    home / "profile",
-                    channel="chromium",
-                    headless=False,
-                    no_viewport=True,
-                    chromium_sandbox=True,
-                    env=dict(os.environ, **display.environment),
-                    timeout=15000,
-                    args=["--start-maximized", "--restore-last-session", *args],
-                    ignore_default_args=["--disable-extensions"] if args else None,
-                )
-
-            try:
-                args = extension_args(home)
-            except (ImportError, OSError, ValueError, KeyError):
-                args = []
-            context = launch(args)
-
-            def dispatch(message):
-                nonlocal context
-                if message == {"action": "status"}:
-                    return {"status": "ready" if display.viewing() else "stopped"}
-                if message.get("action") == "viewer":
-                    key = bytes.fromhex(message["key"])
-                    if len(key) != 32:
-                        raise ValueError
-                    display.ensure_viewer(key)
-                    return {"status": "ready"}
-                client = adapter()
-                if message == {"action": "binding"}:
-                    return client.describe(home, context if client.binding_for(home) else None)
-                if message.get("action") != "start":
-                    raise ValueError
-                handoff = message["handoff"]
-                target = client.validate_handoff(home, handoff)
-                if not client.binding_for(home):
-                    if not handoff.get("bootstrap_token"):
-                        raise ValueError
-                    extension = extension_args(home, target["browser_origin"])
-                    # 重启前结束观看，旧窗口不能自动获得新浏览器的输入权。
-                    display.stop(display.viewer)
-                    context.close()
-                    context = launch(extension)
-                return client.activate(context, home, handoff)
-
+            browser = Browser(home, display, playwright.chromium)
+            deadline = time.monotonic() + 30
             endpoint = home / "runtime.sock"
             try:
                 endpoint.unlink(missing_ok=True)
@@ -129,12 +147,16 @@ def serve(home: Path) -> None:
                     listener.listen(4)
                     listener.settimeout(0.2)
                     fcntl.flock(ready, fcntl.LOCK_EX)
-                    while all(child.poll() is None for child in display.children):
+                    while display.running():
                         try:
                             connection, _ = listener.accept()
                         except TimeoutError:
+                            if not browser.context:
+                                if time.monotonic() >= deadline:
+                                    break
+                                continue
                             try:
-                                context.wait_for_event("close", timeout=100)
+                                browser.context.wait_for_event("close", timeout=100)
                                 break
                             except PlaywrightTimeout:
                                 continue
@@ -142,20 +164,20 @@ def serve(home: Path) -> None:
                             try:
                                 connection.settimeout(2)
                                 with connection.makefile("rb") as reader:
-                                    raw = reader.readline(8193)
-                                if len(raw) > 8192 or not raw.endswith(b"\n"):
+                                    raw = reader.readline(MAX_MESSAGE + 1)
+                                if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
                                     raise ValueError
                                 message = json.loads(raw)
                                 if not isinstance(message, dict):
                                     raise ValueError
-                                connection.sendall(json_bytes(dispatch(message)))
+                                connection.sendall(json_bytes(browser.dispatch(message)))
                             except Exception:
-                                if not context.browser.is_connected():
+                                if not browser.context or not browser.context.browser.is_connected():
                                     break
                                 continue
             finally:
                 endpoint.unlink(missing_ok=True)
-                context.close()
+                browser.close()
 
 
 def start(home: Path) -> None:
@@ -175,7 +197,7 @@ def start(home: Path) -> None:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         if browser_ready(home):
             return
@@ -193,29 +215,37 @@ def start(home: Path) -> None:
 
 
 def main() -> int:
-    """Runner 只使用 start/status，状态查询从不创建或唤醒浏览器。"""
+    """只允许显式启动观看或交接设备时拉起宿主，查询绑定不会唤醒浏览器。"""
     os.umask(0o077)
     try:
         home = browser_home()
         if sys.argv[1:] == ["serve"]:
             serve(home)
             return 0
-        if sys.argv[1:] == ["start"]:
+        if sys.argv[1:] == ["binding"]:
+            result = call(home, {"action": "binding"}, 6) if browser_ready(home) else bridge.adapter().describe(home)
+        elif sys.argv[1:] == ["authorize"]:
+            raw = sys.stdin.buffer.readline(MAX_MESSAGE + 1)
+            if len(raw) > MAX_MESSAGE:
+                raise ValueError
+            handoff = json.loads(raw)
+            bridge.validate_handoff(home, handoff)
+            start(home)
+            result = call(home, {"action": "authorize", "handoff": handoff}, 85)
+        elif sys.argv[1:] == ["start"]:
             key = sys.stdin.buffer.read(33)
             if len(key) != 32:
                 raise ValueError
             start(home)
-            if call(home, {"action": "viewer", "key": key.hex()}, 15) != {"status": "ready"}:
+            result = call(home, {"action": "viewer", "key": key.hex()}, 35)
+            if result != {"status": "ready"}:
                 raise ViewError("viewer unavailable")
-            status = "ready"
-        elif sys.argv[1:] == ["status"]:
-            status = call(home, {"action": "status"}, 3)["status"] if browser_ready(home) else "stopped"
         else:
             raise ViewError("invalid command")
-    except (KeyError, OSError, ValueError, ViewError):
-        status = "failed"
-    sys.stdout.buffer.write(json_bytes({"status": status}))
-    return int(status == "failed")
+        sys.stdout.buffer.write(json_bytes(result))
+        return 0
+    except Exception:
+        return 1
 
 
 if __name__ == "__main__":

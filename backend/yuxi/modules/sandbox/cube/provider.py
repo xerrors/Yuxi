@@ -237,7 +237,7 @@ class CubeSandboxProvider:
     def run_guest_program(
         self,
         uid: str,
-        generation: int,
+        expected: tuple[int, str],
         *,
         user: str,
         command: str,
@@ -252,7 +252,7 @@ class CubeSandboxProvider:
             if connection is None:
                 raise StateConflictError("环境正在操作，请重试", code="sandbox_busy")
             row = self.repository.environment(connection, uid)
-            if row is None or row["generation"] != generation or row["state"] != "running" or not row["sandbox_id"]:
+            if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running" or not row["sandbox_id"]:
                 raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
             require_owner = partial(self._require_run_owner, connection, uid, owner)
             require_owner()
@@ -277,13 +277,19 @@ class CubeSandboxProvider:
         except (OSError, RuntimeError, ValueError, httpx.HTTPError):
             raise UpstreamError("Cube 来宾程序执行未确认", code="sandbox_service_unavailable") from None
 
-    def running_environment(self, uid: str, expected: tuple[int, str]) -> Environment:
-        """只读取仍在运行的原实例，休眠、重建或换代均使旧连接失效。"""
+    def running_environment(self, uid: str) -> tuple[int, Environment]:
+        """一次读取定位当前运行实例，连接握手后仍须按原实例刷新。"""
         with self.repository.connect() as connection:
             row = self.repository.environment(connection, uid)
-        if row is None or (row["generation"], row["sandbox_id"]) != expected or row["state"] != "running":
-            raise StateConflictError("环境状态已改变，请重试", code="sandbox_changed")
-        return self._reference(row)
+        if not row or not row["sandbox_id"] or row["state"] != "running":
+            raise StateConflictError("请先启动沙盒浏览器", code="browser_view_not_ready")
+        return row["generation"], self._reference(row)
+
+    def touch_running_environment(self, uid: str, expected: tuple[int, str]) -> None:
+        """仅原 VM 仍在运行时刷新活动时间。"""
+        with self.repository.connect() as connection:
+            if not self.repository.touch_running_environment(connection, uid, expected):
+                raise StateConflictError("运行环境已更换", code="browser_view_changed")
 
     def _live_state(self, row: dict) -> str | None:
         """只有控制面确认原实例已删除才返回空，失联时禁止据此重建。"""

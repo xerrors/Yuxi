@@ -1,12 +1,9 @@
-"""将 aBridge 的平台交接交给已有 Chromium，只有专用账号可访问此通道。"""
+"""aBridge 的持久绑定、授权交接校验和扩展准备。"""
 
-import json
-import os
 import sys
 from pathlib import Path
 
 BUNDLE = Path("/opt/yuxi-managed-browser")
-MAX_MESSAGE = 8192
 
 
 def adapter():
@@ -20,45 +17,23 @@ def adapter():
         sys.path.pop(0)
 
 
-def extension_args(home, origin=None):
-    """未登记时启动普通 Chromium，首次授权和恢复统一在启动时加载扩展。"""
+def validate_handoff(home, handoff):
+    """授权和恢复都核对本机归属，未登记的设备必须收到新票据。"""
     client = adapter()
-    if not origin:
-        binding = client.binding_for(home)
-        if not binding:
-            return []
-        origin = binding["browser_origin"]
+    target = client.validate_handoff(home, handoff)
+    if not client.binding_for(home) and not handoff.get("bootstrap_token"):
+        raise ValueError("missing bootstrap token")
+    return target["browser_origin"]
+
+
+def bound_origin(home):
+    """只从本机持久绑定恢复扩展来源。"""
+    binding = adapter().binding_for(home)
+    return binding["browser_origin"] if binding else None
+
+
+def extension_args(home, origin):
+    """首次授权和恢复使用同一份扩展和启动参数。"""
+    client = adapter()
     extension = client.prepare(home, origin, foreground_tabs=True, allow_http=True)
     return [f"--disable-extensions-except={extension}", f"--load-extension={extension}"]
-
-
-def request(home, action):
-    """只在授权或恢复时启动共享浏览器，查询离线状态不启动进程。"""
-    from browser_runtime import browser_ready, call, start
-
-    message = {"action": "binding" if action == "status" else action}
-    client = adapter()
-    if action == "start":
-        raw = sys.stdin.buffer.readline(MAX_MESSAGE + 1)
-        if len(raw) > MAX_MESSAGE:
-            raise ValueError("handoff too large")
-        handoff = json.loads(raw)
-        client.validate_handoff(home, handoff)
-        message["handoff"] = handoff
-        start(home)
-    elif action == "status" and not browser_ready(home):
-        return client.describe(home)
-    return call(home, message, 65 if action == "start" else 6)
-
-
-if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from browser_runtime import browser_home
-
-    os.umask(0o077)
-    if sys.argv[1:] not in (["status"], ["start"]):
-        sys.exit(1)
-    try:
-        print(json.dumps(request(browser_home(), sys.argv[1])))
-    except Exception:
-        sys.exit(1)

@@ -190,10 +190,7 @@ async function connect(provision = false, takeover) {
     provisioning.value = false
     transport = sandboxBrowserApi.openViewer({
       takeover,
-      onIdle() {
-        if (current()) void connect()
-      },
-      onReady(socket, id) {
+      onReady(socket, id, accepted) {
         if (!current()) return
         identity = id
         // 网关确认连接后，仍需等待 RFB 协议握手完成。
@@ -206,7 +203,8 @@ async function connect(provision = false, takeover) {
         rfb.resizeSession = false
         rfb.clipViewport = false
         rfb.background = 'var(--gray-25)'
-        rfb.addEventListener('connect', () => {
+        rfb.addEventListener('connect', async () => {
+          await accepted
           if (!current()) return
           clearTimeout(connectDeadline)
           const canvas = screen.value.querySelector('canvas')

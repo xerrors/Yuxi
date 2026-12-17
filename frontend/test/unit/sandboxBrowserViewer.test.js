@@ -28,10 +28,16 @@ async function mountBrowser(t) {
     close() {
       this.readyState = 3
     }
+    set onmessage(handler) {
+      if (this.message) this.removeEventListener('message', this.message)
+      this.message = handler
+      if (handler) this.addEventListener('message', handler)
+    }
     emit(type, data) {
       if (type === 'open') this.readyState = 1
-      this[`on${type}`]?.({ data })
-      this.dispatchEvent(Object.assign(new Event(type), { code: data }))
+      const event = Object.assign(new Event(type), { data })
+      this.dispatchEvent(event)
+      if (type === 'open') this.onopen?.(event)
     }
   }
   class Viewer extends EventTarget {
@@ -150,7 +156,8 @@ async function mountBrowser(t) {
     }
   })
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  app = renderer.createApp({ render: () => h(Panel, props) })
+  const windows = reactive([props])
+  app = renderer.createApp({ render: () => windows.map((options) => h(Panel, options)) })
   app.component('a-button', {
     setup:
       (_, { attrs, slots }) =>
@@ -178,7 +185,7 @@ async function mountBrowser(t) {
     target.props.onClick()
     await settle()
   }
-  async function ready({ connected = true } = {}) {
+  async function ready({ connected = true, accepted = true } = {}) {
     const socket = sockets.at(-1)
     socket.emit('open')
     socket.emit(
@@ -188,6 +195,7 @@ async function mountBrowser(t) {
         input_enabled: Boolean(JSON.parse(socket.sent[0]).takeover)
       })
     )
+    if (accepted) socket.emit('message', 'ready')
     if (connected) viewers.at(-1).dispatchEvent(new Event('connect'))
     await settle()
     return viewers.at(-1)
@@ -201,6 +209,14 @@ async function mountBrowser(t) {
     ready,
     settle,
     click,
+    async openWindow() {
+      windows.push({ active: true })
+      await settle()
+      await ready()
+      await click('操作浏览器')
+      return ready()
+    },
+    canTakeover: () => button('操作浏览器')?.props.disabled === false,
     hasAction: () => Boolean(find(host, (node) => node.type === 'button')),
     tick: async (milliseconds) => {
       t.mock.timers.tick(milliseconds)
@@ -232,6 +248,18 @@ test('默认只读，接管与停止都重连，停止操作无需等只读连�
   assert.deepEqual(view.requests, [])
 })
 
+test('noVNC 先连上时，必须等来宾完成窗口交接才允许接管', async (t) => {
+  const view = await mountBrowser(t)
+  const candidate = await view.ready({ accepted: false })
+  assert.equal(view.canTakeover(), false)
+  candidate.socket.emit('message', 'ready')
+  await view.settle()
+  assert.equal(view.canTakeover(), true)
+  await view.click('操作浏览器')
+  const control = await view.ready()
+  assert.equal(control.viewOnly, false)
+})
+
 test('直接打开不支持 Cube 的独立页面时停止连接，不提供启动或重连操作', async (t) => {
   const view = await mountBrowser(t)
   view.sockets[0].emit('message', JSON.stringify({ error: { code: 'browser_view_requires_cube' } }))
@@ -254,7 +282,7 @@ test('网关就绪但未完成 RFB 握手时超时断开，重新连接后正常
   assert.equal(fresh.viewOnly, true)
 })
 
-test('浏览器尚未启动时等待用户确认，空闲后自动停止操作', async (t) => {
+test('浏览器尚未启动时等待用户确认，空闲断开不新建连接，手动重连默认只读', async (t) => {
   const view = await mountBrowser(t)
   view.sockets[0].emit('open')
   view.sockets[0].emit('message', JSON.stringify({ error: { code: 'browser_view_not_ready' } }))
@@ -265,9 +293,16 @@ test('浏览器尚未启动时等待用户确认，空闲后自动停止操作',
   await view.ready()
   await view.click('操作浏览器')
   const control = await view.ready()
-  control.socket.emit('close', 4001)
+  // 后台窗口尚未处理断线，新窗口已完成接管。
+  const other = await view.openWindow()
+  const opened = view.sockets.length
+  control.socket.emit('close')
   await view.settle()
   assert.equal(control.disconnected, true)
+  assert.equal(view.sockets.length, opened)
+  assert.equal(other.viewOnly, false)
+  assert.equal(other.socket.readyState, 1)
+  await view.click('重新连接')
   assert.equal((await view.ready()).viewOnly, true)
 })
 

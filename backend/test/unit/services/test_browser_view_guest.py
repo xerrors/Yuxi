@@ -6,10 +6,11 @@ import io
 import json
 import secrets
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from websockets.asyncio.client import connect
@@ -128,18 +129,21 @@ def test_display_partial_start_failure_restores_environment_and_preserves_profil
 
 
 @pytest.mark.parametrize("stale_marker", [True, False])
-def test_cold_status_neither_starts_a_browser_nor_trusts_a_stale_ready_file(tmp_path, monkeypatch, stale_marker):
+def test_binding_query_neither_starts_a_browser_nor_trusts_a_stale_ready_file(tmp_path, monkeypatch, stale_marker):
     """冷查询不创建文件，进程失联留下的就绪文件也不会被误用。"""
     marker = tmp_path / runtime.RUNTIME_READY
     if stale_marker:
         marker.touch()
+    client = MagicMock()
+    client.describe.return_value = {"status": "unbound"}
+    monkeypatch.setattr(bridge, "adapter", lambda: client)
     output = io.BytesIO()
     monkeypatch.setattr(runtime, "browser_home", lambda: tmp_path)
     monkeypatch.setattr(runtime.os, "umask", lambda _: None)
-    monkeypatch.setattr(runtime.sys, "argv", ["browser_runtime.py", "status"])
+    monkeypatch.setattr(runtime.sys, "argv", ["browser_runtime.py", "binding"])
     monkeypatch.setattr(runtime.sys, "stdout", SimpleNamespace(buffer=output))
     assert runtime.main() == 0
-    assert json.loads(output.getvalue()) == {"status": "stopped"}
+    assert json.loads(output.getvalue()) == {"status": "unbound"}
     assert list(tmp_path.iterdir()) == ([marker] if stale_marker else [])
 
 
@@ -157,7 +161,7 @@ def test_bound_browser_restores_only_its_own_extension(monkeypatch, tmp_path):
         prepare=lambda home, server, **options: home / "extension" if server == origin else pytest.fail("unexpected origin"),
     )
     monkeypatch.setattr(bridge, "adapter", lambda: client)
-    assert bridge.extension_args(tmp_path) == [
+    assert bridge.extension_args(tmp_path, bridge.bound_origin(tmp_path)) == [
         f"--disable-extensions-except={tmp_path / 'extension'}",
         f"--load-extension={tmp_path / 'extension'}",
     ]
@@ -167,10 +171,40 @@ def test_extension_is_only_loaded_on_authorization_or_bound_start(monkeypatch, t
     """首次确认与后续恢复使用同一套启动参数，没有运行时扩展加载。"""
     client = SimpleNamespace(binding_for=lambda _: None, prepare=lambda home, origin, **options: home / "extension")
     monkeypatch.setattr(bridge, "adapter", lambda: client)
-    assert bridge.extension_args(tmp_path) == []
+    assert bridge.bound_origin(tmp_path) is None
     first = bridge.extension_args(tmp_path, "https://bridge.example")
     client.binding_for = lambda _: {"browser_origin": "https://bridge.example"}
-    assert first and first == bridge.extension_args(tmp_path)
+    assert first and first == bridge.extension_args(tmp_path, bridge.bound_origin(tmp_path))
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_authorization_loads_extension_on_first_launch_or_after_failed_prepare(tmp_path, monkeypatch, bound):
+    """首次冷授权只启动一次，已绑定但准备失败的普通观看可在恢复时重试。"""
+    origin = "https://bridge.example"
+    binding = {"browser_origin": origin}
+    client = MagicMock()
+    client.binding_for.return_value = binding if bound else None
+    client.validate_handoff.return_value = binding
+    client.prepare.side_effect = [OSError(), tmp_path / "extension"] if bound else [tmp_path / "extension"]
+    client.activate.return_value = {"status": "running"}
+    monkeypatch.setattr(bridge, "adapter", lambda: client)
+    chromium = MagicMock()
+    display_stack = MagicMock(environment={})
+    browser = runtime.Browser(tmp_path, display_stack, chromium)
+    if bound:
+        browser.dispatch({"action": "viewer", "key": "ab" * 32})
+        assert not chromium.launch_persistent_context.call_args.kwargs["ignore_default_args"]
+        browser.dispatch({"action": "binding"})
+        client.describe.assert_called_with(tmp_path, None)
+    handoff = {} if bound else {"bootstrap_token": "fixture"}
+    assert browser.dispatch({"action": "authorize", "handoff": handoff}) == {"status": "running"}
+    launches = chromium.launch_persistent_context.call_args_list
+    assert len(launches) == (2 if bound else 1)
+    assert f"--load-extension={tmp_path / 'extension'}" in launches[-1].kwargs["args"]
+    assert all(call.args == (tmp_path / "profile",) for call in launches)
+    if bound:
+        display_stack.stop_viewer.assert_called_once()
+    client.activate.assert_called_once_with(chromium.launch_persistent_context.return_value, tmp_path, handoff)
 
 
 async def test_guest_mode_requires_fresh_proof():
@@ -210,6 +244,23 @@ async def test_failed_handshake_keeps_original_and_timeout_releases(monkeypatch)
     spawn = asyncio.create_subprocess_exec
     released = asyncio.Event()
 
+    # 强制 A 释放输入前 B 就已断开，不能让 C 越过仍在清理的 A。
+    closing = asyncio.Event()
+    resume = asyncio.Event()
+    vnc = view.vnc
+
+    @asynccontextmanager
+    async def slow_close(writable):
+        async with vnc(writable) as stream:
+            try:
+                yield stream
+            finally:
+                if writable:
+                    closing.set()
+                    await asyncio.wait_for(resume.wait(), 2)
+
+    monkeypatch.setattr(view, "vnc", slow_close)
+
     async def display_process(*args, **kwargs):
         # 就绪只来自显示进程。客户端发来的任意文本都不能替换旧窗口。
         notify = args[args.index("-afteraccept") + 1].split(">")[1]
@@ -226,7 +277,17 @@ while data := os.read(0, 4096):
 
     monkeypatch.setattr(view.asyncio, "create_subprocess_exec", display_process)
     monkeypatch.setattr(view, "release_inputs", released.set)
-    monkeypatch.setattr(view, "IDLE_SECONDS", 0.8)
+    loop = asyncio.get_running_loop()
+    sendall = loop.sock_sendall
+    blocked = asyncio.Event()
+
+    async def send_input(sock, data):
+        if data == b"stall":
+            blocked.set()
+            await asyncio.sleep(10)
+        await sendall(sock, data)
+
+    monkeypatch.setattr(loop, "sock_sendall", send_input)
     async with serve(service.websocket, "127.0.0.1", 0) as server:
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/view"
 
@@ -236,23 +297,47 @@ while data := os.read(0, 4096):
             assert await client.recv() == b"ready"
             return client
 
-        first = await attach()
-        await first.send(b"handshake")
-        assert await first.recv() == b"handshake"
-        await first.send(b"probe")
-        assert await first.recv() == b"probe"
+        async def accepted(client):
+            await client.send(b"handshake")
+            async with asyncio.timeout(2):
+                assert {await client.recv(), await client.recv()} == {b"handshake", "ready"}
+
+        first = await attach(True)
+        await accepted(first)
         pending = await attach()
         await pending.send("connected")
         await asyncio.wait_for(pending.wait_closed(), 2)
         assert pending.close_code == 1008
-        await first.send(b"still visible")
-        assert await first.recv() == b"still visible"
         late = await attach()
-        second = await attach(True)
-        await second.send(b"handshake")
+        candidate = await attach()
+        await first.send(b"still writable")
+        assert await first.recv() == b"still writable"
+        # 显示不再读取输入时，断流仍需独立触发清理。
+        await first.send(b"stall")
+        await asyncio.wait_for(blocked.wait(), 2)
+        await candidate.send(b"handshake")
+        await asyncio.wait_for(closing.wait(), 2)
+        await candidate.close()
+        replacement = await attach()
+        await replacement.send(b"handshake")
+        assert await replacement.recv() == b"handshake"
+        try:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(replacement.recv(), 0.1)
+        finally:
+            resume.set()
+        assert await asyncio.wait_for(replacement.recv(), 2) == "ready"
+        assert released.is_set()
         await asyncio.wait_for(late.wait_closed(), 2)
         with pytest.raises(ConnectionClosed):
             await asyncio.wait_for(first.recv(), 2)
+        released.clear()
+        await replacement.close()
+        monkeypatch.setattr(view, "IDLE_SECONDS", 0.8)
+        second = await attach(True)
+        await accepted(second)
+        await second.send(b"input")
+        assert await second.recv() == b"input"
         await second.ping()
         await asyncio.wait_for(second.wait_closed(), 3)
-        assert second.close_code == 4001 and released.is_set()
+        assert released.is_set()

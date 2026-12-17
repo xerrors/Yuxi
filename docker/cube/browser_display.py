@@ -52,7 +52,7 @@ class Display:
         """保存本次启动资源，不操作浏览器档案。"""
         self.home = home
         self.children = []
-        self.viewer = []
+        self.viewer = None
         self.lock = None
         self.number = free_display_number()
         self.environment = {"DISPLAY": f":{self.number}", "XAUTHORITY": str(home / "view.xauth")}
@@ -138,15 +138,20 @@ class Display:
             umask=0o077,
         )
 
-    def viewing(self):
-        """就绪确认后，转发进程存活才表示可以连接。"""
-        return bool(self.viewer and self.viewer[0].poll() is None)
+    def running(self):
+        """显示或窗口管理器退出时结束本次运行。"""
+        return all(child.poll() is None for child in self.children)
+
+    def stop_viewer(self):
+        """重启浏览器前先断开原有观看连接。"""
+        if self.viewer:
+            self.stop(self.viewer)
+            self.viewer = None
 
     def ensure_viewer(self, key):
         """只在显式启动时装配常驻转发进程，密钥和就绪回执均走私有管道。"""
-        if self.viewing():
+        if self.viewer and self.viewer.poll() is None:
             return
-        self.stop(self.viewer)
         process = subprocess.Popen(
             [sys.executable, "-I", str(Path(__file__).with_name("browser_view.py")), str(os.getpid())],
             env=dict(os.environ, **self.environment, HOME=str(self.home)),
@@ -155,7 +160,7 @@ class Display:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        self.viewer.append(process)
+        self.viewer = process
         try:
             with process.stdin, process.stdout:
                 process.stdin.write(key)
@@ -163,28 +168,27 @@ class Display:
                 if not select.select([process.stdout], [], [], 8)[0] or process.stdout.read(1) != b"1":
                     raise ViewError("viewer unavailable")
         except BaseException:
-            self.stop(self.viewer)
+            self.stop_viewer()
             raise
 
     @staticmethod
-    def stop(children):
-        """按启动的反向顺序回收子进程。"""
-        for child in reversed(children):
-            if child.poll() is None:
+    def stop(child):
+        """停止本次创建的进程组，超时后强制退出。"""
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-        children.clear()
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
 
     def close(self):
         """先关闭观看通道，再结束显示。"""
-        self.stop(self.viewer)
-        self.stop(self.children)
+        self.stop_viewer()
+        while self.children:
+            self.stop(self.children.pop())
         if self.lock is not None:
             (self.home / "view.xauth").unlink(missing_ok=True)
             os.close(self.lock)

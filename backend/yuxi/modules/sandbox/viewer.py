@@ -9,12 +9,10 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed
 
 from yuxi.modules.sandbox.browser import BrowserIdentity
 
 FRAME_LIMIT = 65536
-IDLE_CLOSE = 4001
 # websockets 调试日志会记录私有握手头和画面内容。
 _WIRE_LOGGER = logging.Logger(__name__ + ".wire")
 _WIRE_LOGGER.disabled = True
@@ -39,11 +37,11 @@ def connect_viewer(uri: str, token: str | None, headers: dict[str, str] | None =
     )
 
 
-class BrowserStatus(BaseModel):
-    """浏览器可用性与观看连接相互独立。"""
+class BrowserStarted(BaseModel):
+    """启动成功不代表已经完成观看握手。"""
 
     model_config = ConfigDict(extra="forbid")
-    status: Literal["ready", "stopped", "unsupported", "unavailable"]
+    status: Literal["ready"]
 
 
 class ConnectionState(BaseModel):
@@ -54,8 +52,8 @@ class ConnectionState(BaseModel):
     input_enabled: bool
 
 
-async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Callable[[], Awaitable[None]]) -> int:
-    """只转发有界二进制帧。任一方向断开或授权失效就终止整条链路。"""
+async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Callable[[], Awaitable[None]]) -> None:
+    """仅允许上游确认一次交接，其他流量限于有界二进制帧。任一方向断开或授权失效就终止整条链路。"""
 
     async def send_input():
         while True:
@@ -68,7 +66,12 @@ async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Call
             await upstream.send(data)
 
     async def send_display():
+        accepted = False
         async for data in upstream:
+            if data == "ready" and not accepted:
+                accepted = True
+                await websocket.send_text(data)
+                continue
             if not isinstance(data, bytes) or len(data) > FRAME_LIMIT:
                 raise ValueError("无效的浏览器画面帧")
             await websocket.send_bytes(data)
@@ -78,11 +81,6 @@ async def relay(websocket: WebSocket, upstream: ClientConnection, maintain: Call
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
-        return 1000
-    except ConnectionClosed as exc:
-        if exc.rcvd and exc.rcvd.code == IDLE_CLOSE:
-            return IDLE_CLOSE
-        raise
     finally:
         for task in tasks:
             task.cancel()

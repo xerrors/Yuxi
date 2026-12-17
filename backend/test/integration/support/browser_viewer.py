@@ -2,7 +2,6 @@
 
 import asyncio
 import hmac
-import json
 import secrets
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -34,18 +33,15 @@ async def viewer_runner(monkeypatch, tmp_path):
     key = hmac.digest(b"fixture-envd", b"yuxi-viewer-v1:" + identity.encode(), "sha256")
 
     def guest(environment, **options):
-        """只允许显式启动和查询经 envd 进入来宾。"""
+        """只允许显式启动经 envd 进入来宾。"""
         assert environment.sandbox_id == "cube-owner"
         options["before_start"]()
         assert options["user"] == "yuxi-browser" and options["command"] == "/usr/local/bin/python3"
-        action = options["arguments"][-1]
-        assert options["arguments"] == ["-I", "/opt/yuxi-browser/browser_runtime.py", action]
-        assert action in {"start", "status"}
-        assert options.get("stdin_data") == (key if action == "start" else None)
-        calls.append({"action": action})
-        if action == "start":
-            state.started = True
-        return 0, json.dumps({"status": "ready" if state.started else "stopped"}).encode()
+        assert options["arguments"] == ["-I", "/opt/yuxi-browser/browser_runtime.py", "start"]
+        assert options["stdin_data"] == key
+        calls.append({"action": "start"})
+        state.started = True
+        return 0, b'{"status":"ready"}'
 
     proxy = FastAPI()
 
@@ -76,8 +72,11 @@ async def viewer_runner(monkeypatch, tmp_path):
                 data = await websocket.receive()
                 if data["type"] == "websocket.disconnect":
                     break
+                if data["bytes"] == b"handshake":
+                    await websocket.send_text("ready")
+                    continue
                 if data["bytes"] == b"idle":
-                    await websocket.close(4001)
+                    await websocket.close()
                     return
                 await websocket.send_bytes(data["bytes"])
         except WebSocketDisconnect:

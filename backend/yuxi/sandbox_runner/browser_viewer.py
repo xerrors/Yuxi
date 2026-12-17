@@ -9,9 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from websockets.exceptions import WebSocketException
 
+from yuxi.modules.sandbox.browser import BrowserIdentity
 from yuxi.modules.sandbox.cube.browser_viewer import CubeBrowser, authenticate_viewer
 from yuxi.modules.sandbox.viewer import ConnectionState, connect_viewer, relay
-from yuxi.shared.errors import DomainError, StateConflictError, UpstreamError
+from yuxi.shared.errors import DomainError, StateConflictError
 
 router = APIRouter(prefix="/v1/browser-viewer")
 _ACTIVITY_SECONDS = 4
@@ -25,25 +26,10 @@ class ViewerUser(BaseModel):
     uid: str = Field(min_length=1, max_length=128)
 
 
-@router.get("")
-def status(request: Request, uid: UserId) -> dict:
-    """只读状态，既不创建也不唤醒沙盒。"""
-    try:
-        return CubeBrowser.current(request.app.state.provider, uid).runtime("status")
-    except StateConflictError as exc:
-        if exc.code == "browser_view_not_ready":
-            return {"status": "stopped"}
-        if exc.code == "browser_view_requires_cube":
-            return {"status": "unsupported"}
-        return {"status": "unavailable"}
-    except UpstreamError:
-        return {"status": "unavailable"}
-
-
 @router.post("/start")
 def start(request: Request, body: ViewerUser) -> dict:
     """在已显式启动的个人沙盒中启动或复用浏览器。"""
-    return CubeBrowser.current(request.app.state.provider, body.uid).runtime("start")
+    return CubeBrowser.current(request.app.state.provider, body.uid).start()
 
 
 async def _maintain(browser: CubeBrowser) -> None:
@@ -55,7 +41,7 @@ async def _maintain(browser: CubeBrowser) -> None:
 
 
 @router.websocket("/view")
-async def stream(websocket: WebSocket, uid: UserId, takeover: str | None = Query(default=None, pattern="^[a-f0-9]{64}$")) -> None:
+async def stream(websocket: WebSocket, uid: UserId, takeover: BrowserIdentity | None = None) -> None:
     """模式只在握手时决定，显示就绪且代次仍一致才发布连接。"""
     await websocket.accept()
     streaming = False
@@ -77,13 +63,16 @@ async def stream(websocket: WebSocket, uid: UserId, takeover: str | None = Query
                 await websocket.send_json(state.model_dump())
                 await websocket.send_bytes(banner)
                 streaming = True
-            code = await relay(websocket, upstream, lambda: _maintain(browser))
+            await relay(websocket, upstream, lambda: _maintain(browser))
+            code = 1000
     except WebSocketDisconnect:
         return
     except (DomainError, OSError, ValueError, WebSocketException, TimeoutError) as exc:
         if not streaming:
             # 无监听或显示服务启动失败时，让用户显式启动或修复，不在重连时唤醒 VM。
-            reason = exc.code if isinstance(exc, DomainError) else "browser_view_not_ready"
+            reason = "browser_view_unavailable" if takeover else "browser_view_not_ready"
+            if isinstance(exc, DomainError):
+                reason = exc.code
             with suppress(WebSocketDisconnect):
                 await websocket.send_json({"error": {"code": reason}})
     finally:

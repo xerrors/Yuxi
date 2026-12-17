@@ -61,10 +61,10 @@ async def viewer(monkeypatch, viewer_runner):
 
 
 async def test_view_and_control_own_window(viewer):
-    """模式切换重新握手，拒绝跨身份接管，空闲断开码传递至页面。"""
+    """模式切换重新握手，拒绝跨身份接管，空闲后结束观看。"""
     http = viewer.http
     viewer.runner.state.started = False
-    assert (await http.get(BASE, headers=viewer.headers)).json() == {"status": "stopped"}
+    assert (await http.get(BASE, headers=viewer.headers)).status_code == 404
     async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
         await ws.send(json.dumps({"token": viewer.token}))
         assert json.loads(await ws.recv())["error"]["code"] == "browser_view_not_ready"
@@ -86,10 +86,40 @@ async def test_view_and_control_own_window(viewer):
         assert await ws.recv() == b"RFB 003.008\n"
         assert viewer.runner.state.input_enabled
         await ws.send(b"idle")
-        with pytest.raises(ConnectionClosed) as closed:
+        with pytest.raises(ConnectionClosed):
             await ws.recv()
-        assert closed.value.rcvd.code == 4001
-    assert viewer.runner.calls == [{"action": "status"}, {"action": "start"}]
+    assert viewer.runner.calls == [{"action": "start"}]
+
+
+async def test_slow_login_recheck_precedes_rfb_and_only_upstream_can_confirm_handover(viewer, monkeypatch):
+    """登录复核前不发布画面，交接回执只能从来宾传到页面。"""
+    authenticate = sandbox_browser._authenticate
+    rechecking = asyncio.Event()
+    proceed = asyncio.Event()
+    calls = 0
+
+    async def slow_recheck(ws, token):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            rechecking.set()
+            await proceed.wait()
+        return await authenticate(ws, token)
+
+    monkeypatch.setattr(sandbox_browser, "_authenticate", slow_recheck)
+    async with connect(viewer.url, origin=ORIGIN, proxy=None) as ws:
+        await ws.send(json.dumps({"token": viewer.token}))
+        await asyncio.wait_for(rechecking.wait(), 3)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.1)
+        proceed.set()
+        assert not json.loads(await ws.recv())["input_enabled"]
+        assert await ws.recv() == b"RFB 003.008\n"
+        await ws.send(b"handshake")
+        assert await ws.recv() == "ready"
+        await ws.send("ready")
+        with pytest.raises(ConnectionClosed):
+            await ws.recv()
 
 
 async def test_revoke_during_stream(viewer):
@@ -114,7 +144,7 @@ async def test_revoke_during_stream(viewer):
 
 async def test_denied_before_accessing_browser(viewer):
     """不信任伪造来源、URL 凭据、非法首帧或外部目标。"""
-    assert (await viewer.http.get(BASE)).status_code == 401
+    assert (await viewer.http.post(BASE + "/start")).status_code == 401
     for url, origin in [(viewer.url + "?token=unused", ORIGIN), (viewer.url, "https://untrusted.example")]:
         with pytest.raises(InvalidStatus):
             async with connect(url, origin=origin, proxy=None):

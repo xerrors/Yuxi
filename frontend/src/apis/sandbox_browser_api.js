@@ -4,7 +4,7 @@ import { getApiToken } from './auth_context'
 const root = '/api/user/sandbox/browser'
 
 /** 首帧认证后立即交给 noVNC，避免在异步回调期间遗漏第一个 RFB 帧。 */
-function openViewer({ takeover, onReady, onError, onIdle }) {
+function openViewer({ takeover, onReady, onError }) {
   const token = getApiToken()
   if (!token) throw new Error('请先登录后连接浏览器')
   const url = new URL(`${root}/view`, window.location.origin)
@@ -32,12 +32,7 @@ function openViewer({ takeover, onReady, onError, onIdle }) {
   function handleError() {
     fail('浏览器观看连接失败，请重新连接')
   }
-  function handleClose(event) {
-    if (!closed && takeover && event.code === 4001) {
-      disconnect()
-      onIdle()
-      return
-    }
+  function handleClose() {
     fail('浏览器观看已断开，请重新连接')
   }
 
@@ -66,7 +61,17 @@ function openViewer({ takeover, onReady, onError, onIdle }) {
       }
       clearTimeout(timeout)
       socket.onmessage = null
-      onReady(socket, data.identity)
+      // 来宾确认旧窗口已释放输入的回执不属于 RFB 字节流。
+      const accepted = new Promise((resolve) => {
+        function onMessage(event) {
+          if (event.data !== 'ready') return
+          event.stopImmediatePropagation()
+          socket.removeEventListener('message', onMessage)
+          resolve()
+        }
+        socket.addEventListener('message', onMessage)
+      })
+      onReady(socket, data.identity, accepted)
     } catch {
       fail('浏览器握手响应无效，请重新连接')
     }
