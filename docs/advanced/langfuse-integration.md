@@ -1,40 +1,30 @@
 # 接入 Langfuse
 
-Langfuse 是 Yuxi 的可选观测服务。它把一个 Turn 中各段 Run 的模型调用、工具调用、耗时和错误放到同一条 Trace 中，方便按用户、线程、智能体和轮次排查问题。
+Langfuse 把一轮 Turn 的模型调用、工具调用、耗时和错误放进同一条 Trace。它是可选观测服务：未配置、初始化失败或暂时不可用时，聊天和 AgentRun 照常运行，业务结果以 PostgreSQL 记录为准。
 
-Langfuse 不拥有 Yuxi 的消息、运行状态或最终结果。即使 Langfuse 未配置、初始化失败或暂时不可用，聊天和 AgentRun 仍按本地业务链路运行。
+## 一次调用能看到什么
 
-## 能看到什么
+`uid` 映射 Trace `user_id`，`thread_id` 映射 `session_id`，`turn_id` 映射根观察 `agent.turn`，`run_id` 映射观察 `agent.run`，后者记录该执行段的模型、工具、耗时和错误。`agent_id`、`operation`、`message_type` 进 metadata 与 tags；用户名、登录用户 ID、部门 ID 也在 metadata 里，属于个人信息。
 
-Yuxi 会把本地运行信息映射到 Langfuse：
+同一 Turn 的所有 Run 共用一条 Trace：Trace ID 由 `turn_id` 派生，首个执行段把 Trace ID 和根观察 ID 写进 PostgreSQL，恢复段沿用。根观察在 Turn 到达 `completed`、`failed` 或 `cancelled` 后才导出；停在等待点的 Turn 只有 `agent.run`，等待与恢复的间隔计入整轮耗时。`failed` 和 `abandoned` 的观察记为错误级别。
 
-| Yuxi 信息 | Langfuse 字段 | 用途 |
-| --- | --- | --- |
-| 用户 `uid` | `user_id` | 按用户筛选 |
-| 对话 `thread_id` | `session_id` | 查看同一线程的多轮运行 |
-| 一轮工作 `turn_id` | Trace 与 `agent.turn` 根 Observation | 查看完整轮次，包含等待和恢复 |
-| 一段执行 `run_id` | Run Observation | 查看该执行段的模型、工具、耗时和错误 |
-| `agent_id`、operation 等 | metadata / tags | 按智能体和调用类型筛选 |
+## 哪些数据不在这里
 
-对话中的助手消息支持点赞或点踩，反馈保存在 PostgreSQL。平台超级管理员可从[集中反馈](./agent-feedback.md)打开反馈所属 Turn 的 Trace 复盘。
+费用不在这里：Yuxi 不写费用字段，控制台是否显示费用由 Langfuse 决定，不能当账单，用量见[按用户统计模型用量](./model-usage-tracking.md)。未配置或导出失败时没有 Trace 也不补写，失败只记警告：根观察导出限时 2 秒且不重试，Run 结束后的刷新与 Trace 地址解析分别最多等 2 秒和 5 秒；刚结束的数据可能因客户端缓冲短暂落后。
 
 ## 配置
 
 在 API 和 worker 的运行环境中设置：
 
-```bash
+```dotenv
 LANGFUSE_PUBLIC_KEY=<your-public-key>
 LANGFUSE_SECRET_KEY=<your-secret-key>
 LANGFUSE_BASE_URL=https://cloud.langfuse.com
 ```
 
-`LANGFUSE_BASE_URL` 用于自托管或指定区域；留空时使用 SDK 默认地址。需要显式关闭时设置：
+公钥和密钥都非空且 `langfuse`、`langfuse.langchain` 能导入，tracing 才启用，镜像已带 `langfuse>=4.0.0`。`LANGFUSE_ENABLED` 不填默认开启，取 `0`、`false`、`no`、`off` 时关闭。自托管或区域实例必须填 `LANGFUSE_BASE_URL`，它也是 Trace 跳转的同源基准，用 Langfuse Cloud 可留空；只设已弃用的 `LANGFUSE_HOST` 时导出发往该地址，基准仍是 `https://cloud.langfuse.com`，跳转被判不同源。
 
-```bash
-LANGFUSE_ENABLED=false
-```
-
-`LANGFUSE_ENABLED` 不填写时默认开启，但只有同时提供公钥、密钥且安装了 Langfuse SDK，实际 tracing 才会启用。修改环境变量后重新创建 API 和 worker 容器；如果修改了依赖，还要重新构建镜像：
+客户端按进程缓存，修改环境变量后重新创建 API 和 worker；改过依赖时还要重新构建镜像：
 
 ```bash
 docker compose up -d --force-recreate api worker
@@ -42,28 +32,20 @@ docker compose up -d --force-recreate api worker
 
 密钥只放在受保护的运行环境中，不要写入仓库、Agent 环境或公开日志。
 
+## 谁可以打开 Trace
+
+会话调试面板（超级管理员并打开调试模式）用 `GET /api/agent/threads/{thread_id}/turns/{turn_id}/langfuse`，只能读自己的会话；Dashboard 反馈详情用 `GET /api/system/agent-feedback/{feedback_id}/langfuse`，可复盘其他用户的反馈；[Agents Public API](./agents-public-api.md) 的 Run 资源 `GET /api/v1/agents/sessions/{session_id}/runs/{run_id}` 按会话归属返回 `langfuse_trace_id` 和 `langfuse_url`。
+
+超级管理员在左侧导航底部头像菜单打开「调试面板（非生产环境）」，再打开面板顶部的「对话 Debug」开关，会话右侧出现「调试」分区，Trace 跳转在分区里按 Turn 发起。开关状态只存在当前浏览器，关掉开关或不再是超级管理员时该分区不再显示。
+
+前两个接口只接受超级管理员的产品 JWT，普通用户、普通管理员和所有 API Key 都被拒绝；原会话、文件与操作权限仍由各自接口校验。反馈规则见[智能体反馈](./agent-feedback.md)；能否打开对应的 Langfuse 项目由 Langfuse 判断。
+
+Trace 关联在进入模型流前固化并提交，失败、取消或中断的 Run 也能跳转，跳转只读本轮关联。
+
 ## 验证是否生效
 
-1. 重新创建读取了新配置的 API 和 worker，确认 `/api/system/ready` 已恢复。
-2. 用测试账号发起一次真实对话，记录线程和大致时间。
-3. 在 Langfuse 控制台按 `session_id`、`agent_id` 或时间筛选 trace。
-4. 核对 trace 中的模型调用、工具调用、metadata 和耗时。
-5. 对助手消息提交一次测试反馈，在 Dashboard 的智能体反馈中打开详情，再打开本轮 Langfuse Trace。
-
-超级管理员可以在自身会话的调试面板中选择 Turn，打开整轮 Langfuse Trace。集中反馈入口按反馈记录定位所属 Turn，允许管理员复盘其他用户的反馈；原会话、文件与操作权限仍由各自接口执行。两个跳转接口只接受超级管理员产品 JWT，拒绝所有 API Key。Langfuse 项目的访问权限由 Langfuse 执行。
-
-配置 Langfuse 的 Run 在模型执行前固化 Trace 关联，失败、取消或中断且没有最终输出时仍可跳转。同一 Turn 的恢复段共用 Trace；跳转只读取本轮持久关联。缺少 Trace、Langfuse 未配置或 URL 来源校验失败时，页面提示不可用。
-
-Yuxi 在 PostgreSQL 保存本地 Model/Tool 审计事实，调试面板按 Turn 展示记录与持久状态，详情保留各 Run 阶段耗时。轮次总耗时包含等待与恢复间隔，时间概览继续累计各 Run 的执行窗口。本地审计独立于 Langfuse 导出，业务结果以 PostgreSQL 记录为准。
+重新创建 API 和 worker 并确认 `/api/system/ready` 已恢复；用测试账号发起一次真实对话，在 Langfuse 控制台按 `session_id`、`agent_id` 或时间找到 Trace，核对根观察 `agent.turn`、Run 观察、模型与工具调用和耗时；对助手消息提交测试反馈，在 Dashboard 反馈详情里打开本轮 Trace。
 
 ## 常见问题
 
-- **看不到 trace**：检查 API/worker 是否都读取到公钥与密钥、Langfuse SDK 是否安装，以及 `LANGFUSE_BASE_URL` 是否可访问。
-- **反馈无法打开 Trace**：确认反馈所属 Turn 已持久化 Trace 关联，并检查当前账号具有对应 Langfuse 项目的访问权限。
-- **控制台显示旧数据**：Langfuse 客户端有缓冲，运行结束后会刷新；业务结果仍以 Yuxi 的 PostgreSQL 记录为准。
-
-## 代码和测试入口
-
-- [Langfuse 服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/tracing.py)
-- [反馈服务](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/feedback.py)
-- [Langfuse 单元测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/unit/services/test_langfuse_service.py)
+**看不到 Trace**：确认 API 和 worker 都读到公钥与密钥、`LANGFUSE_ENABLED` 未关闭、`LANGFUSE_BASE_URL` 可访问；本轮没有 Run 固化 Trace ID 时提示「本轮暂无可用的 Langfuse Trace」。**提示「Langfuse 当前不可用，请检查配置或稍后重试」**：地址解析失败或与基准不同源。**反馈无法打开 Trace**：会话已删除时接口返回 `404`，页面提示「反馈已不可用，请刷新列表」，否则确认账号能访问对应 Langfuse 项目。

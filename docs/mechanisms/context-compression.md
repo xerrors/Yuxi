@@ -1,122 +1,81 @@
 # 上下文压缩机制
 
-长对话和大段工具结果会占用模型上下文。Yuxi 使用一个压力阈值控制自动压缩。请求达到阈值后先确定性压缩大工具结果，重新计量后仍达到同一阈值才调用摘要模型。配置入口见[智能体配置](../agents/agents-config.md)，中间件顺序见[中间件](../agents/middleware.md)。
+Yuxi 只用一个压力阈值控制自动压缩。请求达到阈值后先确定性压缩大工具结果，重新计量后仍达到同一阈值，才调用摘要模型。配置入口见[智能体配置](../agents/agents-config.md)，中间件顺序见[中间件](../agents/middleware.md)。
 
-## 先记住三件事
+## 模型每一轮看到什么
 
-1. PostgreSQL 中的聊天消息不会因为压缩被删除。
-2. 确定性压缩只修改模型请求视图；完整工具结果先写入当前 Workdir。
-3. 摘要更新 LangGraph checkpoint 的 `_summarization_event`。后续请求继续注入当前 Agent 的 system prompt、tools、摘要和未压缩的最近消息。
+压缩不删除 PostgreSQL 里的聊天消息。完整原文先写入当前 Workdir，再决定模型看到多少。
 
-## 自动压缩流程
+- 工具结果产生时，超过固定阈值的非文件工具结果换成截断预览和文件引用，这层替换同时写进 checkpoint。
+- 请求达到压力阈值时，超过 `summary_tool_result_token_limit` 的工具结果换成首中尾预览。
+- 压缩后仍达到阈值时，较早历史换成一条摘要消息。
 
-正式 graph 使用 `awrap_model_call`，主动维护使用 `aforce_summarize`。两者在实际摘要请求前执行异步授权刷新。同步 `wrap_model_call` 明确失败，避免在临时事件循环中复用 PostgreSQL 连接池。工具原文写入通过异步 backend 完成。token 计量使用近似值。
+后两层只改写发给模型的那份消息视图，不写回 checkpoint。全文在 `outputs/large_tool_results/`，摘要历史在 `outputs/conversation_history/session_<id>.md`。模型自己用 `read_file` 读路径取回全文，压缩不会自动补回。
 
-```mermaid
-flowchart TD
-    Request["模型请求：消息 + system + tools"] --> Count["近似计算 token"]
-    Count --> Entry{"达到压力阈值？"}
-    Entry -- "否" --> Model["直接调用主模型"]
-    Model -- "ContextOverflowError" --> Compact["确定性压缩工具结果"]
-    Entry -- "是" --> Compact
-    Compact --> Recount["按相同口径重新计量"]
-    Recount -- "低于同一阈值" --> ModelCompact["用压缩视图调用主模型"]
-    Recount -- "仍达到同一阈值" --> Summary["保存较早历史并生成摘要"]
-    Summary --> ModelSummary["system + tools + 摘要 + 最近原文 → 主模型"]
-    ModelSummary -- "成功" --> State["提交摘要 checkpoint 更新"]
-```
+同一轮压缩还会裁剪 `write_file` 和 `edit_file` 的 `content`、`old_string`、`new_string`，模型只能再读文件取回全文。`file_path` 不裁剪。
 
-入口阈值没有达到时，Yuxi 直接调用主模型。请求达到阈值后，确定性压缩先执行；压缩后的请求低于同一阈值时不调用摘要模型。主模型返回 `ContextOverflowError` 时，系统把它视为强制摘要信号。
+压力判断和预览长度都是近似值，不作计费口径。完整结果写不进 Workdir 时，压缩抛错并让本次模型调用失败，不会用裁剪内容顶替原 ToolMessage。
 
-## 确定性工具结果压缩
+摘要成功后，模型先看到摘要消息，随后是 cutoff 之后的原文消息。摘要保存在 checkpoint 的 `_summarization_event` 里，后续请求按它跳过已摘要区间。system prompt 和 tool schemas 每次运行按当前 Agent 配置重新装配。
 
-确定性压缩为本次模型请求创建较小的消息视图：
+摘要是 HumanMessage。摘要创建时已经存在的 AI 消息会丢掉绑定在旧上下文的推理块，之后新产生的推理保留。
 
-- `write_file` 和 `edit_file` 的过长正文参数截断为短提示，单个正文参数上限是 2,000 个字符；路径不裁剪，provider 原始参数保持有效 JSON；
-- 超过 `summary_tool_result_token_limit` 的工具结果完整写入 `outputs/large_tool_results/`，请求中只保留文件路径、内容哈希和近似 token 上限内的预览；
-- 所有工具结果使用相同的有界 head、middle 和 tail 文本预览；多模态结果的非文本块保留在请求中，完整原始内容写入文件；
-- 文件名使用工具名和内容哈希，同一内容可以稳定定位。
+同一线程后续压缩追加同一个历史文件，上一轮的摘要消息不重复写入。文件供人阅读，不保证无损还原工具调用 ID、artifact 或 provider 元数据。
 
-token 数使用近似计算，只用于压力判断和预览长度，不是计费口径。完整结果无法写入 Workdir 时，系统拒绝用裁剪内容替换原 ToolMessage。模型报告上下文超限时，系统总结较早的历史，并裁剪保留的工具结果。若整批裁剪未改写尾部工具结果，仍可按单条压缩，将预览上限收紧到配置值与默认值（300 token）中较小的一项。
+摘要模型就是当前会话的主模型，直接调用，不经过主模型的重试中间件和用量统计，调用带 `TAG_NOSTREAM`，不会流给用户。它看到的历史是 XML 序列化的压缩视图，图片换成归档路径。历史超出输入预算时只看到首尾两段，中间部分丢弃。
 
-## 摘要和 checkpoint
+## 什么时候触发
 
-摘要器从较早历史中选择待摘要区间，优先保留 `summary_keep_messages` 条最近消息。选中的历史写入当前 Workdir 的 `outputs/conversation_history/`，摘要模型根据这段历史生成一条 summary message。
+自动压缩在每次主模型调用前执行，主动压缩用 `aforce_summarize`，两者在实际摘要请求前都刷新当前调用者的授权。
 
-成功后，`_summarization_event` 保存累计 cutoff、摘要消息和历史文件路径。后续请求根据这个事件跳过已摘要区间，只发送当前摘要和 cutoff 之后的原始消息。再次压缩时，局部 cutoff 会换算成完整 state 的位置。
+入口低于阈值时直接调用主模型，成功后不发压缩事件。计量口径是有效消息、system prompt 和 tool schemas 的近似 token 总和，调大工具集或系统提示会更快触发压缩。主模型返回 `ContextOverflowError` 时，系统从确定性压缩开始走完整流程。
 
-自动压缩先保存历史文件，再调用摘要模型。只有历史文件和非空摘要都成功生成后，系统才构造新的 `_summarization_event`；压缩后的主模型调用成功后才随结果提交 checkpoint 更新。任一步失败都会中止当前模型调用，并保留 checkpoint 中已有的摘要事件。
+cutoff 由 `summary_keep_messages` 决定，保留最近这么多条消息，并避免把一对 AI 消息和它的 Tool 消息切开。cutoff 为 0 时不生成摘要，用压缩视图再调用一次主模型；仍被拒绝时错误原样上抛，本次模型调用失败。
 
-checkpoint 只拥有模型继续运行所需的压缩视图；PostgreSQL Message 继续保存完整聊天记录。历史 XML 用于阅读，不承诺无损还原工具调用 ID、artifact 或 provider 元数据。system prompt 和 tool schemas 由每次运行的当前 Agent 配置重新装配，不存入摘要 event。
+主模型已报超限并进入摘要后，保留的尾部工具结果还会再收一轮，替换只用于本次请求。
+
+摘要请求按模型 profile 的 `max_input_tokens` 预留输出，并保守估算模板和历史，模板本身超出预算时调用前就失败。模型窗口未知时改用 2,048 token 输入预算和 1,024 token 输出上限并记录警告。估算不是供应商的精确 token 计数，仍要用目标模型验证。
 
 ## 主动压缩
 
-主智能体聊天状态面板提供“压缩上下文”按钮。按钮发起一次同步维护请求，不创建 AgentRun、排队请求或新的 Run 类型。
+主智能体的状态面板提供「压缩上下文」按钮，只对主线程开放。它发起一次同步维护请求，用会话冻结的配置快照准备 Context，不经过 AgentRun、Input 队列和 SSE 压缩事件。
 
-服务从检查空闲到 checkpoint 更新期间持有 Session 行锁。线程存在运行中 Run、等待交互的 Run 或排队 Input 时返回 `409 thread_busy`。普通输入接入使用同一把锁，因此不会与主动压缩并发修改同一线程。
+从检查空闲到更新 checkpoint，服务全程持有 Session 行锁。线程里有 `running`、`waiting`、`cancelling` 的 Turn 或 `pending` 的 Input 时返回 `409`，`detail.code` 是 `thread_busy`，等这一轮结束后再点。普通输入接入用同一把锁。
 
-服务通过会话冻结配置准备 Context，使用当前后端的 canonical compiled graph 读取和更新 state。历史文件写入授权的 Project Workdir，该操作不创建或销毁用户 Cube VM。成功后前端重新读取 Agent state。由于维护请求没有完整主模型请求形状，上一次 system/tool 压力估算会失效，下一次主模型调用重新生成完整压力数据。
+历史不够长时返回 `status: no_op`，checkpoint 不变。成功时返回 `status: completed`、压缩前后的近似 token、压缩掉的消息数和历史文件路径，checkpoint 追加摘要 event，PostgreSQL 消息不变。`before_tokens` 和 `after_tokens` 只统计消息，不能直接和阈值比较。
 
 ## 事件和状态提示
 
-自动压缩会发送三个 custom event：
+自动压缩发三个 custom event，映射成公开 SSE 的 `yuxi.session.turn.context_compression`，状态在 `compression.status`。`started` 在确定性压缩前发出，`completed` 在压缩后的主模型调用成功时发出，`failed` 在出现未处理异常或取消时发出。SSE 只负责实时提示，可恢复的摘要状态读 PostgreSQL checkpoint，历史内容读 Workdir 文件。
 
-- `started`：开始确定性压缩或摘要；
-- `completed`：压缩处理后的主模型调用成功；
-- `failed`：压缩过程中出现未处理异常。
+状态面板用下一轮模型输入的近似 token 除以 `summary_trigger_tokens` 计算压力，后者由 `summary_threshold` 乘 1024 得到；它为空时退回模型上下文窗口。比例达到 85% 时显示手动压缩建议，这个比例只影响提示。
 
-执行器把它们映射为公开 SSE 的 `yuxi.session.turn.context_compression` 事件，压缩状态位于事件的 `compression` 字段。SSE 负责实时提示；可恢复的摘要状态从该 Thread 的 PostgreSQL checkpoint 读取，历史内容从 Workdir 文件读取。内部摘要模型带有 `TAG_NOSTREAM`，不会作为用户可见的助手消息流出。
+## 配置
 
-状态面板使用下一轮模型输入的近似 token 与 `summary_threshold` 计算压力。达到阈值的 85% 时显示手动压缩建议；85% 只影响提示，不参与自动压缩。
+压缩相关字段只有管理员和超级管理员能改，权限与默认值由[智能体配置](../agents/agents-config.md)说明。
 
-## 配置字段
-
-| 字段 | 默认值 | 作用 |
-| --- | ---: | --- |
-| `summary_threshold` | `256` | 唯一压力阈值，单位 K，装配时换算为约 1024 倍 token |
-| `summary_keep_messages` | `10` | 摘要后优先保留的最近消息数 |
-| `summary_prompt` | 内置中文模板 | 摘要提示词，必须包含 `{messages}` |
-| `summary_tool_result_token_limit` | `300` | 工具结果的近似 token 阈值和预览上限 |
-
-降低 `summary_threshold` 会更早进入压缩流程；增加保留消息数会增加摘要后的请求体。摘要请求另按模型已知上下文窗口预留输出，并以 UTF-8 字节保守估算模板与历史。模板本身超预算时调用前失败。模型窗口未知时使用独立的小输入与输出上限并记录警告，不能保证适配所有未知窗口。估算不是供应商的精确 token 计数，仍需用目标模型验证。
+`summary_prompt` 有两个坑。模板缺少 `{messages}` 时格式化不报错，摘要请求里没有历史，压缩照常写入 checkpoint，模型从此看不到旧对话。模板里出现其他花括号占位符时，摘要请求在调用前抛 `KeyError`，本次模型调用失败。
 
 ## 文件、权限和用量
 
-摘要历史和长工具结果写入当前 Session 的 Project Workdir。主 Agent 和子 Agent 共享根执行树的文件作用域，因此子 Agent 也可能看到这些文件。文件内容可能包含完整工具返回和用户对话，应按用户数据保护。
+摘要历史和长工具结果写入当前 Session 的 Project Workdir 的 `outputs/` 目录，能访问这个 Workdir 的会话和协作子 Agent 都能读到。文件可能包含完整工具返回和用户对话，应按用户数据保护，写入过程不做脱敏或加密。路径校验和可见范围见[沙盒与文件系统](./sandbox.md)。
 
-归档路径由 Workspace 文件后端校验。公共 Skill 目录不可写，宿主机路径不会暴露给模型。文件写入过程不做脱敏或加密。
-
-Summary 触发使用近似 token 统计；主模型返回的 `usage_metadata` 用于实际用量记录，但 `siliconflow-cn` 和 `siliconflow` 当前被排除在 Provider 用量聚合之外。内部摘要模型调用不进入这组统计，因此不能把状态面板数据直接当作完整账单。
+摘要触发使用近似 token 统计，内部摘要模型调用不进入用量统计，状态面板的数据不能当作完整账单。供应商口径见[中间件](../agents/middleware.md#token-用量)。
 
 ## 失败和恢复
 
-主模型服务端返回可识别的上下文超长错误时，系统进入压缩流程。摘要请求本身仍被服务端以同类错误拒绝时，下一次发送的历史输入预算缩至上一次的 80%，最多额外重试 5 次，即最多发送 6 次摘要请求。固定摘要指令、输出预留和完整历史归档保持不变，每次发送前重新复核当前调用者权限。
+`started` 之后没有 `completed` 时，读同一 Run 的 error 事件和 `compression.error`。
 
-历史已无法在缩减预算内形成有效输入，或第五次重试仍超长时，系统保留服务端上下文超长错误并失败。权限、网络、取消和其他模型错误不会触发这条缩减重试；相关错误由各自的执行边界处理。
+确定性压缩写不进 Workdir 时抛错，本次模型调用失败，state 里的 ToolMessage 不变，修好 Workdir 后重新发起这一轮。工具结果卸载写不进时，结果原样进入 state 和模型视图，本次调用继续。
 
-自动摘要无法保存历史文件、摘要模型报错或返回空内容时，当前模型调用失败并发送 `failed` 事件。系统不会把错误文本写入摘要视图，也不会创建或更新 `_summarization_event`。主动压缩保持相同的失败边界。历史文件和摘要都成功后才发布新的摘要 event。
+摘要历史或对话媒体写不进 Workdir 时抛错，checkpoint 里的旧摘要 event 不变。摘要模型返回空内容时同样不写新 event。
 
-| 现象 | 先检查 |
-| --- | --- |
-| 事件显示开始但没有完成 | 同一 Run 的 error 事件、worker 日志和主模型错误 |
-| 摘要后找不到旧内容 | checkpoint 的 `_summarization_event.file_path` 和 Workdir 中的历史文件 |
-| 主动压缩返回 `thread_busy` | 同线程的活跃 Run、等待交互状态和 FIFO 排队 Input |
-| 任务仍提示上下文过大 | 确定性压缩视图、保留消息数、工具 schemas 和目标模型上下文上限 |
-| 前端出现摘要文本 | 检查是否把内部摘要流误当成 messages 事件 |
+摘要后模型找不到旧内容时，让它 `read_file` 读摘要消息里的历史文件路径。文件缺失时完整原文仍在 PostgreSQL 消息里，系统不会自动回填。
 
-不要从相邻 Run 的摘要文件或消息推断当前 Run 的结果。
+前端出现摘要文本，说明把内部摘要流当成了 messages 事件，检查事件映射。
 
-## 源码定位与验证
+摘要请求被服务端以同类上下文超长错误拒绝时，下一次发送的历史预算降为上一次的 80%，最多再重试 5 次。每次发送前重新核对当前调用者的权限，固定指令、输出预留和完整历史归档都不变。历史已无法在预算内形成有效输入，或第 6 次请求仍超长时，系统保留服务端的上下文超长错误并失败。权限、网络、取消和其他模型错误不触发这条缩减重试。
 
-- [Summary middleware](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/middlewares/summary.py)
-- [主动压缩 service](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/compression.py)
-- [Agent 执行器](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/execution.py)
-- [Agent state repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/state.py)
-- [Agent 配置](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/context.py)
-- [Chatbot graph](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/agent_backends/chatbot/graph.py)
-- [Token usage](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/middlewares/token_usage.py)
-- [Summary unit tests](https://github.com/xerrors/Yuxi/tree/main/backend/test/unit/middlewares)
-- [主动压缩 service tests](https://github.com/xerrors/Yuxi/blob/main/backend/test/unit/services/test_context_compression_service.py)
-- [真实模型 integration test](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/services/test_summary_middleware_real_model.py)
+自动压缩先保存历史文件，再调用摘要模型，两者都成功后才构造新的 `_summarization_event`。任一步失败都会中止当前模型调用，已有的摘要事件保持不变，错误文本不会写进摘要视图。主动压缩的失败边界相同。
 
-修改压缩逻辑时，至少验证低于阈值、确定性压缩后低于同一阈值、进入摘要、通用有界预览、历史写入失败、摘要模型失败、主动压缩 busy 拒绝和模型超限后的摘要流程。应读取消息视图、state update、Workdir 文件或协议结果。
+摘要已归档但最后一次主模型调用失败时，checkpoint 没有摘要事件，这次归档的历史文件也没有被引用。下一次压缩会生成新的历史文件，旧文件留在 `outputs/conversation_history/` 里。不要从相邻 Run 的摘要文件或消息推断当前 Run 的结果。

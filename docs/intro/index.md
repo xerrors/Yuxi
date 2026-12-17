@@ -1,15 +1,12 @@
 # 简介
 
-这里是从零认识和使用 Yuxi 的顺序入口：先了解项目定位和核心概念，再启动一套可用环境，接入模型，最后创建知识库并验证检索质量。完成这一组页面后，你会拥有一套能对话、能检索文档的最小可用实例。
+- [认识 Yuxi](./project-overview.md) 判断是否适用。
+- [快速开始](./quick-start.md) 让智能体创建 `hello.txt`。
+- [配置模型](./model-config.md) 接入模型并通过连接测试。
+- [知识库入门](./knowledge-base.md) 建库，文件 `indexed`，检索带来源。
+- [知识库评估](./evaluation.md) 得到 `recall@K`、`f1@K`。
+- [命令行工具](./cli.md) 接入已有实例，需 Node.js 22 及以上。
+- [公开 Agent API 接入](./agents-api-quickstart.md) 需 `agents` API Key。
 
-| 页面 | 解决的问题 |
-| --- | --- |
-| [认识 Yuxi](./project-overview.md) | Yuxi 适合什么场景，三个核心概念是什么 |
-| [快速开始](./quick-start.md) | 从准备 Cube 执行节点到一套可用开发环境 |
-| [配置模型](./model-config.md) | 接入聊天、嵌入和重排模型 |
-| [知识库入门](./knowledge-base.md) | 创建知识库并让智能体检索文档 |
-| [知识库评估](./evaluation.md) | 量化检索质量，决定是否调整分块或参数 |
-| [命令行工具](./cli.md) | 用 npm CLI 对话、发送附件和查询知识库 |
-| [公开 Agent API 接入](./agents-api-quickstart.md) | 用 cURL 创建会话、提交输入并读取指定轮次的结果 |
-
-第一次使用时按前五页完成环境、模型和知识库验证；已有实例的集成开发者可直接阅读 CLI 或公开 API 教程。智能体字段见[智能体配置](../agents/agents-config.md)，正式环境见[生产部署](../advanced/deployment.md)。
+- [生产部署](../advanced/deployment.md) 上线。
+- [沙盒配置与运维](../advanced/sandbox-operations.md) 配置沙盒。

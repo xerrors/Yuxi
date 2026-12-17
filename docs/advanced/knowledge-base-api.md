@@ -1,44 +1,37 @@
 # 文档导入与查询 API
 
-本页说明如何通过 HTTP 导入文档，以及如何通过 HTTP 或 CLI 查询已经处理的内容。它面向管理员和集成开发者。知识库运行机制见[知识库机制](../mechanisms/knowledge-base.md)，图谱运维见[知识图谱](./knowledge-base-graph.md)。
+Yuxi 的知识库有三类对外入口：管理员用 `/api/knowledge/*` 维护文档，集成方用 `/api/v1/knowledge/tools` 只读查询，外部 MCP 客户端用 `/api/mcp` 调用同一组只读工具（见[知识库 MCP 接入](./knowledge-mcp.md)）。本页说明前两类；运行机制见[知识库机制](../mechanisms/knowledge-base.md)，图谱运维见[知识图谱](./knowledge-base-graph.md)。
 
-## 权限
+前置条件：实例已开启 Knowledge，关闭后路由不注册，请求返回 `404`。导入需要管理员角色，只读查询需要登录 JWT 或 `knowledge`、`full` 级 API Key；完整 Schema 以 `<base-url>/docs` 的 OpenAPI 为准。
 
-外部 MCP 客户端可通过[知识库 MCP 接入](./knowledge-mcp.md)调用本页的五个只读查询工具。
+## 选哪个入口
 
-文档管理接口要求知识库管理权限。原始文件上传接口还要求管理员身份。读取和外部查询接口要求知识库读取权限。
-
-知识库的 `share_config` 使用 version 2，分别保存 `read_scope` 和 `manage_scope`。范围的 `access_level` 可以是 `global`、`department` 或 `user`。范围关系遵循[资源权限的同类型子集规则](../mechanisms/resource-permissions.md#共享资源)。
-
-| 用户 | 读取 | 管理 |
+| 要做的事 | 入口 | 身份 |
 | --- | --- | --- |
-| 管理员所有者 | 有 | 有 |
-| `superadmin` | 有 | 有 |
-| `admin` | 命中读取范围时有 | 同时命中读取与管理范围时有 |
-| `user` | 命中读取范围时有 | 无 |
+| 上传、解析、索引、删除文档 | `/api/knowledge/*` | 管理员角色，且有目标知识库的管理权限 |
+| 读配置、文件列表和原件 | `/api/knowledge/*` | 管理员角色，且有目标知识库的读取权限 |
+| 列出可见知识库 | `GET /api/knowledge/knowledge-bases/accessible` | 已绑定部门的登录用户 |
+| 检索、按行读原文、按文件名找文件 | `/api/v1/knowledge/tools` | 登录 JWT，或 `knowledge`、`full` Key |
 
-前端显示和 Agent 配置只会缩小可见范围，最终授权由后端依赖和 repository/manager 查询执行。
+除 `/accessible` 外，`/api/knowledge/*` 先要求 `admin` 或 `superadmin` 角色，再校验知识库权限。
 
-## 知识库管理
+## 身份与权限
 
-管理资源使用 `/api/knowledge/knowledge-bases`。创建知识库的请求字段为 `name`、`description`、`kb_type` 与该类型需要的配置。更新请求要求 `name` 和 `description`，`llm_model_spec`、`additional_params`、`share_config` 可选。知识库身份使用 `kb_id`。
+`share_config` 使用 version 2，分别保存 `read_scope` 和 `manage_scope`，`access_level` 可以是 `global`、`department` 或 `user`，遵循[资源权限的同类型子集规则](../mechanisms/resource-permissions.md#共享资源)。管理范围超出读取范围、缺少 version 2 或读取范围为空返回 `400`；读到非法配置时后端记录日志并拒绝访问。不传 `share_config` 时读取范围是 `global`，管理范围为空。`superadmin` 和所有者可读可管；`admin` 命中读取范围可读，同时命中读取与管理范围才可管；`user` 只在命中读取范围时可读。权限不足返回 `403`，知识库不存在返回 `404`；最终授权在后端执行，前端和 Agent 配置只缩小可见范围。
 
-更新请求体至少包含：
+API Key 沿用绑定用户的角色和知识库权限：`full` Key 要求绑定用户是 `admin` 或 `superadmin` 且命中该知识库范围，`knowledge` Key 调用管理接口返回 `403`，只能访问五个工具路径和 `/api/mcp`，见[API Key 接入](./api-key-integration.md#权限级别决定可调用的路径)。查询入口按凭据绑定的用户重新解析可见知识库，调用方不能指定别人的身份：凭据缺失或无效返回 `401`，Key 级别不覆盖该路径返回 `403`，用户未绑定部门返回 `400`。
 
-```json
-{
-  "name": "<new-name>",
-  "description": "<new-description>"
-}
+## 导入文档
+
+### 上传原件到暂存区
+
+```http
+POST /api/knowledge/files/upload?kb_id=<kb-id>
 ```
 
-管理员列表与 `/accessible` 可见列表的响应集合字段为 `knowledge_bases`。创建和详情返回知识库对象；更新返回 `message` 与 `knowledge_base`。文档、图谱构建及检索接口位于该资源下，评估资源位于 `/api/evaluation/knowledge-bases/{kb_id}`。完整字段和路由以部署实例的 OpenAPI 为准。
+multipart 字段为 `file`，要求管理员身份，带 `kb_id` 时还要有该知识库的管理权限。单文件上限 100 MB，不支持的扩展名返回 `400`，可用扩展名由 `GET /api/knowledge/files/supported-types` 返回。响应包含 `file_path`、`content_hash`、`size` 和 `filename`，后续导入用 `file_path` 作对象地址、`content_hash` 作内容指纹。
 
-知识库查询、查询参数、示例问题、文档处理提交，以及文件夹创建、重命名、移动和 URL 抓取，有未知异常分支。这些分支使用稳定错误说明。批量操作保留成功数量、失败文件身份与可公开的领域错误。排查内部故障时由管理员查看服务端日志。
-
-## 一体化导入
-
-一体化入口适合一次提交“添加记录 → 解析 → 可选索引”。先把原文件上传到知识库暂存区，取得 `file_path` 和 `content_hash`，再调用：
+### 一体化导入
 
 ```http
 POST /api/knowledge/knowledge-bases/{kb_id}/documents
@@ -47,67 +40,66 @@ Content-Type: application/json
 
 {
   "items": ["<minio-file-url>"],
-  "params": {
-    "content_hashes": {"<minio-file-url>": "<content-hash>"},
-    "auto_index": true
-  }
+  "params": {"content_hashes": {"<minio-file-url>": "<content-hash>"}, "auto_index": true}
 }
 ```
 
-接口返回 `status=queued` 与 `job_id`，表示后台作业已经登记。管理员通过 `GET /api/background-jobs/{job_id}` 观察作业进度，完成后回读文件记录，确认状态为 `parsed` 或 `indexed`。`auto_index=true` 时还需验证目标文件可检索。
+`items` 必须是暂存区里的 MinIO 地址，路径在 `{kb_id}/upload/` 或 `unknown/upload/` 下，每个对象都要在 `params.content_hashes` 给出指纹；`params` 必填，`import_id` 可选，`params.content_type` 只能是 `file`。`params.source_paths` 的键是本次 `items` 里的地址，值是还原目录结构用的相对来源路径，单个对象可用 `params.source_path`；引用本次之外的对象、路径不是相对路径或层级过深返回 `422`。
 
-## 分步导入
+失败状态：知识库不存在返回 `404`，只支持检索时返回 `400`；`items` 为空、含空字符串或非 MinIO 地址，`params` 或 `content_hashes` 不是对象，对象缺少指纹，`content_type` 不是 `file` 返回 `400`；超过 500 个或重复对象、对象不在本知识库暂存区、内容与指纹不一致、`import_id` 超过 128 个字符返回 `422`；相同 `import_id` 配不同请求，或该知识库有排队、运行中的撤销任务返回 `409`。
 
-需要在每个阶段检查结果时，按下面顺序调用：
+响应包含 `import_id`、`status`、`items`、`failed_items`、`added` 和 `failed`，`added` 与 `failed` 是两个数组的长度；`items` 每项带 `index`、`item`、`file_id`、`status` 和 `file_meta`，`failed_items` 每项带 `index`、`item`、`status`、`error` 和 `code`，`error` 是可公开的领域消息。存在待处理文件时响应还带 `job_id`，`status` 为 `queued`，是否全部成功看 `failed`；没有待处理文件时不登记作业，`status` 是 `success`、`partial_failed` 或 `failed`。
 
-1. `POST /api/knowledge/files/upload?kb_id=<kb-id>` 上传原文件，保存 `file_path`、`content_hash` 和 `size`。
-2. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/add` 创建文件记录，请求体为 `{"items":["<file_path>"],"params":{"content_hashes":{"<file_path>":"<content_hash>"}}}`，其中 `file_path` 与 `content_hash` 来自上一步；这一步不解析、不索引。
-3. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/parse`，请求体可以是文件 ID 数组，也可以是 `{"file_ids":[...],"params":{...}}`。回读状态确认 `parsed`。
-4. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/index`，请求体包含 `file_ids` 和可选 `params`。回读状态确认 `indexed`。
+`import_id` 按操作者隔离：相同标识配相同请求重放时返回已保存的响应，配不同请求返回 `409`，不传时由服务按 `items` 生成。重放不重新校验原件，也不补跑 `failed_items`，文件删除后仍返回原响应，要重试失败项需换新的 `import_id`。内容指纹、大小和解析器都相同的未删除文件会被复用并返回已有 `file_id`。
 
-按状态处理整批文件时，使用 `/documents/parse-pending` 和 `/documents/index-pending`。直接提交的文件 ID 数量有限制，大批量导入应使用按状态入口。
+### 分步导入
 
-分块配置通过知识库 `additional_params` 或文档请求 `params` 提供。`chunk_preset_id` 接受 `/api/knowledge/chunk-presets` 返回的策略；未知值或非字符串返回 `400`，不会登记处理作业。缺省、`null` 和空字符串表示默认或继承上层策略。内部别名 `naive` 对应 `general`。有效配置按请求、文件、知识库的顺序覆盖。管理读取保留已持久化的非法配置原值；实际处理时明确失败。管理员通过知识库更新接口或文档参数更新提交有效值修复，文件更新中的空策略与 `null` 配置继续保留已有覆盖值。
+1. 上传原件，保存 `file_path`、`content_hash` 和 `size`。
+2. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/add`，请求体 `{"items":["<file_path>"],"params":{"content_hashes":{"<file_path>":"<content-hash>"}}}`：只创建文件记录，不解析、不索引、不登记作业，校验与一体化入口相同，不检查撤销任务冲突。
+3. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/parse`，请求体是文件 ID 数组或 `{"file_ids":[...],"params":{...}}`，完成后回读文件状态确认是 `parsed`。
+4. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/index`，请求体含 `file_ids` 和可选 `params`，完成后回读文件状态确认是 `indexed`。
 
-URL 导入需要管理员身份和目标知识库的管理权限。先调用 `POST /api/knowledge/files/fetch-url`，通过 URL 白名单校验并得到对象地址，再进入导入流程。白名单配置与抓取器的 SSRF 防护、重定向和大小限制由[文档处理与 OCR](./document-processing.md#从-url-导入网页)拥有。不要把 `content_type=url` 直接传给文档导入接口。
+`parse` 和 `index` 单次最多 1000 个文件 ID，超出返回 `400`，都会登记作业并返回 `job_id`；有排队或运行中的撤销任务时返回 `409`。按状态处理整批文件用 `/documents/parse-pending` 和 `/documents/index-pending`：待解析状态是 `uploaded`，待入库状态是 `parsed` 和 `error_indexing`，没有待处理文件时返回 `queued_count: 0` 且不登记作业，已有同类任务在执行时复用该作业。
 
-上传入口会检查内容哈希，但数据库没有内容哈希唯一约束。并发请求仍可能产生重复记录；`/documents/add` 和一体化入口会保存调用方提供的哈希，不会替调用方再次完成幂等去重。
-
-后台作业由 PostgreSQL 的 `BackgroundJobRecord`（`background_jobs` 表）保存登记、执行租约、进度和终态。作业的 `success` 表示 worker 已完成编排，文件状态与内容仍由知识库保存；最终结论按[知识库机制](../mechanisms/knowledge-base.md#文档状态机)回读文件状态，并在需要时核对 MinIO、chunk 和向量索引。完整请求 Schema 和错误响应以部署实例的 Swagger 页面为准：`<base-url>/docs`。
-
-## 飞书只读连接配置
-
-管理员在新建知识库时选择“飞书”，填写 `feishu_user_token` 与 `feishu_space_id`。空间 ID 是飞书知识库设置页面 URL 中的数字标识。用户 token 需要具备 `wiki:wiki:readonly`、`docx:document:readonly` 权限，且其代表的用户可阅读目标知识库和文档。获取测试 token 可使用飞书开放平台 API 调试台；生产使用者需自行管理凭证有效期。知识库链接和 App Secret 均不能代替搜索所需的用户 token。[飞书 Wiki 搜索](https://open.feishu.cn/document/server-docs/docs/wiki-v2/search_wiki)、[新版文档正文接口](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/raw_content)
-
-创建请求的 `kb_type` 为 `feishu`，`additional_params` 只需上述两个连接参数，不需要嵌入模型。共享权限决定哪些 Yuxi 用户可以使用此连接。配置响应省略 token；更新时不提交 token 则保留原值，过期后在知识库“配置”中填入新的 token。
-
-搜索关键词长度为 1–50 个字符，查询配置 `final_top_k` 限制返回 1–50 篇文档。结果 `content` 是文档标题，`metadata.result_type` 为 `document`，不含伪造的向量分数。结果 `file_id` 是 Wiki 节点标识，可交给 `open_kb_document` 分页读取实时正文；读取按行返回纯文本，不包含图片和附件。用户可通过 Web 检索结果的文档标题打开正文。
-
-连接器使用飞书中国版固定 API 地址。跨空间、快捷方式和非 Docx 类型读取明确拒绝。搜索候选出现后资源被删除、撤权或 token 失效时，阅读会报错，已有搜索结果不构成访问授权。在线连接的能力与边界见[知识库机制](../mechanisms/knowledge-base.md#能力边界)。
+`GET /api/background-jobs/{job_id}` 要求管理员身份，`success` 只表示 worker 已完成编排，最终结论按[知识库机制](../mechanisms/knowledge-base.md#文档状态机)回读文件状态。`chunk_preset_id` 取值来自 `GET /api/knowledge/chunk-presets`，未知值或非字符串返回 `400` 且不登记作业。`POST /api/knowledge/files/fetch-url` 经 URL 白名单校验后返回 `file_path`、`content_hash`、`size` 和 `final_url`，白名单与 SSRF 防护见[文档处理与 OCR](./document-processing.md#从-url-导入网页)；`content_type=url` 直接传给文档导入接口会返回 `400`。
 
 ## 外部查询接口
 
-普通登录用户 JWT、`full` Key 或 `knowledge` 级 API Key 通过 `/api/v1/knowledge/tools` 查询绑定用户有读取权限的知识库。Agent 工具、CLI 与这些 HTTP 入口共用 `yuxi.modules.knowledge.services.tools`。API 根据 JWT 或 Key 绑定的用户重新解析知识库读取权限，调用方不能指定别人的用户身份。管理、上传等接口使用 `/api/knowledge/*`。
+五个只读工具位于 `/api/v1/knowledge/tools`，与 Agent 工具和 CLI 共用 `yuxi.modules.knowledge.services.tools`。
 
-| 方法 | 路径 | 请求体或结果 |
-| --- | --- | --- |
-| `GET` | `/api/v1/knowledge/tools/list_kbs` | 返回可见知识库数组 |
-| `POST` | `/api/v1/knowledge/tools/query_kb` | `{"kb_id":"ID","query_text":"关键词","file_name":null}` |
-| `POST` | `/api/v1/knowledge/tools/open_kb_document` | `{"kb_id":"ID","file_id":"ID","line":1}` |
-| `POST` | `/api/v1/knowledge/tools/find_kb_document` | `{"kb_id":"ID","file_id":"ID","patterns":["词"]}` |
-| `POST` | `/api/v1/knowledge/tools/search_file` | `{"kb_id":"ID","query":"文件名","offset":0,"limit":300}` |
+| 方法 | 路径 | 请求体 | 结果 |
+| --- | --- | --- | --- |
+| `GET` | `/list_kbs` | 无 | 可见知识库数组，每项含 `kb_id`、`name`、`description` |
+| `POST` | `/query_kb` | `kb_id`、`query_text`，可选 `file_name` | `kb_id` 与 `results` |
+| `POST` | `/open_kb_document` | `kb_id`、`file_id`，可选 `line`、`offset`、`window_size` | 带行号的正文窗口 |
+| `POST` | `/find_kb_document` | `kb_id`、`file_id`、`patterns`，可选 `use_regex`、`case_sensitive`、`max_windows`、`window_size` | `match_mode`、`total_matches` 和 `windows` |
+| `POST` | `/search_file` | `kb_id`、`kb_name`、`query` 至少一个，可选 `offset`、`limit` | `files`、`total`、`offset`、`limit`、`has_more` |
 
-`search_file` 至少需要 `kb_id`、`kb_name` 或 `query`，查询词只匹配文件名。指定知识库时可省略查询词以列出文件；同时传 ID 与名称时需同时匹配。`open_kb_document` 默认读取 1800 行，`window_size` 最大 2000；`find_kb_document` 返回匹配窗口。不可见资源返回 `404`；业务条件不满足时返回 `400`，请求体字段缺失或数值越界时返回 `422`。原件下载由知识库管理文件接口提供，沿用资源权限校验。
+默认值与范围：`open_kb_document` 的 `line` 不小于 1 且优先于 `offset`，`offset` 不小于 0，`window_size` 默认 1800、范围 1–2000；`find_kb_document` 的 `use_regex`、`case_sensitive` 默认 `false`，`max_windows` 默认 5、范围 1–20，`window_size` 默认 80、范围 1–200；`search_file` 的 `offset` 默认 0，`limit` 默认 300、范围 1–5000。
 
-Dify 和 Notion 只提供外部检索能力。它们不支持 Yuxi 的文档上传、解析、索引和全文打开；调用不支持的接口时，服务会明确返回错误。
+- `search_file` 的 `query` 只匹配文件名，指定知识库时可以不带查询词直接列出文件，同时传 `kb_id` 和 `kb_name` 时两者都要匹配。
+- `open_kb_document` 返回 `start_line`、`end_line`、`total_lines`、`offset`、`window_size`、`has_more_before`、`has_more_after` 和 `next_offset`，长文用 `next_offset` 继续并省略 `line`，窗口受字节上限约束，可能短于请求行数。`find_kb_document` 默认按字面关键词匹配且不区分大小写，`use_regex=true` 才用正则，无效正则返回 `400`。每条检索结果包含 `id`、`kb_id`、`file_id`、`content` 和 `metadata`，分数、高亮和原文行号在 `metadata` 中。
+
+| 状态 | 含义 |
+| --- | --- |
+| `401` | 缺少或无效凭据 |
+| `403` | Key 的权限级别不覆盖该路径 |
+| `400` | 业务条件不满足，例如缺少查询词或 pattern、知识库不支持文件操作、无效正则、文件还没有解析后的正文 |
+| `404` | 知识库或文件不存在、当前不可见 |
+| `422` | 请求体字段缺失、类型不符或数值越界 |
+| `413` | 单行超过正文窗口字节上限 |
+
+原件下载用 `GET /api/knowledge/knowledge-bases/{kb_id}/documents/{doc_id}/download`，沿用管理员角色和读取权限校验。Dify 和 Notion 只支持 `query_kb`，飞书还支持 `open_kb_document`，其余工具对它们返回 `400`。
+
+## 飞书只读连接配置
+
+管理员新建知识库时选择“飞书”，`kb_type` 为 `feishu`，`additional_params` 填 `feishu_user_token` 与 `feishu_space_id`，不需要嵌入模型。空间 ID 是飞书知识库设置页面 URL 中的数字标识，非数字会被拒绝；token 不能包含空白字符，需要 `wiki:wiki:readonly`、`docx:document:readonly` 权限，且其代表的用户可阅读目标知识库和文档。共享权限决定哪些 Yuxi 用户可以使用此连接；配置响应省略 token，更新时不提交 token 则保留原值，过期后在知识库“配置”中填入新 token。参考[飞书 Wiki 搜索](https://open.feishu.cn/document/server-docs/docs/wiki-v2/search_wiki)和[新版文档正文接口](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/raw_content)。
+
+搜索关键词 1–50 个字符，超出返回 `400`；`final_top_k` 返回 1–50 篇文档，默认 10。结果 `content` 是文档标题，`metadata.result_type` 为 `document`，`file_id` 是 Wiki 节点标识，可交给 `open_kb_document` 按行分页读取实时正文，不含图片和附件。跨空间、快捷方式和非 Docx 类型读取会被拒绝；资源被删除、撤权或 token 失效后阅读报错，已有搜索结果不构成访问授权；飞书侧请求失败返回 `502`。能力边界见[知识库机制](../mechanisms/knowledge-base.md#能力边界)。
 
 ## Milvus 文本检索参数
 
-`query_kb` 接收 `kb_id`、`query_text` 和可选的 `file_name`，使用知识库保存的默认检索配置。单次公共检索不接受 `options` 覆盖。具有管理权限的调用方可通过 `PUT /api/knowledge/knowledge-bases/{kb_id}/query-params` 保存默认值。检索测试页面默认使用已保存配置，与 Agent 共用 `retrieve`；管理侧 `query-test` 省略 `meta` 或传入 `{}` 时也使用保存配置。显式传入非空 `meta` 表示单次测试覆盖，须通过参数声明和文件所属库校验，不修改保存配置。
-
-管理侧 `/query-test` 返回标准片段列表，`/query` 将同一列表包在 `result` 中。片段的 `kb_id`、`file_id`、`id`、`content` 与 MCP 对应结果一致；分数、高亮和原文行号保存在 `metadata` 中。来源侧栏可以展开文件的检索片段，具备全文读取能力的片段可打开所属库的原文并定位行号；缺少行号时从文档开头读取，仅支持检索的外部库保留片段预览。
-
-保存 Milvus 检索配置的请求体示例：
+公共 `query_kb` 使用知识库保存的默认检索配置，只接受 `file_name` 过滤。有管理权限的调用方用 `PUT /api/knowledge/knowledge-bases/{kb_id}/query-params` 保存默认值，接口按字段合并保存且不校验类型，`GET` 同一路径返回参数声明并把已保存的值填进 `default`。管理侧 `POST /query-test` 和 `POST /query` 省略 `meta` 或传 `{}` 时使用保存的配置；显式传入非空 `meta` 是单次覆盖，按键的声明校验类型和范围，`file_ids` 还要属于目标知识库，且不修改保存的配置。
 
 ```json
 {
@@ -119,34 +111,12 @@ Dify 和 Notion 只提供外部检索能力。它们不支持 Yuxi 的文档上�
 }
 ```
 
-`search_mode` 支持 `vector`、`keyword`、`hybrid`，默认 `vector`。三个文本条件默认为空字符串。必含与排除条件以空白分隔，逐项使用分词匹配，短语使用分词后的连续词序匹配。它们与 `file_name` 一起约束向量、BM25 和图谱候选。中文使用同一中文 analyzer，词项过滤不等同于字面子串搜索。文本条件要求字符串，高亮开关要求布尔值。
+`search_mode` 支持 `vector`、`keyword`、`hybrid`，默认 `vector`，三个文本条件默认为空字符串。必含与排除条件以空白分隔，每个词项用 `TEXT_MATCH` 判断，完整短语用不允许间隔词项的 `PHRASE_MATCH` 判断，三者与 `file_name`、`file_ids` 一起组成过滤表达式；正文字段使用 Milvus 中文 analyzer，词项过滤按分词结果判断，不等同于字面子串搜索。
 
-`highlight_results` 默认为 `true`。每个片段保留完整 `content`，外部结果在 `results[i].metadata.highlights` 返回文字段数组，段内为 `{"text":"命中词","matched":true}`。消费方按普通文字渲染；BM25 查询词和正向筛选词可以高亮，只有向量语义查询时显示完整正文。
+`highlight_results` 默认为 `true`，设为 `false` 时不返回 `highlights`；外部结果在 `results[i].metadata.highlights` 返回 `{"text":"命中词","matched":true}` 形式的文字段数组，排除词不高亮。`metadata.score_type` 标识 `cosine`、`bm25`、`hybrid` 或图谱融合的 `fusion`，`metadata.score` 是该类型的分数，`metadata.rerank_score` 是可选的重排分数；只有纯向量检索按 `similarity_threshold` 过滤，重排调用失败时按原分数排序并记录日志，不中断检索。
 
-外部结果的 `metadata.score_type` 标识 `cosine`、`bm25`、`hybrid` 或图谱融合的 `fusion`，`metadata.score` 保存该类型的原始分数；`metadata.rerank_score` 是可选重排分数。纯向量检索使用 `similarity_threshold`，BM25 与融合分数不按余弦阈值过滤。检索测试页面传入的 `meta` 使用相同参数，其原始片段响应在顶层返回这些字段；非法参数返回 `400`，执行失败返回 `500`，不会投影为空结果。
+`meta` 含未知键、类型不符、超出范围或 `file_ids` 不属于该知识库时，`query-test` 与公共工具返回 `422`；保存的配置非法时 `query-test` 返回 `400`、`/query` 返回 `500`；执行失败都返回 `500`，失败不会当作空结果返回。`file_name` 不超过 200 个字符，`file_ids` 最多 10000 个且标识不含空白、长度不超过 64，其他字符串参数不超过 500 个字符。片段的 `metadata` 带 `chunk_index`、`start_line` 和 `end_line`，行号从 1 开始且包含首尾行，历史未重新索引的片段为 `null`；行号来源见[知识库存储机制](../mechanisms/knowledge-base.md#各存储负责什么)。
 
-Milvus 片段的 `metadata` 包含 `chunk_index`、`start_line` 和 `end_line`。Agent、Public `query_kb` 与检索测试读取同一份入库行号，可结合 `file_id` 定位完整解析文本。行号从 1 开始且包含首尾行；历史未重新索引的片段为 `null`。行号来源与重写内容的范围规则见[知识库存储机制](../mechanisms/knowledge-base.md#各存储负责什么)。Dify、Notion 的定位字段由提供方返回。
+## 验证
 
-## CLI
-
-先按[命令行工具](../intro/cli.md)完成登录：
-
-```bash
-yuxi kb list
-yuxi kb files --kb-id <kb-id> --query handbook
-yuxi kb query --kb-id <kb-id> "如何申请年假？"
-yuxi kb open --kb-id <kb-id> --file-id <file-id>
-yuxi kb find --kb-id <kb-id> --file-id <file-id> --pattern "年假"
-```
-
-npm CLI 的 `kb` 命令使用 Public 工具接口读取知识库，不提供文件上传、解析或向量入库。管理端上传和处理流程见[知识库入门](../intro/knowledge-base.md)。
-
-## 验证入口
-
-- [知识库路由](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/api/routers/knowledge/management.py)
-- [Public 工具路由](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/api/routers/public_v1/knowledge.py)
-- [知识库权限解析](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/identity/permissions/resource_permission.py)
-- [知识库 HTTP integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_knowledge_router.py)
-- [Public 工具 integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_public_knowledge_tools.py)
-
-修改导入、权限或查询接口时，运行真实 HTTP integration，并从 PostgreSQL、MinIO、Milvus 或 Neo4j 回读最终结果。
+修改导入、权限或查询接口时运行真实 HTTP integration，并从 PostgreSQL、MinIO、Milvus 或 Neo4j 回读最终结果：[知识库 HTTP integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_knowledge_router.py)、[Public 工具 integration](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_public_knowledge_tools.py)。

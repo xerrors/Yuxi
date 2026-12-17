@@ -1,19 +1,10 @@
 # 自定义品牌信息
 
-Yuxi 的品牌配置分为两部分：后端读取的站点信息，以及前端源码中的主题样式。前者可以通过 YAML 文件替换名称、Logo 和协议链接；后者需要修改前端资源。
+品牌信息分两个配置面：站点信息由后端从 YAML 读取，主题色和图标改前端 CSS 变量。
 
-## 配置站点信息
+## 站点信息写在哪里
 
-### 1. 创建本地配置
-
-复制模板。`info.local.yaml` 通常是本地未跟踪文件。如果目标文件已经存在，不要覆盖它，直接编辑或先备份：
-
-```bash
-cp -n backend/yuxi/modules/system/static/info.template.yaml \
-  backend/yuxi/modules/system/static/info.local.yaml
-```
-
-在 `info.local.yaml` 中修改：
+后端只读一个 YAML，来源不合并：设置 `YUXI_BRAND_FILE_PATH` 就只读这个路径，否则读 `info.local.yaml`，文件不存在时回退 `info.template.yaml`。`info.local.yaml` 被 `.gitignore` 忽略，没有就复制同目录的 `info.template.yaml`。
 
 ```yaml
 branding:
@@ -21,62 +12,38 @@ branding:
   logo: "/logo.svg"
   title: "让团队知识更容易被使用"
   login_bg: ""
-
 footer:
   copyright: "© Example App"
   user_agreement_url: "/protocols/user-agreement.template.html"
   privacy_policy_url: "/protocols/privacy-policy.template.html"
 ```
 
-产品名称和 Logo 统一由 `branding.name`、`branding.logo` 拥有，首页、登录页和侧栏共用这两个字段。`title` 用于首页主标题。`login_bg` 留空时，登录页左侧显示内置静态长城插画，明暗随主题切换。填写图片地址时，左侧使用该图片；历史默认地址 `/login-bg.jpg` 无法加载时使用内置图，路径下已有的自定义图片仍会显示。页面直接读取 `branding`，名称填写最终产品名称；`organization`、`avatar`、`subtitle` 和 `subtitles` 不属于当前品牌字段。
+前端只读这七个键，其他键不生效；`{{YUXI_VERSION}}` 读取时替换成当前版本。图片和协议页面放在 `frontend/public` 下，路径从站点根写起。
 
-图片和协议页面放在 `frontend/public` 下，路径从网站根目录开始写，例如 `/logo.svg`。Compose 中 API 的工作目录是 `/app`，因此默认配置路径可以写成：
+留空时：首页名称为空，登录页和侧栏显示 `Yuxi`；登录页不显示 Logo；首页不显示标题；页脚显示 `All rights reserved`。首页主标题按第一个全角逗号分成两行。`login_bg` 留空或填 `/login-bg.jpg` 且加载失败时用内置长城插画，其他地址加载失败会显示加载失败的图片。
 
-```bash
-YUXI_BRAND_FILE_PATH=yuxi/modules/system/static/info.local.yaml
-```
+协议链接都有值时，登录页和初始化页显示勾选项；用户没勾选，密码登录、OIDC 登录和创建管理员都会被拒绝；任一为空就不显示。模板在 `frontend/public/protocols/`，上线前让法务审核。
 
-也可以在环境文件中指定 API 容器内的绝对路径，并通过 Compose 只读挂载该文件。路径不存在时读取 `info.template.yaml`，两个 YAML 文件不合并；YAML 读取或解析失败时接口返回空配置。修改后既要核对 `/api/system/info` 的实际字段，也要刷新页面检查名称、图片和协议链接。
+`YUXI_BRAND_FILE_PATH` 写 API 进程能看到的路径，相对路径按工作目录解析；开发 Compose 和生产镜像的工作目录都是 `/app`，`backend/yuxi` 对应 `/app/yuxi`。
 
-### 2. 重新加载
+## 让改动生效
 
-品牌接口每次请求读取 YAML。开发环境的 API 直接挂载 `backend/yuxi`，修改 YAML 后刷新浏览器页面即可读取新配置。前端在同一个页面会话内缓存已成功读取的品牌信息。
+API 每次处理 `/api/system/info` 都重新读文件，不用重启；前端一个页面会话只请求一次，要刷新整页才重新读取。开发环境改完刷新即可。
 
-生产 Compose 不挂载仓库源码，品牌 YAML 会在构建 API 镜像时复制进去。修改 `backend/yuxi/modules/system/static/info.local.yaml` 后，需要重新构建并创建 API/worker 容器：
+生产环境的 YAML 复制进 API 镜像，改完要重新构建并重建 api；改 `YUXI_BRAND_FILE_PATH` 同样要重建，`docker compose restart` 不更新容器环境：
 
 ```bash
-docker compose --env-file .env.prod -f docker-compose.prod.yml \
-  up -d --build --force-recreate api worker
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build --force-recreate api
 ```
 
-如果使用仓库之外的品牌文件，需要在 Compose 覆盖配置中把它只读挂载到 API 容器，并让 `YUXI_BRAND_FILE_PATH` 指向容器内路径。修改该环境变量后同样要重新创建容器。页面会通过公开的 `/api/system/info` 读取站点信息，版本占位符 `{{YUXI_VERSION}}` 由 API 替换为当前版本。
+Logo、协议页面和登录背景图由 Web 镜像提供，改完用同样的 Compose 参数执行 `up -d --build frontend`。
 
-## 登录协议
+## 核对结果
 
-`footer.user_agreement_url` 和 `footer.privacy_policy_url` 同时有值，登录和初始化页面显示协议勾选项；任一链接为空时，不显示勾选项。用户未勾选时，登录或初始化会被页面拦截并提示先同意协议。
+`GET /api/system/info` 无需认证，返回 YAML 解析结果；端口由 `YUXI_API_PORT` 决定，开发 5050，生产 6050 且只监听本机：`curl http://localhost:5050/api/system/info`。确认后刷新页面，核对首页和登录页的名称、Logo、标题、页脚与协议勾选项；登录页页脚版权由产品名称和当前年份生成，不读 `footer.copyright`。
 
-仓库提供了两个模板：
+解析失败时接口返回空配置，页面退回 `Yuxi` 和 `All rights reserved`，协议勾选项消失；API 日志里有 `Failed to load info config`。
 
-- `frontend/public/protocols/user-agreement.template.html`
-- `frontend/public/protocols/privacy-policy.template.html`
+## 主题样式
 
-可以直接替换模板内容和其中的 `{{ORG_NAME}}`、`{{PRODUCT_NAME}}`、`{{EFFECTIVE_DATE}}` 等占位符，也可以把配置指向自定义的站内或外部页面。正式上线前请让法务审核协议文本。
-
-## 修改主题样式
-
-主题色变量位于：
-
-- `frontend/src/assets/css/base.css`：浅色模式；
-- `frontend/src/assets/css/base.dark.css`：暗色模式；
-- `frontend/src/shared/model/theme.js`：主题选择器的默认配置。
-
-优先修改已有 CSS 变量，不要在组件中散落新的硬编码颜色。当前主题的主要变量包括 `--main-1000`、`--main-900` 和 `--main-color`。`frontend/src/shared/model/theme.js` 的 `colorPrimary` 在运行时读取 `--main-color`，因此调整 `base.css` 与 `base.dark.css` 中的 `--main-color` 与 `--main-*` 色阶即可，不需要再修改 `theme.js`。`--main-color` 在浅色模式下引用 `--main-700`，暗色模式单独定义该值。hover、active、link 和 focus 等 token 还使用 `--main-600`、`--main-800`、`--main-900` 和 `--main-100`，需要一起保持一致。新增颜色时，同时检查浅色、暗色、hover、focus、禁用和错误状态的对比度。
-
-开发环境会通过 Vite 热更新样式；生产环境需要重新构建 Web 镜像：
-
-```bash
-docker compose -f docker-compose.prod.yml --env-file .env.prod \
-  up -d --build frontend
-```
-
-品牌 YAML、主题颜色和图标属于不同配置面。YAML 影响站点信息接口，CSS 和 `theme.js` 影响前端资源。修改其中一项不会自动改动另一项。
+主题色改 `frontend/src/assets/css/base.css`（浅色）和 `base.dark.css`（暗色）里的 `--main-color` 与 `--main-*` 色阶，`frontend/src/shared/model/theme.js` 运行时读 `--main-color`，不用改；换色后检查各状态的对比度。生产环境重新构建 Web 镜像，命令见[让改动生效](#让改动生效)。

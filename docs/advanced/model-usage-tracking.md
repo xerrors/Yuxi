@@ -1,24 +1,28 @@
 # 按用户统计模型用量
 
-面向需要在 Yuxi 之外按用户计量模型用量的网关开发者或平台管理员。开启后，智能体对话产生的聊天模型请求会携带带 HMAC 签名的用户标识请求头，外部网关或供应商网关验签后即可把用量归属到具体用户。开关位于供应商的编辑或新增表单，名称为「请求携带用户 ID」，默认关闭，只对开启它的供应商生效。
+本页面向网关开发者或平台管理员。开启后，智能体对话的聊天模型请求会附加带 HMAC 签名的用户标识请求头，外部或供应商网关验签后即可把用量记到用户名下。开关在供应商新增或编辑表单的「请求携带用户 ID」，默认关闭，只对开启它的供应商生效。
+
+## 哪些请求会带这个头
+
+开启开关的供应商，其聊天模型请求都带头：智能体主模型的每次调用（含工具调用后的续答），以及上下文摘要、会话标题生成、回答来源标注等附属调用。
+
+嵌入和重排模型不带头；由 `select_model` 装配的后台任务（知识库抽取、样本问题生成、知识库评测）也不带头，其用量按系统 API Key 计量。
+
+走 Agents Public API 的会话签该会话的资源用户 UID：产品 JWT 和未绑定 APP 的 Key 签调用者本人，绑定 APP 的 Key 签 `X-End-User-Id` 对应的终端用户，缺省时是该 APP 的默认终端用户，规则见[身份与作用域](./agents-public-api.md#身份与作用域)。
+
+网关按 UID 记下的用量因此多于 Dashboard：Dashboard 只累加主 Agent 的模型调用；网关收到但 Yuxi 未成功返回的重试请求也按新请求计量。Yuxi 不写费用字段，账单以供应商或网关为准，估算与黑名单口径见[Token 用量](../agents/middleware.md#token-用量)。
 
 ## 开启前提
 
-在 API/worker 共同读取的 `.env`（开发）或 `.env.prod`（生产）中放置一把专用随机密钥。先生成值：
-
-```bash
-openssl rand -hex 32
-```
-
-再把输出写入环境文件：
+用 `openssl rand -hex 32` 生成值，写入 API 和 worker 共同读取的 `.env`（开发）或 `.env.prod`（生产）：
 
 ```dotenv
 YUXI_UID_SIGNATURE_SECRET=<generated-hex-value>
 ```
 
-不要复用 `JWT_SECRET_KEY` 等认证密钥：签名密钥与认证密钥的暴露面不同，混用会让一处泄漏同时放大为两类风险。保存供应商配置时，Yuxi 会校验该变量是否已配置，未配置则拒绝保存并提示配置方法；密钥只从这同一个固定变量读取，不写入数据库。修改容器环境变量后需要重建 API 和 worker，操作见[生产部署](./deployment.md)。
+密钥只从这一个固定变量读取，不写入数据库，同一实例内所有开启该开关的供应商共用；不要复用 `JWT_SECRET_KEY` 等认证密钥，混用后一处泄漏会同时放大两类风险。保存供应商配置时缺少该变量会拒绝保存并提示配置方法；改过容器环境变量后需重新创建 API 和 worker，见[生产部署](./deployment.md)。
 
-开启开关即表示该供应商的请求会携带用户 UID，请确认供应商或中间网关接受这个额外请求头。该头只覆盖 OpenAI 兼容与 Anthropic 供应商；Gemini 不支持此请求头，Yuxi 会禁用该选项并拒绝通过管理 API 开启。知识库抽取、评测等后台系统任务不携带该头，这些用量按系统 API Key 计量。
+该头只覆盖 OpenAI 兼容与 Anthropic 供应商的聊天模型，Gemini 不支持，Yuxi 会禁用该选项并拒绝通过管理 API 开启。打开开关前先确认供应商或中间网关接受这个额外请求头。
 
 ## 请求头与签名
 
@@ -30,11 +34,13 @@ Yuxi 对 `uid=<uid>\nts=<unix 时间戳>` 计算 HMAC-SHA256，随请求附加�
 | `x-yuxi-uid-ts` | 签名时的 Unix 时间戳（秒） |
 | `x-yuxi-uid-sig` | `base64(HMAC-SHA256(密钥, "uid=<uid>\nts=<ts>"))` |
 
-时间戳与签名按请求现算，不在加载模型时固定。长对话中每轮模型请求（包括工具调用后的下一轮、稍后触发的上下文摘要、网络重试后的重发）都会重新生成时间戳并重新签名，因此不会因为一轮任务跨越时间窗口而被网关按重放拒绝。
+每次发送都现算时间戳和签名，一轮任务里的每次模型请求以及重试中间件重新发起的请求都会重新签名。
+
+重试在网关侧是独立请求，签名里没有请求标识，网关每收到一次就记一次，已转发的尝试还可能产生实际用量；Yuxi 只在模型调用成功返回后累计 Run 用量。网关要避免重复计量，需在协议里加入每请求唯一的标识并自行去重。
 
 ## 网关侧验签
 
-网关按请求使用的 API Key 查找对应密钥，校验时间戳窗口后重算比对：
+网关按请求使用的 API Key 找到对应密钥，校验时间戳窗口后重算比对，超出窗口（示例 ±300 秒）即拒绝：
 
 ```python
 import base64, hashlib, hmac
@@ -44,7 +50,7 @@ def verify(secret: str, uid: str, ts: str, sig: str, *, now: int, window: int = 
         issued_at = int(ts)
     except (TypeError, ValueError):
         return False
-    if abs(now - issued_at) > window:  # 限制签名可重用的时间窗口
+    if abs(now - issued_at) > window:
         return False
     expected = base64.b64encode(
         hmac.new(secret.encode(), f"uid={uid}\nts={ts}".encode(), hashlib.sha256).digest()
@@ -52,32 +58,13 @@ def verify(secret: str, uid: str, ts: str, sig: str, *, now: int, window: int = 
     return hmac.compare_digest(expected, sig)
 ```
 
-窗口（示例为 ±300 秒）之外的请求会被拒绝。理解这个签名能证明什么、不能证明什么，是正确接入的前提。签名证明「产出方持有共享密钥且 uid 未被篡改」，不能阻止本就持有密钥的 Yuxi 管理员伪造；当前签名只覆盖 UID 和时间戳，没有每请求唯一 nonce，捕获到的签名头仍可在有效窗口内重复使用，因此这不是严格的一次性防重放机制。若业务要求阻止窗口内重放，网关协议还需加入每请求唯一 nonce/请求标识并原子去重。
+签名能证明产出方持有共享密钥、uid 未被篡改；持有密钥的 Yuxi 管理员仍可伪造身份。签名只覆盖 UID 和时间戳，没有 nonce，被截获的头在窗口内可重复使用。
 
-签名密钥固定读取 `YUXI_UID_SIGNATURE_SECRET`，供应商配置只保存是否启用该头，不接受其他环境变量名。同一 Yuxi 实例的所有已签名供应商共用这把密钥。保存后若某个 API/worker 缺少该变量，模型发送边界会直接报错；所有实际发送请求的副本都需配置一致。
+Provider 或网关需在自有安全配置中保存同一把密钥，按接入的 API Key 映射到对应实例的签名密钥，验签成功后才把 UID 写入用量记录；反向代理必须在移除或重写自定义请求头之前完成验签。未经验签的 `x-yuxi-uid` 不能用作配额或计费身份。
 
-## Provider / 网关侧接入
+## 失败与核对
 
-负责计量的 Provider 或网关需要在自有安全配置中保存与 Yuxi API、worker 相同的 `YUXI_UID_SIGNATURE_SECRET`，并在接收请求时读取 `x-yuxi-uid`、`x-yuxi-uid-ts` 和 `x-yuxi-uid-sig`。按接入该网关的 API Key 找到对应的 Yuxi 签名密钥，使用上面的 `verify()` 校验时间戳窗口和 HMAC。只有验证成功后，才把 UID 作为已验证身份写入用量记录。
-
-```python
-import time
-from fastapi import HTTPException, Request
-
-
-def verified_yuxi_uid(request: Request) -> str:
-    uid = request.headers.get("x-yuxi-uid", "")
-    ts = request.headers.get("x-yuxi-uid-ts", "")
-    sig = request.headers.get("x-yuxi-uid-sig", "")
-    secret = secret_for_api_key(request.headers.get("authorization", ""))
-    if not uid or not verify(secret, uid, ts, sig, now=int(time.time())):
-        raise HTTPException(status_code=401, detail="invalid Yuxi user signature")
-    return uid
-
-
-record_usage(verified_uid=verified_yuxi_uid(request))
-```
-
-示例中的 `secret_for_api_key()` 应由网关实现：先完成 API Key 认证，再把该 Key 映射到对应 Yuxi 实例的签名密钥；单实例部署可直接读取该实例的安全配置。Provider 前的反向代理必须在移除或重写自定义请求头前完成验签。若目标 Provider 不保留或不接受这些请求头，应在它前面部署能读取并验证请求头的网关，或关闭该 Provider 的「请求携带用户 ID」开关。不能把未验签的 `x-yuxi-uid` 用作配额或计费身份。
-
-供应商卡片会显示当前是否开启该开关，便于核对实例的计量范围。
+- **保存被拒绝**：缺少 `YUXI_UID_SIGNATURE_SECRET` 或供应商类型是 Gemini 时返回 `400`；开关值不是布尔值时返回 `422`。
+- **运行时缺少密钥**：构图和每次发送都会检查，读不到就报错，请求不会发出；所有发送请求的 API 和 worker 副本配置必须一致。
+- **网关按窗口拒绝**：时间戳取自发出请求的主机时钟，窗口按网关时钟判断；被拒请求的 `x-yuxi-uid-ts` 与到达时间相减，差值稳定且超过窗口即为时钟偏差，同步两边时钟。
+- **核对开关状态**：界面只有供应商表单里的开关；`GET /api/system/model-providers` 返回每个供应商的 `include_user_uid`。

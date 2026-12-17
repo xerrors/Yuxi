@@ -1,90 +1,36 @@
 # 认识 Yuxi
 
-Yuxi（语析）是一个可私有部署的知识智能体平台。它把知识库检索、知识图谱和智能体编排放在同一个工作区里，工具调用和文件产物也在其中，适合需要自己管理数据、模型和团队权限的组织。
+Yuxi（语析）是可私有部署的知识智能体平台。知识库检索、知识图谱和智能体编排都在同一个工作区里完成，文件产物也在其中。只需要单文档聊天时，Yuxi 的能力会偏多。
 
-## Yuxi 适合什么场景
+## 用内部资料回答问题
 
-Yuxi 适合下面几类工作：
+Milvus 知识库支持上传、解析、分块和索引，提供向量、关键词和混合检索。引用保留文件身份和行范围，可回到来源核对，见[知识库机制](../mechanisms/knowledge-base.md#各存储负责什么)。检索质量用[知识库评估](./evaluation.md)量化，不代替人工验收。
 
-- 用企业内部资料搭建带来源的问答和检索应用。
-- 让智能体调用搜索、MCP、Skills、会话协作和沙盒工具，完成多步骤任务。
-- 对知识库的检索质量和智能体的任务表现进行评估。
-- 在用户、部门和管理员之间划分知识库、智能体和扩展能力的访问范围。
+飞书、Dify、Notion 是只读连接器，按管理员配置的凭据在线查询，不同步源文档。飞书可搜索指定知识空间并在线阅读受支持的新版普通文档；Dify 和 Notion 只提供检索。
 
-如果只需要一个不带权限和文件操作的单文档聊天页面，Yuxi 的能力会偏多。
+知识图谱只支持 Milvus 知识库；智能体只能选择当前用户有权限的知识库，见[知识图谱](../advanced/knowledge-base-graph.md)。
 
-## 三个核心概念
+## 让智能体完成多步骤工作
 
-- **智能体（Agent）**：由模型、提示词、工具、知识库、Skills、MCP 组成的可复用配置；Session 是独立上下文和输入队列的会话实例。
-- **知识库**：Milvus 知识库保存文档并提供解析、分块、检索和图谱；飞书、Dify、Notion 连接器按配置的凭据只读访问外部内容。
-- **Workdir**：一个 Project 在用户工作区中的持久目录。智能体、文件查看器和交付物接口可以从不同入口访问同一份文件字节。
+智能体是模型、提示词、工具、知识库、Skills 和 MCP 的可复用配置，新建后默认私有，管理员可创建共享智能体，见[智能体配置](../agents/agents-config.md)。
 
-## 能力概览
+Session 是一次长期对话，拥有独立上下文和输入队列。Workdir 是 Project 绑定的持久目录，执行环境回收后文件仍保留。智能体可读写 Workdir、执行沙盒命令、搜索网页、请求用户审批或创建协作会话。网络搜索需管理员先配置供应商，未配置的能力不会进入本次运行的工具集合。协作成员共享同一个 Workdir，见[会话协作](../agents/session-cooperation.md)。
 
-### 智能体与任务执行
+## 默认部署需要什么
 
-Yuxi 使用 LangGraph 组织智能体运行。用户可以创建私有智能体，在授权范围内选择模型、工具、MCP 和 Skills；管理员还可发布共享定义。请求由独立 worker 执行，事件通过服务端事件流（SSE）发送到前端，结果和运行状态保存到 PostgreSQL。
+开发和单机部署用 Docker Compose。默认沙盒是 Container：每个会话按需创建临时容器，空闲后回收，Workdir 和个人 Skill 保留。容器默认不联网，与宿主共享内核，只适合单租户和可信代码，见[Container 沙盒](../advanced/container-sandbox.md)。
 
-工具可以读取和修改 Workdir 中的文件，执行沙盒命令，搜索网页，请求用户审批或创建协作会话。协作成员使用独立上下文、共享项目文件，用户可进入成员会话回答问题、审批或调整方向，见[会话协作](../agents/session-cooperation.md)。完成的文件可以在界面中预览和下载。
+需要 VM 隔离和持久用户环境时显式选择 Cube。Cube 要求一台 Linux/KVM 执行节点，不可用时不会自动切换。观看和接管沙盒浏览器只有 Cube 提供，见[沙盒配置与运维](../advanced/sandbox-operations.md#打开沙盒浏览器)。
 
-### 知识库与 RAG
+默认部署不需要 GPU，文档解析默认用本地 RapidOCR；只使用云端 OCR 时，文件会发给云服务商，也可自托管，见[文档处理与 OCR](../advanced/document-processing.md)。
 
-Milvus 知识库支持文档上传、解析、分块和索引，提供向量、BM25 与混合检索。用户可从命中片段和回答引用继续核对来源正文。外部知识源通过只读连接器查询，支持的操作由连接器决定，不在 Yuxi 中上传或同步源文档。
+## 团队与外部接入
 
-外部应用通过[知识库 API](../advanced/knowledge-base-api.md)或[知识库 MCP](../advanced/knowledge-mcp.md)查询和阅读授权范围内的资料。
+只有超级管理员能维护模型供应商；普通用户可以管理自己的私有智能体，对共享资源只有读取权限。后端每次读取和执行都复核授权，撤权后新访问会被拒绝，已交给外部服务的动作不能撤回。见[资源权限](../mechanisms/resource-permissions.md)。
 
-### 知识图谱
+外部应用用 API Key 调用，Key 绑定一个 Yuxi 用户，绑定 APP 时按终端用户的授权解析资源，见[API Key 接入](../advanced/api-key-integration.md)。
 
-管理员在 Milvus 知识库详情页配置抽取模型并提交构建任务，系统从已索引的文档块中抽取实体和关系并写入 Neo4j。图谱完成后可以查询、浏览关联，并与文本块检索融合，见[知识图谱](../advanced/knowledge-base-graph.md)。
+## 下一步
 
-### 团队治理
-
-Yuxi 提供用户、部门、共享范围、模型供应商和 API Key 管理。外部应用通过 APP 与终端用户身份隔离会话，资源访问由后端授权，见[资源权限](../mechanisms/resource-permissions.md)和[API Key 接入](../advanced/api-key-integration.md)。
-
-## 系统如何协作
-
-一次普通的智能体请求大致经过这条链路：
-
-```text
-Web / CLI / 外部 API
-        ↓
-FastAPI 接收请求并保存 Input 原文、Receipt
-        ↓
-调度器消费就绪输入，创建 Message、Turn 与 Run
-        ↓  消费事务提交后
-Redis / ARQ 投递 AgentRun
-        ↓
-Worker 执行 LangGraph，写入事件和最终结果
-        ↓
-PostgreSQL 保存状态，前端通过 SSE 获取过程
-```
-
-这些组件的分工是：PostgreSQL 保存业务状态、知识库元数据和 LangGraph checkpoint，Redis 负责投递、短期事件、取消信号和缓存，MinIO 保存对象文件，Milvus 提供向量检索，Neo4j 保存可选的知识图谱。各组件在运行链路中的具体职责见[机制详解](../mechanisms/index.md)。
-
-## 部署与沙盒
-
-开发环境和单机部署使用 Docker Compose，默认启动知识库、图谱和评估所需的完整拓扑。应用默认通过 Container runner 为每个会话提供临时执行容器。需要持久用户 VM 和强隔离时显式选择 Cube，执行节点要求 Linux/KVM。部署边界见[生产部署](../advanced/deployment.md)与[Container 沙盒](../advanced/container-sandbox.md)。
-
-开发环境和默认服务拓扑以仓库根目录的 [ARCHITECTURE.md](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md) 与 [docker-compose.yml](https://github.com/xerrors/Yuxi/blob/main/docker-compose.yml) 为准。
-
-## 技术栈
-
-| 层 | 技术 | 主要职责 |
-| --- | --- | --- |
-| 前端 | Vue 3、Vite、Pinia | 工作区、配置界面和实时运行展示 |
-| API 与运行时 | FastAPI、LangGraph、ARQ | 请求接入、智能体编排和后台执行 |
-| 持久化 | PostgreSQL | 业务状态、知识库元数据和 checkpoint |
-| 缓存与事件 | Redis | 投递、短期事件、取消和缓存 |
-| 对象与检索 | MinIO、Milvus、Neo4j | 文件对象、向量索引和知识图谱 |
-| 文档处理 | MinerU、PaddleOCR、docling、RapidOCR 等 | 文档解析、版面分析和 OCR |
-| 部署 | Docker Compose | 开发与单机部署拓扑 |
-
-Yuxi 本体使用 MIT License；Compose 引入的第三方组件遵循各自许可证，生产部署和再分发边界见[生产部署指南](../advanced/deployment.md)。
-
-## 从这里开始
-
-- [快速开始](./quick-start.md)：启动一套可用的开发环境。
-- [模型配置](./model-config.md)：接入聊天、嵌入和重排模型。
-- [知识库与知识图谱](./knowledge-base.md)：创建知识库并让智能体检索文档。
-- [智能体配置](../agents/agents-config.md)：了解配置字段如何进入运行时。
-- [机制详解](../mechanisms/index.md)：深入查看沙盒、上下文压缩和知识库链路。
+- [快速开始](./quick-start.md)：启动开发环境。
+- [机制详解](../mechanisms/index.md)：输入队列、沙盒和知识库链路。
