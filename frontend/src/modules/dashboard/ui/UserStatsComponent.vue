@@ -1,5 +1,8 @@
 <template>
   <DashboardChartCard title="用户活跃度分析" :loading="loading" class="dashboard-card">
+    <template #extra>
+      <DepartmentActivityDrawer />
+    </template>
     <template #summary>
       <div class="dashboard-card-metric-grid">
         <DashboardMetricCard
@@ -44,6 +47,7 @@ import DashboardChartCard from './DashboardChartCard.vue'
 import { Activity, CalendarDays, Users } from '@lucide/vue'
 import { formatStatNumber } from '@/modules/dashboard/model/dashboard'
 import DashboardActivityHeatmap from './DashboardActivityHeatmap.vue'
+import DepartmentActivityDrawer from './DepartmentActivityDrawer.vue'
 import DashboardMetricCard from './DashboardMetricCard.vue'
 
 defineProps({
