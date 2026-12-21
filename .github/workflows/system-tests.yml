@@ -537,8 +537,12 @@ jobs:
         run: docker compose exec -T -e TEST_USERNAME="$E2E_USERNAME" -e TEST_PASSWORD="$E2E_PASSWORD" api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-27.xml --durations=20 test/integration/api/test_chat_router.py::test_thread_message_audits_return_persisted_facts_without_leaking_into_history test/integration/api/test_chat_router.py::test_debug_messages_follow_database_sequence_and_include_unassigned_inputs -q --setup-show -o faulthandler_timeout=60
       - name: Verify identity transaction and replayable secret publication
         run: docker compose exec -T -e TEST_USERNAME="$E2E_USERNAME" -e TEST_PASSWORD="$E2E_PASSWORD" api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-28.xml --durations=20 test/integration/services/test_identity_admin_service.py test/integration/services/test_api_key_user_lifecycle.py test/integration/api/test_apikey_router.py -q
-      - name: Verify department HTTP counts and lifecycle
-        run: docker compose exec -T -e TEST_USERNAME="$E2E_USERNAME" -e TEST_PASSWORD="$E2E_PASSWORD" api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-29.xml --durations=20 test/integration/api/test_department_router.py -q
+      - name: Verify department HTTP counts, lifecycle and activity
+        run: |
+          docker compose exec -T -e TEST_USERNAME="$E2E_USERNAME" -e TEST_PASSWORD="$E2E_PASSWORD" api \
+            uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-29.xml --durations=20 \
+            test/integration/api/test_department_router.py \
+            test/integration/api/test_dashboard_department_activity.py -q
       - name: Verify OIDC and MCP OAuth proxy log and cache boundaries
         run: python3 scripts/ci/verify_oidc_proxy.py
       - name: Verify Workdir and Skill authorization
