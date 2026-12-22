@@ -6,7 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.agents.receipts import control_intent_hash, input_intent_hash, require_idempotency_key, require_receipt_replay
+from yuxi.modules.agents.receipts import (
+    control_intent_hash,
+    input_intent_hash,
+    require_idempotency_key,
+    require_receipt_replay,
+    tool_idempotency_key,
+)
 from yuxi.shared.errors import InvalidInputError, StateConflictError
 from yuxi.shared.hashing import json_intent_hash
 
@@ -32,6 +38,12 @@ def test_input_date_adaptation_keeps_original_string_encoding():
     assert input_intent_hash(value) == hashlib.sha256(canonical).hexdigest()
     with pytest.raises(TypeError):
         control_intent_hash(value)
+
+
+def test_tool_key_at_column_limit_preserves_existing_identity():
+    """刚好占满持久列宽的工具键仍能命中历史回执。"""
+    key = "turn:" + "x" * 155
+    assert tool_idempotency_key(key, max_length=160) == key
 
 
 @pytest.mark.parametrize("key", [None, 1, "", "x" * 129])

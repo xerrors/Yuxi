@@ -341,7 +341,7 @@ const normalizedTags = computed(() => {
       border-radius: 3px;
     }
     font-size: 14px;
-    font-weight: 600;
+    font-weight: 500;
     color: var(--gray-900);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -367,7 +367,7 @@ const normalizedTags = computed(() => {
 
   &-desc {
     font-size: 13px;
-    color: var(--gray-600);
+    color: var(--color-text-secondary);
     line-height: 20px;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -545,7 +545,7 @@ const normalizedTags = computed(() => {
   background: var(--gray-100);
   color: var(--gray-600);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
 
   &--success,
   &--on {

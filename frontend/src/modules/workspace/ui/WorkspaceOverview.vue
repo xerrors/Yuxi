@@ -119,6 +119,9 @@ defineExpose({ refresh })
 
 <style scoped lang="less">
 .workspace-overview {
+  // 标题、单元格与可点击区共用同一横向内边距，窄容器下整体收紧。
+  --overview-cell-inset: 10px;
+
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -133,6 +136,7 @@ section + section {
 }
 h2 {
   margin: 0 0 12px;
+  padding-inline: var(--overview-cell-inset);
   font-size: 16px;
   font-weight: 600;
   color: var(--color-text);
@@ -145,7 +149,7 @@ table {
 }
 th,
 td {
-  padding: 8px 10px;
+  padding: 8px var(--overview-cell-inset);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -170,24 +174,38 @@ td {
 }
 button.entry,
 button.location {
-  padding: 3px 0;
+  // 负外边距让可点击区铺满整格（含单元格内边距），文字仍与列内容对齐。
+  box-sizing: border-box;
+  width: calc(100% + 2 * var(--overview-cell-inset));
+  margin-inline: calc(-1 * var(--overview-cell-inset));
+  padding: 4px var(--overview-cell-inset);
   border: 0;
+  border-radius: 6px;
   background: transparent;
   text-align: left;
   color: inherit;
   cursor: pointer;
   font: inherit;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease;
 }
 button.entry {
   display: flex;
   gap: 8px;
   align-items: center;
-  width: 100%;
   color: var(--color-text);
 }
-.entry span,
-.location {
+button.location {
+  display: block;
+}
+.entry span {
   max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.location {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -195,29 +213,44 @@ button.entry {
 .entry :deep(.file-type-icon) {
   flex: none;
 }
-button:hover {
+tbody tr:hover {
+  background: var(--gray-25);
+}
+button.entry:hover,
+button.location:hover {
   color: var(--main-color);
+  background: var(--gray-50);
+}
+button.entry:focus-visible,
+button.location:focus-visible {
+  outline: 2px solid var(--main-color);
+  outline-offset: -2px;
 }
 .state {
   display: flex;
   align-items: center;
   gap: 8px;
   min-height: 56px;
-  padding: 8px 10px;
+  padding: 8px var(--overview-cell-inset);
   margin: 0;
   color: var(--color-text-secondary);
   font-size: 13px;
 }
 @container (max-width: 480px) {
+  .workspace-overview {
+    --overview-cell-inset: 4px;
+  }
   th:first-child {
     width: 48%;
   }
   th:last-child {
     width: 22%;
   }
-  th,
-  td {
-    padding-inline: 4px;
+}
+@media (prefers-reduced-motion: reduce) {
+  button.entry,
+  button.location {
+    transition: none;
   }
 }
 </style>
