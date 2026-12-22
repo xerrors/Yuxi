@@ -7,11 +7,10 @@ from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotCo
 from yuxi.modules.agents.runtime.agent_backends.chatbot.prompt import PROMPT, build_prompt_with_context
 
 
-def test_default_chatbot_discovers_widgets_on_demand():
-    """智能助手允许发现组件说明，默认不预加载或要求读取。"""
+def test_widget_preload_belongs_to_preset_only():
+    """智能助手预设选择预加载，通用提示词不指定对话组件。"""
     context = ChatBotContext(**PRESET.context, workdir_path="/home/user/workspace/projects/prompt-test")
-    assert context.skills == "all"
-    assert "chat-widgets" not in context.preload_skills
+    assert context.preload_skills == ["chat-widgets"]
     assert "chat-widgets" not in build_prompt_with_context(context)
 
 

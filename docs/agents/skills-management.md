@@ -122,9 +122,7 @@ Skill 内容和授权每次运行按当前用户重新解析，下一次 Run 生
 
 内置 `chat-widgets` 可以标出条款增删、并排比较方案、绘制图解和数据图表，也能在截图上标出操作位置。直接描述需要看清的内容即可，例如“旧版每批上限 20 件，新版 32 件，请画出差距”。需要逐项核对原值时，可以要求智能体附上明细表。
 
-新建的“智能助手”默认只看摘要，需要时才读取[组件说明](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/skills/builtin/chat-widgets/SKILL.md)。在智能体的“Skills”中选择“全部”或勾选 `chat-widgets`，智能体就能发现这项已获授权的 Skill。
-
-升级会保留已有配置。若希望已有助手也按需读取，请在“预加载 Skills”中取消勾选 `chat-widgets`，保存后新建会话验证。
+“智能助手”预设会预加载这项 Skill 的[根说明](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/skills/builtin/chat-widgets/SKILL.md)。其他智能体可以通过摘要发现它。检查智能体的 Skills 选择是否包含 `chat-widgets`，选择“全部”即可发现有权使用的 Skill，固定列表需勾选该项。修改选择后请新建会话验证。
 
 需要时效数据时，请启用联网查询工具。工具请求审批时，使用会话中的审批入口。核对图表的日期范围、单位和来源。查询失败时，智能体应说明缺少哪些数据。只有图片路径或识别出的文字、无法确认位置时，智能体应展示原图，省去标号。
 
