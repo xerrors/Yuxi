@@ -6,14 +6,6 @@ import { apiAdminGet } from './base'
  */
 
 export const dashboardApi = {
-  /**
-   * 获取Dashboard基础统计信息
-   * @returns {Promise<Object>} - 统计信息
-   */
-  getStats: () => {
-    return apiAdminGet('/api/dashboard/stats')
-  },
-
   /** 读取运行环境计数和统计范围。 */
   getVmStats: () => apiAdminGet('/api/dashboard/stats/vms'),
 

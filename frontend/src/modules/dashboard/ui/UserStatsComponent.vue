@@ -56,15 +56,6 @@ defineProps({
     default: false
   }
 })
-
-// 保留父页面的统一图表生命周期接口；活跃方格图不需要手动初始化 ECharts。
-const updateCharts = () => {}
-const cleanup = () => {}
-
-defineExpose({
-  updateCharts,
-  cleanup
-})
 </script>
 
 <style scoped lang="less">

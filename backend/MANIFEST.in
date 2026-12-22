@@ -1,5 +1,4 @@
-recursive-include yuxi/modules/system/static *.txt *.yaml
-recursive-include yuxi/modules/extensions/skills *.md
+recursive-include yuxi/modules/system/static *.yaml
 graft yuxi/modules/extensions/skills/builtin
 graft yuxi/modules/extensions/plugins/*/skills
 global-exclude *.py[cod]

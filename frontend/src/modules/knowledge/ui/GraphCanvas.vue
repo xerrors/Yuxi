@@ -71,22 +71,16 @@ const props = defineProps({
     required: true,
     default: () => ({ nodes: [], edges: [] })
   },
-  graphInfo: {
-    type: Object,
-    default: () => ({})
-  },
   labelField: { type: String, default: 'name' },
   autoFit: { type: Boolean, default: true },
   autoResize: { type: Boolean, default: true },
   layoutOptions: { type: Object, default: () => ({}) },
   nodeStyleOptions: { type: Object, default: () => ({}) },
   edgeStyleOptions: { type: Object, default: () => ({}) },
-  enableFocusNeighbor: { type: Boolean, default: true },
-  sizeByDegree: { type: Boolean, default: true },
-  highlightKeywords: { type: Array, default: () => [] }
+  sizeByDegree: { type: Boolean, default: true }
 })
 
-const emit = defineEmits(['ready', 'data-rendered', 'node-click', 'edge-click', 'canvas-click'])
+const emit = defineEmits(['node-click', 'edge-click', 'canvas-click'])
 
 const container = ref(null)
 const rootEl = ref(null)
@@ -98,8 +92,6 @@ let renderTimeout = null
 let retryCount = 0
 let resizeTimer = null
 let layoutGeneration = 0
-let pendingHighlightGeneration = 0
-let layoutCompletedGeneration = 0
 let isMounted = false
 const MAX_RETRIES = 5
 
@@ -386,17 +378,6 @@ function initGraph() {
       emit('canvas-click')
     }
   })
-
-  const graph = graphInstance
-  // d3-force 在 simulation end 后才结束；G6 此时同步发出 afterlayout（data.type === 'post'）。
-  // render 自带的后布局也会发该事件，只记下紧随其后的显式 layout，避免在布局栈内重绘。
-  graph.on('afterlayout', (event) => {
-    if (event?.data?.type !== 'post' || graph !== graphInstance) return
-    if (!pendingHighlightGeneration || pendingHighlightGeneration !== layoutGeneration) return
-    layoutCompletedGeneration = pendingHighlightGeneration
-  })
-
-  emit('ready', graphInstance)
 }
 
 async function setGraphData() {
@@ -404,72 +385,16 @@ async function setGraphData() {
   if (!graphInstance || !isMounted) return
   const data = formatData()
   const generation = ++layoutGeneration
-  pendingHighlightGeneration = 0
   const graph = graphInstance
 
   graph.setData(data)
   try {
     await graph.render()
     if (generation !== layoutGeneration || !isMounted || graph !== graphInstance) return
-    if (typeof graph.layout !== 'function') {
-      applyHighlightKeywords()
-      emit('data-rendered')
-      return
-    }
-    pendingHighlightGeneration = generation
-    layoutCompletedGeneration = 0
     await graph.layout()
-    if (generation !== layoutGeneration || !isMounted || graph !== graphInstance) return
-    if (layoutCompletedGeneration !== generation) return
-    pendingHighlightGeneration = 0
-    layoutCompletedGeneration = 0
-    applyHighlightKeywords()
-    emit('data-rendered')
   } catch (error) {
-    if (pendingHighlightGeneration === generation) pendingHighlightGeneration = 0
     if (generation !== layoutGeneration || !isMounted || graph !== graphInstance) return
     console.warn('布局重新计算失败:', error)
-  }
-}
-
-// 关键词高亮功能
-function applyHighlightKeywords() {
-  if (!graphInstance || !props.highlightKeywords || props.highlightKeywords.length === 0) return
-
-  const { nodes } = graphInstance.getData()
-  const updates = {}
-
-  nodes.forEach((node) => {
-    const nodeLabel = node.data.label || node.data[props.labelField] || String(node.id)
-    const shouldHighlight = props.highlightKeywords.some(
-      (keyword) => keyword.trim() !== '' && nodeLabel.toLowerCase().includes(keyword.toLowerCase())
-    )
-
-    if (shouldHighlight) {
-      updates[node.id] = ['highlighted']
-    }
-  })
-
-  if (Object.keys(updates).length > 0) {
-    graphInstance.setElementState(updates)
-    graphInstance.draw()
-  }
-}
-
-// 清除高亮
-function clearHighlights() {
-  if (!graphInstance) return
-
-  const { nodes } = graphInstance.getData()
-  const updates = {}
-
-  nodes.forEach((node) => {
-    updates[node.id] = []
-  })
-
-  if (Object.keys(updates).length > 0) {
-    graphInstance.setElementState(updates)
-    graphInstance.draw()
   }
 }
 
@@ -496,52 +421,6 @@ function refreshGraph() {
   }, 300)
 }
 
-function fitView() {
-  if (graphInstance)
-    try {
-      graphInstance.fitView()
-    } catch {
-      // ignore
-    }
-}
-function fitCenter() {
-  if (graphInstance)
-    try {
-      graphInstance.fitCenter()
-    } catch {
-      // ignore
-    }
-}
-function getInstance() {
-  return graphInstance
-}
-
-async function focusNode(id) {
-  if (!graphInstance || !props.enableFocusNeighbor) return
-  const { nodes, edges } = graphInstance.getData()
-  const nodeIds = nodes.map((n) => n.id)
-  const edgeIds = edges.map((e) => e.id)
-  const updates = {}
-  nodeIds.forEach((nid) => (updates[nid] = ['hidden']))
-  edgeIds.forEach((eid) => (updates[eid] = ['hidden']))
-  const neighborSet = new Set()
-  const related = []
-  edges.forEach((e) => {
-    if (e.source === id) {
-      neighborSet.add(e.target)
-      related.push(e.id)
-    } else if (e.target === id) {
-      neighborSet.add(e.source)
-      related.push(e.id)
-    }
-  })
-  updates[id] = ['focus']
-  Array.from(neighborSet).forEach((nid) => (updates[nid] = ['focus']))
-  related.forEach((eid) => (updates[eid] = ['focus']))
-  await graphInstance.setElementState(updates)
-  await graphInstance.draw()
-}
-
 async function clearFocus() {
   if (!graphInstance) return
   const { nodes, edges } = graphInstance.getData()
@@ -560,20 +439,6 @@ watch(
     if (!isMounted) return
     clearTimeout(renderTimeout)
     renderTimeout = setTimeout(() => setGraphData(), 50)
-  },
-  { deep: true }
-)
-
-// 监听关键词变化
-watch(
-  () => props.highlightKeywords,
-  () => {
-    if (graphInstance && isMounted) {
-      clearHighlights()
-      setTimeout(() => {
-        if (isMounted) applyHighlightKeywords()
-      }, 50)
-    }
   },
   { deep: true }
 )
@@ -620,8 +485,6 @@ onMounted(() => {
 onUnmounted(() => {
   isMounted = false
   layoutGeneration += 1
-  pendingHighlightGeneration = 0
-  layoutCompletedGeneration = 0
   document.removeEventListener('click', handleStatsOutsideClick)
   window.removeEventListener('resize', refreshGraph)
   if (resizeObserver && container.value) resizeObserver.unobserve(container.value)
@@ -635,18 +498,7 @@ onUnmounted(() => {
   graphInstance = null
 })
 
-// 暴露方法
-defineExpose({
-  refreshGraph,
-  fitView,
-  fitCenter,
-  getInstance,
-  focusNode,
-  clearFocus,
-  setData: setGraphData,
-  applyHighlightKeywords,
-  clearHighlights
-})
+defineExpose({ refreshGraph, clearFocus })
 </script>
 
 <style lang="less">
@@ -845,22 +697,5 @@ defineExpose({
 .stats-panel-leave-to {
   transform: translateY(8px) scaleY(0.96);
   opacity: 0;
-}
-
-/* 高亮节点的脉冲动画效果 */
-@keyframes highlightPulse {
-  0% {
-    filter: brightness(1);
-  }
-  50% {
-    filter: brightness(1.3) drop-shadow(0 0 8px color-mix(in srgb, var(--color-error-500) 80%, transparent));
-  }
-  100% {
-    filter: brightness(1);
-  }
-}
-
-.highlight-animation {
-  animation: highlightPulse 2s infinite ease-in-out;
 }
 </style>

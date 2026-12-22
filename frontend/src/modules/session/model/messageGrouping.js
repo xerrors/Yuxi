@@ -2,21 +2,10 @@ import MessageProcessor from '@/modules/session/model/messageProcessor'
 import { normalizeToolCalls } from '@/modules/session/model/toolCallProjection'
 import { collapseRunProcess } from '@/modules/session/model/runProcessGrouping'
 
-const hasVisibleAssistantBody = (message) => {
-  if (!message || message.type !== 'ai') return true
-
-  const { content } = MessageProcessor.parseAssistantMessageBody(message)
-  return Boolean(
-    content || message.error_type || message.extra_metadata?.error_type || message.isStoppedByUser
-  )
-}
-
-const defaultEnrichToolCalls = (message) => normalizeToolCalls(message?.tool_calls)
-
 /** 将相邻推理和工具调用按顺序归组，正文保持独立。 */
 export const getMessageGroupDisplayItems = (
   group,
-  { enrichToolCalls = defaultEnrichToolCalls, collapseIntermediate = false, runTiming = null } = {}
+  { collapseIntermediate = false, runTiming = null } = {}
 ) => {
   if (!Array.isArray(group?.messages) || group.messages.length === 0) return []
 
@@ -42,8 +31,8 @@ export const getMessageGroupDisplayItems = (
       return
     }
 
-    const { reasoningContent } = MessageProcessor.parseAssistantMessageBody(message)
-    const toolCalls = enrichToolCalls(message)
+    const { content, reasoningContent } = MessageProcessor.parseAssistantMessageBody(message)
+    const toolCalls = normalizeToolCalls(message.tool_calls)
 
     /** 为当前连续处理过程保留稳定的分组标识。 */
     const ensureToolGroup = (segment) => {
@@ -66,7 +55,7 @@ export const getMessageGroupDisplayItems = (
       })
     }
 
-    if (hasVisibleAssistantBody(message)) {
+    if (content || message.error_type || message.extra_metadata?.error_type) {
       flushToolGroup()
       items.push({
         type: 'message',

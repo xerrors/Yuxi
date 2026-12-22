@@ -149,19 +149,17 @@
           v-show="activeTab === 'query'"
           class="tab-panel query-config-panel"
         >
-          <QuerySection ref="querySectionRef" :visible="true" @toggle-visible="() => {}" />
+          <QuerySection ref="querySectionRef" />
         </div>
       </template>
 
       <template #panel-graph>
         <div v-if="isMilvus && activeTab === 'graph'" class="tab-panel">
           <KnowledgeGraphSection
-            :visible="true"
             :active="activeTab === 'graph'"
             :readonly="!canManageKnowledgeBase"
             :file-id="graphFileId"
             @file-change="handleGraphFileChange"
-            @toggle-visible="() => {}"
           />
         </div>
       </template>

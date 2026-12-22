@@ -354,10 +354,6 @@ const props = defineProps({
     default: false
   },
   sendLabel: { type: String, default: '' },
-  autoSize: {
-    type: Object,
-    default: () => ({ minRows: 2, maxRows: 6 })
-  },
   sendIcon: {
     type: String,
     default: 'ArrowUpOutlined'

@@ -596,8 +596,6 @@ onUnmounted(() => {
   disposed = true
   stopRefreshTimer()
 })
-
-defineExpose({ loadOverview })
 </script>
 
 <style lang="less" scoped>

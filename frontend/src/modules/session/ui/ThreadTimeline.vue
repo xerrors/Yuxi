@@ -34,15 +34,11 @@
             :message="displayItem.message"
             :thread-id="threadId"
             :is-processing="isDisplayMessageProcessing(row.group, displayItem)"
-            :show-refs="row.showMessageActions && displayItem.message.isLast && displayItem.message.status === 'finished' ? ['copy', 'sources'] : false"
-            :hide-tool-calls="true"
             :mention="mentionConfig"
             :widget-action="widgetAction"
             :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
-            @open-refs="emit('open-refs', $event)"
             @open-session="emit('open-session', $event)"
-          >
-          </AgentMessageComponent>
+          />
           <ToolCallsGroupComponent
             v-else-if="displayItem.type === 'tool-group'"
             :tool-calls="displayItem.toolCalls"
@@ -84,8 +80,6 @@
           :thread-id="threadId"
           :message="row.lastMessage"
           :run="getMessageRun(row.lastMessage)"
-          :show-refs="['model', 'copy', 'sources']"
-          :is-latest-message="false"
           :sources="getMessageGroupSources(row.group)"
           @open-refs="emit('open-refs', $event)"
         />
@@ -135,7 +129,6 @@ import {
   isRunGroupSettled as isRunGroupExecutionSettled
 } from '../model/runProcessGrouping'
 import { getMessageGroupDisplayItems } from '../model/messageGrouping'
-import { normalizeToolCalls } from './tools/toolRegistry'
 import dayjs, { parseToShanghai } from '@/shared/lib/time'
 
 // 阅读消费共享事实；命令和输入业务由父层的事件与插槽承接。
@@ -225,11 +218,8 @@ const messageGroupRows = computed(() =>
   })
 )
 
-const getMessageToolCalls = (message) => normalizeToolCalls(message?.tool_calls)
-
 const getDisplayItems = (group) =>
   getMessageGroupDisplayItems(group, {
-    enrichToolCalls: getMessageToolCalls,
     runTiming: group.processTiming || getMessageRun(getLastMessage(group))?.timing,
     collapseIntermediate: group?.status !== 'streaming' && isRunGroupSettled(group)
   })

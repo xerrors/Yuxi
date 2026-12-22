@@ -1,5 +1,5 @@
 <template>
-  <div class="refs" v-if="showRefs">
+  <div class="refs">
     <div class="tags">
       <button
         v-if="feedbackEntry"
@@ -31,11 +31,11 @@
         保存中…
       </span>
       <!-- 模型名称 -->
-      <span v-if="showKey('model') && displayModelName" class="item">
+      <span v-if="displayModelName" class="item">
         <Bot size="12" /> {{ displayModelName }}
       </span>
       <!-- 复制 -->
-      <span v-if="showKey('copy')" class="item btn" @click="copyText(msg.content)" title="复制">
+      <span class="item btn" @click="copyText(msg.content)" title="复制">
         <Check v-if="isCopied" size="12" />
         <Copy v-else size="12" />
       </span>
@@ -58,21 +58,12 @@
         <span v-else>{{ messageFinishedAt }}</span>
       </span>
 
-      <!-- 重试 -->
-      <span
-        v-if="showKey('regenerate')"
-        class="item btn"
-        @click="regenerateMessage()"
-        title="重新生成"
-        ><RotateCcw size="12" />
-      </span>
-
       <div
-        v-if="(showKey('sources') && (referenceEntry?.available || hasSources)) || (referenceEntry?.error && !referenceEntry.loaded)"
+        v-if="referenceEntry?.available || hasSources || (referenceEntry?.error && !referenceEntry.loaded)"
         class="source-actions"
       >
         <button
-          v-if="referenceEntry?.available && showKey('sources')"
+          v-if="referenceEntry?.available"
           type="button"
           class="item btn reference-action"
           :disabled="referenceEntry.annotating"
@@ -90,7 +81,7 @@
           @click="referenceStore.load(threadId, msg.turn_id)"
         >来源加载失败，重试</button>
         <button
-          v-if="hasSources && showKey('sources')"
+          v-if="hasSources"
           type="button"
           class="item btn sources-btn"
           :title="'在侧边栏查看来源详情'"
@@ -142,7 +133,6 @@ import {
   Bot,
   Copy,
   Check,
-  RotateCcw,
   BookOpen,
   Quote,
   LoaderCircle
@@ -155,26 +145,18 @@ import { useTurnReferencesStore } from '@/modules/session/model/turnReferences'
 import { useSessionFeedbackStore } from '@/modules/session/model/sessionFeedback'
 import { useModelDirectory } from '@/modules/settings'
 
-const emit = defineEmits(['retry', 'openRefs'])
+const emit = defineEmits(['openRefs'])
 const props = defineProps({
   threadId: { type: String, default: '' },
   message: Object,
   run: { type: Object, default: null },
-  showRefs: {
-    type: [Array, Boolean],
-    default: () => false
-  },
-  isLatestMessage: {
-    type: Boolean,
-    default: false
-  },
   sources: {
     type: Object,
     default: () => ({})
   }
 })
 
-const msg = ref(props.message)
+const msg = computed(() => props.message)
 const referenceStore = useTurnReferencesStore()
 const referenceEntry = computed(() =>
   props.threadId && msg.value?.turn_id && msg.value?.phase === 'final_answer'
@@ -259,22 +241,9 @@ const toggleTimeDisplay = () => {
   showingDuration.value = !showingDuration.value
 }
 
-// 监听 message prop 变化 (用于切换对话时更新状态)
-watch(
-  () => props.message,
-  () => {
-    msg.value = props.message
-    showingDuration.value = false
-  },
-  { immediate: true }
-)
-
-const showKey = (key) => {
-  if (props.showRefs === true) {
-    return true
-  }
-  return props.showRefs.includes(key)
-}
+watch(msg, () => {
+  showingDuration.value = false
+})
 
 // 复制状态
 const isCopied = ref(false)
@@ -294,52 +263,35 @@ const copyText = async (text) => {
   }
 }
 
-const showRefs = computed(() => {
-  // 如果只是为了显示模型信息，不需要检查状态
-  if (props.showRefs && Array.isArray(props.showRefs) && props.showRefs.includes('model')) {
-    return true
-  }
-  // 原有的逻辑
-  return (
-    (msg.value.role == 'received' || msg.value.role == 'assistant') &&
-    msg.value.status == 'finished'
-  )
+// 仅在回答所属 Run 的全部调用都能归到同一个模型时展示名称。
+const answerModel = computed(() => {
+  const usage = props.run?.token_usage
+  const buckets = Object.values(usage?.models || {})
+  if (buckets.length !== 1 || usage.usage_unavailable_call_count > 0) return null
+  const model = buckets[0]?.model
+  if (!model) return null
+  const spec = model.configured_model_spec
+  const ids = model.response_model_ids
+  if (Array.isArray(ids) && ids.length > 1) return null
+  const modelId = (Array.isArray(ids) && ids[0]) || model.configured_model_id
+  return spec || modelId ? { spec, modelId } : null
 })
 
-// 添加重新生成方法
-const regenerateMessage = () => {
-  emit('retry')
-}
-
-// 获取模型名称
-const getModelName = (msg) => {
-  if (msg.response_metadata?.model_name) {
-    return msg.response_metadata.model_name
-  }
-  return null
-}
-
-// 模型名称：优先展示后端配置的别名，目录未就绪或未命中时回退到响应原始名称。
 const modelDirectory = useModelDirectory('chat')
-const resolvedModelName = ref('')
-const rawModelName = computed(() => msg.value?.response_metadata?.model_name || '')
-const displayModelName = computed(() => resolvedModelName.value || getModelName(msg.value) || '')
-watch(
-  rawModelName,
-  async (raw) => {
-    resolvedModelName.value = ''
-    if (!raw) return
-    try {
-      await modelDirectory.load()
-      // 目录加载期间本条消息的原始模型名已变化时放弃本次结果，由 watch 重新触发。
-      if (rawModelName.value !== raw) return
-      resolvedModelName.value = modelDirectory.resolveDisplayName({ modelId: raw })
-    } catch {
-      resolvedModelName.value = ''
-    }
-  },
-  { immediate: true }
-)
+const displayModelName = computed(() => {
+  const model = answerModel.value
+  if (!model) return ''
+  return modelDirectory.resolveDisplayName(model) || model.modelId || model.spec
+})
+watch(answerModel, async (model) => {
+  if (!model) return
+  try {
+    await modelDirectory.load()
+  } catch {
+    // 目录不可用时保留原始模型名称。
+  }
+}, { immediate: true })
+
 const feedbackStore = useSessionFeedbackStore()
 // phase 来自服务端 result_run_id 与 output_message_id 的持久关联，流式 done 不足以开放评价。
 const feedbackEntry = computed(() => props.threadId && msg.value?.run_id && msg.value?.turn_id &&

@@ -217,11 +217,6 @@ const cleanup = () => {
 }
 
 onBeforeUnmount(cleanup)
-
-// 导出清理函数供父组件调用
-defineExpose({
-  cleanup
-})
 </script>
 
 <style scoped lang="less">

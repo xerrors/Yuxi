@@ -1,5 +1,5 @@
 <template>
-  <div class="query-section" :class="{ collapsed: !visible }" :style="style">
+  <div class="query-section">
     <div class="query-section-layout" :class="{ 'has-preview': selectedChunk }">
       <!-- 主内容区域 -->
       <div class="query-main">
@@ -174,20 +174,6 @@ import ExternalDocumentReader from '@/modules/knowledge/ui/ExternalDocumentReade
 
 const store = useKnowledgeBaseStore()
 const MAX_VISIBLE_EXAMPLES = 10
-
-defineProps({
-  visible: {
-    type: Boolean,
-    default: true
-  },
-  style: {
-    type: Object,
-    default: () => ({})
-  }
-})
-
-// 声明事件
-defineEmits(['toggleVisible'])
 
 const searchLoading = computed(() => store.state.searchLoading)
 const queryResult = ref('')
@@ -377,19 +363,7 @@ onMounted(async () => {
   // 不自动生成，只在创建知识库和添加文件时由 KnowledgeBaseInfoView 触发生成
 })
 
-// 检查是否已有问题
-const hasQuestions = () => {
-  return queryExamples.value.length > 0
-}
-
-// 暴露给父组件的方法和属性
-defineExpose({
-  generateSampleQuestions,
-  loadSampleQuestions,
-  hasQuestions,
-  clearQuestions,
-  queryExamples
-})
+defineExpose({ generateSampleQuestions, clearQuestions })
 </script>
 
 <style scoped lang="less">

@@ -31,12 +31,7 @@ export const groupRunContinuations = (runGroups) => {
       ...group,
       run,
       displayKey: previous.displayKey || previous.run.id,
-      messages: [
-        ...previous.messages.map((message) =>
-          message.isLast ? { ...message, isLast: false } : message
-        ),
-        ...group.messages
-      ],
+      messages: [...previous.messages, ...group.messages],
       processTiming: {
         total_latency_ms:
           previousDuration === null || duration === null ? null : previousDuration + duration

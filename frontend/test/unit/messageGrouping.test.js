@@ -23,7 +23,7 @@ test('关联续跑组成连续回答，消息归属不变且只累计执行耗�
     {
       run: { id: 'a', turn_id: 'turn-1', timing: { total_latency_ms: 1000 } },
       status: 'finished',
-      messages: [{ id: 'a1', run_id: 'a', type: 'ai', isLast: true }]
+      messages: [{ id: 'a1', run_id: 'a', type: 'ai' }]
     },
     {
       run: {
@@ -33,7 +33,7 @@ test('关联续跑组成连续回答，消息归属不变且只累计执行耗�
         timing: { total_latency_ms: 2000 }
       },
       status: 'finished',
-      messages: [{ id: 'b1', run_id: 'b', type: 'ai', isLast: true }]
+      messages: [{ id: 'b1', run_id: 'b', type: 'ai' }]
     },
     {
       run: {
@@ -43,7 +43,7 @@ test('关联续跑组成连续回答，消息归属不变且只累计执行耗�
         timing: { total_latency_ms: 3000 }
       },
       status: 'streaming',
-      messages: [{ id: 'c1', run_id: 'c', type: 'ai', isLast: true }]
+      messages: [{ id: 'c1', run_id: 'c', type: 'ai' }]
     }
   ]
   const original = structuredClone(groups)
@@ -57,7 +57,6 @@ test('关联续跑组成连续回答，消息归属不变且只累计执行耗�
   assert.equal(result[0].status, 'streaming')
   assert.equal(result[0].displayKey, 'a')
   assert.equal(result[0].processTiming.total_latency_ms, 6000)
-  assert.deepEqual(result[0].messages.map((message) => message.isLast), [false, false, true])
   assert.deepEqual(groups, original)
   groups[1].run.timing = null
   assert.equal(groupRunContinuations(groups)[0].processTiming.total_latency_ms, null)

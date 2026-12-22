@@ -42,7 +42,8 @@ export class MessageProcessor {
         runGroups.push(group)
         if (runId) byRunId.set(runId, group)
       }
-      group.messages.push({ ...item })
+      group.messages.push(item)
+      if (!group.run && item.type === 'ai') group.status = 'finished'
     }
 
     runGroups.sort((left, right) => {
@@ -50,13 +51,6 @@ export class MessageProcessor {
       const rightTime = right.run?.timing?.created_at || right.messages[0]?.created_at || ''
       return leftTime.localeCompare(rightTime)
     })
-    for (const group of runGroups) {
-      const lastAi = group.messages.findLast((message) => message.type === 'ai')
-      if (lastAi) {
-        lastAi.isLast = true
-        if (!group.run) group.status = 'finished'
-      }
-    }
     return runGroups
   }
 
@@ -230,23 +224,6 @@ export class MessageProcessor {
     })
 
     return webSources
-  }
-
-  /**
-   * 提取单个消息中的来源
-   * @param {Object} message - 消息对象
-   * @param {Array} knowledgeBases - 知识库列表
-   * @returns {{knowledgeChunks: Array, webSources: Array}}
-   */
-  static extractSourcesFromMessage(message, knowledgeBases = []) {
-    if (!message || message.type !== 'ai') return { knowledgeChunks: [], webSources: [] }
-
-    // 复用提取逻辑，通过构建临时对话对象
-    const messageGroup = { messages: [message] }
-    return {
-      knowledgeChunks: MessageProcessor.extractKnowledgeChunksFromMessageGroup(messageGroup, knowledgeBases),
-      webSources: MessageProcessor.extractWebSourcesFromMessageGroup(messageGroup)
-    }
   }
 
   /**

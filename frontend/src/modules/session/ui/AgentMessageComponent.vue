@@ -25,7 +25,6 @@
     class="message-box"
     :class="[
       message.type,
-      customClasses,
       { 'has-attachments': message.type === 'human' && messageAttachments.length }
     ]"
   >
@@ -51,16 +50,9 @@
 
     <!-- 助手消息 -->
     <div v-else-if="message.type === 'ai'" class="assistant-message">
-      <ToolCallsGroupComponent
-        v-if="!hideToolCalls && processEntries.length > 0"
-        :tool-calls="validToolCalls"
-        :entries="processEntries"
-        :is-active="isProcessing && !parsedData.content"
-      />
-
       <!-- 消息内容 -->
       <ReferenceAnnotatedAnswer
-        v-if="parsedData.content"
+        v-if="messageContent"
         :key="message.id"
         :content="message.content"
         :message="message"
@@ -76,36 +68,7 @@
         <span v-else-if="message.error_type === 'unexpect'">生成过程中出现异常</span>
         <span v-else>{{ message.error_type || '未知错误' }}</span>
       </div>
-
-      <div v-if="message.isStoppedByUser" class="retry-hint">
-        你停止生成了本次回答
-        <span class="retry-link" @click="emit('retryStoppedMessage', message.id)"
-          >重新编辑问题</span
-        >
-      </div>
-
-      <div
-        v-if="
-          (message.role == 'received' || message.role == 'assistant') &&
-          message.status == 'finished' &&
-          showRefs
-        "
-      >
-        <RefsComponent
-          :thread-id="threadId"
-          :message="message"
-          :show-refs="showRefs"
-          :is-latest-message="isLatestMessage"
-          :sources="messageSources"
-          @retry="emit('retry')"
-          @openRefs="emit('openRefs', $event)"
-        />
-      </div>
-      <!-- 错误消息 -->
     </div>
-
-    <!-- 自定义内容 -->
-    <slot></slot>
   </div>
 
   <div
@@ -134,25 +97,19 @@
 
 <script setup>
 import { computed, ref } from 'vue'
-import RefsComponent from '@/modules/session/ui/RefsComponent.vue'
 import { Check, Copy, GitBranch, ArrowUpRight } from '@lucide/vue'
 import ChatImageViewer from '@/shared/ui/ChatImageViewer.vue'
-import ToolCallsGroupComponent from '@/modules/session/ui/ToolCallsGroupComponent.vue'
 import ReferenceAnnotatedAnswer from '@/modules/session/ui/ReferenceAnnotatedAnswer.vue'
 import MentionTextRenderer from '@/modules/session/ui/MentionTextRenderer.vue'
-import { useAgentStore } from '@/modules/agents'
-import { storeToRefs } from 'pinia'
 import { MessageProcessor } from '@/modules/session/model/messageProcessor'
 import { normalizeAttachmentPreviews } from '@/shared/lib/file_utils'
 import { buildMentionDisplayLabels } from '@/modules/session/model/mention_utils'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
-import { normalizeToolCalls } from '@/modules/session/ui/tools/toolRegistry'
 
 const props = defineProps({
   widgetAction: { type: Function, default: null },
   widgetsDisabled: Boolean,
   threadId: { type: String, default: '' },
-  // 消息角色：'user'|'assistant'|'sent'|'received'
   message: {
     type: Object,
     required: true
@@ -162,32 +119,13 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
-  // 自定义类
-  customClasses: {
-    type: Object,
-    default: () => ({})
-  },
-  // 是否显示推理过程
-  showRefs: {
-    type: [Array, Boolean],
-    default: () => false
-  },
-  // 是否为最新消息
-  isLatestMessage: {
-    type: Boolean,
-    default: false
-  },
-  hideToolCalls: {
-    type: Boolean,
-    default: false
-  },
   mention: {
     type: Object,
     default: () => null
   }
 })
 
-const emit = defineEmits(['open-session', 'retry', 'retryStoppedMessage', 'openRefs'])
+const emit = defineEmits(['open-session'])
 
 // 图片全屏预览
 const imagePreview = ref({ src: '', alt: '' })
@@ -231,24 +169,6 @@ const copyToClipboard = async (text) => {
   }
 }
 
-const processEntries = computed(() => {
-  const entries = []
-  if (parsedData.value.reasoning_content) {
-    entries.push({
-      type: 'reasoning',
-      key: 'reasoning',
-      content: parsedData.value.reasoning_content
-    })
-  }
-  return entries.concat(
-    validToolCalls.value.map((toolCall, index) => ({
-      type: 'tool',
-      key: toolCall.id || `tool-${index}`,
-      toolCall
-    }))
-  )
-})
-
 // 错误消息处理
 const displayError = computed(() => {
   return !!(props.message.error_type || props.message.extra_metadata?.error_type ||
@@ -283,10 +203,6 @@ const getErrorMessage = computed(() => {
   }
 })
 
-// 引入智能体 store
-const agentStore = useAgentStore()
-const { availableKnowledgeBases } = storeToRefs(agentStore)
-
 const messageAttachments = computed(() =>
   normalizeAttachmentPreviews(props.message.extra_metadata?.attachments)
 )
@@ -294,22 +210,7 @@ const messageImages = computed(() => props.message.image_urls || [])
 
 const mentionDisplayLabels = computed(() => buildMentionDisplayLabels(props.mention || {}))
 
-const messageSources = computed(() => {
-  if (props.message.type === 'ai') {
-    return MessageProcessor.extractSourcesFromMessage(props.message, availableKnowledgeBases.value)
-  }
-  return { knowledgeChunks: [], webSources: [] }
-})
-
-const validToolCalls = computed(() => normalizeToolCalls(props.message.tool_calls))
-
-const parsedData = computed(() => {
-  const { content, reasoningContent } = MessageProcessor.parseAssistantMessageBody(props.message)
-  return {
-    content,
-    reasoning_content: reasoningContent
-  }
-})
+const messageContent = computed(() => MessageProcessor.parseAssistantMessageBody(props.message).content)
 </script>
 
 <style lang="less" scoped>
@@ -329,8 +230,7 @@ const parsedData = computed(() => {
   position: relative;
   letter-spacing: 0.25px;
 
-  &.human,
-  &.sent {
+  &.human {
     max-width: 85%;
     color: var(--gray-1000);
     background-color: color-mix(in srgb, var(--main-100) 50%, var(--gray-50));
@@ -339,8 +239,6 @@ const parsedData = computed(() => {
     padding: 0.5rem 1rem;
   }
 
-  &.assistant,
-  &.received,
   &.ai {
     color: initial;
     width: 100%;
@@ -357,8 +255,7 @@ const parsedData = computed(() => {
     white-space: pre-line;
   }
 
-  &.human.has-attachments,
-  &.sent.has-attachments {
+  &.human.has-attachments {
     margin-bottom: 0.375rem;
   }
 
@@ -407,22 +304,6 @@ const parsedData = computed(() => {
     border-radius: 4px;
   }
 
-  .err-msg {
-    color: var(--color-error-500);
-    border: 1px solid currentColor;
-    padding: 0.5rem 1rem;
-    border-radius: 8px;
-    text-align: left;
-    background: var(--color-error-50);
-    margin-bottom: 10px;
-    cursor: pointer;
-  }
-
-  .searching-msg {
-    color: var(--gray-700);
-    animation: colorPulse 1s infinite ease-in-out;
-  }
-
   .assistant-message {
     width: 100%;
   }
@@ -440,19 +321,6 @@ const parsedData = computed(() => {
     span {
       line-height: 1.5;
     }
-  }
-
-  .status-info {
-    display: block;
-    background-color: var(--gray-50);
-    color: var(--gray-700);
-    padding: 10px;
-    border-radius: 8px;
-    margin-bottom: 10px;
-    font-size: 12px;
-    font-family: monospace;
-    max-height: 200px;
-    overflow-y: auto;
   }
 }
 
@@ -517,66 +385,6 @@ const parsedData = computed(() => {
   line-height: 1rem;
 }
 
-.retry-hint {
-  margin-top: 8px;
-  padding: 8px 16px;
-  color: var(--gray-600);
-  font-size: 14px;
-  text-align: left;
-}
-
-.retry-link {
-  color: var(--color-info-500);
-  cursor: pointer;
-  margin-left: 4px;
-
-  &:hover {
-    text-decoration: underline;
-  }
-}
-
-.ant-btn-icon-only {
-  &:has(.anticon-stop) {
-    background-color: var(--color-error-500) !important;
-
-    &:hover {
-      background-color: var(--color-error-100) !important;
-    }
-  }
-}
-
-@keyframes colorPulse {
-  0% {
-    color: var(--gray-700);
-  }
-  50% {
-    color: var(--gray-300);
-  }
-  100% {
-    color: var(--gray-700);
-  }
-}
-
-@keyframes fadeInUp {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes rotate {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 // 多模态消息样式
 .message-image {
   display: flex;
@@ -594,10 +402,6 @@ const parsedData = computed(() => {
     border-radius: 12px;
     border: 1px solid var(--gray-200);
   }
-}
-
-.message-md {
-  margin: 8px 0;
 }
 </style>
 

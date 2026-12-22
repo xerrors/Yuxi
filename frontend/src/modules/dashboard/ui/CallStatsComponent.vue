@@ -392,7 +392,6 @@ watch(
 )
 onMounted(loadCallStats)
 onUnmounted(cleanup)
-defineExpose({ cleanup, resizeCharts })
 </script>
 
 <style scoped>

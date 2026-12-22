@@ -50,7 +50,6 @@
             v-if="activeMode === 'file'"
             ref="resultListRef"
             class="global-search-body"
-            @scroll="handleFileResultScroll"
           >
             <div v-if="isSearching && fileResults.length === 0" class="global-search-skeleton">
               <div v-for="index in 5" :key="index" class="skeleton-row">
@@ -487,8 +486,6 @@ const searchFiles = async (query) => {
     if (requestId === fileSearchRequestId) isSearching.value = false
   }
 }
-
-const handleFileResultScroll = () => {}
 
 const getRecentGroupLabel = (thread) => {
   const parsed = parseToShanghai(new Date(thread.last_active_at * 1000).toISOString())

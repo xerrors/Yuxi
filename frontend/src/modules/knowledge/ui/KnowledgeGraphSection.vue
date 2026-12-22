@@ -1,14 +1,7 @@
 <template>
-  <div class="graph-section" v-if="isGraphSupported">
+  <div class="graph-section" v-if="isMilvus">
     <div class="graph-container-compact">
-      <div v-if="!isGraphSupported" class="graph-disabled">
-        <div class="disabled-content">
-          <h4>知识图谱不可用</h4>
-          <p>当前知识库类型 "{{ kbTypeLabel }}" 不支持知识图谱功能。</p>
-          <p>只有 Yuxi 类型的知识库支持知识图谱。</p>
-        </div>
-      </div>
-      <div v-else class="graph-wrapper">
+      <div class="graph-wrapper">
         <GraphCanvas
           ref="graphRef"
           :graph-data="graph.graphData"
@@ -63,7 +56,7 @@
                 </a-button>
               </div>
               <a-button
-                v-if="fileId && isMilvus && !readonly && filePendingChunks > 0"
+                v-if="fileId && !readonly && filePendingChunks > 0"
                 class="lucide-icon-btn file-build-action"
                 :disabled="!graphBuildStatus || graphBuildStatusError || isBuildActive || awaitingBuildStatus"
                 :loading="graphBuildSubmitting"
@@ -73,7 +66,7 @@
                 {{ isBuildActive ? '知识库图谱构建中' : awaitingBuildStatus ? '正在确认构建状态' : graphBuildStatus && !graphBuildStatus.locked ? '配置抽取器' : '构建此文件图谱' }}
               </a-button>
               <a-button
-                v-if="isMilvus && !readonly && graphBuildStatusError"
+                v-if="!readonly && graphBuildStatusError"
                 class="lucide-icon-btn build-status-retry"
                 :loading="graphBuildLoading"
                 @click="loadGraphBuildStatus"
@@ -89,9 +82,8 @@
                 <RefreshCw :size="16" />
                 文件构建状态加载失败，重试
               </a-button>
-              <div v-if="isMilvus && !readonly" class="actions-right">
+              <div v-if="!readonly" class="actions-right">
                 <a-button
-                  v-if="isMilvus && !readonly"
                   class="action-btn index-action-btn"
                   :class="{ 'has-index-label': hasPendingGraphChunks }"
                   @click="toggleBuildPanel"
@@ -228,7 +220,7 @@
 
         <!-- 索引管理浮动面板 -->
         <transition name="slide-fade">
-          <div v-if="isMilvus && !readonly && showBuildPanel" class="floating-panel build-panel">
+          <div v-if="!readonly && showBuildPanel" class="floating-panel build-panel">
             <div class="panel-header">
               <span class="panel-title">全库索引管理</span>
               <a-button
@@ -458,7 +450,6 @@ import GraphCanvas from '@/modules/knowledge/ui/GraphCanvas.vue'
 import FileSearchModal from '@/modules/knowledge/ui/FileSearchModal.vue'
 import GraphDetailPanel from '@/modules/knowledge/ui/GraphDetailPanel.vue'
 import ResourceEmptyState from '@/shared/ui/ResourceEmptyState.vue'
-import { getKbTypeLabel } from '@/modules/knowledge/model/kb_utils'
 import { graphApi } from '@/apis/graph_api'
 import { documentApi, graphBuildApi } from '@/apis/knowledge_api'
 import { Modal, message } from 'ant-design-vue'
@@ -466,7 +457,6 @@ import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.v
 import { useGraph } from '@/modules/knowledge/model/useGraph'
 
 const MILVUS_KB_TYPE = 'milvus'
-const GRAPH_SUPPORTED_KB_TYPES = new Set([MILVUS_KB_TYPE])
 
 const props = defineProps({
   active: {
@@ -491,7 +481,6 @@ const configStore = useConfigStore()
 
 const kbId = computed(() => store.kbId)
 const kbType = computed(() => store.knowledgeBase.kb_type)
-const kbTypeLabel = computed(() => getKbTypeLabel(kbType.value || 'milvus'))
 const isMilvus = computed(() => kbType.value?.toLowerCase() === MILVUS_KB_TYPE)
 
 const graphRef = ref(null)
@@ -655,8 +644,6 @@ const graphConfigForm = reactive({
 const graph = reactive(useGraph(graphRef))
 const graphLoaded = ref(false)
 
-// 计算属性：是否支持知识图谱
-const isGraphSupported = computed(() => GRAPH_SUPPORTED_KB_TYPES.has(kbType.value?.toLowerCase()))
 const hasGraphNodes = computed(() => graph.graphData.nodes.length > 0)
 const showGraphConfigEmpty = computed(
   () => !props.fileId && !props.readonly && isMilvus.value && Boolean(graphBuildStatus.value) && !graphBuildStatus.value.locked && !graphBuildLoading.value && !graphBuildStatusError.value && !graphError.value
@@ -887,7 +874,7 @@ const resetGraphBuild = async () => {
 }
 
 const loadGraph = async () => {
-  if (!kbId.value || !isGraphSupported.value) return
+  if (!kbId.value || !isMilvus.value) return
 
   const requestSeq = ++graphLoadRequestSeq
   const currentKnowledgeBaseId = kbId.value
@@ -951,7 +938,7 @@ const clearGraphSearch = () => {
 }
 
 const scheduleGraphLoad = (delay = 200) => {
-  if (!props.active || !isGraphSupported.value || !kbId.value) {
+  if (!props.active || !isMilvus.value || !kbId.value) {
     return
   }
 
@@ -961,7 +948,7 @@ const scheduleGraphLoad = (delay = 200) => {
   pendingLoadTimer = setTimeout(async () => {
     pendingLoadTimer = null
     await nextTick()
-    if (props.active && isGraphSupported.value && kbId.value) {
+    if (props.active && isMilvus.value && kbId.value) {
       await loadGraph()
     }
   }, delay)
@@ -1028,13 +1015,11 @@ watch(kbId, () => {
   failedChunkSamples.value = []
   if (isMilvus.value) {
     loadGraphBuildStatus()
-  }
-  if (isGraphSupported.value) {
     scheduleGraphLoad(300)
   }
 })
 
-watch(isGraphSupported, (supported) => {
+watch(isMilvus, (supported) => {
   if (!supported) {
     awaitingBuildStatus.value = false
     graphStatusRequestSeq++
@@ -1048,10 +1033,8 @@ watch(isGraphSupported, (supported) => {
     graphBuildStatusError.value = false
     return
   }
-  if (isMilvus.value) {
-    loadGraphBuildStatus()
-    loadFileBuildStatus()
-  }
+  loadGraphBuildStatus()
+  loadFileBuildStatus()
   scheduleGraphLoad(200)
 })
 
@@ -1277,22 +1260,6 @@ onUnmounted(() => {
   }
   50% {
     opacity: 0.2;
-  }
-}
-
-.graph-disabled {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  height: 100%;
-}
-
-.disabled-content {
-  text-align: center;
-  color: var(--gray-400);
-
-  h4 {
-    margin-bottom: 8px;
   }
 }
 

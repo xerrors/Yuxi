@@ -182,7 +182,6 @@ test('知识库来源与历史消息保持独立的归一化语义', () => {
   assert.equal(runGroups[1].messages.length, 1)
   assert.equal(runGroups[1].messages[0].content, '排队输入二')
   assert.equal(runGroups[2].messages.at(-1).content, '这是 Python 版本')
-  assert.equal(runGroups[2].messages.at(-1).isLast, true)
   assert.equal(runGroups[2].status, 'finished')
 
   assert.deepEqual(
@@ -207,6 +206,7 @@ test('History 按 Run ID 分组，保留零消息 Run、续写和无关联旧消
     { id: 'a', type: 'ai', run_id: 'run-a', content: '首次回答' },
     { id: 'old', type: 'ai', content: '没有 Run 的旧回答', created_at: '2026-09-04T00:00:00Z' }
   ]
+  const original = structuredClone(history)
   const groups = MessageProcessor.convertServerHistoryToMessages(history, runs)
   assert.deepEqual(groups.map((group) => group.run?.id), [undefined, 'run-a', 'run-resume', 'run-empty'])
   assert.deepEqual(groups[1].messages.map((message) => message.id), ['h', 'a'])
@@ -214,5 +214,5 @@ test('History 按 Run ID 分组，保留零消息 Run、续写和无关联旧消
   assert.equal(groups[3].messages.length, 0)
   assert.equal(groups[3].run.status, 'failed')
   assert.equal(groups[0].messages[0].id, 'old')
-  assert.equal(history[2].isLast, undefined)
+  assert.deepEqual(history, original)
 })

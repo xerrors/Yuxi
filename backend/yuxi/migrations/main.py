@@ -48,7 +48,6 @@ async def initialize_schema(manager: PostgresManager) -> None:
         await ensure_business_schema(manager)
         await ensure_knowledge_schema(manager)
         await setup_langgraph_checkpointer(manager)
-        await create_schema_version_table(manager)
         await record_schema_version(manager, "business", BUSINESS_SCHEMA_VERSION)
         await record_schema_version(manager, "knowledge", KNOWLEDGE_SCHEMA_VERSION)
         async with manager.async_engine.begin() as conn:

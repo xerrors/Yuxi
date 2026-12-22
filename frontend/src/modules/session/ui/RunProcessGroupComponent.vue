@@ -16,7 +16,6 @@
             <AgentMessageComponent
               v-if="item.type === 'message'"
               :message="item.message"
-              :hide-tool-calls="true"
               :mention="mention"
               :widget-action="widgetAction"
               :widgets-disabled="widgetsDisabled"

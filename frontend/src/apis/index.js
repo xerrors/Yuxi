@@ -35,25 +35,3 @@ export {
   apiSuperAdminPut,
   apiSuperAdminDelete
 } from './base'
-
-/**
- * API模块说明:
- *
- * 1. system_api.js: 系统管理API
- *    - 健康检查、配置管理、信息管理、OCR服务
- *    - 权限要求: 部分公开，部分需要管理员权限
- *
- * 2. knowledge_api.js: 知识库管理API
- *    - 知识库管理、文档管理、查询接口、文件管理
- *    - 权限要求: 管理员权限
- *
- *    - 知识图谱相关功能
- *
- * 5. tools.js: 工具API
- *    - 工具信息获取
- *
- * 6. agent.js: 智能体API
- *    - 智能体管理、聊天、配置等功能
- *
- * 注意：API模块已处理权限验证和请求头，使用时无需再手动添加认证头
- */

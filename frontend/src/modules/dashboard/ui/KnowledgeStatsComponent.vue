@@ -146,7 +146,6 @@ watch([() => props.knowledgeStats, () => props.loading, () => themeStore.isDark]
 })
 onMounted(updateChart)
 onBeforeUnmount(cleanup)
-defineExpose({ cleanup })
 </script>
 
 <style scoped lang="less">
