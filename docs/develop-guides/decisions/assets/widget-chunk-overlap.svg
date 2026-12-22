@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 130" width="640" height="260" role="img" aria-labelledby="title desc">
+  <title id="title">两个片段都包含第 5 到第 8 个字符</title>
+  <desc id="desc">片段一覆盖第 1 到 8 个字符，片段二覆盖第 5 到 12 个字符。两条色带各占 8 个字符的宽度，中间重叠 4 个字符。</desc>
+  <style>
+    text { font: 12px system-ui, sans-serif; fill: #1e1f1f; }
+    .paper { fill: #fff; }
+    .tint { fill: #edf3ff; }
+    .first { fill: #3463c9; }
+    .second { fill: #587398; }
+    .axis { stroke: #606978; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #eff4f5; }
+      .paper { fill: #1b232b; }
+      .tint { fill: #1d2d49; }
+      .first { fill: #88b1ff; }
+      .second { fill: #89a3c6; }
+      .axis { stroke: #b5bdcb; }
+    }
+  </style>
+  <rect class="paper" width="320" height="130" rx="6" />
+  <rect x="144" y="8" width="80" height="110" class="tint" />
+  <text x="184" y="26" text-anchor="middle">重叠 4 字</text>
+  <text x="8" y="52">片段一</text>
+  <rect x="64" y="38" width="160" height="18" rx="4" class="first" />
+  <text x="8" y="84">片段二</text>
+  <rect x="144" y="70" width="160" height="18" rx="4" class="second" />
+  <path d="M64 98 H304 M144 94 V102 M224 94 V102" class="axis" fill="none" />
+  <text x="64" y="116">1–4</text>
+  <text x="184" y="116" text-anchor="middle">5–8</text>
+  <text x="304" y="116" text-anchor="end">9–12</text>
+</svg>
