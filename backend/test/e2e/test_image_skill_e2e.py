@@ -52,20 +52,19 @@ async def test_image_skill_preserves_direct_tool_selection_without_activation(e2
             system_content = "\n".join(str(item["content"]) for item in messages if item["role"] == "system")
             try:
                 assert ("present_artifacts" in names) is direct_tool
+                assert "chat-widgets" not in system_content
                 if not tool_results and not resumed:
                     assert "- **image-gen**:" in system_content
-                    assert "- **chat-widgets**:" not in system_content
                     observed.append("initial")
                     name, args = "read_file", {"file_path": "/home/user/skills/image-gen/SKILL.md"}
                     delta, finish = self.tool_call(name, args)
                 elif tool_results and tool_results[-1]["tool_call_id"] == "call-read_file":
                     assert "图片生成技能" in str(tool_results[-1]["content"])
-                    assert "- **chat-widgets**:" not in system_content
+                    assert "chat-widgets" not in str(tool_results[-1]["content"])
                     observed.append("loaded")
                     delta, finish = self.next_response()
                 elif resumed and not tool_results:
                     assert any(item["role"] == "tool" and "图片生成技能" in str(item["content"]) for item in messages[:last_user])
-                    assert "- **chat-widgets**:" not in system_content
                     observed.append("restored")
                     delta, finish = self.next_response()
                 else:

@@ -203,11 +203,11 @@ Stack、Row、Grid、Box 可作根，也可包含其他块级元素或 Divider�
 - [图文组合与表单](../archived/2026-10-17-widget-forms-and-composition.md)和[桌面表单布局](../archived/2026-10-17-widget-desktop-form-layout.md)退出使用。图文由布局标签组合，唯一的消息动作是点击 Button 发送可见文字。
 - [卡片与列表的嵌套布局](../archived/2026-10-25-widget-composition-layout.md)和[图片地址与列权重](../archived/2026-11-19-widget-image-and-column-layout.md)由 Grid、Box 和 Image 取代。图片地址直接写入属性，列数由 Grid 指定。
 
-[智能助手预设](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/presets/default_chatbot.py)预加载 `chat-widgets`，其他智能体根据授权与摘要发现它。保持名称与选择规则。根说明写选型、最小语法、无图可用时的回答方式和少数完整例子。图形与进阶组合放在 `references/figures.md`，图表列约束放在 `references/data.md`。
+[智能助手预设](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/presets/default_chatbot.py)按需读取 `chat-widgets`，取代[此前的默认预加载选择](./2026-10-17-default-chatbot-preloaded-skills.md)。已有配置和显式预加载选择保留。智能体通过授权范围内的摘要发现组件说明，普通对话无需携带完整协议。根说明写选型、最小语法、无图可用时的回答方式和少数完整例子。图形与进阶组合放在 `references/figures.md`，图表列约束放在 `references/data.md`。
 
 上线前核对这些仍会影响新请求的入口。
 
-- [助手提示](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/agent_backends/chatbot/prompt.py)、[生图说明](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/skills/builtin/image-gen/SKILL.md)和 [aBridge 提示](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/plugins/abridge/prompt.py) 改用 Image 和 Grid。设备截图保留工具返回的真实路径。文件交付仍走原入口。
+- [助手提示](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/runtime/agent_backends/chatbot/prompt.py)、[生图说明](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/skills/builtin/image-gen/SKILL.md)和 [aBridge 提示](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/extensions/plugins/abridge/prompt.py)不要求加载对话组件。设备截图保留工具返回的真实路径。文件交付仍走原入口。
 - [设置页调试题](https://github.com/xerrors/Yuxi/blob/main/frontend/src/modules/settings/model/testCases.js)将旧表单题换成方案对比和按钮追问。缺条件用正文追问或已启用的提问工具。首页移交草稿的入口保留。
 - [Skill 示例契约](https://github.com/xerrors/Yuxi/blob/main/frontend/test/contracts/widgetSkillExamples.contract.js)遍历根说明及参考文件，用正式解析器逐块检查。测试核对速查表和目录中的标签与属性，并检查示例是否覆盖主要能力。
 

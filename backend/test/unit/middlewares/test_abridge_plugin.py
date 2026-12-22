@@ -113,6 +113,7 @@ async def test_load_abridge_discloses_entry_then_injects_device_prompt(context, 
     assert "device_observe" in model.tool_names[1]
     assert "保留原始系统规则" in model.prompts[1]
     assert "沙盒文件系统" in model.prompts[1]
+    assert "chat-widgets" not in model.prompts[1]
     assert "await 每个浏览器调用" in model.prompts[1]
     assert "等待超时不表示远端操作已停止" in model.prompts[1]
     assert "无需读取 Skill" not in model.prompts[1]

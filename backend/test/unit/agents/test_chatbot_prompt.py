@@ -2,7 +2,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from yuxi.modules.agents.presets.default_chatbot import PRESET
+from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
 from yuxi.modules.agents.runtime.agent_backends.chatbot.prompt import PROMPT, build_prompt_with_context
+
+
+def test_default_chatbot_discovers_widgets_on_demand():
+    """智能助手允许发现组件说明，默认不预加载或要求读取。"""
+    context = ChatBotContext(**PRESET.context, workdir_path="/home/user/workspace/projects/prompt-test")
+    assert context.skills == "all"
+    assert "chat-widgets" not in context.preload_skills
+    assert "chat-widgets" not in build_prompt_with_context(context)
 
 
 @pytest.mark.parametrize("custom_prompt", ["", "用户补充规则\n保留第二行"])
