@@ -45,7 +45,8 @@ dependencies = [
     "networkx>=3.5",
     "openai>=1.109",
     "onnxruntime>=1.20.0",
-    "Pillow>=13.0.0",
+    # GHSA-rr9w-vmjp-9cg9 的上游修复。PyPI 发布 13.1.0 后换回正式包。
+    "Pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05",
     "psycopg[binary,pool]>=3.3.3",
     "pyjwt[crypto]>=2.13.0",
     "pymilvus==3.0.5",
