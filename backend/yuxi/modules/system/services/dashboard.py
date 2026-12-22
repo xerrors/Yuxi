@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any
+from calendar import monthrange
+from datetime import date, datetime, time, timedelta
+from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,7 +12,7 @@ from yuxi.modules.agents.repositories.messages import MessageRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.services.message_audits import serialize_tool_audit
 from yuxi.modules.system.repositories.dashboard import DashboardRepository
-from yuxi.shared.datetime import format_utc_datetime
+from yuxi.shared.datetime import SHANGHAI_TZ, ensure_shanghai, format_utc_datetime
 
 
 class DashboardService:
@@ -29,6 +30,30 @@ class DashboardService:
     async def get_user_activity_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
         """统计用户总量与活跃趋势。"""
         return await self.repo.get_user_activity_stats(now=now)
+
+    async def get_department_activity(
+        self, *, period: Literal["day", "week", "month"], reference_date: date, now: datetime
+    ) -> dict[str, Any]:
+        """按上海自然日、周一开始的自然周或自然月统计，当期只查到当前时刻。"""
+        now = ensure_shanghai(now)
+        today = now.date()
+        start = reference_date
+        days = 1
+        if period == "week":
+            start -= timedelta(days=start.weekday())
+            days = 7
+        elif period == "month":
+            start = start.replace(day=1)
+            days = monthrange(start.year, start.month)[1]
+
+        end = min(start + timedelta(days=days - 1), today)
+        start_at = datetime.combine(start, time.min, SHANGHAI_TZ)
+        end_at = datetime.combine(end + timedelta(days=1), time.min, SHANGHAI_TZ)
+        return {
+            "start_date": start,
+            "end_date": end,
+            "departments": await self.repo.get_department_activity(start_at=start_at, end_at=min(end_at, now)),
+        }
 
     async def get_tool_call_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
         """统计工具调用总量、成功率与分布。"""

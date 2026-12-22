@@ -9,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.minio.client import normalize_public_minio_url
 from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.messages import AUDIT_MESSAGE_TYPES, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.identity.models import User
+from yuxi.modules.identity.models import Department, User
 from yuxi.shared.datetime import UTC, ensure_shanghai, format_utc_datetime, shanghai_now, utc_now
 
 UNREGISTERED_AGENT_PREFIX = "未登记智能体"
@@ -238,6 +239,42 @@ class DashboardRepository:
             "agent_avatar": normalize_public_minio_url(agent.icon) if agent and agent.icon else None,
             "agent_deleted": agent is None,
         }
+
+    async def get_department_activity(self, *, start_at: datetime, end_at: datetime) -> list[dict[str, Any]]:
+        """先将有效输入归并到发送人，再按当前部门计数，保留没有活跃成员的部门。"""
+        # UID 是标识符，按字节分组，避免在大量重复输入上做语言排序。
+        sender_uid = AgentInput.uid.collate("C")
+        senders = (
+            select(sender_uid.label("uid"))
+            .join(Session, Session.thread_id == AgentInput.thread_id)
+            .where(
+                AgentInput.created_at >= start_at,
+                AgentInput.created_at < end_at,
+                # 网页追问也会走 public_api，密钥调用和应用输入另行排除。
+                AgentInput.source.in_(("chat", "public_api")),
+                AgentInput.api_key_id.is_(None),
+                AgentInput.app_id.is_(None),
+                Session.app_id.is_(None),
+                Session.status.in_(("active", "archived")),
+            )
+            .group_by(sender_uid)
+            # 一人至少有一条属于自己会话的输入。按唯一线程关联，避免双列连接低估输入量。
+            .having(func.bool_or(AgentInput.uid == Session.uid))
+            .subquery()
+        )
+        stmt = (
+            select(
+                Department.id.label("department_id"),
+                Department.name.label("department_name"),
+                func.count(User.id).label("total_users"),
+                func.count(senders.c.uid).label("active_users"),
+            )
+            .outerjoin(User, and_(User.department_id == Department.id, User.is_deleted == 0, User.user_kind == "human"))
+            .outerjoin(senders, senders.c.uid == User.uid)
+            .group_by(Department.id, Department.name)
+            .order_by(Department.id)
+        )
+        return [dict(row) for row in (await self.db_session.execute(stmt)).mappings()]
 
     async def get_user_activity_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
         """统计用户总量与近期开启对话的活跃用户。

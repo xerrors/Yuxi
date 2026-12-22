@@ -48,7 +48,7 @@ class AgentInput(Base):
     channel = Column(String(32), nullable=False, default="web")
     external_id = Column(String(128), nullable=True)
     origin_metadata = Column(JSON_VALUE, nullable=False, default=dict)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
     consumed_at = Column(DateTime(timezone=True), nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
 

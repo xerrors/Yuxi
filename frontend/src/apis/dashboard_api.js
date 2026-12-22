@@ -1,4 +1,4 @@
-import { apiAdminGet } from './base'
+import { apiAdminGet, apiSuperAdminGet } from './base'
 
 /**
  * Dashboard API模块
@@ -8,6 +8,12 @@ import { apiAdminGet } from './base'
 export const dashboardApi = {
   /** 读取运行环境计数和统计范围。 */
   getVmStats: () => apiAdminGet('/api/dashboard/stats/vms'),
+
+  /** 按指定日期所在的自然周期读取部门活跃度，只在打开统计时请求。 */
+  getDepartmentActivity: (period, date, signal) =>
+    apiSuperAdminGet(`/api/dashboard/stats/departments?${new URLSearchParams({ period, date })}`, {
+      signal
+    }),
 
   /** 按创建范围读取智能体会话分布及平均消息数。 */
   getAgentSessionDistribution: (timeRange = 'all') =>

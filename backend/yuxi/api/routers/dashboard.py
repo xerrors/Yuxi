@@ -1,5 +1,6 @@
 """Dashboard 统计与监控 HTTP 路由。"""
 
+from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,6 +11,7 @@ from yuxi.api.dependencies.auth import get_db, get_superadmin_user
 from yuxi.modules.identity.models import User
 from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.system.services.dashboard import DashboardService
+from yuxi.shared.datetime import shanghai_now
 
 dashboard = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
@@ -21,6 +23,23 @@ class UserActivityStats(BaseModel):
     active_users_24h: int
     active_users_30d: int
     daily_active_users: list[dict]
+
+
+class DepartmentActivity(BaseModel):
+    """部门当前人数和所选周期内的活跃人数。"""
+
+    department_id: int
+    department_name: str
+    total_users: int
+    active_users: int
+
+
+class DepartmentActivityStats(BaseModel):
+    """上海时区的统计起止日期（含首尾两日）及部门汇总。"""
+
+    start_date: date
+    end_date: date
+    departments: list[DepartmentActivity]
 
 
 class VmStats(BaseModel):
@@ -231,6 +250,20 @@ async def get_user_activity_stats(
 ):
     """获取用户活动统计（超级管理员权限）。"""
     return UserActivityStats(**await DashboardService(db).get_user_activity_stats())
+
+
+@dashboard.get("/stats/departments", response_model=DepartmentActivityStats)
+async def get_department_activity(
+    period: Literal["day", "week", "month"],
+    reference_date: Annotated[date, Query(alias="date", ge=date(2, 1, 1))],
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_superadmin_user),
+):
+    """按指定日期所在的日、周或月查看部门活跃度（仅超级管理员）。"""
+    now = shanghai_now()
+    if reference_date > now.date():
+        raise HTTPException(status_code=422, detail="统计日期不能晚于今天")
+    return await DashboardService(db).get_department_activity(period=period, reference_date=reference_date, now=now)
 
 
 @dashboard.get("/stats/vms", response_model=VmStats)
