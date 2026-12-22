@@ -605,6 +605,7 @@ jobs:
         uses: ./.github/actions/prepare-topology
         with:
           sandbox-only: 'true'
+      - uses: ./.github/actions/prepare-pillow
       - name: Verify real container storage and process isolation
         timeout-minutes: 12
         run: SANDBOX_CONTAINER_TEST=1 SANDBOX_CONTAINER_IMAGE="$(docker compose config --format json | jq -r '.services["sandbox-image"].image')" uv run --project backend --locked --group test pytest --junitxml=backend/test/ci-reports/system-32.xml --durations=20 backend/test/integration/sandbox/test_container_sandbox.py -q

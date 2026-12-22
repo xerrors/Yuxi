@@ -6,6 +6,7 @@ on:
     tags: ['v[0-9]*']
     branches: [main, 'develop/**']
     paths:
+      - ".github/actions/prepare-pillow/**"
       - ".github/workflows/dependency-audit.yml"
       - "Makefile"
       - "backend/pyproject.toml"
@@ -54,6 +55,7 @@ jobs:
           fi
           grep -q "aiohttp 3.14.1 has" python-audit-negative.log
           grep -q "GHSA-cq5v-8q36-5273" python-audit-negative.log
+      - uses: ./.github/actions/prepare-pillow
       - name: Audit Python transitive licenses
         working-directory: backend
         env:

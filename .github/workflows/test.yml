@@ -22,6 +22,7 @@ on:
       - 'scripts/pull_image.sh'
       - 'scripts/ci/test_docker_build_context.py'
       - 'scripts/ci/test_container_permissions.py'
+      - '.github/actions/prepare-pillow/**'
       - '.github/workflows/test.yml'
 
 permissions:
@@ -57,6 +58,7 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: ./.github/actions/prepare-pillow
       - name: Install dependencies
         run: uv sync --locked --group test
 
