@@ -1,6 +1,10 @@
 # 使用轻量级Python基础镜像
-FROM python:3.13-slim AS base
+FROM python:3.13-slim
 COPY --from=ghcr.io/astral-sh/uv:0.12.6 /uv /uvx /bin/
+COPY --from=node:24-slim /usr/local/bin /usr/local/bin
+COPY --from=node:24-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node:24-slim /usr/local/include /usr/local/include
+COPY --from=node:24-slim /usr/local/share /usr/local/share
 
 # 设置工作目录
 WORKDIR /app
@@ -11,11 +15,25 @@ ENV TZ=Asia/Shanghai \
     UV_COMPILE_BYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive
 
-# Pillow 的上游修复暂时只有源码，编译器和头文件留在构建阶段。
-FROM base AS dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        g++ libavif-dev libfreetype-dev libjpeg-dev liblcms2-dev libopenjp2-7-dev \
-        libraqm-dev libtiff-dev libwebp-dev libxcb1-dev zlib1g-dev
+# 设置 npm 镜像源，为 MCP 和 Skills 安装依赖
+RUN npm config set registry https://registry.npmmirror.com --global \
+    && npm cache clean --force
+
+# 设置时区并使用基础镜像的软件源安装系统依赖
+RUN set -ex \
+    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends --fix-missing \
+        curl \
+        ffmpeg \
+        fonts-liberation \
+        fonts-noto-cjk \
+        git \
+        libpq5 \
+        libsm6 \
+        libxext6 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 # 复制项目配置文件
 COPY --chown=0:0 --chmod=0644 backend/pyproject.toml /app/pyproject.toml
@@ -33,38 +51,6 @@ RUN find /app/yuxi -type d -exec chmod 0755 {} + \
 # 依赖版本与发行文件下载地址由锁文件固定。
 RUN uv sync --no-cache --group test --no-dev --frozen
 
-FROM base
-COPY --from=node:24-slim /usr/local/bin /usr/local/bin
-COPY --from=node:24-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
-COPY --from=node:24-slim /usr/local/include /usr/local/include
-COPY --from=node:24-slim /usr/local/share /usr/local/share
-
-# 设置 npm 镜像源，为 MCP 和 Skills 安装依赖
-RUN npm config set registry https://registry.npmmirror.com --global \
-    && npm cache clean --force
-
-# 设置时区并使用基础镜像的软件源安装系统依赖
-RUN set -ex \
-    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends --fix-missing \
-        curl \
-        ffmpeg \
-        fonts-liberation \
-        fonts-noto-cjk \
-        git \
-        libavif16 \
-        libpq5 \
-        libraqm0 \
-        libwebpdemux2 \
-        libsm6 \
-        libxext6 \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=dependencies /usr/local/lib/python3.13/site-packages/ /usr/local/lib/python3.13/site-packages/
-COPY --from=dependencies /usr/local/bin/ /usr/local/bin/
-COPY --from=dependencies /app/ /app/
 COPY --chown=0:0 --chmod=0755 docker/api-entrypoint.sh /usr/local/bin/yuxi-entrypoint
 
 # RapidOCR 使用 rapidocr wheel 自带的 PP-OCRv6 模型；不预置时首次解析会联网到
