@@ -29,8 +29,12 @@ function addText(node, rule, value, index, length) {
     return
   }
   let text = value.replace(/[ \t\r\n]+/g, ' ')
-  if (index === 0) text = text.trimStart()
-  if (index === length - 1) text = text.trimEnd()
+  if (rule.inline) {
+    if (!text.trim()) return
+  } else {
+    if (index === 0) text = text.trimStart()
+    if (index === length - 1) text = text.trimEnd()
+  }
   if (text.length > maxText) throw new Error(`文字超过 ${maxText} 个字符`)
   if (text) node.children.push(text)
 }

@@ -50,8 +50,8 @@
               class="widget-chart-swatch"
               :style="{ background: colors[i % colors.length] }"
             ></span>
-            <span>{{ name }}</span
-            ><strong>{{ total ? percent.format(value / total) : '—' }}</strong>
+            <span>{{ name }}</span>
+            <strong :title="`${node.columns[1]}：${value}`">{{ parts.shares[i] }}</strong>
           </li>
         </ul>
       </div>
@@ -72,7 +72,7 @@
 import { computed, ref, watch } from 'vue'
 import WidgetDataView from './WidgetDataView.vue'
 import { categorySeriesKinds } from '@/shared/lib/widgetDataViews'
-import { dataChartOption } from '@/shared/lib/widgetChartOptions'
+import { chartParts, dataChartOption } from '@/shared/lib/widgetChartOptions'
 import { init, registerMap, use } from 'echarts/core'
 import {
   BarChart,
@@ -139,16 +139,15 @@ const colors = ref([])
 const hiddenSeries = ref([])
 let chart
 const isParts = computed(() => ['pie', 'donut'].includes(props.node.kind))
-const total = computed(() => props.node.data.reduce((sum, row) => sum + row[1], 0))
+const parts = computed(() => chartParts(props.node.data))
 const formatted = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 15 })
-const totalText = computed(() => formatted.format(total.value))
+const totalText = computed(() => formatted.format(parts.value.total))
 const zeroWeights = computed(
   () =>
     ['pie', 'donut', 'funnel', 'treemap', 'sunburst', 'sankey', 'bubble'].includes(
       props.node.kind
     ) && props.node.data.every((row) => row.at(-1) === 0)
 )
-const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
 const categorySeries = computed(() => categorySeriesKinds.includes(props.node.kind))
 const table = computed(() => ({
   type: 'Table', label: props.node.label, columns: props.node.columns, data: props.node.data
@@ -202,6 +201,7 @@ function paintChart() {
   const css = getComputedStyle(canvas.value)
   const color = (name) => css.getPropertyValue(name).trim()
   const ink = {
+    fontFamily: css.fontFamily,
     text: color('--gray-900'),
     muted: color('--widget-muted'),
     surface: color('--widget-surface'),

@@ -211,7 +211,9 @@ const points = computed(() => {
   .widget-data-scroll .widget-data-table th {
     text-align: start;
     max-width: 28em;
-    min-width: 6em;
+    min-width: 4em;
+    word-break: normal;
+    overflow-wrap: break-word;
     padding: 9px 12px;
     border: 0;
     border-bottom: 1px solid var(--widget-border);

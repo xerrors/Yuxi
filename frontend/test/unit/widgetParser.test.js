@@ -30,6 +30,12 @@ test('布局缩进不产生内容，行内标记保留间隔，按钮显示与�
   assert.equal(parseWidget('<Metric label="变化" value={-1e-2} />').value, -0.01)
 })
 
+test('行内标签内侧的分词空格不能被当成布局缩进', () => {
+  const { children } = parseWidget('<Text>Meet us now<Strong> here </Strong>today.</Text>')
+  assert.deepEqual(children, ['Meet us now', { type: 'Strong', children: [' here '] }, 'today.'])
+  assert.throws(() => parseWidget('<Text><Strong> </Strong></Text>'), /缺少内容/)
+})
+
 test('整块校验拒绝图片后的非法动作，错误定位到原文行列', () => {
   const source = `<Stack>
   <Image src="/photo.png" alt="照片" />

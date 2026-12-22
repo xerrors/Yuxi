@@ -143,4 +143,7 @@ export const widgetCatalog = {
   Timeline: entry([], ['Event'], checkTimeline),
   Event: { ...entry(['time', 'label'], plain, checkEvent), optionalChildren: true }
 }
-for (const [name, item] of Object.entries(widgetCatalog)) item.root = roots.includes(name)
+for (const [name, item] of Object.entries(widgetCatalog)) {
+  item.root = roots.includes(name)
+  item.inline = inline.includes(name)
+}

@@ -28,6 +28,17 @@ test('柱顶标数要能完整显示，双栏放不下大数时保留原值供�
   assert.deepEqual(series(362).data, [6e9, 3e9, 3e9, 4e9])
 })
 
+test('分类轴缩写同前缀的长名称时保留尾码，悬停取值仍用全名', () => {
+  const names = ['甲', '乙'].map((id) => '华北一号仓储中心东区高层货架第十二巷超长库位名称' + id)
+  const chart = { ...school, data: names.map((name) => [name, 1]) }
+  const { xAxis } = dataChartOption(chart, {}, [], [], 362)
+  assert.deepEqual(xAxis.data, names)
+  const short = names.map(xAxis.axisLabel.formatter)
+  assert.ok(short[0].length < names[0].length)
+  assert.match(short[0], /甲$/)
+  assert.match(short[1], /乙$/)
+})
+
 test('系列名称、顺序与值按数值列映射，隐藏一个系列保留其他观测', () => {
   for (const kind of ['bar','line','area','stackedBar','stackedArea']) {
     const chart = parse({...weather,kind})

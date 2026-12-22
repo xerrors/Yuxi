@@ -64,6 +64,12 @@ test('较短的结束符不闭合围栏，组件内部的 SVG 示例不会先被
   assert.equal(complete.source, '```svg\n<svg/>\n```\n')
 })
 
+test('围栏尾部只接受 Markdown 允许的空格与制表符', () => {
+  const source = '```widget\n<Text>样例</Text>\n```'
+  assert.equal(parse(source + '\u3000')[0].closed, false)
+  assert.equal(parse(source + ' \t')[0].closed, true)
+})
+
 test('分块缓存将组件与 HTML 一起计入字符上限', () => {
   const cache = createMarkdownRenderCache({ maxChars: 8 })
   cache.set('a', [{ html: 'abc' }, { source: '1234' }])

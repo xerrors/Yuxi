@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseWidget } from '../../src/shared/lib/widgetParser.js'
-import { dataChartOption } from '../../src/shared/lib/widgetChartOptions.js'
+import { chartParts, dataChartOption } from '../../src/shared/lib/widgetChartOptions.js'
 
 function parse({ type, ...fields }) {
   const attrs = Object.entries(fields).map(([key, value]) =>
@@ -14,6 +14,17 @@ const pie = chart('pie', ['状态', '数量'], [['完成', 3]])
 const table = { type: 'Table', label: '指标', columns: ['模型', '得分'], data: [['A', 0]] }
 const metric = { type: 'Metric', label: '延迟', value: '1.24 s', change: '−18.6%', trend: [2, 1] }
 const progress = { type: 'Progress', label: '存储', value: 20, max: 80, unit: 'GB', rank: 1 }
+
+test('饼图和环形图的小份额与真零、近满与全额可以区分', () => {
+  const { total, shares } = chartParts([['通过', 99951], ['返修', 49], ['报废', 0]])
+  assert.equal(total, 100000)
+  assert.match(shares[0], /^>/)
+  assert.match(shares[1], /^</)
+  assert.doesNotMatch(shares[2], /^[<>]/)
+  assert.doesNotMatch(chartParts([['通过', 100000], ['返修', 0]]).shares[0], /^[<>]/)
+  assert.match(chartParts([['大项', 1e12], ['小项', 0.00001]]).shares[0], /^>/)
+})
+
 test('Timeline 按出现顺序保留事件与可选说明，拒绝超量、空标签和额外字段', () => {
   const event = '<Event time="10:00" label="接收" />'
   const timeline = source => parseWidget(`<Timeline>${source}</Timeline>`)
@@ -142,6 +153,14 @@ test('分箱面积反映频数，不等宽时按宽度换算；瀑布保留负�
   )
 })
 
+test('瀑布图跨零后原路返回，两个相同区间能区分增减方向', () => {
+  const changes = chart('waterfall', ['步骤', '增量'], [['甲', 1], ['乙', -2], ['丙', 2]])
+  const { series } = dataChartOption(changes, {}, ['blue', 'orange'])
+  const color = series[0].itemStyle.color
+  assert.equal(color({ dataIndex: 1 }), 'orange')
+  assert.equal(color({ dataIndex: 2 }), 'blue')
+})
+
 test('热力图同一位置只接受一个值，坐标中可含分隔符', () => {
   const node = chart(
     'heatmap',
@@ -154,6 +173,14 @@ test('热力图同一位置只接受一个值，坐标中可含分隔符', () =>
   assert.deepEqual(parse(node), node)
   node.data.push(['A,B', 'C', 3])
   assert.throws(() => parse(node), /位置重复/)
+})
+
+test('热力图在整行能排下十二个读数时显示数值，双栏留给色块', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => [String(i), '早班', i ? 0 : -0.001])
+  const node = chart('heatmap', ['站位', '班次', '偏差'], rows)
+  const visible = (width) => dataChartOption(node, {}, [], [], width).series[0].label.show
+  assert.equal(visible(736), true)
+  assert.equal(visible(362), false)
 })
 
 test('堆叠下限包含零和同组负值之和', () => {

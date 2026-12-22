@@ -9,7 +9,7 @@ export function isClosedFence(token, lines) {
   const last = lines[end - 1] ?? ''
   return (
     end > start + 1 &&
-    new RegExp(`^ {0,3}${token.markup[0]}{${token.markup.length},}\\s*$`).test(last)
+    new RegExp(`^ {0,3}${token.markup[0]}{${token.markup.length},}[ \\t]*$`).test(last)
   )
 }
 
