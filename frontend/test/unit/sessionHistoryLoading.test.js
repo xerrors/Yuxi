@@ -42,6 +42,40 @@ async function setup(t, fetch) {
   }
 }
 
+test('贴底时展开长提问保留阅读起点，收起后按钮不跳动也不触发历史加载', async (t) => {
+  let reads = 0
+  const { state } = await mountThreadTimeline(t, async () => { reads++ })
+  const container = {
+    scrollTop: 300,
+    scrollHeight: 1100,
+    clientHeight: 800,
+    contains: (element) => element === button,
+    scrollTo({ top }) { this.scrollTop = top }
+  }
+  const button = {
+    getBoundingClientRect: () => ({ top: container.scrollHeight - container.scrollTop - 200 })
+  }
+  state.chatMainRef.value = container
+  state.historyPages.value.thread = { hasMore: true }
+  const expand = state.handleUserMessageToggle({ button, expanded: true })
+  container.scrollHeight += 1200
+  await expand
+  state.scrollController.handleResize()
+  assert.equal(container.scrollTop, 300)
+  assert.equal(state.scrollController.shouldAutoScroll, false)
+
+  container.scrollTop = 1500
+  state.handleWorkspaceScroll()
+  const before = button.getBoundingClientRect().top
+  const collapse = state.handleUserMessageToggle({ button, expanded: false })
+  container.scrollHeight -= 1200
+  await collapse
+  state.handleWorkspaceScroll()
+  assert.equal(button.getBoundingClientRect().top, before)
+  assert.equal(state.scrollController.shouldAutoScroll, true)
+  assert.equal(reads, 0)
+})
+
 test('向上接近顶部自动加载，向下或远离顶部不加载', async (t) => {
   let reads = 0
   const h = await setup(t, async () => {

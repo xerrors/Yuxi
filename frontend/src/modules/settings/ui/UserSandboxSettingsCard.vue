@@ -26,7 +26,7 @@
           {{ startLabel }}
         </a-button>
         <a-button
-          class="sandbox-icon-button lucide-icon-btn"
+          class="settings-card-refresh sandbox-icon-button lucide-icon-btn"
           type="text"
           :loading="loading"
           title="刷新环境状态"

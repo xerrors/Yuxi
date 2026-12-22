@@ -38,13 +38,13 @@
       <Check v-if="isCopied" size="14" />
       <Copy v-else size="14" />
     </div>
-    <p v-if="message.type === 'human'" class="message-text">
-      <MentionTextRenderer
-        :content="message.content"
-        :display-labels="mentionDisplayLabels"
-        :agents="mention?.agents || []"
-      />
-    </p>
+    <UserMessageText
+      v-if="message.type === 'human'"
+      :key="message.id"
+      :content="message.content"
+      :mention="mention"
+      @toggle="emit('toggle-user-message', $event)"
+    />
 
     <p v-else-if="message.type === 'system'" class="message-text-system">{{ message.content }}</p>
 
@@ -100,10 +100,9 @@ import { computed, ref } from 'vue'
 import { Check, Copy, GitBranch, ArrowUpRight } from '@lucide/vue'
 import ChatImageViewer from '@/shared/ui/ChatImageViewer.vue'
 import ReferenceAnnotatedAnswer from '@/modules/session/ui/ReferenceAnnotatedAnswer.vue'
-import MentionTextRenderer from '@/modules/session/ui/MentionTextRenderer.vue'
+import UserMessageText from './UserMessageText.vue'
 import { MessageProcessor } from '@/modules/session/model/messageProcessor'
 import { normalizeAttachmentPreviews } from '@/shared/lib/file_utils'
-import { buildMentionDisplayLabels } from '@/modules/session/model/mention_utils'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 
 const props = defineProps({
@@ -125,7 +124,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['open-session'])
+const emit = defineEmits(['open-session', 'toggle-user-message'])
 
 // 图片全屏预览
 const imagePreview = ref({ src: '', alt: '' })
@@ -208,8 +207,6 @@ const messageAttachments = computed(() =>
 )
 const messageImages = computed(() => props.message.image_urls || [])
 
-const mentionDisplayLabels = computed(() => buildMentionDisplayLabels(props.mention || {}))
-
 const messageContent = computed(() => MessageProcessor.parseAssistantMessageBody(props.message).content)
 </script>
 
@@ -233,7 +230,7 @@ const messageContent = computed(() => MessageProcessor.parseAssistantMessageBody
   &.human {
     max-width: 85%;
     color: var(--gray-1000);
-    background-color: color-mix(in srgb, var(--main-100) 50%, var(--gray-50));
+    background-color: var(--gray-50);
     align-self: flex-end;
     border-radius: 0.5rem;
     padding: 0.5rem 1rem;
@@ -247,12 +244,6 @@ const messageContent = computed(() => MessageProcessor.parseAssistantMessageBody
     padding: 0px;
     background-color: transparent;
     border-radius: 0;
-  }
-
-  .message-text {
-    max-width: 100%;
-    margin-bottom: 0;
-    white-space: pre-line;
   }
 
   &.human.has-attachments {

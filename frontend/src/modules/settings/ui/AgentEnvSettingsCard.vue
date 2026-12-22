@@ -4,7 +4,7 @@
       <h2 id="account-env-title" class="settings-section-title">环境变量</h2>
       <div class="env-editor-actions">
         <a-button
-          class="lucide-icon-btn"
+          class="settings-card-refresh lucide-icon-btn"
           type="text"
           :loading="loading"
           :disabled="saving || dirty"

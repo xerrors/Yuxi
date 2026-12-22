@@ -64,6 +64,13 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
   await router.push('/dashboard')
   assert.equal(router.currentRoute.value.path, '/agent', '保留凭据不能绕过角色守卫')
 
+  await t.test('普通用户的旧智能体链接保留编辑目标，专属技能链接仍进入详情', async () => {
+    await router.push('/extensions?tab=agents&agent=demo#config')
+    assert.equal(router.currentRoute.value.fullPath, '/agent-manage?agent=demo#config')
+    await router.push('/extensions/skill/guide?agent=demo')
+    assert.equal(router.currentRoute.value.name, 'ExtensionSkillDetail')
+  })
+
   for (const status of [200, 401, 502]) {
     await t.test(`旧身份请求返回 ${status} 时按替换后的身份导航`, async () => {
       await router.push('/')

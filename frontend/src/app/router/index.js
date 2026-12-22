@@ -205,14 +205,13 @@ function redirectGuest(to) {
 // 按标签迁移已发布的管理链接，并保留标签之外的定位信息。
 router.beforeEach((to) => {
   if (to.name !== 'login') demoLogin = null
-  if (to.name !== 'AgentManageComp') return
-  const { tab, agent } = to.query
-  if (tab === 'providers' || tab === 'integration') {
+  const { tab, ...query } = to.query
+  if (to.name === 'AgentManageComp' && (tab === 'providers' || tab === 'integration')) {
     return { name: 'SystemManage', query: to.query, hash: to.hash }
   }
-  // 智能体配置已并入扩展页，带智能体的书签仍要打开对应编辑器。
-  if (tab === 'agents' || (agent && tab !== 'schedules')) {
-    return { name: 'ExtensionsComp', query: { ...to.query, tab: 'agents' }, hash: to.hash }
+  // 旧扩展列表链接可定位智能体，专属技能详情也带 agent，须留在详情页。
+  if (to.name === 'ExtensionsComp' && (tab === 'agents' || (!tab && query.agent))) {
+    return { name: 'AgentManageComp', query, hash: to.hash }
   }
 })
 

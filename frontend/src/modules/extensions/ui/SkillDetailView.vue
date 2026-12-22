@@ -11,7 +11,7 @@
     <template #breadcrumb>
       <nav class="extension-detail-breadcrumb" aria-label="技能详情导航">
         <button type="button" class="extension-detail-back" @click="goBack">
-          {{ route.query.agent ? '智能体' : '技能' }}
+          {{ route.query.agent ? '专家智能体' : '技能' }}
         </button>
         <ChevronRight :size="15" aria-hidden="true" />
         <span class="extension-detail-current" :title="currentSkill?.name || slug">
@@ -418,7 +418,7 @@ const selectedFilePreview = computed(() => ({
 
 const goBack = () => {
   if (route.query.agent)
-    router.push({ path: '/extensions', query: { tab: 'agents', agent: route.query.agent } })
+    router.push({ path: '/agent-manage', query: { agent: route.query.agent } })
   else router.push({ path: '/extensions', query: { tab: 'skills' } })
 }
 
@@ -629,9 +629,7 @@ const confirmDeleteSkill = () => {
         await skillApi.deleteSkill(target.slug)
         skillDeleted.value = true
         message.success(`已${actionText}`)
-        if (route.query.agent)
-          router.push({ path: '/extensions', query: { tab: 'agents', agent: route.query.agent } })
-        else router.push({ path: '/extensions', query: { tab: 'skills' } })
+        goBack()
       } catch {
         message.error(`${actionText}失败`)
       }

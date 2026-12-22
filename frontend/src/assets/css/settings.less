@@ -101,6 +101,23 @@
   padding: 16px;
 }
 
+@media (hover: hover) {
+  .settings-surface-card .settings-card-refresh {
+    transition: opacity 180ms ease;
+  }
+
+  .settings-surface-card:not(:hover) .settings-card-refresh:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .settings-surface-card .settings-card-refresh {
+      transition: none;
+    }
+  }
+}
+
 .settings-form-panel {
   container: settings-form / inline-size;
 }

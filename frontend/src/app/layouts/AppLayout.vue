@@ -212,7 +212,7 @@ const secondaryNavItems = computed(() => {
   const items = []
 
   items.push({
-    name: '助理',
+    name: '专家智能体',
     path: '/agent-manage',
     icon: AgentNavIcon,
     activeIcon: AgentNavIcon
@@ -227,7 +227,6 @@ const secondaryNavItems = computed(() => {
 
   items.push({
     name: userStore.isAdmin && knowledgeEnabled.value ? '知识库 · 技能' : '技能',
-    // 扩展页默认落在专家智能体，侧栏入口要显式指向自己名字对应的标签。
     path:
       userStore.isAdmin && knowledgeEnabled.value
         ? '/extensions?tab=knowledge'

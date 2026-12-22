@@ -37,6 +37,7 @@
             :mention="mentionConfig"
             :widget-action="widgetAction"
             :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
+            @toggle-user-message="handleUserMessageToggle"
             @open-session="emit('open-session', $event)"
           />
           <ToolCallsGroupComponent
@@ -265,6 +266,21 @@ const earlierMessagesLabel = computed(() => {
   }
   return earlierMessagesError.value ? '加载失败，点击重试' : '加载更早消息'
 })
+
+/** 展开时保留阅读起点，收起时让按钮留在原处，避免跳到后面几轮回答。 */
+async function handleUserMessageToggle({ button, expanded }) {
+  const container = chatMainRef.value
+  if (!container || !workspaceActive.value) return
+  scrollController.cancelPendingScrolls()
+  const buttonTop = button.getBoundingClientRect().top
+  await nextTick()
+  if (!workspaceActive.value || !container.contains(button)) return
+  if (!expanded) container.scrollTop += button.getBoundingClientRect().top - buttonTop
+  retainedScrollTop = container.scrollTop
+  if (scrollController.isAtBottom()) scrollController.enableAutoScroll()
+  else scrollController.disableAutoScroll()
+  scrollController.rememberReadingPosition()
+}
 
 /** 追加历史后按可见消息恢复位置，保留请求期间用户的滚动。 */
 const loadEarlierMessages = async () => {

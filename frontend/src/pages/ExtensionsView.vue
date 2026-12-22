@@ -15,9 +15,6 @@
     </PageHeader>
 
     <div v-if="!isDetailPage" class="extensions-content">
-      <div v-if="activeTab === 'agents'" class="tab-panel tab-panel--split">
-        <AgentManagePanel ref="agentsRef" :focus-agent="String(route.query.agent || '')" />
-      </div>
       <div v-if="canManageKnowledge && activeTab === 'knowledge'" class="tab-panel">
         <KnowledgeBaseView ref="knowledgeRef" embedded />
       </div>
@@ -36,10 +33,9 @@
 <script setup>
 import { computed, inject, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import McpCardList from '@/modules/extensions/ui/McpCardList.vue'
 import SkillCardList from '@/modules/extensions/ui/SkillCardList.vue'
-import AgentManagePanel from '@/modules/agents/ui/AgentManagePanel.vue'
 import PageHeader from '@/shared/ui/PageHeader.vue'
 import KnowledgeBaseView from '@/modules/knowledge/ui/KnowledgeCatalog.vue'
 import { useUserStore } from '@/modules/identity/model/user'
@@ -49,28 +45,20 @@ const router = useRouter()
 const userStore = useUserStore()
 const knowledgeEnabled = inject('knowledgeEnabled')
 const canManageKnowledge = computed(() => userStore.isAdmin && knowledgeEnabled.value === true)
-const agentsRef = ref(null)
 const knowledgeRef = ref(null)
 const skillsRef = ref(null)
 const mcpRef = ref(null)
 
 const extensionTabs = computed(() => {
-  const tabs = [{ key: 'agents', label: '专家智能体' }]
+  const tabs = []
   if (canManageKnowledge.value) tabs.push({ key: 'knowledge', label: '知识库' })
   tabs.push({ key: 'skills', label: '技能' })
   tabs.push({ key: 'mcp', label: '连接器' })
   return tabs
 })
 const allowedTabKeys = computed(() => extensionTabs.value.map((tab) => tab.key))
-const defaultTabKey = computed(() => extensionTabs.value[0].key)
-// 无标签时落在默认标签；失效标签与下方守卫的改写落点一致，避免先渲染别的面板再跳走。
-const resolveTab = (query) => {
-  if (!query.tab) return defaultTabKey.value
-  return allowedTabKeys.value.includes(query.tab) ? query.tab : 'skills'
-}
-
 const activeTab = computed({
-  get: () => resolveTab(route.query),
+  get: () => allowedTabKeys.value.includes(route.query.tab) ? route.query.tab : 'skills',
   set: (tab) => replaceTabQuery(tab)
 })
 
@@ -86,28 +74,13 @@ const isDetailPage = computed(() => {
 
 /** 切换扩展标签并保留列表链接的其他定位信息。 */
 function replaceTabQuery(tab) {
-  const query = isKnowledgeDetail.value ? {} : { ...route.query }
-  if (tab === defaultTabKey.value) delete query.tab
-  else query.tab = tab
-  // 智能体编辑器只在专家智能体标签里打开，离开时不能留下目标智能体。
-  if (tab !== 'agents') delete query.agent
+  const query = isKnowledgeDetail.value ? { tab } : { ...route.query, tab }
+  delete query.agent
   router.replace({ path: '/extensions', query, hash: isKnowledgeDetail.value ? '' : route.hash })
 }
 
-/** 离开智能体标签或换编辑对象前，先让内联编辑器处理未保存草稿。 */
-onBeforeRouteUpdate((to) => {
-  if (activeTab.value !== 'agents') return true
-  const staysOnAgents =
-    to.name === 'ExtensionsComp' &&
-    resolveTab(to.query) === 'agents' &&
-    to.query.agent === route.query.agent
-  if (staysOnAgents) return true
-  return agentsRef.value?.beforeLeave?.() ?? true
-})
-
 const activeChildLoading = computed(() => {
   const refMap = {
-    agents: agentsRef,
     knowledge: knowledgeRef,
     skills: skillsRef,
     mcp: mcpRef
@@ -161,14 +134,6 @@ watch(
       height: 100%;
       min-height: 0;
       overflow-y: auto;
-    }
-
-    // 智能体列表与内联详情各自滚动，容器查询按面板实际宽度切换分栏。
-    .tab-panel--split {
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-      container-type: inline-size;
     }
   }
 }

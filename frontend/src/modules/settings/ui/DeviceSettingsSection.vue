@@ -10,7 +10,7 @@
         <div class="device-actions">
           <a-button
             type="text"
-            class="lucide-icon-btn"
+            class="settings-card-refresh lucide-icon-btn"
             :loading="loading"
             title="刷新设备"
             aria-label="刷新设备"

@@ -27,9 +27,6 @@ import {
 
 const router = useRouter()
 const agentStore = useAgentStore()
-defineProps({
-  title: { type: String, default: '' }
-})
 const jobs = ref([])
 const historyRevision = ref(0)
 const loading = ref(false)
@@ -370,13 +367,14 @@ onMounted(async () => {
 
 onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeUnload))
 onBeforeRouteLeave(canDismissEditor)
+defineExpose({ beforeLeave: canDismissEditor })
 </script>
 
 <template>
   <div class="scheduled-view">
     <AgentManageHeader
       v-model:search="searchQuery"
-      :title="title"
+      active-key="schedules"
       search-label="搜索已安排任务"
       refresh-label="刷新计划任务"
       create-label="新建任务"

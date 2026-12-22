@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { Trash2, SquarePen, Bot, ChevronRight, Copy, Plus, RefreshCw } from '@lucide/vue'
+import { Trash2, SquarePen, Bot, ChevronRight, Copy } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 
@@ -9,10 +9,10 @@ import { agentApi } from '@/apis/agent_api'
 import AgentEditModal from '@/modules/agents/ui/AgentEditModal.vue'
 import { isBuiltinAgent, useAgentStore } from '@/modules/agents/model/agent'
 import AgentManageFilters from '@/modules/agents/ui/AgentManageFilters.vue'
+import AgentManageHeader from '@/modules/agents/ui/AgentManageHeader.vue'
 import AgentManageSplit from '@/modules/agents/ui/AgentManageSplit.vue'
 import InfoCard from '@/shared/ui/InfoCard.vue'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
-import PageShoulder from '@/shared/ui/PageShoulder.vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import ExtensionCardGrid from '@/modules/extensions/ui/ExtensionCardGrid.vue'
 import { normalizeAgentBackendOption } from '@/modules/agents/model/agentConfigUtils'
@@ -120,7 +120,7 @@ const restoreListFocus = async (agentId) => {
   else await toolbarRef.value?.focusSearch()
 }
 
-defineExpose({ beforeLeave: () => agentEditModalRef.value?.close() ?? true, loading: agentLoading })
+defineExpose({ beforeLeave: () => agentEditModalRef.value?.close() ?? true })
 
 const openAgentChat = (agent) => {
   if (!agent?.agent_id || !agent.can_run) return
@@ -164,35 +164,17 @@ onMounted(async () => {
 
 <template>
   <div ref="agentPanelRef" class="agent-manage-panel">
-    <Teleport defer to="#extensions-header-actions">
-      <PageShoulder
-        ref="toolbarRef"
-        v-model:search="searchQuery"
-        inline
-        search-placeholder="搜索智能体..."
-      >
-        <template #actions>
-          <a-tooltip title="刷新智能体" placement="bottom">
-            <a-button
-              class="yuxi-refresh-button lucide-icon-btn"
-              aria-label="刷新智能体"
-              :disabled="agentLoading"
-              @click="refreshAgents"
-            >
-              <RefreshCw
-                :size="14"
-                class="page-shoulder-refresh-icon"
-                :class="{ 'is-spinning': agentLoading }"
-              />
-            </a-button>
-          </a-tooltip>
-          <a-button type="primary" class="lucide-icon-btn" @click="openCreateAgentModal">
-            <Plus :size="14" />
-            <span>新增智能体</span>
-          </a-button>
-        </template>
-      </PageShoulder>
-    </Teleport>
+    <AgentManageHeader
+      ref="toolbarRef"
+      v-model:search="searchQuery"
+      active-key="agents"
+      search-label="搜索智能体..."
+      refresh-label="刷新智能体"
+      create-label="新增智能体"
+      :loading="agentLoading"
+      @refresh="refreshAgents"
+      @create="openCreateAgentModal"
+    />
 
     <AgentManageSplit list-label="智能体列表" :expanded="Boolean(selectedAgentId)">
       <AgentManageFilters
