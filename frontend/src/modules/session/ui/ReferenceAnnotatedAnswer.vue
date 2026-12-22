@@ -1,10 +1,17 @@
 <template>
   <div class="answer-content" :class="{ 'is-formatting': awaitingFormat }">
-    <div v-if="awaitingFormat" class="answer-text-fallback">{{ content }}</div>
+    <template v-if="awaitingFormat">
+      <details v-if="hasWidgetFence">
+        <summary>查看回答原文</summary>
+        <div class="answer-text-fallback">{{ content }}</div>
+      </details>
+      <div v-else class="answer-text-fallback">{{ content }}</div>
+    </template>
     <MarkdownPreview
       :content="content"
       :references="citations"
       widgets
+      :streaming="streaming"
       :widgets-disabled="widgetsDisabled"
       :widget-action="widgetAction"
       :widget-image-loader="widgetImageLoader"
@@ -42,7 +49,7 @@ defineOptions({
     MarkdownPreview: defineAsyncComponent({
       loader: () => import('@/modules/workspace/ui/MarkdownPreview.vue'),
       timeout: 30000,
-      errorComponent: { render: () => h('p', { class: 'answer-format-error', role: 'status' }, '排版加载失败，已显示原文') }
+      errorComponent: { render: () => h('p', { class: 'answer-format-error', role: 'status' }, '排版加载失败，请查看原文') }
     }),
     ExternalDocumentReader: createAsyncPanel(
       () => import('@/modules/knowledge/ui/ExternalDocumentReader.vue')
@@ -51,6 +58,7 @@ defineOptions({
 })
 
 const props = defineProps({
+  streaming: Boolean,
   widgetsDisabled: Boolean,
   widgetAction: { type: Function, default: null },
   content: { type: String, default: '' },
@@ -63,7 +71,11 @@ const widgetImageLoader = computed(() => {
 })
 const store = useTurnReferencesStore()
 const formattedContent = ref('')
-const awaitingFormat = computed(() => formattedContent.value !== props.content)
+const hasWidgetFence = computed(() => /^ {0,3}(`{3,}|~{3,})[ \t]*widget\s*$/m.test(props.content))
+// 追加正文期间保留已完成的图文，避免每次等待高亮时闪回整段 JSX。
+const awaitingFormat = computed(() =>
+  !formattedContent.value || !props.content.startsWith(formattedContent.value)
+)
 const selected = ref(null)
 const snippetOpen = ref(false)
 const fileOpen = ref(false)

@@ -1,7 +1,7 @@
 import { categorySeriesKinds } from './widgetDataViews.js'
 
 /** 将已经过校验的行列转换为对应图形，所有 ECharts 配置均由前端拥有。 */
-export function dataChartOption(node, ink, colors, hiddenSeries = []) {
+export function dataChartOption(node, ink, colors, hiddenSeries = [], width = Infinity) {
   const { kind, columns, data } = node
   const labels = data.map((row) => row[0])
   const chartInset = 8
@@ -37,8 +37,14 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
 
   if (categorySeriesKinds.includes(kind)) {
     const bars = kind === 'bar' || kind === 'stackedBar'
+    // 柱顶只放能排开的短数值。为纵轴和每根柱预留一份数字宽度，避免最右端数字被截断。
+    const showValues =
+      kind === 'bar' &&
+      columns.length === 2 &&
+      data.length <= 8 &&
+      data.every(([, value]) => value >= 0 && (String(value).length * 8 + 16) * (data.length + 1) <= width)
     return {
-      grid: { left: 0, right: 8, top: 16, bottom: 28 },
+      grid: { left: 0, right: 8, top: showValues ? 26 : 16, bottom: 28 },
       xAxis: {
         ...axis(category), data: labels, axisTick: { show: false },
         axisLine: { lineStyle: { color: ink.border } }, splitLine: { show: false }
@@ -51,7 +57,10 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
         areaStyle: kind === 'area' || kind === 'stackedArea' ? { opacity: 0.3 } : undefined,
         itemStyle: { color: colors[index % colors.length], borderRadius: kind === 'bar' ? [4,4,0,0] : 0 },
         data: hiddenSeries.includes(index) ? [] : data.map(row => row[index + 1]),
-        barMaxWidth: 28, symbolSize: 6, lineStyle: { width: 2.5 }, emphasis: { focus: 'series' }
+        barMaxWidth: showValues ? 64 : 28,
+        label: showValues ? { show: true, position: 'top', color: ink.text } : undefined,
+        labelLayout: showValues ? { hideOverlap: true } : undefined,
+        symbolSize: 6, lineStyle: { width: 2.5 }, emphasis: { focus: 'series' }
       }))
     }
   }
@@ -259,7 +268,8 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
                   left: 4,
                   right: 4,
                   itemStyle: { gapWidth: 2, borderWidth: 1, borderColor: ink.surface },
-                  label: { color: '#172331' },
+                  // 让 ECharts 根据每个色块的明暗选择文字颜色。
+                  label: { color: null },
                   upperLabel: { show: columns.length > 2, height: 22, color: ink.text }
                 }
               : { radius: ['10%', '93%'], label: { rotate: 'radial' } })

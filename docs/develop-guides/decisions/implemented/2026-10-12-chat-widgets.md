@@ -18,7 +18,7 @@ Owner：frontend/src/shared/lib/chatWidgets.js
 
 ### 实现方案
 
-图文组合与 Form/Button 的当前协议、发送语义和验证由[图文组合与表单决定](./2026-10-17-widget-forms-and-composition.md)拥有；本文继续拥有按需发现、最终消息归属、图表与图片资源边界。
+图文组合与 Form/Button 的当前协议、发送语义和验证由[图文组合与表单决定](../archived/2026-10-17-widget-forms-and-composition.md)拥有；本文继续拥有按需发现、最终消息归属、图表与图片资源边界。
 
 内置智能助手的预加载选择由[智能助手预加载决定](./2026-10-17-default-chatbot-preloaded-skills.md)取代；通用 Chatbot 的空预加载默认值与按需激活机制继续保留。
 
@@ -30,7 +30,7 @@ Owner：frontend/src/shared/lib/chatWidgets.js
 
 `MarkdownPreview.vue` 在正式聊天显式启用时挂载组件，相同 JSON 与闭合状态的 DOM 在正文追加、主题和行号变化时复用；定义改变后重建。JSON 保留原始文本，弯引号修复只作用于围栏外；引用行定位沿原 Markdown Owner。`SessionWorkspace.vue` 经普通消息和折叠过程组传递 compose 动作，将动作文字追加到草稿并聚焦，用户发送后走既有 Input 链路。整组生成期间控件只读，较早闭合消息也遵循该边界。
 
-嵌套容器的宽度、列表外观和列换行由[组件组合布局决定](./2026-10-25-widget-composition-layout.md)补充。
+嵌套容器的宽度、列表外观和列换行由[组件组合布局决定](../archived/2026-10-25-widget-composition-layout.md)补充。
 
 组件属于 Turn 的 result_run_id 指向的最终公开 Message，刷新由历史恢复。Skill 要求完成查询及工具调用后，在最终回复保留完整组件；不把过程图表移入最终答案，不从相邻 Run 或前端预置数据补结果。天气等时效请求必须实际取数；搜索失败可以沿既有只读网络查询和审批协议更换公开来源，全部渠道失败则说明缺失，不生成假天气。逐日极值优先使用 daily 字段，小时采样使用采样标签；日期、单位、来源 URL 与文字解释分别核对。
 

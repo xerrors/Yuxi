@@ -54,6 +54,7 @@
       <ReferenceAnnotatedAnswer
         v-if="messageContent"
         :key="message.id"
+        :streaming="isProcessing"
         :content="message.content"
         :message="message"
         :thread-id="threadId"

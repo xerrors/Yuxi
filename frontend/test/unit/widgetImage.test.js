@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { before, after, beforeEach, afterEach } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { createRenderer, nextTick, reactive, ref, ssrContextKey } from 'vue'
-import { parseWidget } from '../../src/shared/lib/chatWidgets.js'
+import { parseWidget } from '../../src/shared/lib/widgetParser.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 let server, component
@@ -47,34 +47,32 @@ function setupImage(t, source, loader, sandbox = true, sourceLoader = null) {
   t.after(stop)
   return { props, imageLoader, view, urls, revoked, previews, stop }
 }
-const imageResponse = () => ({ blob: async () => new Blob(['image'], { type: 'image/png' }) })
+const imageResponse = () => ({ ok: true, blob: async () => new Blob(['image'], { type: 'image/png' }) })
 const path = '/home/user/workspace/projects/example/图片 #1.png'
 
 test('Image 协议接受含空格的沙盒路径，路径跳转和反斜杠拒绝', () => {
-  const widget = path => JSON.stringify({ type: 'Card', children: [{ type: 'Image', path, alt: '图片' }] })
+  const widget = path => `<Stack><Image path="${path}" alt="图片" /></Stack>`
   assert.equal(parseWidget(widget(path)).children[0].path, path)
   assert.equal(parseWidget(widget('/workspace/custom/image.png')).children[0].path, '/workspace/custom/image.png')
   assert.equal(parseWidget(widget('/home/user/skills/example/image.png')).children[0].path, '/home/user/skills/example/image.png')
   for (const invalid of ['/home/user/workspace/../secret.png', '/home/user/workspace/a\\b.png', '/home/user/workspace/a\0b'])
     assert.throws(() => parseWidget(widget(invalid)), /沙盒虚拟绝对路径/)
   for (const invalid of ['file:///tmp/a.png', 'data:image/png;base64,a', '//example.com/a.png', 'https://user:pass@example.com/a.png'])
-    assert.throws(() => parseWidget(JSON.stringify({ type: 'Card', children: [{ type: 'Image', src: invalid, alt: '图片' }] })), /HTTPS/)
-  assert.throws(() => parseWidget(JSON.stringify({ type: 'Card', children: [{ type: 'Image', src: '/a.png', path, alt: '图片' }] })), /之一/)
+    assert.throws(() => parseWidget(`<Image src="${invalid}" alt="图片" />`), /HTTPS/)
+  assert.throws(() => parseWidget(`<Image src="/a.png" path="${path}" alt="图片" />`), /之一/)
   assert.throws(() => parseWidget(widget('relative.png')), /绝对路径/)
   assert.throws(() => parseWidget(widget('//outside/image.png')), /绝对路径/)
 })
 
-test('Image 解包单个 Markdown 链接后仍校验目标地址', () => {
-  const image = src => JSON.stringify({ type: 'Image', src, alt: '商品图片' })
+test('Image 只收真实资源地址，拒绝链接文本和外源凭据', () => {
+  const image = src => parseWidget(`<Image src="${src}" alt="商品图片" />`)
   for (const url of ['https://example.com/a.png?width=120', '/files/product.png']) {
-    assert.equal(parseWidget(image(`[商品 图片](${url})`)).src, url)
+    assert.equal(image(url).src, url)
+    assert.throws(() => image(`[图](${url})`), /HTTPS/)
   }
   for (const url of ['javascript:alert', 'http://example.com/a.png', '//example.com/a.png',
     'https://user:pass@example.com/a.png', '/\\example.com/a.png']) {
-    assert.throws(() => parseWidget(image(`[商品](${url})`)), /HTTPS/)
-  }
-  for (const invalid of ['[图](/a.png) [图](/b.png)', '[图[片](/a.png)']) {
-    assert.throws(() => parseWidget(image(invalid)), /HTTPS/)
+    assert.throws(() => image(url), /HTTPS/)
   }
 })
 
@@ -110,7 +108,9 @@ test('切换会话后迟到响应不覆盖新图片，换来源时释放已加�
 })
 
 test('无会话、读取拒绝或非图片响应显示失败且不请求沙盒浏览器地址', async t => {
-  for (const loader of [null, async () => { throw new Error('403') }, async () => new Response('{"supported":false}')]) {
+  for (const loader of [null,
+    async () => new Response(new Blob(['unauthorized'], { type: 'image/png' }), { status: 403 }),
+    async () => { throw new Error('403') }, async () => new Response('{"supported":false}')]) {
     const { view, urls } = setupImage(t, path, loader)
     await setImmediate()
     assert.equal(view.src.value, '')
@@ -130,23 +130,32 @@ test('普通 HTTPS 与同源图片直接渲染，不调用沙盒读取能力', a
 
 test('图片可以独立展示，可选短语与来源协议在根节点校验', () => {
   const node = { type: 'Image', path, alt: '图片' }
-  assert.deepEqual(parseWidget(JSON.stringify(node)), node)
-  assert.deepEqual(parseWidget(JSON.stringify({ ...node, caption: '另一个方案' })), { ...node, caption: '另一个方案' })
-  for (const caption of ['', '  ', 123, null])
-    assert.throws(() => parseWidget(JSON.stringify({ ...node, caption })), /caption/)
+  const image = attrs => parseWidget(`<Image path="${path}" alt="图片" ${attrs} />`)
+  assert.deepEqual(image(''), node)
+  assert.deepEqual(image('caption="另一个方案"'), { ...node, caption: '另一个方案' })
+  for (const caption of ['""', '"  "', '{123}', '{null}'])
+    assert.throws(() => image(`caption=${caption}`), /caption/)
+  assert.throws(() => image('fit="stretch"'), /fit/)
+  assert.throws(() => image('aspectRatio={4}'), /aspectRatio/)
 })
 
-test('图片组只包含图片，可混用 URL 与沙盒来源，空组和非图片成员拒绝', () => {
-  const children = [
-    { type: 'Image', path, alt: '生成的图片' },
-    { type: 'Image', src: 'https://example.com/image.png', alt: '网络图片', caption: '参考图' }
-  ]
-  assert.deepEqual(parseWidget(JSON.stringify({ type: 'ImageGroup', children })).children, children)
-  assert.throws(() => parseWidget(JSON.stringify({ type: 'ImageGroup', children: [] })), /至少需要一张图片/)
-  assert.throws(() => parseWidget(JSON.stringify({ type: 'ImageGroup', children: [{ type: 'Text', value: '文字' }] })), /只能包含 Image/)
-  assert.throws(() => parseWidget(JSON.stringify({ type: 'ImageGroup', children: {} })), /children 数组/)
+test('两列图片可混用 URL 与沙盒来源，标注图须保留原始比例与图注', () => {
+  const photo = `<Image path="${path}" alt="生成的图片" />`
+  const layer = `<Layer>${photo}<Pin x={0} y={100}/></Layer>`
+  const grid = `<Grid columns={2}>
+    <Figure>${layer}<Caption>1 是电源口</Caption></Figure>
+    <Image src="https://example.com/image.png" alt="网络图片" caption="参考图"/>
+  </Grid>`
+  const [figure, image] = parseWidget(grid).children
+  assert.equal(figure.children[0].children[0].path, path)
+  assert.equal(image.src, 'https://example.com/image.png')
+  for (const attrs of ['fit="cover"', 'aspectRatio={2}', 'caption="注释"'])
+    assert.throws(() => parseWidget(grid.replace('<Image ', `<Image ${attrs} `)))
+  assert.throws(() => parseWidget(`<Figure>${layer}</Figure>`), /Caption/)
+  assert.throws(() => parseWidget(grid.replace('x={0}', 'x={-1}')), /Pin/)
+  assert.throws(() => parseWidget(grid.replace(photo, '')), /Image/)
+  assert.throws(() => parseWidget(grid.replace('<Pin x={0} y={100}/>', '')), /Pin/)
 })
-
 
 test('图片预览只对已加载且可交互的图片开放，键盘与指针共用入口', async t => {
   const { props, view, previews } = setupImage(t, path, async () => imageResponse())

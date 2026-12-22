@@ -4,7 +4,7 @@
 
 合法的对话组件组合渲染出错：全宽卡片里的默认子卡片和列表仍受 440px 限制并重复外框，flex:0 还把内容列压成零宽。当时让 WidgetRenderer 区分独立与嵌套容器，嵌套默认卡片填满父容器、嵌套列表不带外框，表单外观只归最近的 Card。历史消息改用可用宽度并换行，独立默认容器仍是 440px。
 
-状态：implemented
+状态：archived
 类型：bug-fix
 Owner：frontend/src/shared/ui/WidgetRenderer.vue
 
@@ -20,7 +20,7 @@ WidgetRenderer 区分独立容器与嵌套容器：嵌套默认卡片填满父�
 
 嵌套列表的普通项与可点击项共用 12px 垂直间距，横向不重复缩进；独立列表保留自身内边距。Title 默认及 md 为 16px，sm 为 14px，lg 为 18px，其他档位按同一紧凑比例收小，正文和说明字号保持现有层次。
 
-该决定补充[对话组件决定](./2026-10-12-chat-widgets.md)，收窄[桌面表单布局决定](./2026-10-17-widget-desktop-form-layout.md)中的表单外观作用范围。
+该决定补充[对话组件决定](../implemented/2026-10-12-chat-widgets.md)，收窄[桌面表单布局决定](./2026-10-17-widget-desktop-form-layout.md)中的表单外观作用范围。
 
 ## 替代方案
 

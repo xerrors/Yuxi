@@ -31,8 +31,8 @@ test('引用映射保留前导空行与 SVG 预览后正文的原始行号', () 
 
 test('来源范围仅包含正文、图片、表格行，紧凑列表不扩大到内部组件', () => {
   const renderer = createMarkdownRenderer({ themeName: 'github-light', highlighter: null })
-  const content = '- 正文 `code` 与 $x$。\n\n  ```widget\n  {"type":"Card","children":[]}\n  ```\n\n![图片](https://example.org/a.png)\n\n| 项目 | 结果 |\n| --- | --- |\n| A | B |\n\n$$\nx^2\n$$\n\n后续'
-  const html = renderer.render(content, { sourceLines: true, widgets: true, widgetLines: content.split('\n') })
+  const content = '- 正文 `code` 与 $x$。\n\n  ```widget\n  <Button>查看详情</Button>\n  ```\n\n![图片](https://example.org/a.png)\n\n| 项目 | 结果 |\n| --- | --- |\n| A | B |\n\n$$\nx^2\n$$\n\n后续'
+  const html = renderer.render(content, { sourceLines: true, widgets: true, lines: content.split('\n') })
   assert.match(html, /<p[^>]*data-reference-start="1" data-reference-end="1"/)
   const tight = renderer.render('- 正文\n  ```python\n  print(1)\n  ```', { sourceLines: true })
   assert.match(tight, /<li[^>]*data-reference-start="1" data-reference-end="1"/)

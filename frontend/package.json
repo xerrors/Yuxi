@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@antv/g6": "^5.1.1",
+    "@babel/parser": "8.1.7",
     "@dicebear/core": "10.7.0",
     "@dicebear/styles": "10.6.0",
     "@file-viewer/renderer-pptx": "3.3.6",

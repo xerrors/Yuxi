@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseWidget } from '../../src/shared/lib/chatWidgets.js'
+import { parseWidget } from '../../src/shared/lib/widgetParser.js'
 import { dataChartOption } from '../../src/shared/lib/widgetChartOptions.js'
 
 const school = { type: 'Chart', kind: 'bar', label: '各学段时长（年）', columns: ['学段','年数'], data: [['小学',6],['初中',3],['高中',3],['大学本科',4]] }
-const parse = chart => parseWidget(JSON.stringify(chart))
+function parse({ type, ...fields }) {
+  const attrs = Object.entries(fields)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}=${typeof value === 'string' ? JSON.stringify(value) : `{${JSON.stringify(value)}}`}`)
+  return parseWidget(`<${type} ${attrs.join(' ')} />`)
+}
 const weather = { type: 'Chart', kind: 'line', label: '每日温度', columns: ['日期','最高温','最低温'], data: [['周一',25,17],['周二',27,19]] }
 
 test('学段样例可以直接作为根，切换比较和构成时共用原始行列', () => {
@@ -13,6 +18,14 @@ test('学段样例可以直接作为根，切换比较和构成时共用原始�
   assert.deepEqual(parse(donut).data, school.data)
   assert.deepEqual(dataChartOption(school,{},['red']).series[0].data,[6,3,3,4])
   assert.deepEqual(dataChartOption(donut,{},['red']).series[0].data.map(p => p.value),[6,3,3,4])
+})
+
+test('柱顶标数要能完整显示，双栏放不下大数时保留原值供读者查看', () => {
+  const chart = { ...school, data: school.data.map(([label, n]) => [label, n * 1e9]) }
+  const series = (width) => dataChartOption(chart, {}, ['red'], [], width).series[0]
+  assert.equal(series(736).label.show, true)
+  assert.equal(series(362).label, undefined)
+  assert.deepEqual(series(362).data, [6e9, 3e9, 3e9, 4e9])
 })
 
 test('系列名称、顺序与值按数值列映射，隐藏一个系列保留其他观测', () => {
@@ -38,6 +51,7 @@ for (const [name,change,error] of [
   ['数值越界',{data:[['周一',1e12+1,17]]},/最高温/],
   ['超过行数',{data:Array(61).fill(['周一',25,17])},/60/],
   ['非法范围',{yAxisMin:null},/yAxisMin/],
+  ['柱图从正值起画',{...school,yAxisMin:2},/包含零/],
   ['截去后续观测',{yAxisMin:17,data:[['周一',25,17],['周二',27,16]]},/第 2 行/],
   ['非布尔图例',{showLegend:1},/showLegend/],
   ['不适用的轴设置',{...school,kind:'donut',yAxisMin:0},/仅适用/],

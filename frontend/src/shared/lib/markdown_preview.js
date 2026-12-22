@@ -1,4 +1,4 @@
-import { widgetFencePlugin } from './chatWidgets.js'
+import { isClosedFence, isWidgetFence, splitMarkdownBlocks } from './chatWidgets.js'
 import MarkdownIt from 'markdown-it'
 import markdownItKatex from '@vscode/markdown-it-katex'
 import taskLists from 'markdown-it-task-lists'
@@ -16,10 +16,12 @@ let highlighterPromise
 const getHighlighter = () => {
   if (!highlighterPromise) {
     highlighterPromise = import('shiki')
-      .then(({ createHighlighter }) => createHighlighter({
-        themes: ['github-light', 'github-dark'],
-        langs: ['plaintext']
-      }))
+      .then(({ createHighlighter }) =>
+        createHighlighter({
+          themes: ['github-light', 'github-dark'],
+          langs: ['plaintext']
+        })
+      )
       .catch((error) => {
         highlighterPromise = undefined
         throw error
@@ -28,27 +30,23 @@ const getHighlighter = () => {
   return highlighterPromise
 }
 
-/** 修复展示 HTML 的弯引号，保留 widget 围栏内的原始 JSON 字节。 */
-const normalizeHtmlTagQuotes = (content, widgets = false) => {
-  const source = String(content || '')
-  if (!/[“”]/.test(source)) return source
+/** 修复展示 HTML 的弯引号，保留 widget 围栏内的原文。 */
+const normalizeHtmlTagQuotes = (source, widgets) => {
+  if (!source.includes('<') || !/[“”]/.test(source)) return source
   const normalize = (text) =>
     text.replace(/<[^>]+>/g, (tag) => tag.replaceAll('“', '"').replaceAll('”', '"'))
   if (!widgets) return normalize(source)
 
   const lines = source.split('\n')
-  const ranges = new MarkdownIt({ html: true })
-    .parse(source, {})
-    .filter((token) => token.type === 'fence' && token.info.trim() === 'widget')
+  const ranges = markdown.parse(source, {}).filter(isWidgetFence)
   let cursor = 0
   const result = []
   for (const token of ranges) {
-    if (cursor < token.map[0])
-      result.push(...normalize(lines.slice(cursor, token.map[0]).join('\n')).split('\n'))
-    result.push(...lines.slice(token.map[0], token.map[1]))
+    if (cursor < token.map[0]) result.push(normalize(lines.slice(cursor, token.map[0]).join('\n')))
+    result.push(lines.slice(token.map[0], token.map[1]).join('\n'))
     cursor = token.map[1]
   }
-  if (cursor < lines.length) result.push(...normalize(lines.slice(cursor).join('\n')).split('\n'))
+  if (cursor < lines.length) result.push(normalize(lines.slice(cursor).join('\n')))
   return result.join('\n')
 }
 
@@ -154,22 +152,7 @@ const markdownItFrontmatterCard = (md) => {
   md.renderer.rules.frontmatter_card = (tokens, idx) => renderFrontmatterCard(tokens[idx].meta.data)
 }
 
-const rendererCache = new Map()
-const renderedHtmlCache = createMarkdownRenderCache()
-const CODE_FENCE_RE = /(^|\n) {0,3}(```|~~~)/
-const CODE_FENCE_LANGUAGE_RE = /(^|\n) {0,3}(```+|~~~+)[ \t]*([^\s:,`]*)/g
-
-const normalizeTheme = (theme) => (theme === 'github-dark' ? 'github-dark' : 'github-light')
-const hasCodeFence = (content) => CODE_FENCE_RE.test(content)
-
-const collectCodeFenceLanguages = (content) => {
-  const languages = new Set()
-  for (const match of String(content || '').matchAll(CODE_FENCE_LANGUAGE_RE)) {
-    const language = normalizeCodeLanguage(match[3])
-    if (language) languages.add(language)
-  }
-  return [...languages]
-}
+const renderedBlocksCache = createMarkdownRenderCache()
 
 const ensureLanguages = async (highlighter, languages) => {
   const loaded = new Set(highlighter.getLoadedLanguages())
@@ -200,8 +183,12 @@ const markdownSourceLines = (md) => {
       const target = token.hidden ? state.tokens[index - 1] : token
       if (token.type === 'paragraph_open') {
         const children = state.tokens[index + 1].children || []
-        if (children.some((child) => child.type === 'html_inline') ||
-          !children.some((child) => child.type === 'image' || (child.type === 'text' && child.content.trim()))) {
+        if (
+          children.some((child) => child.type === 'html_inline') ||
+          !children.some(
+            (child) => child.type === 'image' || (child.type === 'text' && child.content.trim())
+          )
+        ) {
           target.attrSet('data-reference-excluded', '')
           continue
         }
@@ -216,13 +203,14 @@ const markdownSourceLines = (md) => {
     if (!render) continue
     md.renderer.rules[type] = (tokens, index, options, env, renderer) => {
       const token = tokens[index]
-      let html = render(tokens, index, options, env, renderer)
-      // 在 token 层渲染预览，避免预处理压缩围栏后改变后续原文行号。
-      if (env.sourceLines && type === 'fence') {
-        const fenced = `${token.markup}${token.info}\n${token.content}${token.markup}`
-        const language = token.info.trim().toLowerCase()
-        if (language === 'svg') html = renderSvgBlocks(fenced)
-      }
+      // 只展开真正的 SVG 围栏，不在代码示例或组件源码中寻找 SVG。
+      const svg =
+        type === 'fence' &&
+        token.info.trim().toLowerCase() === 'svg' &&
+        (!env.lines || isClosedFence(token, env.lines))
+      const html = svg
+        ? renderSvgBlocks(`${token.markup}svg\n${token.content}${token.markup}`)
+        : render(tokens, index, options, env, renderer)
       const map = token.map
       return env.sourceLines && map
         ? `<div data-source-start="${map[0] + 1}" data-source-end="${map[1]}" data-reference-excluded>${html}</div>`
@@ -231,90 +219,94 @@ const markdownSourceLines = (md) => {
   }
 }
 
-export const createMarkdownRenderer = ({ themeName, highlighter }) =>
+const highlightCode = (highlighter, theme) => (code, lang) => {
+  const language = normalizeCodeLanguage(lang)
+  const loaded = highlighter.getLoadedLanguages()
+  return highlighter.codeToHtml(code, {
+    lang: loaded.includes(language) ? language : 'plaintext',
+    theme
+  })
+}
+
+export const createMarkdownRenderer = ({ themeName, highlighter } = {}) =>
   new MarkdownIt({
     html: true,
     breaks: true,
     linkify: true,
     typographer: true,
-    highlight: highlighter
-      ? (code, lang) => {
-          const language = normalizeCodeLanguage(lang)
-          const loadedLanguages = highlighter.getLoadedLanguages()
-          const targetLanguage = loadedLanguages.includes(language) ? language : 'plaintext'
-          return highlighter.codeToHtml(code, { lang: targetLanguage, theme: themeName })
-        }
-      : undefined
+    highlight: highlighter ? highlightCode(highlighter, themeName) : undefined
   })
     .use(markdownKatexPlugin, { throwOnError: false, errorColor: '#cc0000', trust: false })
     .use(taskLists, { enabled: false, label: false, labelAfter: false })
     .use(markdownItFrontmatterCard)
     .use(markdownSourceLines)
-    .use(widgetFencePlugin)
 
-const getRenderer = async (theme, needsHighlight) => {
-  const themeName = normalizeTheme(theme)
-  const cacheKey = needsHighlight ? themeName : 'plain'
-  const cached = rendererCache.get(cacheKey)
-  if (cached) return cached
+const markdown = createMarkdownRenderer()
 
-  const rendererPromise = needsHighlight
-    ? getHighlighter()
-        .then((highlighter) => createMarkdownRenderer({ themeName, highlighter }))
-        .catch((error) => {
-          console.warn('Markdown code highlighting unavailable, rendering without Shiki:', error)
-          return createMarkdownRenderer({ themeName })
-        })
-    : Promise.resolve(createMarkdownRenderer({ themeName }))
-  rendererCache.set(cacheKey, rendererPromise)
-  return rendererPromise
-}
+const sanitizeMarkdown = (html) =>
+  DOMPurify.sanitize(html, {
+    ADD_TAGS: ['input'],
+    ADD_ATTR: [
+      'class',
+      'style',
+      'target',
+      'rel',
+      'type',
+      'checked',
+      'disabled',
+      'source',
+      'colspan',
+      'rowspan'
+    ]
+  })
 
-export const renderMarkdown = async (
+/** 只给普通代码块加载高亮器。组件单独传给 Vue，不能从清理后的 HTML 推断其身份。 */
+export async function renderMarkdownBlocks(
   content,
   { theme = 'github-light', sourceLines = false, widgets = false } = {}
-) => {
+) {
   try {
-    const normalizedContent = normalizeHtmlTagQuotes(content, widgets)
-    const svgContent = sourceLines ? normalizedContent : renderSvgBlocks(normalizedContent)
-    const themeName = normalizeTheme(theme)
-    const needsHighlight = hasCodeFence(svgContent)
-    const cacheKey = `${widgets ? 'widgets' : 'text'}\u0000${sourceLines ? 'lines' : 'plain'}\u0000${needsHighlight ? themeName : 'plain'}\u0000${svgContent}`
-    const cachedHtml = renderedHtmlCache.get(cacheKey)
-    if (cachedHtml !== undefined) return cachedHtml
+    const raw = String(content ?? '').replace(/\r\n?/g, '\n')
+    const themeName = theme === 'github-dark' ? 'github-dark' : 'github-light'
+    const cacheKey = `${widgets}:${sourceLines}:${themeName}:${raw}`
+    const cached = renderedBlocksCache.get(cacheKey)
+    if (cached) return cached
 
-    if (needsHighlight) {
+    const source = normalizeHtmlTagQuotes(raw, widgets)
+    const env = { sourceLines, widgets, lines: source.split('\n') }
+    const tokens = markdown.parse(source, env)
+    const code = tokens.filter(
+      (token) =>
+        token.type === 'fence' &&
+        !(widgets && isWidgetFence(token)) &&
+        token.info.trim().toLowerCase() !== 'svg'
+    )
+    const options = { ...markdown.options }
+    if (code.length) {
       try {
         const highlighter = await getHighlighter()
-        await ensureLanguages(highlighter, collectCodeFenceLanguages(svgContent))
+        const languages = new Set(code.map((token) => normalizeCodeLanguage(token.info)))
+        languages.delete('')
+        await ensureLanguages(highlighter, [...languages])
+        options.highlight = highlightCode(highlighter, themeName)
       } catch (error) {
-        console.warn('Markdown languages unavailable, continuing without code highlighting:', error)
+        console.warn('Markdown code highlighting unavailable, rendering without Shiki:', error)
       }
     }
 
-    const md = await getRenderer(themeName, needsHighlight)
-    const html = DOMPurify.sanitize(
-      md.render(svgContent, { sourceLines, widgets, widgetLines: svgContent.split('\n') }),
-      {
-        ADD_TAGS: ['input'],
-        ADD_ATTR: [
-          'class',
-          'style',
-          'target',
-          'rel',
-          'type',
-          'checked',
-          'disabled',
-          'source',
-          'colspan',
-          'rowspan'
-        ]
-      }
+    const blocks = splitMarkdownBlocks(tokens, env, (part) =>
+      sanitizeMarkdown(markdown.renderer.render(part, options, env))
     )
-    renderedHtmlCache.set(cacheKey, html)
-    return html
+    renderedBlocksCache.set(cacheKey, blocks)
+    return blocks
   } catch (error) {
     console.error('Failed to render markdown:', error)
-    return `<pre>${escapeHtml(content)}</pre>`
+    return [{ key: 'text-0', html: `<pre>${escapeHtml(content)}</pre>` }]
   }
+}
+
+/** 普通预览只返回清理后的 HTML，忽略消息专用的组件开关。 */
+export async function renderMarkdown(content, options) {
+  const blocks = await renderMarkdownBlocks(content, { ...options, widgets: false })
+  return blocks[0]?.html ?? ''
 }

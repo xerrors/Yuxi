@@ -71,6 +71,7 @@ Owner：backend/yuxi/modules/agents/services/cooperation.py
 
 下面几份记录可以用来判断一份记录写多细：
 
+- [对话组件的声明式 JSX 与视觉表达](./implemented/2026-12-22-declarative-widget-jsx.md)记录图文排版、截图标注、图解和按钮发送的选择。
 - [会话协作工具按插件启用](./implemented/2026-12-11-session-cooperation-plugin.md)：协作工具收进内置插件，智能体配置保存选择，会话保存配置快照。
 - [开发流程按改动风险选择验证](./implemented/2026-12-13-development-workflow.md)：普通修复只写 PR，重要取舍才写决策记录，旧记录保留当时的理由。
 - [在浏览器控制会话结束后允许 Cube 休眠](./implemented/2026-12-14-cube-browser-session.md)：打开已登记的浏览器时按需唤醒原虚拟机，代价是两次操作之间也占用资源。

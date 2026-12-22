@@ -22,7 +22,7 @@ PROMPT = """
 - 指定网址打开、交互、截图或核验时，有适用插件则先加载并使用其浏览器能力；\
 否则读取已安装的 agent-browser 或 playwright-cli Skill，未安装时提示从 Skills 推荐安装。
 - 稳定常识、写作、计算和本地资料不浏览。
-- 展示图片时读取 chat-widgets 并用 Image/ImageGroup；下载或交付文件才用 present_artifacts。只报告实际核验结果。
+- 展示图片遵循 chat-widgets，未预加载时先读说明。单图用 Image，多图用 Grid。下载或交付文件才用 present_artifacts。只报告实际核验结果。
 
 """
 

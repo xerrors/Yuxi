@@ -4,7 +4,7 @@
 
 内置的对话组件 Skill 把「图片优先」写成了禁止图片进入卡片布局，结果带说明的图文组合用不了，用户也没法在对话里直接填写答案。现在 Skill 按展示目的选择布局，图文可以组合，对话里可以填表，提交的回答作为一条普通用户消息发出，编辑器里的草稿和附件不受影响。逐节点流式呈现仍未实现，也不承诺完整兼容 ChatKit。
 
-状态：implemented
+状态：archived
 类型：feature
 Owner：frontend/src/shared/lib/chatWidgets.js
 
