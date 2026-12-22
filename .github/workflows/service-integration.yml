@@ -10,7 +10,6 @@ on:
       - '.env.template'
       - 'backend/**'
       - 'scripts/ci/run_service_integration.sh'
-      - '.github/actions/prepare-pillow/**'
       - '.github/workflows/service-integration.yml'
 
 permissions:
@@ -59,7 +58,6 @@ jobs:
           version: '0.12.6'
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
-      - uses: ./.github/actions/prepare-pillow
       - name: Install locked test dependencies
         run: uv sync --project backend --locked --group test
       - name: Run independent service integration inventory

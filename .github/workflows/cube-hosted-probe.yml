@@ -33,7 +33,6 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: '0.12.6'
-      - uses: ./.github/actions/prepare-pillow
       - name: Execute sandbox and reread shared workspace
         env:
           PYTHONPATH: backend
