@@ -1,290 +1,316 @@
-<template>
-  <form
-    v-if="node.type === 'Form'"
-    class="widget-node widget-form"
-    :style="nodeStyle"
-    @input="formError = ''"
-    @submit.prevent="submitForm"
-  >
-    <WidgetNode
-      v-for="(child, index) in node.children"
-      :key="index"
-      :node="child"
-      :disabled="disabled"
-      @action="emit('action', $event)"
-      @preview="emit('preview', $event)"
-    />
-    <p v-if="formError" class="widget-notice widget-submit-error" role="alert">{{ formError }}</p>
-  </form>
-  <fieldset
-    v-else-if="node.type === 'RadioGroup'"
-    class="widget-radio-group"
-    :disabled="disabled || node.disabled"
-  >
-    <legend class="widget-field-label">
-      {{ node.label }}<span v-if="node.required" aria-hidden="true"> *</span>
-    </legend>
-    <label v-for="option in node.options" :key="option.value" class="widget-radio-option">
-      <input
-        v-model="fieldValue"
-        type="radio"
-        :name="node.name"
-        :value="option.value"
-        :required="node.required"
-      />
-      <span>{{ option.label }}</span>
-    </label>
-  </fieldset>
-  <label
-    v-else-if="['Input', 'Textarea', 'DatePicker'].includes(node.type)"
-    :class="['widget-field', { 'widget-field-multiline': node.type === 'Textarea' }]"
-  >
-    <span class="widget-field-label"
-      >{{ node.label }}<span v-if="node.required" aria-hidden="true"> *</span></span
-    >
-    <textarea
-      v-if="node.type === 'Textarea'"
-      v-model="fieldValue"
-      :name="node.name"
-      :rows="node.rows || 3"
-      :placeholder="node.placeholder"
-      :required="node.required"
-      :disabled="disabled || node.disabled"
-      maxlength="4000"
-    ></textarea>
-    <input
-      v-else
-      v-model="fieldValue"
-      :type="node.type === 'DatePicker' ? 'date' : 'text'"
-      :name="node.name"
-      :placeholder="node.placeholder"
-      :min="node.min"
-      :max="node.max"
-      :required="node.required"
-      :disabled="disabled || node.disabled"
-      maxlength="4000"
-    />
-  </label>
-  <button
-    v-else-if="node.type === 'Button'"
-    :type="node.submit ? 'submit' : 'button'"
-    :class="[
-      'widget-button',
-      `widget-button-${node.style || 'primary'}`,
-      `widget-button-${node.variant || 'solid'}`,
-      `widget-button-${node.size || 'md'}`,
-      { 'widget-button-block': node.block, 'widget-pill': node.pill }
-    ]"
-    :disabled="disabled || node.disabled"
-    @click="clickButton"
-  >
-    <component v-if="node.iconStart" :is="icons[node.iconStart]" :size="16" aria-hidden="true" />
-    {{ node.label }}
-    <component v-if="node.iconEnd" :is="icons[node.iconEnd]" :size="16" aria-hidden="true" />
-  </button>
-  <component
-    v-else-if="containers[node.type]"
-    :is="containers[node.type]"
-    :class="[
-      'widget-node',
-      `widget-${node.type.toLowerCase()}`,
-      `widget-size-${node.size || 'md'}`,
-      { 'widget-form-card': isFormCard }
-    ]"
-    :style="nodeStyle"
-    :role="node.type === 'ImageGroup' ? 'group' : undefined"
-    :aria-label="node.type === 'ImageGroup' ? '图片组' : undefined"
-  >
-    <button
-      v-if="node.type === 'ListViewItem' && node.onClickAction"
-      type="button"
-      class="widget-listitem-action"
-      :disabled="disabled"
-      @click="selectItem"
-    >
-      <WidgetNode
-        v-for="(child, index) in node.children"
-        :key="index"
-        :node="child"
-        :disabled="disabled"
-        :previewable="false"
-      />
-    </button>
-    <template v-else>
-      <WidgetNode
-        v-for="(child, index) in node.children"
-        :key="index"
-        :node="child"
-        :disabled="disabled"
-        :thumbnail="node.type === 'ImageGroup' || thumbnail"
-        :hide-chart-title="child.type === 'Chart' && chartHeading === child.label"
-        :previewable="previewable"
-        @preview="previewImage($event, index)"
-        @action="emit('action', $event)"
-      />
-    </template>
-  </component>
-  <WidgetChart
-    v-else-if="node.type === 'Chart'"
-    :node="node"
-    :disabled="disabled"
-    :hide-title="hideChartTitle"
-  />
-  <WidgetDataView v-else-if="Object.hasOwn(dataViewProperties, node.type)" :node="node" />
-  <WidgetImage
-    v-else-if="node.type === 'Image'"
-    :node="node"
-    :thumbnail="thumbnail"
-    :previewable="previewable"
-    @preview="emit('preview', { images: [node], index: 0 })"
-  />
-  <component
-    v-else-if="textTags[node.type]"
-    :is="textTags[node.type]"
-    :class="[`widget-${node.type.toLowerCase()}`, `widget-color-${node.color || 'default'}`]"
-    :style="nodeStyle"
-    >{{ node.value }}</component
-  >
-  <component
-    v-else-if="node.type === 'Icon'"
-    :is="icons[node.name]"
-    :class="['widget-icon', `widget-color-${node.color || 'secondary'}`]"
-    :size="iconSizes[node.size || 'md']"
-    aria-hidden="true"
-  />
-  <span
-    v-else-if="node.type === 'Badge'"
-    :class="[
-      'widget-badge',
-      `widget-tone-${node.color || 'secondary'}`,
-      `widget-variant-${node.variant || 'soft'}`,
-      `widget-size-${node.size || 'md'}`,
-      { 'widget-pill': node.pill }
-    ]"
-    >{{ node.label }}</span
-  >
-  <hr v-else-if="node.type === 'Divider'" class="widget-divider" />
-  <div v-else-if="node.type === 'Spacer'" class="widget-spacer" aria-hidden="true"></div>
-</template>
-
-<script setup>
-import { computed, ref } from 'vue'
-import { BookOpen, FileText, Lightbulb, Info, Check, Plus, Search, ChevronRight } from '@lucide/vue'
-import { createAsyncPanel } from '@/shared/lib/asyncPanel'
+<script>
+import { defineAsyncComponent, defineComponent, h } from 'vue'
+import { Send } from '@lucide/vue'
+import { widgetCatalog } from '@/shared/lib/widgetCatalog'
+import { diagramViewport } from '@/shared/lib/widgetSvg'
 import WidgetDataView from './WidgetDataView.vue'
-import { dataViewProperties } from '@/shared/lib/widgetDataViews'
-import WidgetImage from '@/shared/ui/WidgetImage.vue'
-import { widgetFormMessage } from '@/shared/lib/chatWidgets'
-defineOptions({
-  components: { WidgetChart: createAsyncPanel(() => import('./WidgetChart.vue')) }
-})
-const props = defineProps({
-  node: { type: Object, required: true },
-  disabled: Boolean,
-  thumbnail: Boolean,
-  hideChartTitle: Boolean,
-  previewable: { type: Boolean, default: true }
-})
-const emit = defineEmits(['action', 'preview'])
-const fieldValue = ref(props.node.defaultValue || '')
-const formError = ref('')
-const chartHeading = computed(() =>
-  props.node.children?.find((child) => child.type === 'Title')?.value
+import WidgetImage from './WidgetImage.vue'
+
+// 图表包加载失败时仍有完整数据。绘制过程的异常由图表自身处理。
+const WidgetChart = defineAsyncComponent(() =>
+  import('./WidgetChart.vue').catch(() => ({
+    props: ['node'],
+    render() {
+      return h(WidgetDataView, { node: this.node })
+    }
+  }))
 )
-const containers = {
-  Card: 'section',
-  Row: 'div',
-  Col: 'div',
-  ListView: 'ul',
-  ImageGroup: 'div',
-  ListViewItem: 'li'
-}
-const textTags = { Title: 'h3', Text: 'p', Caption: 'p' }
-const icons = {
-  'book-open': BookOpen,
-  document: FileText,
-  lightbulb: Lightbulb,
-  info: Info,
-  check: Check,
-  plus: Plus,
-  search: Search,
-  'chevron-right': ChevronRight
-}
-const iconSizes = { xs: 14, sm: 16, md: 20, lg: 24, xl: 32 }
-const isFormCard = computed(() => props.node.type === 'Card' && ownsForm(props.node.children))
 
-/** 表单外观由最近的 Card 拥有，Row/Col 不改变归属。 */
-function ownsForm(children) {
-  return children.some(child =>
-    child.type === 'Form' ||
-    (child.type !== 'Card' && child.children && ownsForm(child.children))
-  )
+const layouts = { Stack: 'div', Row: 'div', Grid: 'div', Box: 'div' }
+const textTags = {
+  Heading: 'h3',
+  Text: 'p',
+  Caption: 'p',
+  Badge: 'span',
+  Strong: 'strong',
+  Ins: 'ins',
+  Del: 'del',
+  Highlight: 'mark'
+}
+const shapes = {
+  svg: 'svg',
+  g: 'g',
+  path: 'path',
+  line: 'line',
+  rect: 'rect',
+  circle: 'circle',
+  ellipse: 'ellipse',
+  polygon: 'polygon',
+  polyline: 'polyline',
+  text: 'text'
+}
+const svgNames = { strokeWidth: 'stroke-width', textAnchor: 'text-anchor' }
+const paints = {
+  primary: 'var(--widget-accent)',
+  secondary: 'var(--widget-diagram-secondary)',
+  muted: 'var(--widget-muted)',
+  tint: 'var(--widget-tint)',
+  none: 'none'
 }
 
-const nodeStyle = computed(() => {
-  const node = props.node
-  const style = {}
-  if (node.gap !== undefined) style.gap = `${node.gap * 4}px`
-  if (node.padding !== undefined) style.padding = `${node.padding * 4}px`
-  if (node.align)
-    style.alignItems = { start: 'flex-start', end: 'flex-end' }[node.align] || node.align
-  if (node.justify)
-    style.justifyContent =
-      {
-        start: 'flex-start',
-        end: 'flex-end',
-        between: 'space-between',
-        around: 'space-around',
-        evenly: 'space-evenly'
-      }[node.justify] || node.justify
-  if (node.flex !== undefined) {
-    style.flexGrow = node.flex === 'auto' ? 1 : node.flex
-    style.flexShrink = 1
-    // 有权重的列保留 Row 的换行基准，0 和 auto 按内容计算基准。
-    if (node.flex === 0 || node.flex === 'auto') style.flexBasis = 'auto'
+/** 仅映射图元目录声明的几何属性，主题和缩放策略由前端提供。 */
+function drawShape(node) {
+  if (typeof node === 'string') return node
+  const attrs = {}
+  for (const key of widgetCatalog[node.type].props) {
+    const value = node[key]
+    if (value === undefined) continue
+    attrs[svgNames[key] || key] = key === 'fill' || key === 'stroke' ? paints[value] : value
   }
-  if (textTags[node.type]) {
-    const sizes = {
-      Title: { xs: 12, sm: 14, md: 16, lg: 18, xl: 20, '2xl': 24 },
-      Text: { xs: 12, sm: 13, md: 14, lg: 16, xl: 18 },
-      Caption: { sm: 11, md: 12, lg: 13 }
-    }[node.type]
-    if (node.size) style.fontSize = `${sizes[node.size]}px`
-    if (node.weight)
-      style.fontWeight = { normal: 400, medium: 500, semibold: 600, bold: 700 }[node.weight]
-    if (node.textAlign) style.textAlign = node.textAlign
+  if (node.type === 'svg') {
+    attrs.role = 'img'
+    attrs.preserveAspectRatio = 'xMidYMid meet'
+    Object.assign(attrs, diagramViewport(node.viewBox))
   }
-  return style
+  return h(shapes[node.type], attrs, node.children?.map(drawShape))
+}
+
+export default defineComponent({
+  name: 'WidgetNode',
+  props: {
+    node: { type: Object, required: true },
+    disabled: Boolean
+  },
+  emits: ['action', 'preview'],
+  setup(props, { emit }) {
+    /** 已校验的组件树只创建固定元素，不把 JSX 属性传给 DOM。 */
+    function draw(node, parent) {
+      if (typeof node === 'string') return node
+      const { type, children } = node
+      const childNodes = () => children?.map((child) => draw(child, type))
+      if (Object.hasOwn(layouts, type)) {
+        const classes = [`widget-${type.toLowerCase()}`, `widget-gap-${node.gap || 'md'}`]
+        if (type === 'Box' && node.tone === 'subtle') classes.push('widget-subtle')
+        const style = type === 'Grid' ? { '--columns': node.columns } : undefined
+        return h(layouts[type], { class: classes, style }, childNodes())
+      }
+      if (Object.hasOwn(textTags, type)) {
+        const tag = type === 'Caption' && parent === 'Figure' ? 'figcaption' : textTags[type]
+        return h(tag, { class: `widget-${type.toLowerCase()}` }, childNodes())
+      }
+      switch (type) {
+        case 'Divider':
+          return h('hr', { class: 'widget-divider' })
+        case 'Figure':
+          return h('figure', { class: 'widget-figure' }, childNodes())
+        case 'svg':
+          return h('div', { class: 'widget-diagram' }, [drawShape(node)])
+        case 'Image':
+        case 'Layer': {
+          const image = type === 'Layer' ? children[0] : node
+          return h(WidgetImage, {
+            node: image,
+            pins: type === 'Layer' ? children.slice(1) : undefined,
+            onPreview: () => emit('preview', image)
+          })
+        }
+        case 'Chart':
+          return h(WidgetChart, { node })
+        case 'Metric':
+        case 'Progress':
+        case 'Table':
+        case 'Timeline':
+          return h(WidgetDataView, { node })
+        case 'Button': {
+          const text = children[0]
+          return h(
+            'button',
+            {
+              class: 'widget-button',
+              type: 'button',
+              title: '发送到当前对话',
+              'aria-description': '发送到当前对话',
+              disabled: props.disabled,
+              onClick: () => {
+                if (!props.disabled) emit('action', { type: 'send_message', text })
+              }
+            },
+            [h('span', text), h(Send, { size: 15, 'aria-hidden': true })]
+          )
+        }
+      }
+    }
+    return () => draw(props.node)
+  }
 })
+</script>
 
-/** 图片组保留完整顺序，其他容器透传图片自身的预览。 */
-function previewImage(preview, index) {
-  emit(
-    'preview',
-    props.node.type === 'ImageGroup' ? { images: props.node.children, index } : preview
-  )
-}
+<style lang="less">
+.yuxi-widget,
+.yk-markdown-preview .yuxi-widget {
+  .widget-gap-sm {
+    --widget-gap: 6px;
+  }
+  .widget-gap-md {
+    --widget-gap: 12px;
+  }
+  .widget-gap-lg {
+    --widget-gap: 20px;
+  }
 
-/** 将推荐项的续聊内容交给消息草稿。 */
-function selectItem() {
-  if (!props.disabled) emit('action', props.node.onClickAction.text)
-}
+  .widget-stack,
+  .widget-row,
+  .widget-grid,
+  .widget-box {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: var(--widget-gap);
 
-/** 原生表单验证通过后，将填写内容交给会话输入链路。 */
-function submitForm(event) {
-  if (props.disabled || !HTMLFormElement.prototype.reportValidity.call(event.currentTarget)) return
-  formError.value = ''
-  try {
-    const text = widgetFormMessage(props.node, new FormData(event.currentTarget))
-    emit('action', { type: 'send_message', text })
-  } catch (error) {
-    formError.value = error.message
+    > * {
+      box-sizing: border-box;
+      min-width: 0;
+      max-width: 100%;
+    }
+  }
+  .widget-row {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .widget-row > .widget-badge,
+  .widget-row > .widget-button {
+    align-self: center;
+  }
+  .widget-grid > .widget-box {
+    align-self: stretch;
+  }
+  .widget-grid {
+    display: grid;
+    align-items: start;
+    // 桌面正文宽 736px，可并排放四个指标。嵌套时按可用空间减列。
+    --column-width: calc((100% + var(--widget-gap)) / var(--columns) - var(--widget-gap));
+    grid-template-columns: repeat(
+      auto-fit,
+      minmax(min(100%, max(160px, var(--column-width))), 1fr)
+    );
+  }
+  .widget-subtle {
+    padding: 16px;
+    background: var(--widget-subtle);
+    border-radius: var(--radius-dialog);
+  }
+  .widget-heading {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  .widget-text,
+  .widget-caption {
+    margin: 0;
+    line-height: 1.7;
+  }
+  .widget-caption {
+    font-size: 13px;
+    color: var(--widget-muted);
+  }
+  .widget-strong {
+    font-weight: 600;
+  }
+  .widget-ins,
+  .widget-del,
+  .widget-highlight {
+    padding: 1px 3px;
+    border-radius: 3px;
+    box-decoration-break: clone;
+  }
+  .widget-ins {
+    background: var(--color-success-50);
+    color: var(--color-success-900);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .widget-del {
+    background: var(--color-error-50);
+    color: var(--color-error-900);
+    text-decoration: line-through;
+  }
+  .widget-del + .widget-ins {
+    margin-inline-start: 3px;
+  }
+  .widget-highlight {
+    color: inherit;
+    background: var(--color-warning-100);
+  }
+  .widget-badge {
+    width: fit-content;
+    align-self: flex-start;
+    padding: 2px 8px;
+    font-size: 12px;
+    border-radius: 6px;
+    color: var(--gray-700);
+    background: var(--gray-100);
+  }
+  .widget-divider {
+    border: none;
+    margin: 0;
+    width: 100%;
+    border-top: 1px solid var(--widget-border);
+  }
+  .widget-figure {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .widget-diagram {
+    overflow: auto;
+    max-width: 100%;
+    max-height: 75vh;
+    svg {
+      width: 100%;
+      display: block;
+      height: auto;
+      max-height: 1400px;
+      margin-inline: auto;
+      fill: currentColor;
+      /* 让底下的刻度线避开字形，保留分组继承的颜色和显式描边。 */
+      > text:not([fill]):not([stroke]) {
+        paint-order: stroke fill;
+        stroke: var(--widget-surface);
+        stroke-width: 0.22em;
+        stroke-linejoin: round;
+      }
+    }
+  }
+  .widget-button {
+    display: inline-flex;
+    gap: 8px;
+    align-items: center;
+    align-self: flex-start;
+    width: fit-content;
+    max-width: 100%;
+    min-height: 34px;
+    padding: 6px 12px;
+    border: 1px solid var(--widget-border);
+    border-radius: 9px;
+    color: var(--gray-800);
+    background: var(--widget-surface);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: start;
+    cursor: pointer;
+    svg {
+      flex-shrink: 0;
+      color: var(--widget-accent);
+    }
+    span {
+      min-width: 0;
+    }
+    &:hover:not(:disabled) {
+      color: var(--widget-accent);
+      background: var(--widget-tint);
+    }
+    &:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    &:focus-visible {
+      outline: 2px solid var(--widget-accent);
+      outline-offset: 2px;
+    }
   }
 }
-
-/** 提交按钮交由所属表单处理，独立按钮只发送普通消息。 */
-function clickButton() {
-  if (!props.disabled && !props.node.disabled && !props.node.submit)
-    emit('action', { type: 'send_message', text: props.node.onClickAction.payload.text })
-}
-</script>
+</style>

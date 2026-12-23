@@ -29,6 +29,9 @@ importers:
       '@antv/g6':
         specifier: ^5.1.1
         version: 5.1.1
+      '@babel/parser':
+        specifier: 8.1.7
+        version: 8.1.7
       '@dicebear/core':
         specifier: 10.7.0
         version: 10.7.0

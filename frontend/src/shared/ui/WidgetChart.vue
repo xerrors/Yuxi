@@ -1,6 +1,7 @@
 <template>
-  <figure class="widget-chart" :aria-label="node.label">
-    <figcaption v-if="!hideTitle" class="widget-chart-title">{{ node.label }}</figcaption>
+  <WidgetDataView v-if="failed" :node="node" />
+  <figure v-else class="widget-chart" :aria-label="node.label">
+    <figcaption class="widget-chart-title">{{ node.label }}</figcaption>
     <template v-if="node.data.length">
       <div
         v-if="categorySeries && node.showLegend !== false"
@@ -12,7 +13,6 @@
           :key="index"
           type="button"
           :aria-pressed="!hiddenSeries.includes(index)"
-          :disabled="disabled"
           @click="toggleSeries(index)"
         >
           <span
@@ -24,7 +24,7 @@
         </button>
       </div>
       <p v-if="zeroWeights" class="widget-chart-empty" role="status">
-        所有权重均为 0，可展开查看原始数据。
+        所有权重均为 0，无法绘制图表。
       </p>
       <div v-else :class="{ 'widget-parts': isParts, 'widget-pie': node.kind === 'pie' }">
         <div class="widget-plot">
@@ -33,7 +33,7 @@
             class="widget-chart-canvas"
             :style="{ height: `${node.height || 240}px` }"
             role="img"
-            :aria-label="`${node.label}，可展开查看数据`"
+            :aria-label="node.label"
           ></div>
           <div
             v-if="node.kind === 'donut'"
@@ -50,8 +50,8 @@
               class="widget-chart-swatch"
               :style="{ background: colors[i % colors.length] }"
             ></span>
-            <span>{{ name }}</span
-            ><strong>{{ total ? percent.format(value / total) : '—' }}</strong>
+            <span>{{ name }}</span>
+            <strong :title="`${node.columns[1]}：${value}`">{{ parts.shares[i] }}</strong>
           </li>
         </ul>
       </div>
@@ -62,10 +62,7 @@
       >
         已隐藏所有系列，点击图例恢复。
       </p>
-      <details class="widget-chart-data">
-        <summary>查看图表数据</summary>
-        <WidgetDataView :node="table" />
-      </details>
+      <WidgetDataView class="widget-chart-accessible" :node="table" />
     </template>
     <p v-else class="widget-chart-empty" role="status">暂无图表数据</p>
   </figure>
@@ -75,7 +72,7 @@
 import { computed, ref, watch } from 'vue'
 import WidgetDataView from './WidgetDataView.vue'
 import { categorySeriesKinds } from '@/shared/lib/widgetDataViews'
-import { dataChartOption } from '@/shared/lib/widgetChartOptions'
+import { chartParts, dataChartOption } from '@/shared/lib/widgetChartOptions'
 import { init, registerMap, use } from 'echarts/core'
 import {
   BarChart,
@@ -103,6 +100,7 @@ import {
 } from 'echarts/components'
 import worldLand from '@/shared/assets/world-land.json'
 import { SVGRenderer } from 'echarts/renderers'
+import { LabelLayout } from 'echarts/features'
 import { useThemeStore } from '@/shared/model/theme'
 
 use([
@@ -126,31 +124,30 @@ use([
   VisualMapComponent,
   GeoComponent,
   ParallelComponent,
+  LabelLayout,
   SVGRenderer
 ])
 // Natural Earth 1:110m land（公共领域），离线底图仅绘制陆地轮廓。
 registerMap('widget-world', worldLand)
 const props = defineProps({
-  node: { type: Object, required: true },
-  disabled: Boolean,
-  hideTitle: Boolean
+  node: { type: Object, required: true }
 })
 const theme = useThemeStore()
 const canvas = ref(null)
+const failed = ref(false)
 const colors = ref([])
 const hiddenSeries = ref([])
 let chart
 const isParts = computed(() => ['pie', 'donut'].includes(props.node.kind))
-const total = computed(() => props.node.data.reduce((sum, row) => sum + row[1], 0))
+const parts = computed(() => chartParts(props.node.data))
 const formatted = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 15 })
-const totalText = computed(() => formatted.format(total.value))
+const totalText = computed(() => formatted.format(parts.value.total))
 const zeroWeights = computed(
   () =>
     ['pie', 'donut', 'funnel', 'treemap', 'sunburst', 'sankey', 'bubble'].includes(
       props.node.kind
     ) && props.node.data.every((row) => row.at(-1) === 0)
 )
-const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
 const categorySeries = computed(() => categorySeriesKinds.includes(props.node.kind))
 const table = computed(() => ({
   type: 'Table', label: props.node.label, columns: props.node.columns, data: props.node.data
@@ -174,6 +171,7 @@ watch(
 watch(
   () => props.node,
   () => {
+    failed.value = false
     hiddenSeries.value = []
     drawChart()
   },
@@ -192,20 +190,31 @@ function toggleSeries(key) {
 /** 根据受限数据构建图表，主题与尺寸变化时更新同一实例。 */
 function drawChart() {
   if (!canvas.value?.clientWidth) return
+  try {
+    paintChart()
+  } catch {
+    failed.value = true
+  }
+}
+
+function paintChart() {
   const css = getComputedStyle(canvas.value)
   const color = (name) => css.getPropertyValue(name).trim()
   const ink = {
+    fontFamily: css.fontFamily,
     text: color('--gray-900'),
     muted: color('--widget-muted'),
     surface: color('--widget-surface'),
     border: color('--widget-border'),
-    accent: color('--main-700'),
-    tint: color('--main-50')
+    accent: color('--widget-accent'),
+    tint: color('--widget-tint')
   }
-  colors.value = Array.from({ length: 10 }, (_, i) => color(`--chart-palette-${i + 1}`))
+  colors.value = color('--widget-series').split(/\s+/)
   chart ||= init(canvas.value, null, { renderer: 'svg' })
   chart.resize()
-  const { tooltip, ...plot } = dataChartOption(props.node, ink, colors.value, hiddenSeries.value)
+  const { tooltip, ...plot } = dataChartOption(
+    props.node, ink, colors.value, hiddenSeries.value, canvas.value.clientWidth
+  )
   chart.setOption(
     {
       animation: false,
@@ -216,9 +225,9 @@ function drawChart() {
         trigger: categorySeries.value ? 'axis' : 'item',
         renderMode: 'richText',
         confine: true,
-        backgroundColor: color('--widget-surface'),
-        borderColor: color('--widget-border'),
-        textStyle: { color: color('--gray-900') }
+        backgroundColor: ink.surface,
+        borderColor: ink.border,
+        textStyle: { color: ink.text }
       },
       ...plot
     },
@@ -253,16 +262,16 @@ function drawChart() {
     font-size: 12px;
     padding: 4px 0;
     cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .widget-chart-legend button[aria-pressed='false'] {
     opacity: 0.5;
     text-decoration: line-through;
   }
-  .widget-chart-legend button:disabled {
-    cursor: not-allowed;
-  }
   .widget-chart-legend button:focus-visible {
-    outline: 2px solid var(--main-700);
+    outline: 2px solid var(--widget-accent);
     outline-offset: 3px;
   }
   .widget-chart-swatch {
@@ -280,29 +289,19 @@ function drawChart() {
     color: var(--widget-muted);
     margin: 8px 0;
   }
-  .widget-chart-data {
-    border-top: 1px solid var(--widget-border);
-    margin-top: 12px;
-    padding-top: 4px;
-    font-size: 12px;
-    color: var(--widget-muted);
-  }
-  .widget-chart-data summary {
-    cursor: pointer;
-    width: fit-content;
-    padding: 5px 2px;
-  }
-  .widget-chart-data summary:hover {
-    color: var(--gray-900);
-  }
-  .widget-chart-data summary:focus-visible {
-    outline: 2px solid var(--main-700);
-    outline-offset: 2px;
+  /* 读屏用户仍可按行列查值，避免隐藏的滚动区进入键盘焦点顺序。 */
+  .widget-chart-accessible {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: clip;
+    clip-path: inset(50%);
+    user-select: none;
   }
   .widget-parts {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 24px;
+    gap: 8px 16px;
     align-items: center;
     justify-content: center;
   }
@@ -311,14 +310,14 @@ function drawChart() {
     min-width: 0;
   }
   .widget-parts .widget-plot {
-    flex: 1 1 210px;
+    flex: 1 1 184px;
     max-width: 340px;
   }
   .donut-total {
     position: absolute;
     inset: 0;
     margin: auto;
-    width: 48%;
+    width: 52%;
     container-type: inline-size;
     height: fit-content;
     text-align: center;
@@ -327,6 +326,8 @@ function drawChart() {
   }
   .donut-total strong,
   .donut-total small {
+    font-size: clamp(11px, 11.5cqi, 12px);
+    letter-spacing: 0;
     display: block;
   }
   .donut-total strong {
@@ -342,7 +343,7 @@ function drawChart() {
     color: var(--widget-muted);
   }
   .parts-legend {
-    flex: 1 1 170px;
+    flex: 1 1 120px;
     max-width: 240px;
     list-style: none;
     padding: 0;

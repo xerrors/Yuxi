@@ -17,7 +17,8 @@ export function createSessionInput({ runtime, onPrepared, onAccepted, onRejected
       attachments: draft.attachments.map((item) => ({ ...item })),
       data: {
         query: draft.text,
-        mcps: [...new Set(parseMentionText(draft.text)
+        // 追问文字由模型生成，只有编辑器里的提及可以选择 MCP。
+        mcps: draft.fromWidget ? [] : [...new Set(parseMentionText(draft.text)
           .filter((segment) => segment.kind === 'mention' && segment.type === 'mcp')
           .map((segment) => segment.value))],
         idempotency_key: createInputRequestId(),

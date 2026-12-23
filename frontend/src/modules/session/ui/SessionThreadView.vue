@@ -363,16 +363,16 @@ const userInput = ref(threadDraftStore.read(currentChatId.value || DRAFT_THREAD_
 watch(userInput, (text) => threadDraftSession.saveInput(text))
 const agentInputAreaRef = ref(null)
 
-/** 组件动作追加到当前草稿，保留用户已输入内容并等待显式发送。 */
-function composeWidgetDraft(text) {
+/** 保留用户已输入内容，追加首页移交的草稿。 */
+function appendEntryDraft(text) {
   userInput.value = [userInput.value, text].filter(Boolean).join('\n\n')
   nextTick(() => agentInputAreaRef.value?.focus())
 }
 
-/** 表单和按钮独立发送用户回答，旧列表动作继续填写草稿。 */
+/** 按钮作为独立的用户消息发送，不消费编辑器草稿与附件。 */
 function handleWidgetAction(action) {
-  if (typeof action === 'string') return composeWidgetDraft(action)
   if (action?.type !== 'send_message' || widgetActionsDisabled.value) return false
+  if (typeof action.text !== 'string' || !action.text.trim()) return false
   return handleSendMessage({
     text: action.text,
     fromWidget: true,
@@ -385,7 +385,7 @@ watch(
   ([active, isNewSession, threadId]) => {
     if (!active || !isNewSession || threadId) return
     const text = entryDraftHandoff.take()
-    if (text) composeWidgetDraft(text)
+    if (text) appendEntryDraft(text)
   },
   { immediate: true, flush: 'post' }
 )

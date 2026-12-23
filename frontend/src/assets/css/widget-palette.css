@@ -1,0 +1,29 @@
+/* 图片预览挂在对话外，标号和焦点仍使用同一套颜色。 */
+.yuxi-widget,
+.widget-image-viewer {
+  --widget-surface: var(--color-bg-container);
+  --widget-subtle: #f6f7f9;
+  --widget-border: var(--gray-200);
+  --widget-muted: #606978;
+  --widget-accent: #3463c9;
+  --widget-tint: #edf3ff;
+  /* 图解的辅助线、箭头和边框共用蓝灰色，和警告色、图表系列色分开。 */
+  --widget-diagram-secondary: #587398;
+  --widget-contrast: #ad511b;
+
+  /* ECharts 按系列顺序取色。用空格分隔十六进制色值，首色和图解共用。 */
+  --widget-series: var(--widget-accent) #d77b30 #8190a7 #498b53 #8c68c5 #ce5864
+    #508ac7 #af8a26 #a7558a #3e526d #86a549;
+}
+
+:root.dark .yuxi-widget,
+:root.dark .widget-image-viewer {
+  --widget-subtle: var(--gray-20);
+  --widget-muted: #b5bdcb;
+  --widget-accent: #88b1ff;
+  --widget-tint: #1d2d49;
+  --widget-diagram-secondary: #89a3c6;
+  --widget-contrast: #ffb275;
+  --widget-series: var(--widget-accent) var(--widget-contrast) #a5afbf #80c38d #b79aee #fa8892
+    #5b91cf #e5c464 #da87bd #798ba4 #b6cd74;
+}

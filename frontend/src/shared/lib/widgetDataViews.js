@@ -20,34 +20,17 @@ const hierarchies = ['treemap', 'sunburst']
 
 export const categorySeriesKinds = ['bar', 'line', 'area', 'stackedBar', 'stackedArea']
 
-export const dataViewProperties = {
-  Chart: ['kind', 'label', 'columns', 'data', 'height', 'showLegend', 'yAxisMin'],
-  Metric: ['label', 'value', 'change', 'color', 'trend'],
-  Progress: ['label', 'value', 'max', 'unit', 'rank', 'color'],
-  Table: ['label', 'columns', 'data'],
-  Timeline: ['items']
-}
 const text = (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 4000
 const number = (value) => Number.isFinite(value) && Math.abs(value) <= 1e12
 
 /** 检查单元格及图形专有约束，返回的原始数据可直接参与渲染。 */
 export function validateDataView(node) {
-  if (node.type === 'Timeline') {
-    if (!Array.isArray(node.items) || node.items.length > 60)
-      throw new Error('Timeline 最多 60 个事件')
-    for (const item of node.items) {
-      if (
-        !text(item?.label) ||
-        Object.keys(item).some(
-          (key) => !['label', 'time', 'detail'].includes(key) || !text(item[key])
-        )
-      ) {
-        throw new Error('Timeline 事件需要 label，time 和 detail 为可选文字')
-      }
-    }
-    return
-  }
   if (!text(node.label)) throw new Error(`${node.type} 需要非空 label`)
+  if (node.unit !== undefined && !text(node.unit)) throw new Error('unit 必须为非空文字')
+  if (
+    node.color !== undefined &&
+    !['primary', 'secondary', 'tertiary', 'success', 'warning', 'danger', 'info'].includes(node.color)
+  ) throw new Error('color 不受支持')
   if (node.type === 'Metric') {
     if (
       !(text(node.value) || number(node.value)) ||
@@ -70,11 +53,16 @@ export function validateDataView(node) {
       throw new Error('Progress value 必须在 0 和正数 max 之间')
     if (node.rank !== undefined && (!Number.isSafeInteger(node.rank) || node.rank < 1))
       throw new Error('Progress rank 必须是正整数')
-    if (node.unit !== undefined && !text(node.unit)) throw new Error('Progress unit 必须为非空文字')
     return
   }
 
   const { kind, columns, data } = node
+  if (
+    node.height !== undefined &&
+    (!Number.isInteger(node.height) || node.height < 180 || node.height > 400)
+  ) throw new Error('Chart height 必须是 180–400 的整数')
+  if (node.showLegend !== undefined && typeof node.showLegend !== 'boolean')
+    throw new Error('Chart showLegend 必须是布尔值')
   if (!Array.isArray(columns) || !columns.length || columns.length > 12 || !columns.every(text))
     throw new Error('columns 需要 1–12 个非空列标题')
   const categorySeries = categorySeriesKinds.includes(kind)
@@ -82,6 +70,8 @@ export function validateDataView(node) {
     throw new Error('yAxisMin 和 showLegend 仅适用于分类系列图')
   if (node.yAxisMin !== undefined && !number(node.yAxisMin))
     throw new Error('yAxisMin 必须是绝对值不超过 1e12 的有限数字')
+  if ((kind === 'bar' || kind === 'stackedBar') && node.yAxisMin > 0)
+    throw new Error('柱形图的纵轴范围必须包含零')
   let types
   if (node.type === 'Table') types = columns.map(() => 'cell')
   else if ((categorySeries && columns.length >= 2) || (multiAxis.includes(kind) && columns.length >= 4))

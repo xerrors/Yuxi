@@ -136,6 +136,16 @@ test('接收后消费冻结草稿并交给唯一输入观察者，保留已知�
   assert.equal(h.accepted[0].text, '原始消息')
 })
 
+test('组件追问原样发送文字，不把按钮里的 MCP 名称当作用户选择', async (t) => {
+  const { controller, draft } = harness(t)
+  const text = '解释 @mcp:example 的用途'
+  const send = t.mock.method(api, 'sendThreadMessage', async () => ({ input_id: 'accepted' }))
+  assert.equal(await controller.send('thread', { ...draft, text, fromWidget: true }), true)
+  const [, data] = send.mock.calls[0].arguments
+  assert.equal(data.query, text)
+  assert.deepEqual(data.mcps, [])
+})
+
 for (const receiptExists of [true, false]) {
   test(`未知接收结果重试${receiptExists ? '恢复回执' : '同载荷重发'}，忽略后来编辑的草稿`, async (t) => {
     const h = harness(t)

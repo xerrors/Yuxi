@@ -1,43 +1,52 @@
 <template>
-  <figure
+  <div
     class="widget-image"
     :class="{
-      'has-aspect-ratio': node.aspectRatio || thumbnail,
+      'has-aspect-ratio': node.aspectRatio,
+      'has-pins': pins?.length,
       'is-loading': !loaded && !failed,
       'is-error': failed,
-      'is-previewable': previewable && loaded && !failed
+      'is-previewable': canPreview
     }"
-    :style="{ aspectRatio: thumbnail ? 5 / 4 : node.aspectRatio, '--widget-image-ratio': naturalAspectRatio }"
-    :role="previewable ? 'button' : undefined"
-    :tabindex="previewable && loaded && !failed ? 0 : undefined"
-    :aria-label="previewable ? `查看图片：${node.alt}` : undefined"
+    :style="{ aspectRatio: node.aspectRatio, '--widget-image-ratio': naturalAspectRatio }"
+    :role="canPreview ? 'button' : undefined"
+    :tabindex="canPreview ? 0 : undefined"
+    :aria-label="canPreview ? `查看图片：${node.alt}` : undefined"
     @click="openPreview"
     @keydown="handlePreviewKeydown"
     :aria-busy="!loaded && !failed"
-    :aria-disabled="previewable ? !loaded || failed : undefined"
   >
     <img
       v-if="src"
+      :key="src"
       v-show="!failed"
       :src="src"
       :alt="node.alt"
-      :style="{ objectFit: thumbnail ? 'cover' : node.fit || 'contain' }"
-      :loading="thumbnail ? 'eager' : 'lazy'"
+      :style="{ objectFit: node.fit || 'contain' }"
+      loading="lazy"
       referrerpolicy="no-referrer"
-      @load="naturalAspectRatio = $event.target.naturalWidth / $event.target.naturalHeight; loaded = true; failed = false"
+      @load="handleLoad"
       @error="failed = true"
     />
-    <figcaption v-if="loaded && !failed && node.caption" class="widget-image-caption">{{ node.caption }}</figcaption>
+    <WidgetPins
+      v-if="loaded && !failed && pins?.length && naturalAspectRatio"
+      :pins="pins"
+      :ratio="naturalAspectRatio"
+    />
+    <span v-if="loaded && !failed && node.caption" class="widget-image-caption">{{
+      node.caption
+    }}</span>
     <p v-if="failed" class="widget-image-status" role="alert">图片无法加载：{{ node.alt }}</p>
     <p v-else-if="!loaded" class="widget-image-status" role="status">图片加载中…</p>
-  </figure>
+  </div>
 </template>
 
 <script setup>
-import { inject, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
+import WidgetPins from './WidgetPins.vue'
 const props = defineProps({
   node: { type: Object, required: true },
-  thumbnail: Boolean,
+  pins: Array,
   previewable: { type: Boolean, default: true }
 })
 const emit = defineEmits(['preview'])
@@ -47,17 +56,24 @@ const src = ref('')
 const loaded = ref(false)
 const naturalAspectRatio = ref(null)
 const failed = ref(false)
+const canPreview = computed(() => props.previewable && loaded.value && !failed.value)
+
+function handleLoad({ target }) {
+  loaded.value = target.naturalWidth > 0 && target.naturalHeight > 0
+  failed.value = !loaded.value
+  if (loaded.value) naturalAspectRatio.value = target.naturalWidth / target.naturalHeight
+}
 
 /** 只有已加载图片可以打开预览，键盘与指针共用入口。 */
 function openPreview(event) {
-  if (!props.previewable || !loaded.value || failed.value) return
+  if (!canPreview.value) return
   event.currentTarget.focus()
   emit('preview')
 }
 
-/** 保留非交互图片所在列表项的默认键盘动作。 */
+/** 仅可预览图片接收键盘激活。 */
 function handlePreviewKeydown(event) {
-  if (props.previewable && ['Enter', ' '].includes(event.key)) {
+  if (canPreview.value && ['Enter', ' '].includes(event.key)) {
     event.preventDefault()
     openPreview(event)
   }
@@ -67,8 +83,8 @@ watch(
   [
     () => props.node.src,
     () => props.node.path,
-    () => props.node.path !== undefined ? imageLoader.value : null,
-    () => props.node.src !== undefined ? sourceImageLoader.value : null
+    () => (props.node.path !== undefined ? imageLoader.value : null),
+    () => (props.node.src !== undefined ? sourceImageLoader.value : null)
   ],
   async ([source, path, loader, sourceLoader], _previous, onCleanup) => {
     let disposed = false
@@ -93,6 +109,7 @@ watch(
           return
         }
       }
+      if (!response.ok) throw new Error('图片读取失败')
       const blob = await response.blob()
       if (disposed) return
       if (!blob.type.startsWith('image/')) throw new Error('文件无法作为图片预览')
@@ -122,6 +139,10 @@ watch(
     max-width: 100%;
   }
 
+  &.has-pins {
+    border-radius: 0;
+  }
+
   &.has-aspect-ratio img {
     width: 100%;
     height: 100%;
@@ -130,7 +151,7 @@ watch(
   &.is-loading,
   &.is-error {
     width: 100%;
-    background: var(--widget-field);
+    background: var(--widget-subtle);
   }
 
   &.is-previewable {
@@ -138,7 +159,7 @@ watch(
   }
 
   &:focus-visible {
-    outline: 2px solid var(--main-color);
+    outline: 2px solid var(--widget-accent);
     outline-offset: -2px;
   }
 
@@ -188,25 +209,5 @@ watch(
 .yuxi-widget:not(.widget-image-preview) .widget-image,
 .yuxi-widget:not(.widget-image-preview) .widget-image img {
   max-height: 400px;
-}
-
-.yuxi-widget .widget-imagegroup {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: max(120px, calc((100% - 32px) / 3));
-  gap: 16px;
-  width: 100%;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scroll-snap-type: x proximity;
-  scrollbar-width: none;
-
-  &::-webkit-scrollbar {
-    display: none;
-  }
-
-  > .widget-image {
-    scroll-snap-align: start;
-  }
 }
 </style>

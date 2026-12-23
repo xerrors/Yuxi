@@ -1,9 +1,32 @@
+import { format } from 'echarts/core'
 import { categorySeriesKinds } from './widgetDataViews.js'
 
+const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 })
+
+/** 饼图与环形图共用合计和图例。浮点求和可能丢失小项，只有一项为正才算独占。 */
+export function chartParts(data) {
+  const total = data.reduce((sum, [, value]) => sum + value, 0)
+  const multiple = data.filter(([, value]) => value > 0).length > 1
+  const shares = data.map(([, value]) => {
+    if (!total) return '—'
+    if (!value) return percent.format(0)
+    const share = value / total
+    if (share < 0.001) return `<${percent.format(0.001)}`
+    if (multiple && share > 0.999) return `>${percent.format(0.999)}`
+    return percent.format(share)
+  })
+  return { total, shares }
+}
+
 /** 将已经过校验的行列转换为对应图形，所有 ECharts 配置均由前端拥有。 */
-export function dataChartOption(node, ink, colors, hiddenSeries = []) {
+export function dataChartOption(node, ink, colors, hiddenSeries = [], width = Infinity) {
   const { kind, columns, data } = node
   const labels = data.map((row) => row[0])
+  // 库位、站点等名称常以编号结尾。只缩短图上的文字，保留提示框中的原名。
+  const fitName = (name, space) => {
+    const suffix = Array.from(name).slice(-2).join('')
+    return format.truncateText(name, space, `12px ${ink.fontFamily || 'sans-serif'}`, `…${suffix}`)
+  }
   const chartInset = 8
   const plotHeight = (node.height || 240) - 2 * chartInset
   const category = {
@@ -37,8 +60,17 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
 
   if (categorySeriesKinds.includes(kind)) {
     const bars = kind === 'bar' || kind === 'stackedBar'
+    // 给纵轴留 64px，类目间留出四分之一的空隙，避免长名称挤掉相邻刻度。
+    const labelWidth = Math.max(70, ((width - 64) / labels.length) * 0.75)
+    category.axisLabel = { hideOverlap: true, formatter: (name) => fitName(name, labelWidth) }
+    // 柱顶只放能排开的短数值。为纵轴和每根柱预留一份数字宽度，避免最右端数字被截断。
+    const showValues =
+      kind === 'bar' &&
+      columns.length === 2 &&
+      data.length <= 8 &&
+      data.every(([, value]) => value >= 0 && (String(value).length * 8 + 16) * (data.length + 1) <= width)
     return {
-      grid: { left: 0, right: 8, top: 16, bottom: 28 },
+      grid: { left: 0, right: 8, top: showValues ? 26 : 16, bottom: 28 },
       xAxis: {
         ...axis(category), data: labels, axisTick: { show: false },
         axisLine: { lineStyle: { color: ink.border } }, splitLine: { show: false }
@@ -51,7 +83,10 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
         areaStyle: kind === 'area' || kind === 'stackedArea' ? { opacity: 0.3 } : undefined,
         itemStyle: { color: colors[index % colors.length], borderRadius: kind === 'bar' ? [4,4,0,0] : 0 },
         data: hiddenSeries.includes(index) ? [] : data.map(row => row[index + 1]),
-        barMaxWidth: 28, symbolSize: 6, lineStyle: { width: 2.5 }, emphasis: { focus: 'series' }
+        barMaxWidth: showValues ? 64 : 28,
+        label: showValues ? { show: true, position: 'top', color: ink.text } : undefined,
+        labelLayout: showValues ? { hideOverlap: true } : undefined,
+        symbolSize: 6, lineStyle: { width: 2.5 }, emphasis: { focus: 'series' }
       }))
     }
   }
@@ -180,13 +215,17 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
       const values = data.map((row) => row[2])
       const min = Math.min(...values),
         max = Math.max(...values)
+      // 扣除两轴和色标，按最长读数估算每格需要的空间。
+      const cellWidth = (width - 100) / xs.length
+      const cellHeight = ((node.height || 240) - 80) / ys.length
+      const showValues = cellHeight >= 18 && values.every((v) => String(v).length * 7 + 8 <= cellWidth)
       return {
         ...cartesian({ ...category, data: xs }, { ...category, data: ys }, [
           {
             type: 'heatmap',
             itemStyle: { borderColor: ink.surface, borderWidth: 1 },
             data: data.map(([x, y, v]) => [xs.indexOf(x), ys.indexOf(y), v]),
-            label: { show: xs.length < 12 && ys.length < 10 }
+            label: { show: showValues }
           }
         ]),
         grid: { ...grid, top: 10, bottom: 48 },
@@ -225,8 +264,15 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
         total += change
         return [i, i, previous, total]
       })
-      return cartesian({ ...category, data: labels }, { type: 'value' }, [
-        intervalSeries(ranges, true)
+      // 往返两次的柱形可能完全相同，轴标和颜色都按本次增量标出方向。
+      const steps = data.map(([name, change]) =>
+        change === 0 ? name : `${change > 0 ? '↑' : '↓'} ${name}`
+      )
+      return cartesian({ ...category, data: steps }, { type: 'value' }, [
+        {
+          ...intervalSeries(ranges, true),
+          itemStyle: { color: ({ dataIndex }) => colors[data[dataIndex][1] < 0 ? 1 : 0] }
+        }
       ])
     }
     case 'gantt': {
@@ -259,7 +305,8 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
                   left: 4,
                   right: 4,
                   itemStyle: { gapWidth: 2, borderWidth: 1, borderColor: ink.surface },
-                  label: { color: '#172331' },
+                  // 让 ECharts 根据每个色块的明暗选择文字颜色。
+                  label: { color: null },
                   upperLabel: { show: columns.length > 2, height: 22, color: ink.text }
                 }
               : { radius: ['10%', '93%'], label: { rotate: 'radial' } })
@@ -280,7 +327,10 @@ export function dataChartOption(node, ink, colors, hiddenSeries = []) {
             bottom: chartInset,
             // 间距最多使用绘图区的四分之一，给流量比例保留高度。
             nodeGap: Math.min(8, plotHeight / Math.max(1, names.length) / 4),
-            label: { color: ink.text, width: 74, overflow: 'truncate' },
+            label: {
+              color: ink.text,
+              formatter: ({ name }) => fitName(name, Math.max(50, width * 0.18 - 12))
+            },
             data: names.map((name) => ({ name })),
             links: flows.map(([source, target, value]) => ({ source, target, value })),
             lineStyle: { color: 'gradient', opacity: 0.38 }

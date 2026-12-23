@@ -1,7 +1,7 @@
 ---
 name: image-gen
 description: "在 Agent 沙盒中生成并保存图片。当用户要求生成图片、海报、插画、文生图，或指定 Qwen-Image、其它兼容图片生成接口时使用此技能。"
-version: "2026.12.05"
+version: "2026.12.22.1"
 ---
 
 # 图片生成技能
@@ -28,7 +28,7 @@ version: "2026.12.05"
 3. 从生成接口响应中读取图片地址，默认路径为 `images[0].url`。
 4. 返回下载链接时，使用 HTTPS 下载图片，不向该链接发送生成接口的密钥。下载需要鉴权时先核对供应商规定的下载主机和凭据。返回 base64 时直接解码保存。
 5. 根据用户要求和项目结构，将最终图片保存到当前 Workdir 中合适的位置。
-6. 读取共享说明 `/home/user/skills/chat-widgets/SKILL.md`，在最终回复的完整 widget 围栏中输出独立 Image，多张图片使用 ImageGroup；path 使用保存后的绝对虚拟路径，alt 描述图片内容，需要短语时用 caption 放在左下角。用户需要下载或保存文件时，同时调用 `present_artifacts` 登记路径。
+6. 用户需要下载或保存文件时，调用 `present_artifacts` 登记图片在沙盒中的绝对路径。
 7. 最终回复简要说明图片已生成，不要把外部临时 URL 当作最终结果展示。
 
 ## 脚本示例
@@ -72,11 +72,11 @@ print(output_path.as_posix())
 
 ## 多模型扩展
 
-如果用户指定其它图片生成模型或兼容接口，可以按该接口的协议先生成图片。只要最终拿到图片 bytes 或 base64，就保存到当前 Workdir 中合适的位置，再按 `chat-widgets` 的 Image 协议展示。
+如果用户指定其它图片生成模型或兼容接口，按该接口的协议生成图片。收到图片字节或 base64 数据后，将图片保存到当前 Workdir。
 
 ## 关键约束
 
 - 不要把外部生成接口返回的临时 URL 当作最终结果直接展示给用户。
 - 不要调用后端 MinIO 上传工具；图片生成和下载都应在沙盒内完成。
 - 如果 `SILICONFLOW_API_KEY` 缺失，应明确提示用户需要在 Agent 沙盒环境变量中配置。
-- 保存图片后在最终回复中输出完整 Image widget；`present_artifacts` 只展示可下载、可保存的文件卡片。
+- `present_artifacts` 只展示可下载、可保存的文件卡片。

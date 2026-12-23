@@ -1,7 +1,6 @@
 <template>
   <div class="yuxi-widget">
-    <p v-if="!closed" class="widget-notice" role="status">组件生成中…</p>
-    <div v-else-if="parsed.error" class="widget-error" role="alert">
+    <div v-if="parsed.error" class="widget-error" role="alert">
       <p>无法展示组件：{{ parsed.error }}</p>
       <details>
         <summary>查看原始内容</summary>
@@ -13,7 +12,7 @@
         :node="parsed.node"
         :disabled="disabled || submitting || submitted"
         @action="handleAction"
-        @preview="preview = $event"
+        @preview="openPreview"
       />
       <p
         v-if="feedback"
@@ -47,7 +46,12 @@
         </div>
         <div class="widget-viewer-stage">
           <div class="yuxi-widget widget-image-preview">
-            <WidgetImage :key="preview.index" :node="previewNode" :previewable="false" />
+            <WidgetImage
+              :key="preview.index"
+              :node="previewNode"
+              :pins="currentImage.pins"
+              :previewable="false"
+            />
           </div>
           <button
             v-if="preview.images.length > 1"
@@ -71,7 +75,7 @@
           </button>
         </div>
         <p class="widget-viewer-caption">
-          {{ preview.images[preview.index].caption || previewNode.alt }}
+          {{ currentImage.caption || previewNode.alt }}
         </p>
       </div>
     </Modal>
@@ -84,7 +88,8 @@ import WidgetNode from '@/shared/ui/WidgetNode.vue'
 import WidgetImage from '@/shared/ui/WidgetImage.vue'
 import { Modal } from 'ant-design-vue'
 import { X, ChevronLeft, ChevronRight } from '@lucide/vue'
-import { parseWidget } from '@/shared/lib/chatWidgets'
+import { parseWidget } from '@/shared/lib/widgetParser.js'
+import '@/assets/css/widget-palette.css'
 const props = defineProps({
   source: { type: String, required: true },
   closed: Boolean,
@@ -106,15 +111,40 @@ const submitting = ref(false)
 const submitted = ref(false)
 const failed = ref(false)
 const preview = ref(null)
-const previewNode = computed(() => {
-  if (!preview.value) return null
-  return {
-    ...preview.value.images[preview.value.index],
-    aspectRatio: undefined,
-    fit: 'contain',
-    caption: undefined
+const currentImage = computed(() => preview.value?.images[preview.value.index])
+const previewNode = computed(() => ({
+  ...currentImage.value.node,
+  aspectRatio: undefined,
+  fit: 'contain',
+  caption: undefined
+}))
+
+/** 大图按本块阅读顺序切换，图注和标记跟随各自的图片。 */
+function openPreview(image) {
+  const images = []
+  function collect(node, caption) {
+    if (typeof node === 'string') return
+    if (node.type === 'Image' || node.type === 'Layer') {
+      const photo = node.type === 'Layer' ? node.children[0] : node
+      images.push({
+        node: photo,
+        pins: node.type === 'Layer' ? node.children.slice(1) : undefined,
+        caption: caption || photo.caption
+      })
+    } else if (node.type === 'Figure') {
+      const text = node.children[1]?.children
+        .map((item) => (typeof item === 'string' ? item : item.children.join('')))
+        .join('')
+      collect(node.children[0], text)
+    } else {
+      node.children?.forEach((child) => collect(child))
+    }
   }
-})
+  collect(parsed.value.node)
+  const index = images.findIndex((item) => item.node === image)
+  if (index >= 0) preview.value = { images, index }
+}
+
 watch([() => props.source, () => props.imageLoader, () => props.sourceImageLoader], () => {
   preview.value = null
 })
@@ -124,7 +154,7 @@ watch(preview, (value, _previous, onCleanup) => {
   onCleanup(() => window.removeEventListener('keydown', handlePreviewKeydown))
 })
 const parsed = computed(() => {
-  if (!props.closed) return {}
+  if (!props.closed) return { error: '内容未生成完整' }
   try {
     return { node: parseWidget(props.source) }
   } catch (error) {
@@ -150,28 +180,26 @@ function handlePreviewKeydown(event) {
   }
 }
 
-/** 明确告知操作结果，避免把草稿动作显示成业务完成。 */
+/** 同一块的追问共用一次提交，接收后仍可切换图例和预览图片。 */
 async function handleAction(action) {
-  if (props.disabled || submitting.value || submitted.value) return
-  failed.value = false
+  if (props.disabled || submitting.value || submitted.value || action?.type !== 'send_message')
+    return
   if (!props.actionHandler) {
     feedback.value = '请在会话中使用此组件'
     return
   }
-  const sending = typeof action !== 'string'
+  failed.value = false
   submitting.value = true
-  feedback.value = sending ? '正在发送…' : ''
+  feedback.value = '正在发送…'
   try {
-    const accepted = await props.actionHandler(
-      sending ? { ...action, onAccepted: confirmSent } : action
-    )
-    if (sending && accepted !== true && !submitted.value)
-      throw new Error('未能发送，请使用输入框上方的提示重试。')
-    submitted.value = sending
-    feedback.value = sending ? '已发送' : '已填写到消息草稿，请检查后发送。'
+    const accepted = await props.actionHandler({ ...action, onAccepted: confirmSent })
+    if (accepted === true) confirmSent()
+    else if (!submitted.value) throw new Error('未能发送，请检查会话状态后重试。')
   } catch (error) {
-    failed.value = true
-    feedback.value = error.message || '发送失败，请重试。'
+    if (!submitted.value) {
+      failed.value = true
+      feedback.value = error?.message || '发送失败，请重试。'
+    }
   } finally {
     submitting.value = false
   }
@@ -212,7 +240,7 @@ function confirmSent() {
 
 .widget-viewer-layout {
   display: grid;
-  grid-template-rows: 64px minmax(0, 1fr) 48px;
+  grid-template-rows: 64px minmax(0, 1fr) auto;
   height: 100%;
   color: var(--gray-900);
 }
@@ -245,7 +273,7 @@ function confirmSent() {
     cursor: default;
   }
   &:focus-visible {
-    outline: 2px solid var(--main-color);
+    outline: 2px solid var(--widget-accent);
     outline-offset: 3px;
   }
 }
@@ -295,15 +323,14 @@ function confirmSent() {
 }
 
 .widget-viewer-caption {
-  align-self: center;
   margin: 0;
-  padding: 0 24px;
-  overflow: hidden;
+  max-height: 20vh;
+  padding: 12px 24px;
+  overflow: auto;
+  overflow-wrap: anywhere;
   color: var(--gray-600);
   font-size: 13px;
   text-align: center;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 600px) {
@@ -321,428 +348,39 @@ function confirmSent() {
   }
 }
 
-.yuxi-widget,
-.yk-markdown-preview .yuxi-widget {
-  --widget-surface: var(--color-bg-container);
-  --widget-field: var(--gray-25);
-  --widget-hover: var(--gray-50);
-  --widget-border: var(--gray-200);
-  --widget-muted: var(--gray-600);
-  --widget-on-solid: var(--color-text-inverse);
-  --widget-shadow: 0 2px 6px var(--shadow-1);
+.yuxi-widget {
   margin: 16px 0;
+  min-width: 0;
+  max-width: 100%;
   color: var(--gray-900);
   font-size: 14px;
   line-height: 1.5;
   overflow-wrap: anywhere;
-  color-scheme: light;
-  .widget-node {
-    min-width: 0;
-  }
-  .widget-card,
-  .widget-listview {
-    width: 100%;
-    max-width: 440px;
-    box-sizing: border-box;
-    margin: 0;
-    padding: 20px;
-    border: 1px solid var(--widget-border);
-    border-radius: 16px;
-    background: var(--widget-surface);
-    box-shadow: var(--widget-shadow);
-  }
-  .widget-card.widget-size-sm {
-    max-width: 360px;
-  }
-  .widget-card.widget-size-lg {
-    max-width: 560px;
-  }
-  .widget-card.widget-size-full {
-    max-width: none;
-  }
-  .widget-node .widget-card.widget-size-md,
-  .widget-node .widget-listview {
-    max-width: none;
-  }
-  .widget-node .widget-listview {
-    --widget-list-item-padding: 12px 0;
-    padding: 0;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    box-shadow: none;
-  }
-  .widget-card.widget-form-card {
-    padding: 20px 24px;
-    border-radius: 12px;
-    border-color: var(--gray-150);
-    box-shadow: none;
-    gap: 8px;
 
-    &.widget-size-md {
-      max-width: none;
-    }
-
-    > .widget-text.widget-color-default {
-      color: var(--widget-muted);
-      font-size: 13px;
-    }
-  }
-  .widget-card,
-  .widget-col,
-  .widget-listviewitem {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .widget-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-  .widget-row > .widget-col {
-    flex: 1 1 100px;
-  }
-  .widget-form {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-    align-items: start;
-    margin: 0;
-    margin-top: 8px;
-    min-width: 0;
-    gap: 14px 20px;
-
-    > :not(.widget-field):not(.widget-radio-group),
-    > .widget-field-multiline,
-    > .widget-radio-group:has(.widget-radio-option:nth-of-type(3)) {
-      grid-column: 1 / -1;
-    }
-
-    > .widget-button {
-      justify-self: end;
-      margin-top: 4px;
-    }
-  }
-  .widget-field {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    width: 100%;
-    margin: 0;
-  }
-  .widget-field-label {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--gray-900);
-  }
-  .widget-field input,
-  .widget-field textarea {
-    box-sizing: border-box;
-    width: 100%;
-    min-width: 0;
-    padding: 9px 12px;
-    border: 1px solid var(--widget-border);
-    border-radius: 8px;
-    background: var(--widget-surface);
-    color: inherit;
-    font: inherit;
-    line-height: 1.5;
-  }
-  .widget-field textarea {
-    resize: vertical;
-  }
-  .widget-radio-group {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  .widget-radio-group legend {
-    margin-bottom: 6px;
-    padding: 0;
-  }
-  .widget-radio-option {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    box-sizing: border-box;
-    min-height: 40px;
-    padding: 8px 12px;
-    margin: 0;
-    border: 1px solid var(--widget-border);
-    border-radius: 8px;
-    background: var(--widget-surface);
-    cursor: pointer;
-
-    &:has(input:checked) {
-      border-color: var(--main-color);
-      background: var(--main-10);
-      color: var(--main-700);
-    }
-  }
-  .widget-radio-option input {
-    margin: 0;
-    accent-color: var(--main-color);
-  }
-  .widget-button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    align-self: flex-start;
-    gap: 8px;
-    max-width: 100%;
-    padding: 8px 16px;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    background: var(--main-color);
-    color: var(--widget-on-solid);
-    font: inherit;
-    font-weight: 500;
-    cursor: pointer;
-    transition:
-      background 150ms,
-      border-color 150ms;
-  }
-  .widget-button-secondary {
-    background: var(--gray-100);
-    color: var(--gray-900);
-  }
-  .widget-button-soft {
-    background: var(--main-10);
-    color: var(--main-700);
-  }
-  .widget-button-outline,
-  .widget-button-ghost {
-    background: transparent;
-    color: var(--main-700);
-  }
-  .widget-button-outline {
-    border-color: var(--widget-border);
-  }
-  .widget-button:hover:not(:disabled) {
-    filter: brightness(0.95);
-  }
-  .widget-button-sm {
-    padding: 5px 12px;
+  .widget-notice {
+    margin: 6px 0 0;
+    color: var(--widget-muted);
     font-size: 13px;
   }
-  .widget-button-lg {
-    padding: 11px 20px;
-    font-size: 16px;
-  }
-  .widget-button-block {
-    align-self: stretch;
-    width: 100%;
-  }
-  .widget-button.widget-pill {
-    border-radius: 999px;
-  }
-  .widget-button:disabled,
-  .widget-field input:disabled,
-  .widget-field textarea:disabled,
-  .widget-radio-group:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-  .widget-field input:focus-visible,
-  .widget-field textarea:focus-visible,
-  .widget-button:focus-visible,
-  .widget-radio-option input:focus-visible {
-    outline: 2px solid var(--main-color);
-    outline-offset: 2px;
-  }
-  .widget-submit-error {
+  .widget-submit-error,
+  .widget-error p {
     color: var(--color-error-700);
   }
-  .widget-listview {
-    list-style: none;
-    padding: 4px;
-  }
-  .widget-listviewitem {
-    padding: var(--widget-list-item-padding, 16px);
-    gap: 8px;
-  }
-  .widget-listviewitem + .widget-listviewitem {
-    border-top: 1px solid var(--widget-border);
-  }
-  .widget-listviewitem:has(> .widget-listitem-action) {
-    padding: 0;
-  }
-  .widget-listitem-action {
-    display: flex;
-    flex-direction: column;
-    gap: inherit;
-    align-items: inherit;
-    width: 100%;
-    padding: var(--widget-list-item-padding, 16px);
-    border: 0;
-    border-radius: 12px;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-  .widget-listitem-action:hover:not(:disabled) {
-    background: var(--widget-hover);
-  }
-  .widget-title,
-  .widget-text,
-  .widget-caption {
-    margin: 0;
-    color: inherit;
-  }
-  .widget-title {
-    font-size: 16px;
-    font-weight: 600;
-    line-height: 1.35;
-    letter-spacing: -0.02em;
-  }
-  .widget-text {
-    font-size: 14px;
-    white-space: pre-wrap;
-  }
-  .widget-caption,
-  .widget-notice {
-    font-size: 12px;
-    color: var(--widget-muted);
-  }
-  .widget-notice {
-    margin: 8px 0 0;
-  }
-  .widget-divider {
-    width: 100%;
-    margin: 4px 0;
-    border: 0;
-    border-top: 1px solid var(--widget-border);
-  }
-  .widget-spacer {
-    flex: 1;
-  }
-  .widget-icon {
-    flex-shrink: 0;
-  }
-  .widget-color-primary {
-    color: var(--main-700);
-  }
-  .widget-color-secondary {
-    color: var(--gray-700);
-  }
-  .widget-color-tertiary {
-    color: var(--widget-muted);
-  }
-  .widget-color-success {
-    color: var(--color-success-900);
-  }
-  .widget-color-warning {
-    color: var(--second-700);
-  }
-  .widget-color-danger {
-    color: var(--color-error-900);
-  }
-  .widget-color-info {
-    color: var(--color-info-900);
-  }
-  .widget-tone-secondary {
-    --widget-tone: var(--gray-900);
-    --widget-soft: var(--gray-100);
-  }
-  .widget-tone-success {
-    --widget-tone: var(--color-success-900);
-    --widget-soft: var(--color-success-50);
-  }
-  .widget-tone-warning {
-    --widget-tone: var(--second-700);
-    --widget-soft: var(--color-warning-50);
-  }
-  .widget-tone-danger {
-    --widget-tone: var(--color-error-900);
-    --widget-soft: var(--color-error-50);
-  }
-  .widget-tone-info {
-    --widget-tone: var(--color-info-900);
-    --widget-soft: var(--color-info-50);
-  }
-  .widget-badge {
-    align-self: flex-start;
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1.5;
-  }
-  .widget-badge.widget-size-sm {
-    font-size: 11px;
-    padding: 1px 6px;
-  }
-  .widget-badge.widget-size-lg {
-    font-size: 13px;
-    padding: 3px 10px;
-  }
-  .widget-variant-solid {
-    background: var(--widget-tone);
-    color: var(--widget-on-solid);
-  }
-  .widget-variant-soft {
-    background: var(--widget-soft);
-    color: var(--widget-tone);
-  }
-  .widget-variant-outline {
-    background: transparent;
-    border-color: var(--widget-border);
-    color: var(--widget-tone);
-  }
-  .widget-badge.widget-variant-outline {
-    border-color: var(--widget-tone);
-  }
-  .widget-pill {
-    border-radius: 999px;
-  }
-  .widget-listitem-action:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-  .widget-listitem-action:focus-visible,
-  summary:focus-visible {
-    outline: 2px solid var(--main-700);
-    outline-offset: 3px;
-  }
   .widget-error {
-    padding: 16px;
-    border: 1px solid var(--widget-border);
-    border-radius: 12px;
-    background: var(--widget-surface);
-  }
-  .widget-error p {
-    color: var(--color-error-900);
-    margin: 0 0 8px;
-  }
-  .widget-error pre {
-    max-height: 240px;
-    overflow: auto;
-    white-space: pre-wrap;
-  }
-  @media (max-width: 480px) {
-    .widget-card {
-      padding: 16px;
+    font-size: 13px;
+    p {
+      margin: 0 0 6px;
+    }
+    summary {
+      cursor: pointer;
+      color: var(--widget-muted);
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 320px;
+      overflow: auto;
     }
   }
-}
-:root.dark .yuxi-widget {
-  --widget-field: var(--gray-50);
-  --widget-hover: var(--color-bg-elevated);
-  --widget-border: var(--gray-150);
-  --widget-muted: var(--gray-500);
-  --widget-on-solid: var(--gray-50);
-  --widget-shadow: none;
-  color-scheme: dark;
 }
 </style>

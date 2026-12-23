@@ -13,8 +13,34 @@
     @focusout="scheduleReferenceClose"
     @keydown="handleReferenceKeydown"
   >
-    <!-- 单根承接调用方 scoped 样式；正文替换只操作独立容器，保留 Vue 浮层。 -->
-    <div ref="previewRef"></div>
+    <div ref="previewRef">
+      <template v-for="block in blocks" :key="block.key">
+        <!-- 同文档片段可能来自不同目录。相对图片和复制按钮随预览上下文重建。 -->
+        <div
+          v-if="block.html !== undefined"
+          :key="`${codeCopy}:${resourceBaseUrl}`"
+          v-html="block.html"
+        ></div>
+        <div
+          v-else
+          data-reference-excluded
+          :data-source-start="block.start"
+          :data-source-end="block.end"
+        >
+          <p v-if="!block.closed && streaming" class="widget-pending" role="status">组件生成中…</p>
+          <WidgetRenderer
+            v-else
+            :key="block.source"
+            :source="block.source"
+            :closed="block.closed"
+            :disabled="streaming || widgetsDisabled"
+            :action-handler="widgetAction"
+            :image-loader="widgetImageLoader"
+            :source-image-loader="widgetSourceImageLoader"
+          />
+        </div>
+      </template>
+    </div>
     <ReferenceSourcePopover
       v-if="referencePreview"
       ref="referencePopover"
@@ -30,18 +56,43 @@
 </template>
 
 <script setup>
-import { h, render, computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  h,
+  nextTick,
+  onBeforeUnmount,
+  ref,
+  shallowRef,
+  useId,
+  watch
+} from 'vue'
 import { useThemeStore } from '@/shared/model/theme'
 import { apiGet } from '@/apis/base'
-import { renderMarkdown } from '@/shared/lib/markdown_preview'
+import { renderMarkdownBlocks } from '@/shared/lib/markdown_preview'
 import { resolveMarkdownImageUrl } from '@/shared/lib/file_preview'
 import { decorateMarkdownReferences } from '@/shared/lib/markdownReferences'
 import ReferenceSourcePopover from '@/modules/workspace/ui/ReferenceSourcePopover.vue'
-import WidgetRenderer from '@/shared/ui/WidgetRenderer.vue'
 import 'katex/dist/katex.min.css'
 defineOptions({ inheritAttrs: false })
+const WidgetRenderer = defineAsyncComponent({
+  loader: () => import('@/shared/ui/WidgetRenderer.vue'),
+  loadingComponent: {
+    render() {
+      return h('p', { class: 'widget-pending', role: 'status' }, '正在排版…')
+    }
+  },
+  errorComponent: {
+    inheritAttrs: false,
+    render() {
+      return h('p', { role: 'alert' }, '组件加载失败，请刷新页面重试。')
+    }
+  }
+})
+const blocks = shallowRef([])
 const props = defineProps({
   widgets: { type: Boolean, default: false },
+  streaming: Boolean,
   widgetsDisabled: { type: Boolean, default: false },
   widgetAction: { type: Function, default: null },
   widgetImageLoader: { type: Function, default: null },
@@ -233,151 +284,14 @@ const highlightSourceLines = async () => {
 
 watch([() => props.startLine, () => props.endLine], highlightSourceLines)
 const copiedTimers = new WeakMap()
-const widgetMounts = new Set()
 const imageBlobUrls = new Map()
-let pendingMarkdown = null
-
-const getWidgetPreviewKey = (preview) => {
-  return `${preview.querySelector('.widget-mount')?.dataset.widgetClosed || ''}:${preview.querySelector('.widget-source')?.textContent || ''}`
-}
-
-const collectExistingWidgets = (root) => {
-  const previewsByKey = new Map()
-  root.querySelectorAll('.widget-preview-render').forEach((preview) => {
-    if (preview.parentElement !== root) return
-    const key = getWidgetPreviewKey(preview)
-    const previews = previewsByKey.get(key) || []
-    previews.push(preview)
-    previewsByKey.set(key, previews)
-  })
-  return previewsByKey
-}
-
-const findReusableWidget = (previewsByKey, key) => {
-  const previews = previewsByKey.get(key)
-  if (!previews) return null
-
-  while (previews.length) {
-    const preview = previews.shift()
-    if (preview.isConnected) return preview
-  }
-
-  return null
-}
-
-const replaceRangeBefore = (root, startNode, endNode, nextNodes) => {
-  const marker = document.createComment('widget-preview-anchor')
-  root.insertBefore(marker, endNode)
-
-  let node = startNode
-  while (node && node !== marker && node !== endNode) {
-    const nextNode = node.nextSibling
-    root.removeChild(node)
-    node = nextNode
-  }
-
-  nextNodes.forEach((nextNode) => {
-    root.insertBefore(nextNode, marker)
-  })
-  root.removeChild(marker)
-}
-
-const replaceHtmlPreservingWidgets = (html, content = '') => {
-  const root = previewRef.value
-  if (!root) {
-    pendingMarkdown = { html, content }
-    return false
-  }
-
-  pendingMarkdown = null
-  if (!html) {
-    root.replaceChildren()
-    return true
-  }
-
-  const existingPreviews = collectExistingWidgets(root)
-  const template = document.createElement('template')
-  template.innerHTML = html
-  const nextNodes = [...template.content.childNodes]
-  const hasReusablePreview = nextNodes.some((node) => {
-    if (!(node instanceof Element) || !node.matches('.widget-preview-render')) return false
-
-    const key = getWidgetPreviewKey(node)
-    return existingPreviews.get(key)?.some((preview) => preview.isConnected)
-  })
-
-  if (!hasReusablePreview) {
-    root.replaceChildren(...nextNodes)
-    return true
-  }
-
-  const pendingNodes = []
-  let cursor = root.firstChild
-  nextNodes.forEach((nextNode) => {
-    if (!(nextNode instanceof Element) || !nextNode.matches('.widget-preview-render')) {
-      pendingNodes.push(nextNode)
-      return
-    }
-
-    const key = getWidgetPreviewKey(nextNode)
-    const reusablePreview = findReusableWidget(existingPreviews, key)
-    if (!reusablePreview) {
-      pendingNodes.push(nextNode)
-      return
-    }
-
-    for (const name of ['data-source-start', 'data-source-end', 'data-reference-excluded']) {
-      if (nextNode.hasAttribute(name))
-        reusablePreview.setAttribute(name, nextNode.getAttribute(name))
-      else reusablePreview.removeAttribute(name)
-    }
-
-    replaceRangeBefore(root, cursor, reusablePreview, pendingNodes)
-    pendingNodes.length = 0
-    cursor = reusablePreview.nextSibling
-  })
-
-  replaceRangeBefore(root, cursor, null, pendingNodes)
-  return true
-}
-
-/** 保留未变组件的交互状态，并卸载已经移除的 Vue 实例。 */
-const enhanceWidgets = () => {
-  const root = previewRef.value
-  for (const slot of widgetMounts) {
-    if (!root?.contains(slot)) {
-      render(null, slot)
-      widgetMounts.delete(slot)
-    }
-  }
-  if (!props.widgets || !root) return
-  root.querySelectorAll('.widget-mount').forEach((slot) => {
-    render(
-      h(WidgetRenderer, {
-        source: slot.parentElement.querySelector('.widget-source')?.textContent || '',
-        closed: slot.dataset.widgetClosed === 'true',
-        disabled: props.widgetsDisabled,
-        actionHandler: props.widgetAction,
-        imageLoader: props.widgetImageLoader,
-        sourceImageLoader: widgetSourceImageLoader.value
-      }),
-      slot
-    )
-    widgetMounts.add(slot)
-  })
-}
-
-watch(
-  [() => props.widgetsDisabled, () => props.widgetImageLoader, widgetSourceImageLoader],
-  enhanceWidgets
-)
 
 const enhanceCodeBlocks = () => {
   const root = previewRef.value
   if (!root) return
 
-  root.querySelectorAll('pre:not(.fm-json):not(.widget-source)').forEach((pre) => {
-    if (pre.closest('.markdown-code-block')) return
+  root.querySelectorAll('pre:not(.fm-json)').forEach((pre) => {
+    if (pre.closest('.markdown-code-block, .yuxi-widget')) return
 
     const parent = pre.parentNode
     if (!parent) return
@@ -439,23 +353,8 @@ const enhanceDocumentImages = () => {
   })
 }
 
-onMounted(async () => {
-  if (!pendingMarkdown || pendingMarkdown.content !== props.content) return
-
-  const { html, content } = pendingMarkdown
-  replaceHtmlPreservingWidgets(html)
-  emit('rendered', content)
-  await nextTick()
-  enhanceWidgets()
-  enhanceDocumentImages()
-  if (props.codeCopy) enhanceCodeBlocks()
-  decorateMarkdownReferences(previewRef.value, props.references)
-})
-
 onBeforeUnmount(() => {
   closeReferencePreview()
-  for (const slot of widgetMounts) render(null, slot)
-  widgetMounts.clear()
   revokeImageBlobUrls()
 })
 
@@ -476,30 +375,21 @@ watch(
       expired = true
     })
 
-    if (!content) {
-      revokeImageBlobUrls()
-      replaceHtmlPreservingWidgets('')
-      enhanceWidgets()
-      return
-    }
-
-    const html = await renderMarkdown(content, {
+    const result = await renderMarkdownBlocks(content, {
       theme,
       widgets,
       sourceLines: props.sourceLines || props.references.length > 0
     })
-    if (!expired && replaceHtmlPreservingWidgets(html, content)) {
-      emit('rendered', content)
-      revokeImageBlobUrls(true)
-      await highlightSourceLines()
-
-      await nextTick()
-      if (expired) return
-      enhanceWidgets()
-      enhanceDocumentImages()
-      if (codeCopy) enhanceCodeBlocks()
-      decorateMarkdownReferences(previewRef.value, props.references)
-    }
+    if (expired) return
+    blocks.value = result
+    emit('rendered', content)
+    await nextTick()
+    if (expired || !previewRef.value) return
+    revokeImageBlobUrls(true)
+    enhanceDocumentImages()
+    if (codeCopy) enhanceCodeBlocks()
+    decorateMarkdownReferences(previewRef.value, props.references)
+    await highlightSourceLines()
   },
   { immediate: true }
 )
@@ -660,6 +550,11 @@ const showCopiedFeedback = (btn, label = '已复制') => {
 </script>
 
 <style lang="less">
+.yk-markdown-preview .widget-pending {
+  color: var(--gray-600);
+  font-size: 13px;
+  margin: 12px 0;
+}
 .yk-markdown-preview .reference-answer-active {
   text-decoration-line: underline;
   text-decoration-color: var(--gray-200);

@@ -2,7 +2,9 @@
   <div v-if="node.type === 'Metric'" class="widget-metric">
     <div>
       <div class="data-label">{{ node.label }}</div>
-      <strong class="metric-value">{{ node.value }}</strong>
+      <strong class="metric-value">
+        {{ node.value }}<small v-if="node.unit">{{ node.unit }}</small>
+      </strong>
       <div
         v-if="node.change"
         class="metric-change"
@@ -26,21 +28,23 @@
   <div v-else-if="node.type === 'Progress'" class="widget-progress" :class="{ ranked: node.rank }">
     <span v-if="node.rank" class="data-label">{{ node.rank }}</span>
     <span class="meter-label">{{ node.label }}</span>
-    <span class="meter-value">{{ node.value }}{{ node.unit }}</span>
+    <span class="meter-value">
+      {{ node.value }}<template v-if="node.max !== undefined"> / {{ node.max }}</template>
+      <span v-if="node.unit">{{ node.unit }}</span>
+    </span>
     <progress
       :aria-label="node.label"
       :value="node.value"
       :max="node.max ?? 100"
-      :class="`widget-color-${node.color || 'secondary'}`"
+      :class="`widget-color-${node.color || 'primary'}`"
     />
   </div>
-  <div v-else-if="node.type === 'Table'" class="widget-data-scroll">
+  <div v-else-if="node.type === 'Table' || node.type === 'Chart'" class="widget-data-scroll">
+    <p v-if="node.type === 'Chart'" class="data-label" role="status">
+      图表绘制失败，请查看原始数据。
+    </p>
     <table class="widget-data-table">
-      <caption>
-        {{
-          node.label
-        }}
-      </caption>
+      <caption>{{ node.label }}</caption>
       <thead>
         <tr>
           <th v-for="(column, i) in node.columns" :key="i" scope="col">{{ column }}</th>
@@ -86,9 +90,18 @@ const points = computed(() => {
 
 <style lang="less">
 .yuxi-widget {
-  .widget-row > .widget-col:has(> .widget-metric:only-child) {
-    // 两列为指标和趋势线各留足空间，狭窄列按整个指标换行。
-    flex-basis: min(100%, max(12rem, calc(50% - 16px)));
+  .widget-color-primary,
+  .widget-color-info { color: var(--widget-accent); }
+  .widget-color-secondary { color: var(--widget-muted); }
+  .widget-color-tertiary { color: var(--gray-500); }
+  .widget-color-success { color: var(--color-success-700); }
+  .widget-color-warning { color: var(--widget-contrast); }
+  .widget-color-danger { color: var(--color-error-700); }
+  .metric-value small {
+    margin-left: 4px;
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0;
   }
   .widget-metric > div {
     min-width: 0;
@@ -122,7 +135,7 @@ const points = computed(() => {
   .metric-trend {
     width: min(30%, 124px);
     flex: none;
-    color: var(--main-700);
+    color: var(--widget-accent);
   }
   .widget-progress {
     display: grid;
@@ -131,8 +144,12 @@ const points = computed(() => {
     align-items: center;
   }
   .meter-value {
+    min-width: 0;
     text-align: end;
     font-variant-numeric: tabular-nums;
+  }
+  .meter-value span {
+    margin-inline-start: 3px;
   }
   .widget-progress progress {
     grid-column: 1/-1;
@@ -142,10 +159,10 @@ const points = computed(() => {
     border: 0;
     border-radius: 5px;
     overflow: hidden;
-    background: var(--gray-100);
+    background: var(--widget-border);
   }
   .widget-progress progress::-webkit-progress-bar {
-    background: var(--gray-100);
+    background: var(--widget-border);
   }
   .widget-progress progress::-webkit-progress-value {
     background: currentColor;
@@ -154,17 +171,8 @@ const points = computed(() => {
   .widget-progress progress::-moz-progress-bar {
     background: currentColor;
   }
-  .widget-progress progress.widget-color-secondary {
-    color: color-mix(in srgb, var(--chart-palette-1) 32%, var(--gray-500));
-  }
-  .widget-progress progress.widget-color-warning {
-    color: var(--second-600);
-  }
-  .widget-progress progress.widget-color-info {
-    color: var(--color-info-700);
-  }
   .ranked {
-    grid-template-columns: minmax(2ch, auto) minmax(5em, 1fr) minmax(32px, 3fr) minmax(6ch, auto);
+    grid-template-columns: minmax(2ch, auto) minmax(0, 1fr) minmax(32px, 2fr) minmax(0, auto);
   }
   .ranked progress {
     grid-column: 3;
@@ -195,14 +203,17 @@ const points = computed(() => {
     padding: 0 0 8px;
   }
   .widget-data-scroll .widget-data-table thead th {
-    background: var(--widget-hover);
+    background: var(--widget-subtle);
     color: var(--widget-muted);
     font-size: 12px;
   }
   .widget-data-scroll .widget-data-table td,
   .widget-data-scroll .widget-data-table th {
     text-align: start;
-    white-space: nowrap;
+    max-width: 28em;
+    min-width: 4em;
+    word-break: normal;
+    overflow-wrap: break-word;
     padding: 9px 12px;
     border: 0;
     border-bottom: 1px solid var(--widget-border);
@@ -210,7 +221,6 @@ const points = computed(() => {
   .widget-data-scroll .widget-data-table tbody tr:last-child > * {
     border-bottom: 0;
   }
-  .widget-card ol.widget-timeline,
   ol.widget-timeline {
     margin: 0;
     padding: 0;
@@ -237,9 +247,13 @@ const points = computed(() => {
     top: 0;
     width: 22px;
     height: 22px;
-    text-align: center;
+    display: grid;
+    place-items: center;
     border-radius: 50%;
-    background: var(--widget-hover);
+    background: var(--gray-100);
+    color: var(--gray-700);
+    font-size: 13px;
+    font-weight: 500;
   }
   .widget-timeline li > div {
     display: flex;
