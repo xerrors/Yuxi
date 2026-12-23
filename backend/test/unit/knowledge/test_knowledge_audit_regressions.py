@@ -28,6 +28,20 @@ async def test_empty_processing_update_cannot_return_another_library_file(monkey
     lookup.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("separator", "expected_words"),
+    [("\n", [520, 520, 520, 440]), (" ", [512, 512, 512, 464])],
+)
+def test_arabic_document_follows_chunk_token_budget(separator, expected_words):
+    """阿拉伯文多行正文与超长单行都按预算切分，带元音符的词不被拆开。"""
+    sentence = "يُقدِّم الموظف طلب الإجازة إلى مدير القسم قبل أسبوعين كاملين"
+    markdown = separator.join([sentence] * 200)
+    records = chunk_markdown(markdown, "file", "policy.md", {"chunk_preset_id": "general"})
+    chunks = [record["content"].split() for record in records]
+    assert [len(words) for words in chunks] == expected_words
+    assert sum(chunks, []) == markdown.split()
+
+
 @pytest.mark.parametrize("miss_first", [True, False])
 def test_zero_retrieval_counts_as_zero_independently_of_question_order(miss_first):
     """有标准片段的零命中题与命中题共同拥有固定指标口径。"""

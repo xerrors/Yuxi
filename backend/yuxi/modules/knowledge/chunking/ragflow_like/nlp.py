@@ -55,8 +55,15 @@ BULLET_PATTERN = [
 
 MARKDOWN_BULLET_GROUP_INDEX = 4
 
-# token 近似切分：英文单词/数字串整体算一个 token，CJK 逐字计数；计数与硬切共用。
-_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
+# 逐字计数的文字：泰文、老挝文、缅甸文、高棉文、假名、汉字、谚文。除谚文外，词间都没有空格。
+_PER_CHAR_SCRIPTS = (
+    r"\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U0003ffff"
+)
+# \w 不含组合附标。拉丁附加符、希伯来文和阿拉伯文元音符、印度系元音符要留在词内，否则一个词会被拆开。
+_WORD_MARKS = r"\u0300-\u036f\u0591-\u05bd\u05bf-\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0900-\u0963\u0971-\u0dff"
+# token 近似切分：上述文字逐字计数，其余文字的单词/数字串整体算一个 token；计数与硬切共用。
+_TOKEN_PATTERN = re.compile(rf"(?=\w)[{_PER_CHAR_SCRIPTS}]|(?:[^\W{_PER_CHAR_SCRIPTS}]|[{_WORD_MARKS}])+")
 
 
 # ── token 计数 ──────────────────────────────────────────────────────
