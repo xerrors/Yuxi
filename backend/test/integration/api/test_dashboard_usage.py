@@ -190,3 +190,60 @@ async def test_run_usage_preserves_partial_unknown_zero_and_calendar_boundaries(
                 assert result["total_count"] == expected
                 assert result["peak_count"] == expected
                 assert result["token_usage_complete"] is complete
+
+
+@pytest.mark.parametrize(
+    "now,created,expected",
+    [
+        # 2026-01-01 是周四：按 %W 反解 ISO 周号会让全年的周桶后移一周，本周数据消失。
+        (datetime(2026, 12, 24, 12), [datetime(2026, 12, 15), datetime(2026, 12, 22)], {"2026-51": 1, "2026-52": 1}),
+        # ISO 2026 年第 53 周跨越元旦，两侧记录属于同一个桶。
+        (datetime(2027, 1, 2, 12), [datetime(2026, 12, 31), datetime(2027, 1, 1)], {"2026-53": 2}),
+    ],
+)
+async def test_call_timeseries_weekly_buckets_follow_iso_weeks(monkeypatch, now, created, expected):
+    """模型、智能体和工具调用的周桶按 ISO 周归属。"""
+    zone = ZoneInfo("Asia/Shanghai")
+    now = now.replace(tzinfo=zone)
+    async with isolated_audit_store(monkeypatch) as (_manager, sessions):
+        async with sessions() as db:
+            user = User(uid="week-user", username="week-user", role="user", password_hash="fixture")
+            agent = Agent(slug="week-agent", name="周统计测试", backend_id="chatbot", visibility="shared", share_config={})
+            db.add_all([user, agent])
+            await db.flush()
+            project = Project(
+                id="week-project", uid=user.uid, selection_status="implicit", workdir_path="test/week", directory_mode="managed"
+            )
+            db.add(project)
+            await db.flush()
+            for index, moment in enumerate(created):
+                moment = moment.replace(tzinfo=zone)
+                session = Session(
+                    thread_id=f"week-thread-{index}",
+                    uid=user.uid,
+                    project_id=project.id,
+                    agent_id=agent.slug,
+                    status="active",
+                    updated_at=moment,
+                )
+                db.add(session)
+                await db.flush()
+                db.add(Message(session_record_id=session.id, role="assistant", content="sample", created_at=moment))
+                db.add(
+                    Message(
+                        session_record_id=session.id,
+                        role="assistant",
+                        content="",
+                        message_type="tool_audit",
+                        created_at=moment,
+                        started_at=moment,
+                        extra_metadata={"tool_name": "search"},
+                    )
+                )
+            await db.commit()
+
+        async with sessions() as db:
+            repo = dashboard_repository.DashboardRepository(db)
+            for metric_type in ("models", "agents", "tools"):
+                result = await repo.get_call_timeseries(metric_type=metric_type, time_range="14weeks", now=now, local_now=now)
+                assert {row["date"]: row["total"] for row in result["data"] if row["total"]} == expected, metric_type
