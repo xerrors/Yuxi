@@ -18,3 +18,10 @@ def test_script_check_skips_blank_output():
 def test_script_check_rejects_oversized_text():
     """正文限制仍低于沙盒传输的字节上限。"""
     assert parse_check_output("a" * 16_001) == {"error": "检查脚本正文超出大小限制"}
+
+
+def test_script_check_rejects_legacy_output_marker():
+    """旧版结构化标记不能重新成为专用适配入口。"""
+    assert parse_check_output("YUXI_CHECK_RESULT_V1\n{\"content\": \"ok\"}") == {
+        "error": "检查脚本使用了旧输出协议，请改为输出纯文本"
+    }
