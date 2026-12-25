@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -53,13 +53,25 @@ class ScheduledAgentRepository:
         stmt = self._visible_jobs(uid, None).add_columns(pending).order_by(ScheduledAgentJob.created_at.desc(), ScheduledAgentJob.id.desc())
         return list((await self.db.execute(stmt)).tuples().all())
 
-    async def get_tool_caller(self, *, uid: str, thread_id: str, run_id: str, worker_id: str, lock: bool = False):
+    async def get_tool_caller(
+        self,
+        *,
+        uid: str,
+        thread_id: str,
+        run_id: str,
+        worker_id: str,
+        lock: bool = False,
+        api_key_session_condition: ColumnElement[bool] | None = None,
+    ):
         """从持久执行身份读取个人范围；提交前在取得 Run 锁后重新检查。"""
         if lock:
             await self.db.scalar(select(AgentRun.id).where(AgentRun.id == run_id).with_for_update())
+        api_key_scope = AgentRun.api_key_id.is_(None)
+        if api_key_session_condition is not None:
+            api_key_scope = or_(api_key_scope, api_key_session_condition)
         return (
             await self.db.execute(
-                select(User, Session, AgentRun.turn_id)
+                select(User, Session, AgentRun)
                 .select_from(AgentRun)
                 .join(Session, Session.id == AgentRun.session_record_id)
                 .join(User, User.uid == AgentRun.uid)
@@ -72,7 +84,7 @@ class ScheduledAgentRepository:
                     AgentRun.worker_id.is_not(None),
                     AgentRun.lease_expires_at > func.clock_timestamp(),
                     AgentRun.app_id.is_(None),
-                    AgentRun.api_key_id.is_(None),
+                    api_key_scope,
                     Session.uid == uid,
                     Session.app_id.is_(None),
                     Session.status == "active",

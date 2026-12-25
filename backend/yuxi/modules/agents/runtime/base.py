@@ -72,6 +72,18 @@ class BaseAgent(ABC):
             "configurable_items": configurable_items,
         }
 
+    def schedule_tool_api_key_session_condition(self):
+        """返回计划任务工具允许使用的 API Key 会话条件。"""
+        return None
+
+    async def schedule_tool_write_allowed(self, *, db, run) -> bool:
+        """判断当前运行是否可以创建或修改计划任务。"""
+        return True
+
+    async def schedule_tool_default_target(self, *, db, session) -> str | None:
+        """返回省略 target 时采用的执行目标。"""
+        return None
+
     async def _stream_input_with_state(
         self,
         graph_input,
