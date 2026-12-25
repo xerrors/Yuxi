@@ -41,7 +41,7 @@ class DashboardRepository:
         if time_range == "14hours":
             return func.to_char(func.timezone("Asia/Shanghai", column), "YYYY-MM-DD HH24:00")
         if time_range == "14weeks":
-            return func.to_char(func.timezone("Asia/Shanghai", column), "YYYY-IW")
+            return func.to_char(func.timezone("Asia/Shanghai", column), "IYYY-IW")
         return func.to_char(func.timezone("Asia/Shanghai", column), "YYYY-MM-DD")
 
     def _shanghai_date_group(self, column: Any) -> Any:
@@ -585,12 +585,7 @@ class DashboardRepository:
 
         time_data: dict[str, dict[str, int]] = {}
         for row in rows:
-            date_key = row.date
-            if time_range == "14weeks":
-                base_date = datetime.strptime(f"{date_key}-1", "%Y-%W-%w")
-                iso_year, iso_week, _ = base_date.isocalendar()
-                date_key = f"{iso_year}-{iso_week:02d}"
-            time_data.setdefault(date_key, {})[row.category] = row.count
+            time_data.setdefault(row.date, {})[row.category] = row.count
 
         if time_range == "14hours":
             delta = timedelta(hours=1)
