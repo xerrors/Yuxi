@@ -30,7 +30,9 @@ class AssistantPersistencePolicy:
         conditions = [Assistant.agent_id == Agent.id]
         if agent_slug is not None:
             conditions.append(Agent.slug == agent_slug)
-        return select(Assistant.uid).where(*conditions).correlate(Agent).exists()
+        # 委派列表按外层会话匹配；把会话表放入子查询会让一条助理记录遮住所有普通任务。
+        outer = Session if agent_slug is not None else Agent
+        return select(Assistant.uid).where(*conditions).correlate(outer).exists()
 
     def background_run_condition(self):
         from yuxi.modules.assistant.repositories.visibility import assistant_internal_input_condition
