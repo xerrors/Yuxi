@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from yuxi.modules.agents.repositories.runs import AgentRunRepository
-
 import json
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
@@ -11,17 +9,17 @@ import pytest_asyncio
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from yuxi.modules.agents.services.thread_history import ThreadHistoryService
-from yuxi.modules.agents.repositories.messages import MessageRepository
-from yuxi.modules.agents.repositories.sessions import SessionRepository, MAX_SESSION_TITLE_LENGTH
-from yuxi.modules.agents.models.runs import AgentRun
-from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.infrastructure.postgres.base import Base
-from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.models.messages import Message
-from yuxi.shared.datetime import utc_now
-from yuxi.modules.agents.services.thread_history import HISTORY_READ_RESPONSE_MAX_BYTES
 from test.support.sqlite import create_utc_sqlite_engine
+from yuxi.infrastructure.postgres.base import Base
+from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.messages import MessageRepository
+from yuxi.modules.agents.repositories.runs import AgentRunRepository
+from yuxi.modules.agents.repositories.sessions import MAX_SESSION_TITLE_LENGTH, SessionRepository
+from yuxi.modules.agents.services.thread_history import HISTORY_READ_RESPONSE_MAX_BYTES, ThreadHistoryService
+from yuxi.shared.datetime import utc_now
 
 pytestmark = pytest.mark.unit
 
@@ -511,6 +509,7 @@ async def test_search_sessions_filters_agent_and_paginates(session):
 async def test_search_batches_snippets_without_query_growth(session):
     """命中会话增加时 SQL 数量固定，片段有界且保留所属会话。"""
     from sqlalchemy import event
+
     from yuxi.modules.agents.repositories.sessions import MESSAGE_SEARCH_SNIPPETS_PER_THREAD
 
     now = utc_now()
@@ -913,3 +912,75 @@ async def test_outer_transaction_rollback_removes_new_session(session):
     await session.rollback()
 
     assert await SessionRepository(session).get_session_by_thread_id("thread-outer-rollback") is None
+
+
+async def test_assistant_sessions_are_excluded_before_pagination_search_and_project_history(session):
+    """通用目录排除登记主树，保留同一 Agent 的其他独立根会话。"""
+    from yuxi.modules.agents.models.definitions import Agent
+    from yuxi.modules.agents.scope import ActorScope
+    from yuxi.modules.agents.services.threads import list_session_page, search_threads
+    from yuxi.modules.assistant.models.binding import Assistant
+    from yuxi.modules.workspace.models import Project
+    from yuxi.modules.workspace.repositories.projects import ProjectRepository
+
+    now = utc_now()
+    agent = Agent(slug="personal", name="助手", backend_id="Assistant", share_config={}, created_by="user-a")
+    session.add_all(
+        [
+            agent,
+            Project(
+                id="personal-project", uid="user-a", selection_status="implicit", workdir_path="agents/assistant", directory_mode="linked"
+            ),
+            Project(id="regular-project", uid="user-a", selection_status="implicit", workdir_path="regular", directory_mode="linked"),
+        ]
+    )
+    await session.flush()
+    for thread, slug, project, root, parent, _path, seconds in [
+        ("regular", "ordinary", "regular-project", "regular", None, "/root", 0),
+        ("personal-root", "personal", "personal-project", "personal-root", None, "/root", 1),
+        ("personal-child", "ordinary", "personal-project", "personal-root", "personal-root", "/root/child", 2),
+        ("personal-independent", "personal", "regular-project", "personal-independent", None, "/root", 2),
+        ("regular-2", "ordinary", "regular-project", "regular-2", None, "/root", 3),
+    ]:
+        session.add(
+            Session(
+                thread_id=thread,
+                agent_id=slug,
+                project_id=project,
+                uid="user-a",
+                tree_root_thread_id=root,
+                parent_thread_id=parent,
+                title="needle",
+                status="active",
+                is_pinned=True,
+                config_snapshot={"model": "test:model", "tool_approval_mode": "default"},
+                created_at=now + timedelta(seconds=seconds),
+                updated_at=now + timedelta(seconds=seconds),
+            )
+        )
+    await session.flush()
+    session.add(Assistant(uid="user-a", agent_id=agent.id, project_id="personal-project", main_thread_id="personal-root"))
+    await session.commit()
+
+    scope = ActorScope(uid="user-a", app_id=None)
+    page, more = await list_session_page(db=session, scope=scope, agent_slug=None, after=None, limit=1, order="desc", is_pinned=True)
+    assert [item["id"] for item in page] == ["regular-2"]
+    assert more
+    page, more = await list_session_page(db=session, scope=scope, agent_slug=None, after="regular-2", limit=1, order="desc", is_pinned=True)
+    assert [item["id"] for item in page] == ["personal-independent"]
+    assert more
+    page, more = await list_session_page(
+        db=session, scope=scope, agent_slug=None, after="personal-independent", limit=1, order="desc", is_pinned=True
+    )
+    assert [item["id"] for item in page] == ["regular"]
+    assert not more
+    filtered, _ = await list_session_page(db=session, scope=scope, agent_slug="personal", after=None, limit=10, order="desc")
+    assert [item["id"] for item in filtered] == ["personal-independent"]
+    search = await search_threads(db=session, scope=scope, query="needle", agent_slug=None, limit=1, offset=1)
+    assert [item["session"]["id"] for item in search["items"]] == ["personal-independent"]
+    assert search["has_more"]
+    personal_search = await search_threads(db=session, scope=scope, query="needle", agent_slug="personal")
+    assert [item["session"]["id"] for item in personal_search["items"]] == ["personal-independent"]
+    candidates = await ProjectRepository(session).list_history_candidates("user-a")
+    assert {row.thread_id for row, _ in candidates} == {"regular", "regular-2", "personal-independent"}
+    assert (await SessionRepository(session).get_session_by_thread_id("personal-child")).thread_id == "personal-child"

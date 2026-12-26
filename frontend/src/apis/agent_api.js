@@ -1,4 +1,4 @@
-import { apiGet, apiPost, apiDelete, apiPut, apiRequest } from './base'
+import { apiGet, apiPost, apiDelete, apiPut, apiRequest, buildQuery } from './base'
 import { getApiAuthHeaders } from './auth_context'
 
 /**
@@ -23,12 +23,159 @@ async function attachInputOrigins(threadId, items) {
   }
 }
 
+const assistantSessionsPath = '/api/v1/agents/me/assistant/sessions'
+
+/** 协议由同一组方法装配，助理入口额外约束本人主会话。 */
+function createPublicSessionApi(root) {
+  const sessionPath = (threadId) => `${root}/${encodeURIComponent(threadId)}`
+  return {
+    getSessionReceipt: (threadId, key) =>
+      apiGet(`${sessionPath(threadId)}/receipt?${new URLSearchParams({ idempotency_key: key })}`),
+    /** 产品对话以明确的 follow-up 或 steer 模式提交 Input。 */
+    sendThreadMessage: (threadId, data) => {
+      const content = [
+        ...(data.query ? [{ type: 'input_text', text: data.query }] : []),
+        ...(data.image_content || []).map((image) => ({
+          type: 'input_image',
+          image_url: image
+        }))
+      ]
+      return apiPost(
+        `${sessionPath(threadId)}/events`,
+        {
+          events: [
+            {
+              type: 'agent.session.input.message',
+              input: [{ role: 'user', content }],
+              yuxi: {
+                mode: data.mode,
+                attachment_file_ids: data.attachment_file_ids || [],
+                ...(data.mcps?.length ? { mcps: data.mcps } : {}),
+                ...(data.mode !== 'steer'
+                  ? {
+                      model: data.model_spec,
+                      tool_approval_mode: data.tool_approval_mode
+                    }
+                  : {})
+              }
+            }
+          ]
+        },
+        { headers: { 'Idempotency-Key': data.idempotency_key } }
+      )
+    },
+
+    resumeThreadTurn: (threadId, data) =>
+      apiPost(
+        `${sessionPath(threadId)}/events`,
+        {
+          events: [
+            {
+              type: 'yuxi.session.input.resume',
+              turn_id: data.turn_id,
+              waitpoint_id: data.waitpoint_id,
+              response: data.response
+            }
+          ]
+        },
+        { headers: { 'Idempotency-Key': data.idempotency_key } }
+      ),
+
+    cancelThreadTurn: (threadId, turnId, idempotencyKey, expectedRunId = null) =>
+      apiPost(
+        `${sessionPath(threadId)}/events`,
+        {
+          events: [
+            {
+              type: 'agent.session.input.cancel',
+              yuxi: { turn_id: turnId, ...(expectedRunId ? { expected_run_id: expectedRunId } : {}) }
+            }
+          ]
+        },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      ),
+
+    getPublicThread: (threadId) => apiGet(`${sessionPath(threadId)}`),
+
+    getThreadTurn: (threadId, turnId, options = {}) =>
+      apiGet(`${sessionPath(threadId)}/turns/${turnId}`, options),
+
+    getThreadInput: async (threadId, inputId, options = {}) => {
+      const input = await apiGet(`${sessionPath(threadId)}/inputs/${inputId}`, options)
+      await attachInputOrigins(threadId, input.items || [])
+      return input
+    },
+
+    streamThreadEvents: (threadId, afterCursor = null, { signal } = {}) => {
+      const headers = {
+        ...getApiAuthHeaders()
+      }
+      if (afterCursor) headers['Last-Event-ID'] = afterCursor
+      return fetch(`${sessionPath(threadId)}/events`, {
+        method: 'GET',
+        headers,
+        signal
+      })
+    },
+
+    getThreadQueue: (threadId) => apiGet(`${sessionPath(threadId)}/queue`),
+
+    /**
+     * 手动继续 failed/cancelled 后暂停的线程队列
+     */
+    continueThreadQueue: (threadId, idempotencyKey) =>
+      apiPost(
+        `${sessionPath(threadId)}/events`,
+        { events: [{ type: 'yuxi.session.input.continue' }] },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      ),
+
+    /**
+     * 取消排队中的请求
+     */
+    promoteThreadInput: (threadId, inputId, idempotencyKey) =>
+      apiPost(
+        `${sessionPath(threadId)}/events`,
+        { events: [{ type: 'yuxi.session.input.promote', input_id: inputId }] },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      ),
+
+    cancelThreadInput: (threadId, inputId, idempotencyKey) =>
+      apiPost(
+        `${sessionPath(threadId)}/events`,
+        { events: [{ type: 'yuxi.session.input.cancel_input', input_id: inputId }] },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      ),
+    markThreadViewed: (threadId) => apiPost(`${sessionPath(threadId)}/viewed`),
+    getThreadAttachments: (threadId) => apiGet(`${sessionPath(threadId)}/attachments`)
+  }
+}
+
+export const assistantSessionApi = createPublicSessionApi(assistantSessionsPath)
+
 export const agentApi = {
+  ...createPublicSessionApi('/api/v1/agents/sessions'),
   /**
    * 获取智能体列表
    * @returns {Promise} - 智能体列表
    */
   getAgents: () => apiGet('/api/agent'),
+
+  getAssistant: () => apiGet('/api/assistant'),
+  getAssistantActivity: signal => apiGet('/api/assistant/activity', { signal }),
+  getAssistantChannels: () => apiGet('/api/assistant/channels'),
+  bindAssistantChannel: (provider, credentials, testOnly = false) =>
+    apiPost(`/api/assistant/channels/${encodeURIComponent(provider)}${testOnly ? '?test_only=true' : ''}`, credentials),
+  renewChannelPairing: (provider, requestId) => apiPost(`/api/assistant/channels/${encodeURIComponent(provider)}/pair`, { request_id: requestId }),
+  disconnectAssistantChannel: provider => apiDelete(`/api/assistant/channels/${encodeURIComponent(provider)}`),
+  getAssistantSettings: () => apiGet('/api/assistant/settings'),
+  getAssistantSessions: ({ activeOnly = false } = {}) => apiGet(activeOnly ? '/api/assistant/sessions?active_only=true' : '/api/assistant/sessions'),
+  getAssistantInbox: (params = {}, signal) =>
+    apiGet('/api/assistant/inbox?' + buildQuery(params), { signal }),
+  getAssistantWorkboard: signal => apiGet('/api/assistant/workboard', { signal }),
+  submitAssistantInboxDebug: (data) => apiPost('/api/assistant/inbox/debug', data),
+  createAssistant: (data) => apiPost('/api/assistant', data),
+  updateAssistant: (data) => apiRequest('/api/assistant', { method: 'PATCH', body: JSON.stringify(data) }),
 
   getAgentBoundSkill: (slug) => apiGet(`/api/agent/${encodeURIComponent(slug)}/self-skill`),
 
@@ -52,8 +199,28 @@ export const agentApi = {
    */
   getAgentDetail: (agentId) => apiGet(`/api/agent/${agentId}`),
 
+  getSessionNavigation: (threadId) =>
+    apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/navigation`),
+
+  getTurnReferences: (threadId, turnId) =>
+    apiGet(`/api/agent/threads/${threadId}/turns/${turnId}/references`),
+
+  getTurnLangfuse: (threadId, turnId) =>
+    apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/langfuse`),
+
+  annotateTurnReferences: (threadId, turnId) =>
+    apiPost(`/api/agent/threads/${threadId}/turns/${turnId}/references`),
+
   checkThreadWorkdir: (threadId) =>
     apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/workdir`),
+
+  /** 主对话按服务端游标翻页，增量读取可同时更新已显示的待处理项。 */
+  getAssistantConversation: (threadId, { after, limit = 100, order = 'desc', refreshIds = [] } = {}) => {
+    const params = new URLSearchParams({ limit: String(limit), order })
+    if (after) params.set('after', after)
+    for (const id of refreshIds) params.append('refresh_ids', id)
+    return apiGet(`/api/assistant/conversation/${encodeURIComponent(threadId)}?${params}`)
+  },
 
   /** 直接读取公开内容页，轮次恢复可限定 Turn。 */
   getSessionItems: async (threadId, { after, turnId, limit = 100, order = 'desc' } = {}) => {
@@ -64,9 +231,6 @@ export const agentApi = {
     await attachInputOrigins(threadId, page.data)
     return page
   },
-
-  getSessionReceipt: (threadId, key) =>
-    apiGet(`/api/v1/agents/sessions/${threadId}/receipt?${new URLSearchParams({ idempotency_key: key })}`),
 
   /**
    * 获取会话内按数据库顺序排列的持久调试消息与 Run
@@ -128,133 +292,7 @@ export const agentApi = {
 
   deleteAgent: (agentId) => apiDelete(`/api/agent/${agentId}`),
 
-  /** 产品对话以明确的 follow-up 或 steer 模式提交 Input。 */
-  sendThreadMessage: (threadId, data) => {
-    const content = [
-      ...(data.query ? [{ type: 'input_text', text: data.query }] : []),
-      ...(data.image_content || []).map((image) => ({
-        type: 'input_image',
-        image_url: image
-      }))
-    ]
-    return apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      {
-        events: [
-          {
-            type: 'agent.session.input.message',
-            input: [{ role: 'user', content }],
-            yuxi: {
-              mode: data.mode,
-              attachment_file_ids: data.attachment_file_ids || [],
-              ...(data.mcps?.length ? { mcps: data.mcps } : {}),
-              ...(data.mode !== 'steer'
-                ? {
-                    model: data.model_spec,
-                    tool_approval_mode: data.tool_approval_mode
-                  }
-                : {})
-            }
-          }
-        ]
-      },
-      { headers: { 'Idempotency-Key': data.idempotency_key } }
-    )
-  },
 
-  resumeThreadTurn: (threadId, data) =>
-    apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      {
-        events: [
-          {
-            type: 'yuxi.session.input.resume',
-            turn_id: data.turn_id,
-            waitpoint_id: data.waitpoint_id,
-            response: data.response
-          }
-        ]
-      },
-      { headers: { 'Idempotency-Key': data.idempotency_key } }
-    ),
-
-  cancelThreadTurn: (threadId, turnId, idempotencyKey, expectedRunId = null) =>
-    apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      {
-        events: [
-          {
-            type: 'agent.session.input.cancel',
-            yuxi: { turn_id: turnId, ...(expectedRunId ? { expected_run_id: expectedRunId } : {}) }
-          }
-        ]
-      },
-      { headers: { 'Idempotency-Key': idempotencyKey } }
-    ),
-
-  getPublicThread: (threadId) => apiGet(`/api/v1/agents/sessions/${threadId}`),
-
-  getThreadTurn: (threadId, turnId, options = {}) =>
-    apiGet(`/api/v1/agents/sessions/${threadId}/turns/${turnId}`, options),
-
-  getTurnReferences: (threadId, turnId) =>
-    apiGet(`/api/agent/threads/${threadId}/turns/${turnId}/references`),
-
-  getTurnLangfuse: (threadId, turnId) =>
-    apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/langfuse`),
-
-  annotateTurnReferences: (threadId, turnId) =>
-    apiPost(`/api/agent/threads/${threadId}/turns/${turnId}/references`),
-
-  getThreadInput: async (threadId, inputId, options = {}) => {
-    const input = await apiGet(`/api/v1/agents/sessions/${threadId}/inputs/${inputId}`, options)
-    await attachInputOrigins(threadId, input.items || [])
-    return input
-  },
-
-  getSessionNavigation: (threadId) =>
-    apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/navigation`),
-
-  streamThreadEvents: (threadId, afterCursor = null, { signal } = {}) => {
-    const headers = {
-      ...getApiAuthHeaders()
-    }
-    if (afterCursor) headers['Last-Event-ID'] = afterCursor
-    return fetch(`/api/v1/agents/sessions/${threadId}/events`, {
-      method: 'GET',
-      headers,
-      signal
-    })
-  },
-
-  getThreadQueue: (threadId) => apiGet(`/api/v1/agents/sessions/${threadId}/queue`),
-
-  /**
-   * 手动继续 failed/cancelled 后暂停的线程队列
-   */
-  continueThreadQueue: (threadId, idempotencyKey) =>
-    apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      { events: [{ type: 'yuxi.session.input.continue' }] },
-      { headers: { 'Idempotency-Key': idempotencyKey } }
-    ),
-
-  /**
-   * 取消排队中的请求
-   */
-  promoteThreadInput: (threadId, inputId, idempotencyKey) =>
-    apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      { events: [{ type: 'yuxi.session.input.promote', input_id: inputId }] },
-      { headers: { 'Idempotency-Key': idempotencyKey } }
-    ),
-
-  cancelThreadInput: (threadId, inputId, idempotencyKey) =>
-    apiPost(
-      `/api/v1/agents/sessions/${threadId}/events`,
-      { events: [{ type: 'yuxi.session.input.cancel_input', input_id: inputId }] },
-      { headers: { 'Idempotency-Key': idempotencyKey } }
-    )
 }
 
 // =============================================================================
@@ -287,6 +325,9 @@ export const multimodalApi = {
 // =============================================================================
 
 export const threadApi = {
+  markThreadViewed: agentApi.markThreadViewed,
+  getThreadAttachments: agentApi.getThreadAttachments,
+
   /**
    * 获取对话线程列表
    * @param {string | null | undefined} agentId - 智能体ID，可选；不传时返回全部智能体对话
@@ -380,25 +421,11 @@ export const threadApi = {
     }),
 
   /**
-   * 记录用户已查看该线程的最新顶层 run，清除侧边栏未读状态
-   * @param {string} threadId - 对话线程ID
-   * @returns {Promise} - 更新后的线程
-   */
-  markThreadViewed: (threadId) => apiPost(`/api/v1/agents/sessions/${threadId}/viewed`),
-
-  /**
    * 删除对话线程
    * @param {string} threadId - 对话线程ID
    * @returns {Promise} - 删除结果
    */
   archiveThread: (threadId) => apiPost(`/api/v1/agents/sessions/${threadId}/archive`),
-
-  /**
-   * 获取线程附件列表
-   * @param {string} threadId - 对话线程ID
-   * @returns {Promise}
-   */
-  getThreadAttachments: (threadId) => apiGet(`/api/v1/agents/sessions/${threadId}/attachments`),
 
   /**
    * 获取线程文件下载/预览 URL
@@ -421,10 +448,11 @@ export const threadApi = {
    * 下载线程文件（带鉴权）
    * @param {string} threadId
    * @param {string} path
+   * @param {AbortSignal} [signal]
    * @returns {Promise<Response>}
    */
-  downloadThreadArtifact: (threadId, path) =>
-    apiGet(threadApi.getThreadArtifactUrl(threadId, path, true), {}, true, 'blob'),
+  downloadThreadArtifact: (threadId, path, signal) =>
+    apiGet(threadApi.getThreadArtifactUrl(threadId, path, true), { signal }, true, 'blob'),
 
   /** 读取当前用户最近收到的 Agent 交付物。 */
   getRecentArtifacts: () => apiGet('/api/agent/artifacts/recent'),

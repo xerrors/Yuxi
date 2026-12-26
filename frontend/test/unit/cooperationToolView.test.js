@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { collectCooperationContext, getCooperationToolTargets, groupCooperationEntries } from '../../src/modules/session/model/cooperationToolView.js'
+import { collectCooperationContext, getCooperationToolTargets, groupCooperationEntries, withCurrentSessionNames } from '../../src/modules/session/model/cooperationToolView.js'
 
 const sessions = [
   { session_id: 'child-1', name: 'tester', path: '/root/tester' },
@@ -89,4 +89,20 @@ test('旧版正常返回和超时的等待记录分组展示', () => {
   const groups = groupCooperationEntries(entries)
   assert.deepEqual(groups.map(group => group.toolCalls.length), [2, 2])
   assert.deepEqual(groups.map(group => group.waitReason), ['', 'timeout'])
+})
+
+test('助理与任务改名按目录身份刷新双向链接，保留旧消息和精确来源', () => {
+  const { memberNames } = collectCooperationContext([
+    { tool_calls: [{ name: 'list_sessions', result: { sessions: [{ session_id: 'other', title: '旧回执' }] } }] }
+  ], [{ session_id: 'main', name: '新名', title: '旧标题' }, { session_id: 'task', title: '当前任务' }])
+  const target = { session_id: 'main', name: '旧名', run_id: 'run' }
+  const message = { input_origin: { kind: 'session', label: '旧名', target } }
+  const current = withCurrentSessionNames(message, memberNames)
+  assert.equal(current.input_origin.label, '新名')
+  assert.deepEqual(current.input_origin.target, { ...target, name: '新名' })
+  assert.equal(message.input_origin.label, '旧名')
+  const card = { type: 'created-session', session: { id: 'task', name: '原题' } }
+  assert.equal(withCurrentSessionNames(card, memberNames).session.name, '当前任务')
+  const other = { type: 'created-session', session: { id: 'other', name: '原题' } }
+  assert.equal(withCurrentSessionNames(other, memberNames), other)
 })

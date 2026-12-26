@@ -1,5 +1,5 @@
 <template>
-  <div v-if="message.type === 'human' && message.input_origin" class="message-origin">
+  <div v-if="message.type === 'human' && message.input_origin && !inputEvent" class="message-origin">
     <component
       :is="message.input_origin.target ? 'button' : 'span'"
       :type="message.input_origin.target ? 'button' : undefined"
@@ -24,14 +24,13 @@
   <div
     class="message-box"
     :class="[
-      message.type,
+      inputEvent ? 'input-event' : message.type,
       customClasses,
       { 'has-attachments': message.type === 'human' && messageAttachments.length }
     ]"
   >
-    <!-- 用户消息 -->
     <div
-      v-if="message.type === 'human'"
+      v-if="message.type === 'human' && !inputEvent"
       class="message-copy-btn human-copy"
       @click="copyToClipboard(message.content)"
       :class="{ 'is-copied': isCopied }"
@@ -39,7 +38,12 @@
       <Check v-if="isCopied" size="14" />
       <Copy v-else size="14" />
     </div>
-    <p v-if="message.type === 'human'" class="message-text">
+    <InputEventCard
+      v-if="inputEvent"
+      :event="inputEvent"
+      :created-at="message.created_at"
+    />
+    <p v-else-if="message.type === 'human'" class="message-text">
       <MentionTextRenderer
         :content="message.content"
         :display-labels="mentionDisplayLabels"
@@ -59,8 +63,26 @@
       />
 
       <!-- 消息内容 -->
+      <template v-if="message.parts?.length">
+        <template v-for="(part, index) in message.parts" :key="`${message.id}:part:${index}`">
+          <ReferenceAnnotatedAnswer
+            v-if="part.type === 'text'"
+            :content="part.text"
+            :message="{ ...message, content: part.text }"
+            :thread-id="threadId"
+            :widgets-disabled="widgetsDisabled || isProcessing"
+            :widget-action="widgetAction"
+          />
+          <AssistantMessageMedia
+            v-else
+            :part="part"
+            :thread-id="threadId"
+            @open-preview="emit('open-preview', $event)"
+          />
+        </template>
+      </template>
       <ReferenceAnnotatedAnswer
-        v-if="parsedData.content"
+        v-else-if="parsedData.content"
         :key="message.id"
         :content="message.content"
         :message="message"
@@ -129,28 +151,41 @@
     </div>
   </div>
 
+  <div
+    v-if="showSending && message.type === 'human' && !inputEvent && message.delivery_status === 'sending'"
+    class="message-sending"
+    role="status"
+  >
+    <LoaderCircle :size="12" aria-hidden="true" />
+    <span>发送中</span>
+  </div>
+
   <ChatImageViewer :src="imagePreview.src" :alt="imagePreview.alt" @close="closeImagePreview" />
 </template>
 
 <script setup>
 import { computed, ref } from 'vue'
 import RefsComponent from '@/modules/session/ui/RefsComponent.vue'
-import { Check, Copy, GitBranch, ArrowUpRight } from '@lucide/vue'
+import { Check, Copy, GitBranch, ArrowUpRight, LoaderCircle } from '@lucide/vue'
 import ChatImageViewer from '@/shared/ui/ChatImageViewer.vue'
 import ToolCallsGroupComponent from '@/modules/session/ui/ToolCallsGroupComponent.vue'
 import ReferenceAnnotatedAnswer from '@/modules/session/ui/ReferenceAnnotatedAnswer.vue'
+import AssistantMessageMedia from '@/modules/session/ui/AssistantMessageMedia.vue'
+import InputEventCard from '@/modules/session/ui/InputEventCard.vue'
 import MentionTextRenderer from '@/modules/session/ui/MentionTextRenderer.vue'
 import { useAgentStore } from '@/modules/agents'
 import { storeToRefs } from 'pinia'
 import { MessageProcessor } from '@/modules/session/model/messageProcessor'
 import { normalizeAttachmentPreviews } from '@/shared/lib/file_utils'
 import { buildMentionDisplayLabels } from '@/modules/session/model/mention_utils'
+import { buildInputEventPresentation } from '@/modules/session/model/inputEventPresentation'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import { normalizeToolCalls } from '@/modules/session/ui/tools/toolRegistry'
 
 const props = defineProps({
   widgetAction: { type: Function, default: null },
   widgetsDisabled: Boolean,
+  showSending: { type: Boolean, default: true },
   threadId: { type: String, default: '' },
   // 消息角色：'user'|'assistant'|'sent'|'received'
   message: {
@@ -187,7 +222,8 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['open-session', 'retry', 'retryStoppedMessage', 'openRefs'])
+const emit = defineEmits(['open-session', 'open-preview', 'retry', 'retryStoppedMessage', 'openRefs'])
+const inputEvent = computed(() => buildInputEventPresentation(props.message))
 
 // 图片全屏预览
 const imagePreview = ref({ src: '', alt: '' })
@@ -362,6 +398,13 @@ const parsedData = computed(() => {
     margin-bottom: 0.375rem;
   }
 
+  &.input-event {
+    width: 100%;
+    align-self: flex-start;
+    padding: 0;
+    letter-spacing: normal;
+  }
+
   .message-copy-btn {
     cursor: pointer;
     color: var(--gray-400);
@@ -453,6 +496,30 @@ const parsedData = computed(() => {
     font-family: monospace;
     max-height: 200px;
     overflow-y: auto;
+  }
+}
+
+.message-sending {
+  display: flex;
+  align-items: center;
+  align-self: flex-end;
+  gap: 0.25rem;
+  margin: -0.4rem 0 0.4rem;
+  color: var(--gray-600);
+  font-size: 12px;
+
+  svg {
+    animation: message-sending-spin 1s linear infinite;
+  }
+}
+
+@keyframes message-sending-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-sending svg {
+    animation: none;
   }
 }
 

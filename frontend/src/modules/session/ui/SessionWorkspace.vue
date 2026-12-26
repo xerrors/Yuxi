@@ -1,56 +1,58 @@
 <template>
-  <div class="chat-container">
+  <div class="chat-container" :class="{ 'assistant-mode': effectiveAssistantMode }">
     <div
       class="chat"
       ref="workspaceChatRef"
       :class="{
         'has-file-panel': isFilePanelOpen,
         'has-maximized-panel': isFilePanelOpen && isAgentPanelMaximized,
+        'has-workspace-navigation': hasWorkspaceNavigation,
         'is-resizing-file-panel': isResizing
       }"
       :style="{ '--file-panel-width': filePanelWidthStyle }"
     >
-      <div
+      <SessionWorkspaceHeader
         v-if="!isAgentPanelMaximized"
-        class="chat-header"
-        :class="{ 'has-active-thread': !!currentChatId }"
+        :class="{ 'has-active-thread': !!currentChatId, 'workspace-header': hasWorkspaceNavigation }"
       >
-        <div class="header__left">
-          <slot name="header-left"></slot>
-          <div
-            v-if="currentThread?.yuxi.title && currentThread.yuxi.title !== '新的对话'"
-            class="session-title"
-          >
-            {{ currentThread.yuxi.title }}
-          </div>
-        </div>
-        <div class="header__right">
+        <template #left>
+          <slot v-if="hasWorkspaceNavigation" name="workspace-navigation" :compact="isFilePanelOpen" />
+          <template v-else>
+            <slot name="header-left" />
+            <div v-if="!assistantName && currentSessionTitle && currentSessionTitle !== '新的对话'" class="session-title">
+              {{ currentSessionTitle }}
+            </div>
+          </template>
+        </template>
+        <template #right>
           <button
             v-if="showStateEntry"
             type="button"
             class="agent-nav-btn agent-state-btn state-entry-btn"
             ref="mainStateTriggerRef"
-            :class="{ active: statePanelOpen }"
-            title="查看状态"
-            :aria-expanded="statePanelOpen"
+            :class="{ active: entryOpen }"
+            :title="`查看${entryTitle}`"
+            :aria-label="entryTitle"
+            :aria-expanded="entryOpen"
             :aria-controls="statePanelId"
             @click.stop="toggleStatePanel"
           >
-            <Gauge size="16" class="nav-btn-icon" />
-            <span class="hide-text">状态</span>
+            <component :is="hasOptions ? SlidersHorizontal : Gauge" size="16" class="nav-btn-icon" aria-hidden="true" />
+            <span v-if="!hasOptions" class="hide-text">{{ statePanelTitle }}</span>
           </button>
           <button
-            v-if="showFileEntry && !isFilePanelOpen"
+            v-if="showFileEntry && (hasWorkspaceNavigation || !isFilePanelOpen)"
             type="button"
             class="agent-nav-btn agent-state-btn file-entry-btn"
             ref="filePanelTriggerRef"
-            title="打开侧边栏"
-            aria-label="打开侧边栏"
+            :class="{ active: isFilePanelOpen }"
+            :title="filePanelToggleLabel"
+            :aria-label="filePanelToggleLabel"
             :aria-expanded="isFilePanelOpen"
             aria-controls="agent-file-panel"
             @click.stop="toggleAgentPanel"
           >
-            <PanelRight size="16" class="nav-btn-icon" />
+            <PanelRight size="16" class="nav-btn-icon" aria-hidden="true" />
           </button>
           <slot
             name="header-right"
@@ -59,15 +61,20 @@
             :is-state-panel-open="statePanelOpen"
             :has-active-thread="!!currentChatId"
             :toggle-agent-panel="toggleAgentPanel"
-          ></slot>
-        </div>
+          />
+        </template>
+      </SessionWorkspaceHeader>
+
+      <div v-if="!isAgentPanelMaximized && $slots['before-content']" class="chat-before-content">
+        <slot name="before-content" />
       </div>
 
       <div
         ref="chatContentContainerRef"
         class="chat-content-container"
         :class="{
-          'has-file-panel': isFilePanelOpen
+          'has-file-panel': isFilePanelOpen,
+          'has-embedded-state': statePanelOpen && statePanelPlacement.mode === 'embedded'
         }"
       >
         <!-- Main Chat Area -->
@@ -80,18 +87,21 @@
             :initial-project-id="initialProjectId"
             :send-disabled="sendDisabled"
             :agent-id="agentId"
+            :assistant-mode="assistantMode"
+            @status-change="emit('status-change', $event)"
             :cooperation-members="cooperationSessions"
-            :class="{
-              'has-embedded-state': statePanelOpen && statePanelPlacement.mode === 'embedded'
-            }"
             @thread-change="emit('thread-change', $event)"
             @open-session="navigateToSession"
+            @open-main-trace="openMainTrace"
             @open-refs="openTurnSourcesPanel"
             @open-preview="openPanelPreview"
             @open-tree="openCooperationTree"
             @artifact-saved="handleArtifactSaved"
             @terminal="handleTerminal"
           >
+            <template v-if="effectiveAssistantMode" #assistant-empty>
+              <slot name="assistant-empty" />
+            </template>
             <template #before-input>
               <CooperationAttention
                 :key="currentChatId"
@@ -106,7 +116,7 @@
                 v-if="showStateEntry"
                 ref="contextUsageRingRef"
                 :panel-id="statePanelId"
-                :expanded="statePanelOpen"
+                :expanded="detailsOpen"
                 :used-tokens="contextUsageSummary.usedTokens"
                 :limit-tokens="contextUsageSummary.limitTokens"
                 :ratio="contextUsageSummary.ratio"
@@ -125,6 +135,8 @@
 
       <div
         :id="statePanelId"
+        role="region"
+        :aria-label="optionsOpen ? entryTitle : statePanelTitle"
         tabindex="-1"
         ref="statePanelRef"
         :inert="!statePanelOpen"
@@ -136,14 +148,16 @@
         }"
         :style="statePanelPlacement.style"
       >
+        <slot v-if="optionsOpen" name="assistant-options" />
         <div
+          v-else-if="!hasOptions || detailsOpen"
           class="state-panel"
           :style="{
             maxHeight: statePanelPlacement.style.maxHeight
           }"
         >
           <div class="side-panel__header state-panel-header">
-            <span class="state-panel-title">状态</span>
+            <span class="state-panel-title">{{ statePanelTitle }}</span>
             <button
               type="button"
               class="state-refresh-btn"
@@ -286,6 +300,7 @@
               compact
               :sessions="cooperationSessions"
               :current-id="currentChatId"
+            :assistant-session-id="effectiveAssistantMode ? (currentChatId || '') : ''"
               :error="cooperationError"
               @open-tree="openCooperationTree"
               @refresh="refreshCooperation"
@@ -308,16 +323,14 @@
           'is-visible': isFilePanelOpen,
           'no-transition': isResizing
         }"
-        :style="{
-          width: filePanelWidthStyle
-        }"
       >
         <AgentPanel
+          ref="agentPanelRef"
           :key="accountVersion"
           :thread-id="currentChatId"
           :active-run-id="currentThreadState?.activeRunId || null"
           :run-active="Boolean(currentThreadState?.activeRunId && currentThreadState?.isStreaming)"
-          :visible="isFilePanelOpen && cooperationObservationEnabled"
+          :visible="isFilePanelOpen && workspaceActive && pageVisible"
           :active-preview="activeAgentPanelPreview"
           :panel-width-percentage="panelWidthPercentage"
           :preview-cache="agentPanelPreviewCache"
@@ -328,6 +341,8 @@
           :filesystem-visible="agentPanelFilesystemVisible"
           :filesystem-polling-active="agentPanelFilesystemPollingActive"
           :filesystem-refresh-versions="filesystemRefreshVersions"
+          :show-close="!hasWorkspaceNavigation || !showFileEntry || isAgentPanelMaximized"
+          :assistant-mode="effectiveAssistantMode"
           @close="closeFilePanel(true)"
           @refresh="handleAgentStateRefresh"
           @resize="handlePanelResize"
@@ -339,29 +354,51 @@
           @activate-section="activateAgentPanelSection"
           @open-start="showStartPanel"
           @open-start-section="openStartSection"
-          @close-section="closeAgentPanelSection"
+          @close-section="closePanelTab"
         >
+          <template v-if="$slots['assistant-start-actions']" #start-actions>
+            <slot name="assistant-start-actions" :open-trace="openMainTrace" />
+          </template>
           <template #window-actions>
             <button
               v-if="showStateEntry && isAgentPanelMaximized"
               class="agent-nav-btn agent-state-btn"
               ref="panelStateTriggerRef"
               type="button"
-              title="主对话状态"
-              aria-label="主对话状态"
+              :title="hasOptions ? entryTitle : '主对话状态'"
+              :aria-label="hasOptions ? entryTitle : '主对话状态'"
               :aria-controls="statePanelId"
-              :aria-expanded="statePanelOpen"
+              :aria-expanded="entryOpen"
               @click="toggleStatePanel"
             >
-              <Gauge :size="16" />
+              <component :is="hasOptions ? SlidersHorizontal : Gauge" :size="16" />
             </button>
           </template>
           <template #session-content>
+            <div
+              v-for="tab in assistantTabs" :key="tab.key"
+              v-show="assistantPanelOpen && agentPanelActiveSectionKey === tab.key && workspaceActive"
+              class="assistant-tab-content"
+              role="region"
+              :aria-label="tab.title"
+            >
+              <slot
+                name="assistant-panel"
+                :tab="tab.key"
+                :maximized="isAgentPanelMaximized"
+                :active="assistantPanelOpen && agentPanelActiveSectionKey === tab.key && workspaceActive && pageVisible"
+                :sessions="assistantTaskSessions"
+                :error="cooperationError"
+                :refresh="refreshCooperation"
+                :reference-task="mainThreadVisible ? mainThread?.referenceTask : null"
+              />
+            </div>
             <CooperationTree
               v-if="agentPanelSections.some((section) => section.key === 'cooperation')"
               v-show="agentPanelActiveSectionKey === 'cooperation'"
               :sessions="cooperationSessions"
               :current-id="currentChatId"
+              :assistant-session-id="effectiveAssistantMode ? (currentChatId || '') : ''"
               :error="cooperationError"
               :continue-disabled="mainThread?.threadWorkdirUnavailable"
               @open="openCooperationSession"
@@ -379,7 +416,20 @@
               v-show="agentPanelActiveSectionKey === section.key"
               class="panel-session-chat"
             >
+              <ThreadTimeline
+                v-if="section.sessionId === routeTraceSessionId && routeTraceTurnId"
+                :key="routeTraceTurnId"
+                :thread-id="section.sessionId"
+                :trace-turn-id="routeTraceTurnId"
+                :active="workspaceActive && isFilePanelOpen && agentPanelActiveSectionKey === section.key"
+                :page-visible="pageVisible"
+                @open-session="navigateToSession"
+                @open-refs="openTurnSourcesPanel($event, section.sessionId)"
+                @open-preview="openPanelPreview($event, section.sessionId)"
+                @artifact-saved="handleArtifactSaved(section.sessionId)"
+              />
               <SessionThreadView
+                v-else
                 :ref="(view) => setCooperationWorkspaceRef(section.sessionId, view)"
                 :active="
                   workspaceActive && isFilePanelOpen && agentPanelActiveSectionKey === section.key
@@ -387,6 +437,7 @@
                 :page-visible="pageVisible"
                 :cooperation-members="cooperationSessions"
                 :initial-thread-id="section.sessionId"
+                :read-only="effectiveAssistantMode"
                 @open-session="navigateToSession"
                 @open-refs="openTurnSourcesPanel($event, section.sessionId)"
                 @open-preview="openPanelPreview"
@@ -413,32 +464,36 @@ import {
   onUnmounted,
   reactive,
   ref,
+  useSlots,
   watch
 } from 'vue'
 import { useRouter } from 'vue-router'
-import { ChevronDown, Gauge, PanelRight, RefreshCw } from '@lucide/vue'
+import { ChevronDown, Gauge, PanelRight, RefreshCw, SlidersHorizontal } from '@lucide/vue'
 import { agentApi } from '@/apis'
 import { sandboxApi } from '@/apis/sandbox_api'
 import { useUserStore } from '@/modules/identity'
 import { useInfoStore } from '@/modules/settings'
 import { handleChatError } from '@/shared/lib/errorHandler'
-import { useOutsidePointerdown } from '@/shared/lib/useOutsidePointerdown'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
-import { createSessionLinkNavigator } from '../model/sessionLinks'
+import { createSessionLinkNavigator, sessionLinkLocation } from '../model/sessionLinks'
 import {
   getCooperationPendingActions,
   getSessionAttentionLabel
 } from '../model/cooperationAttention'
+import { COOPERATION_ACTIONS } from '../model/cooperationToolView'
+import { getToolCallId } from '../model/toolCallProjection'
 import { resolveContextUsageSummary } from '../model/contextUsage'
 import { useSessionRuntimeStore } from '../model/sessionRuntime'
 import { useSessionCooperation } from '../model/useSessionCooperation'
 import { normalizeArtifacts } from '../model/artifacts'
 import { getStatePanelPlacement } from '../model/statePanelLayout'
 import {
+  ASSISTANT_SECTIONS,
   BROWSER_SECTION,
   COOPERATION_SECTION,
   FILE_TREE_SECTION,
   MESSAGE_DEBUG_SECTION,
+  START_SECTION,
   WORKSPACE_TREE_SECTION,
   TURN_SOURCES_SECTION,
   shouldPollAgentPanelFilesystem
@@ -450,20 +505,26 @@ import ContextUsageRing from './ContextUsageRing.vue'
 import CooperationAttention from './CooperationAttention.vue'
 import CooperationTree from './CooperationTree.vue'
 import SessionThreadView from './SessionThreadView.vue'
+import SessionWorkspaceHeader from './SessionWorkspaceHeader.vue'
+import ThreadTimeline from './ThreadTimeline.vue'
 
 const props = defineProps({
   visible: { type: Boolean, default: true },
   agentId: { type: String, default: '' },
   initialProjectId: { type: String, default: '' },
   isNewSession: { type: Boolean, required: true },
-  sendDisabled: { type: Boolean, default: false }
+  sendDisabled: { type: Boolean, default: false },
+  assistantMode: { type: Boolean, default: false },
+  assistantName: { type: String, default: '' },
+  inlineSessionNavigation: { type: Boolean, default: false }
 })
-const emit = defineEmits(['thread-change'])
+const emit = defineEmits(['thread-change', 'status-change'])
 const router = useRouter()
 const userStore = useUserStore()
 const infoStore = useInfoStore()
 const sessionRuntime = useSessionRuntimeStore()
 const mainThread = ref(null)
+const effectiveAssistantMode = computed(() => props.assistantMode || mainThread.value?.assistantMode === true)
 const handleExecutionError = (threadId, error) => mainThread.value?.handleExecutionError(threadId, error)
 const currentChatId = computed(() => mainThread.value?.threadId || null)
 const currentThreadState = computed(() => sessionRuntime.peekThreadState(currentChatId.value))
@@ -476,6 +537,8 @@ const workspaceActivated = ref(true)
 const workspaceActive = computed(
   () => workspaceActivated.value && props.visible && userStore.isLoggedIn
 )
+const slots = useSlots()
+const hasWorkspaceNavigation = Boolean(slots['workspace-navigation'])
 const pageVisible = ref(typeof document === 'undefined' || document.visibilityState === 'visible')
 const cooperationWorkspaceRefs = new Map()
 const isRefreshingState = ref(false)
@@ -486,12 +549,18 @@ const collapsedStateSections = reactive({
   artifacts: false
 })
 const localUIState = reactive({
-  chatMainWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
   chatContentWidth: typeof window !== 'undefined' ? window.innerWidth : 0
 })
 
 const statePanelId = `agent-state-panel-${getCurrentInstance().uid}`
 const statePanelOpen = ref(false)
+const hasOptions = Boolean(slots['assistant-options'])
+const statePanelTitle = '状态'
+const entryTitle = computed(() => hasOptions ? '助理选项' : statePanelTitle)
+const showingUsage = ref(false)
+const optionsOpen = computed(() => hasOptions && statePanelOpen.value && !showingUsage.value)
+const entryOpen = computed(() => hasOptions ? optionsOpen.value : statePanelOpen.value)
+const detailsOpen = computed(() => statePanelOpen.value && !optionsOpen.value)
 const contextUsageRingRef = ref(null)
 const contextUsagePanelRef = ref(null)
 const workspaceChatRef = ref(null)
@@ -530,26 +599,39 @@ const {
   hideFilePanel,
   resizePanelBy
 } = useSessionPanel({
+  defaultPanelRatio: props.assistantMode ? 0.35 : 0.5,
   threadId: currentChatId,
   statePanelOpen,
-  containerWidth: computed(() => localUIState.chatContentWidth)
+  containerWidth: computed(() => localUIState.chatContentWidth),
+  showStart: computed(() => !effectiveAssistantMode.value)
 })
 const mainThreadVisible = computed(() =>
   workspaceActive.value && (!isAgentPanelMaximized.value || agentPanelActiveSectionKey.value === 'main-session')
 )
+const filePanelToggleLabel = computed(() => isFilePanelOpen.value ? '隐藏侧边栏' : '打开侧边栏')
+let statePanelOpener = null
 
-useOutsidePointerdown(
-  computed({
-    get: () =>
-      workspaceActive.value &&
-      statePanelOpen.value &&
-      statePanelPlacement.value.mode === 'floating',
-    set: (open) => {
-      statePanelOpen.value = open
-    }
-  }),
-  [statePanelRef, mainStateTriggerRef, panelStateTriggerRef, computed(() => contextUsageRingRef.value?.trigger)]
-)
+/** 浮层外点击收起；弹窗内的交互由弹窗自己处理。 */
+function handleStatePointerdown(event) {
+  if (!workspaceActive.value || !statePanelOpen.value || statePanelPlacement.value.mode !== 'floating') return
+  if (event.target.closest?.(`.ant-modal-wrap, [aria-controls="${statePanelId}"]`)) return
+  if (!event.composedPath().includes(statePanelRef.value)) closeStatePanel()
+}
+
+/** 关闭面板时允许键盘用户继续从原入口操作。 */
+function closeStatePanel(restoreFocus = false) {
+  statePanelOpen.value = false
+  if (restoreFocus) (statePanelOpener?.isConnected ? statePanelOpener : stateTriggerRef.value)?.focus()
+}
+
+/** Escape 由最上层弹窗或当前工作区处理。 */
+function handleStateKeydown(event) {
+  if (event.key === 'Escape' && workspaceActive.value && statePanelOpen.value &&
+      !event.defaultPrevented && !event.target.closest?.('.ant-modal-wrap')) {
+    event.preventDefault()
+    closeStatePanel(true)
+  }
+}
 
 /** 状态面板靠右显示，保留顶部工具栏和输入区的操作空间。 */
 const updateStatePanelPlacement = () => {
@@ -559,21 +641,18 @@ const updateStatePanelPlacement = () => {
   const workspace = workspaceChatRef.value.getBoundingClientRect()
   const input = messageInputDockRef.value?.getBoundingClientRect()
   const visibleInput = input?.height && input.top > trigger.bottom ? input : null
-  const main = chatMainRef.value?.getBoundingClientRect()
-  const embeddedArea =
-    !isAgentPanelMaximized.value && main && main.width >= 1000
-      ? {
-          left: Math.min(main.right, workspace.right) - 348,
-          right: Math.min(main.right, workspace.right) - 8
-        }
-      : null
-  statePanelPlacement.value = getStatePanelPlacement(
-    workspace,
-    trigger,
-    visibleInput,
-    embeddedArea,
-    !isAgentPanelMaximized.value && main ? main : workspace
-  )
+  // 按侧栏与工作区的边界量可用空间，状态栏预留的列宽不参与自身的布局判定。
+  // 窄屏让状态浮层使用整个工作区，避免被叠加侧栏压缩。
+  const overlaysSidebar = hasWorkspaceNavigation && workspace.width <= 768
+  const filePanel = isFilePanelOpen.value && !isAgentPanelMaximized.value && !overlaysSidebar
+    ? panelWrapperRef.value?.getBoundingClientRect()
+    : null
+  const right = Math.min(workspace.right, filePanel?.left ?? workspace.right)
+  const mainArea = { left: workspace.left, right }
+  const embeddedArea = !isAgentPanelMaximized.value && right - workspace.left >= 1000
+    ? { left: right - 348, right: right - 8 }
+    : null
+  statePanelPlacement.value = getStatePanelPlacement(workspace, trigger, visibleInput, embeddedArea, mainArea)
 }
 
 const sideActive = computed(() => {
@@ -612,15 +691,74 @@ const currentArtifactFiles = computed(() =>
 const cooperationObservationEnabled = computed(
   () => workspaceActive.value && pageVisible.value && Boolean(currentThread.value)
 )
+const routeTraceSessionId = computed(() => {
+  const { query, params } = router.currentRoute.value
+  const target = props.inlineSessionNavigation
+    ? query.session_id
+    : params.thread_id === currentChatId.value && query.member_session_id
+  return typeof target === 'string' ? target : ''
+})
+const routeTraceTurnId = computed(() => {
+  const id = router.currentRoute.value.query.turn_id
+  return routeTraceSessionId.value && typeof id === 'string' ? id : ''
+})
+const inboxTraceTurnId = computed(() => props.inlineSessionNavigation && routeTraceSessionId.value === currentChatId.value
+  ? routeTraceTurnId.value : '')
+const assistantTabs = computed(() => ASSISTANT_SECTIONS.filter(tab =>
+  agentPanelSections.value.some(section => section.key === tab.key)
+))
+const assistantPanelOpen = computed(() => isFilePanelOpen.value && assistantTabs.value.some(tab => tab.key === agentPanelActiveSectionKey.value))
+const showAssistantTaskHistory = computed(() => {
+  if (!effectiveAssistantMode.value) return false
+  if (assistantPanelOpen.value) return agentPanelActiveSectionKey.value === 'activity'
+  if (!isFilePanelOpen.value) return false
+  const section = activeAgentPanelSection.value
+  if (section?.type === 'cooperation') return true
+  if (section?.type !== 'session') return false
+  // 委派轨迹还从目录读取所属会话的来源标题与成员身份。
+  if (section.sessionId !== currentChatId.value) return true
+  if (inboxTraceTurnId.value) return false
+  // 主会话的完整轨迹仅在协作工具卡片需要解析历史任务时读取目录。
+  const messages = sessionRuntime.threadMessages[section.sessionId] || []
+  return messages.some(message => message.tool_calls?.some(call => getToolCallId(call) in COOPERATION_ACTIONS))
+})
+/** 空闲主界面观察新交付和人工待办；打开资料或协作详情时读取完整目录。 */
+async function loadCooperationSummary(id) {
+  if (!effectiveAssistantMode.value) return agentApi.getCooperationSummary(id)
+  const [main, delegated] = await Promise.all([
+    agentApi.getCooperationSummary(id), agentApi.getAssistantSessions({ activeOnly: !showAssistantTaskHistory.value })
+  ])
+  return { ...delegated, sessions: [...main.sessions, ...delegated.sessions] }
+}
+
 const {
-  sessions: cooperationSessions,
+  sessions: observedSessions,
   error: cooperationError,
   refresh: refreshCooperation
 } = useSessionCooperation({
   threadId: computed(() => (userStore.isLoggedIn ? currentChatId.value : '')),
   enabled: cooperationObservationEnabled,
-  onSnapshot: sessionRuntime.reconcileCooperationSessions
+  watchSources: [effectiveAssistantMode, showAssistantTaskHistory],
+  onSnapshot: sessionRuntime.reconcileCooperationSessions,
+  loadSummary: loadCooperationSummary
 })
+// 普通会话链接也能打开登记主会话。专用页保存后直接使用新资料，普通入口读取协作摘要的当前名称。
+const currentAssistantName = computed(() => props.assistantName || (effectiveAssistantMode.value
+  ? observedSessions.value.find(session => session.session_id === currentChatId.value)?.name
+  : ''))
+const currentSessionTitle = computed(() => effectiveAssistantMode.value ? currentAssistantName.value : currentThread.value?.yuxi.title)
+const cooperationSessions = computed(() => {
+  const name = currentAssistantName.value
+  if (!name || !currentChatId.value) return observedSessions.value
+  return observedSessions.value.map(session => session.session_id === currentChatId.value
+    ? { ...session, name, title: name }
+    : session)
+})
+const assistantTaskSessions = computed(() => cooperationSessions.value.filter(
+  (session) => session.session_id !== currentChatId.value && session.parent_session_id == null
+))
+
+const agentPanelRef = ref(null)
 
 // 只在侧栏开始页查询可用操作。读取环境不创建或唤醒 VM。
 const browserViewerAvailable = ref(false)
@@ -643,6 +781,7 @@ watch(
 )
 
 const startPanelSections = computed(() => [
+  ...(slots['assistant-panel'] ? ASSISTANT_SECTIONS : []),
   FILE_TREE_SECTION,
   WORKSPACE_TREE_SECTION,
   ...(browserViewerAvailable.value ? [BROWSER_SECTION] : []),
@@ -686,7 +825,9 @@ const visibleAgentPanelSections = computed(() => {
   )
   const sections = agentPanelSections.value.map((section) => ({
     ...section,
-    title: section.type === 'session' ? sessions.get(section.sessionId)?.title || section.title : section.title,
+    title: section.type === 'session' && section.sessionId === currentChatId.value && currentAssistantName.value
+      ? (inboxTraceTurnId.value ? '事件处理轨迹' : currentAssistantName.value)
+      : section.type === 'session' ? sessions.get(section.sessionId)?.title || section.title : section.title,
     attentionLabel:
       section.type === 'session' ? getSessionAttentionLabel(sessions.get(section.sessionId)) : ''
   }))
@@ -711,7 +852,8 @@ function setCooperationWorkspaceRef(sessionId, workspace) {
 
 /** 待办入口复用标签，并在成员读取当前等待点后定位人工卡片。 */
 async function openCooperationAttention(sessionId) {
-  openCooperationSession(sessionId)
+  if (props.inlineSessionNavigation) await navigateToSession(sessionId)
+  else openCooperationSession(sessionId)
   await nextTick()
   try {
     await cooperationWorkspaceRefs.get(sessionId)?.focusPendingAction()
@@ -729,19 +871,27 @@ const sessionLinkNavigator = createSessionLinkNavigator({
   resolveTarget: (target) => agentApi.getSessionNavigation(target),
   isActive: () => workspaceActive.value,
   openTarget(destination, { restore }) {
+    if (props.inlineSessionNavigation) {
+      openCooperationSession(destination.session_id, destination.name)
+      return
+    }
+    const exactTrace = Boolean(routeTraceTurnId.value && destination.session_id === routeTraceSessionId.value)
     if (
       restore &&
-      (destination.tree_root_session_id !== currentChatId.value || !destination.parent_session_id)
+      (destination.tree_root_session_id !== currentChatId.value || (!destination.parent_session_id && !exactTrace))
     ) {
       throw new Error('会话不属于当前主页面')
     }
     if (destination.tree_root_session_id === currentChatId.value) {
-      if (destination.parent_session_id)
+      if (destination.parent_session_id || exactTrace)
         openCooperationSession(destination.session_id, destination.name)
       else if (isAgentPanelMaximized.value) agentPanelActiveSectionKey.value = 'main-session'
       else hideFilePanel()
     }
   },
+  navigateRoute: (destination) => props.inlineSessionNavigation
+    ? router.replace({ query: { ...router.currentRoute.value.query, session_id: destination.session_id, turn_id: undefined } })
+    : router.push(sessionLinkLocation(destination)),
   onError: (error) => handleChatError(error, 'load')
 })
 watch(
@@ -753,7 +903,19 @@ onUnmounted(() => sessionLinkNavigator.invalidate())
 
 /** 嵌入会话把导航交给根工作区，避免侧栏递归嵌套。 */
 async function navigateToSession(target) {
-  await sessionLinkNavigator.navigate(target)
+  const destination = props.inlineSessionNavigation && typeof target !== 'string' ? target.session_id : target
+  await sessionLinkNavigator.navigate(destination)
+}
+
+/** 处理状态和开始页共用主会话轨迹，成功打开后聚焦对应标签。 */
+async function openMainTrace() {
+  const threadId = currentChatId.value
+  if (!threadId) return
+  if (props.inlineSessionNavigation) await navigateToSession(threadId)
+  else openCooperationSession(threadId)
+  if (!isFilePanelOpen.value || agentPanelActiveSectionKey.value !== `session:${threadId}`) return
+  closeAgentPanelSection(START_SECTION.key)
+  await agentPanelRef.value?.focusActiveTab()
 }
 
 /** 路由恢复先校验成员属于当前根页面，再打开侧栏。 */
@@ -766,23 +928,26 @@ async function openSessionFromRoute(sessionId) {
     }
     return
   }
+  if (props.inlineSessionNavigation && activeAgentPanelSection.value?.sessionId === sessionId && isFilePanelOpen.value) return
   await sessionLinkNavigator.navigate(sessionId, { restore: true })
 }
 
 const openCooperationSession = (sessionId, title) => {
-  if (sessionId === currentChatId.value) {
+  if (!props.inlineSessionNavigation && !effectiveAssistantMode.value && sessionId === currentChatId.value) {
     if (isAgentPanelMaximized.value) agentPanelActiveSectionKey.value = 'main-session'
     return
   }
   const session = cooperationSessions.value.find((item) => item.session_id === sessionId)
   const key = `session:${sessionId}`
+  const fromInbox = assistantPanelOpen.value && document.activeElement?.closest('.assistant-tab-content')
   showSection({
     key,
     type: 'session',
-    title: session?.title || title || session?.name || '协作会话',
+    title: title || session?.title || session?.name || (sessionId === currentChatId.value ? currentAssistantName.value : '') || '会话轨迹',
     sessionId,
     avatarSeed: sessionId
   })
+  if (fromInbox) void agentPanelRef.value?.focusActiveTab()
 }
 
 watch(messageDebugEnabled, (enabled) => {
@@ -833,7 +998,7 @@ const modelMetrics = ref(null)
 const modelMetricsError = ref(false)
 const modelMetricsRefresh = ref(0)
 watch(
-  [workspaceActive, pageVisible, statePanelOpen, currentChatId, modelMetricsRefresh],
+  [workspaceActive, pageVisible, detailsOpen, currentChatId, modelMetricsRefresh],
   async ([active, visible, open, threadId], _, onCleanup) => {
     modelMetrics.value = null
     modelMetricsError.value = false
@@ -855,7 +1020,7 @@ const shouldRefreshStateWhileStreaming = computed(
     workspaceActive.value &&
     Boolean(currentChatId.value) &&
     isStreaming.value &&
-    statePanelOpen.value
+    detailsOpen.value
 )
 const agentPanelFilesystemVisible = computed(
   () =>
@@ -931,9 +1096,8 @@ const startChatMainResizeObserver = () => {
   }
 
   const syncLayoutMetrics = () => {
-    localUIState.chatMainWidth = chatMainRef.value?.clientWidth || window.innerWidth
     localUIState.chatContentWidth =
-      chatContentContainerRef.value?.clientWidth || localUIState.chatMainWidth
+      chatContentContainerRef.value?.clientWidth || window.innerWidth
 
     updateStatePanelPlacement()
   }
@@ -963,6 +1127,8 @@ const startChatMainResizeObserver = () => {
 
 onMounted(() => {
   if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', handleStatePointerdown, true)
+    document.addEventListener('keydown', handleStateKeydown)
     document.addEventListener('visibilitychange', handlePageVisibilityChange)
   }
 
@@ -986,6 +1152,8 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', handleStatePointerdown, true)
+    document.removeEventListener('keydown', handleStateKeydown)
     document.removeEventListener('visibilitychange', handlePageVisibilityChange)
   }
   stopChatMainResizeObserver()
@@ -1019,7 +1187,7 @@ function refreshStatePanel() {
 function handleTerminal(threadId) {
   markThreadFilesChanged(threadId)
   if (workspaceActive.value && pageVisible.value && threadId === currentChatId.value) {
-    if (statePanelOpen.value) modelMetricsRefresh.value++
+    if (detailsOpen.value) modelMetricsRefresh.value++
     void sessionRuntime.fetchAgentState(threadId)
   }
 }
@@ -1029,16 +1197,31 @@ function handleArtifactSaved(threadId) {
   showSection(WORKSPACE_TREE_SECTION)
 }
 
-const toggleStatePanel = async () => {
-  const nextOpen = !statePanelOpen.value
-  statePanelOpen.value = nextOpen
-  if (nextOpen && currentChatId.value && !currentAgentState.value) {
+const toggleStatePanel = async (event, showUsage = false) => {
+  if (entryOpen.value && !showUsage) return closeStatePanel()
+  showingUsage.value = showUsage
+  statePanelOpener = event.currentTarget
+  statePanelOpen.value = true
+  updateStatePanelPlacement()
+  await nextTick()
+  const panel = statePanelRef.value
+  panel?.focus({ preventScroll: true })
+  if (optionsOpen.value) return
+  const body = panel?.querySelector('.state-panel-body')
+  if (showUsage) {
+    const usage = body?.querySelector('.token-usage-section')
+    usage?.scrollIntoView({ block: 'start' })
+  } else if (body) {
+    body.scrollTop = 0
+  }
+  if (currentChatId.value && !currentAgentState.value) {
     await handleAgentStateRefresh()
   }
 }
 
-async function openUsagePanel() {
-  if (!statePanelOpen.value) void toggleStatePanel()
+async function openUsagePanel(event) {
+  if (!detailsOpen.value) void toggleStatePanel(event, true)
+  else statePanelOpener = event.currentTarget
   await nextTick()
   const card = contextUsagePanelRef.value?.usageCard
   const target = card || statePanelRef.value
@@ -1046,9 +1229,21 @@ async function openUsagePanel() {
   card?.scrollIntoView({ block: 'start' })
 }
 
+function closePanelTab(key) {
+  closeAgentPanelSection(key)
+  if (props.inlineSessionNavigation && !isFilePanelOpen.value) closeFilePanel()
+}
+
 function closeFilePanel(restoreFocus = false) {
   sessionLinkNavigator.invalidate()
   hideFilePanel()
+  const { query } = router.currentRoute.value
+  if (props.inlineSessionNavigation && query.session_id) {
+    const remaining = { ...query }
+    delete remaining.session_id
+    delete remaining.turn_id
+    void router.replace({ query: remaining })
+  }
   if (restoreFocus) void nextTick(() => filePanelTriggerRef.value?.focus())
 }
 
@@ -1060,10 +1255,11 @@ const toggleAgentPanel = () => {
     return
   }
 
-  showFilePanel()
+  if (agentPanelSections.value.length) showFilePanel()
+  else showStartPanel()
 }
 
-watch([statePanelOpen, isAgentPanelMaximized], () => {
+watch(isAgentPanelMaximized, () => {
   void nextTick(updateStatePanelPlacement)
 })
 watch(
@@ -1085,8 +1281,25 @@ watch(workspaceActive, (active) => {
 })
 
 defineExpose({
+  assistantPanelOpen,
+  /** 卡片与开始页共用标签，重复打开时切回已有内容。 */
+  openAssistantPanel(key) {
+    const section = [...ASSISTANT_SECTIONS, BROWSER_SECTION].find(tab => tab.key === key)
+    if (!section) return
+    openStartSection(section)
+    void agentPanelRef.value?.focusActiveTab()
+  },
+  statePanelOpen,
+  closeStatePanel,
+  draftLoading: computed(() => mainThread.value?.draftLoading),
+  appendDraftText(text) {
+    if (isAgentPanelMaximized.value) toggleAgentPanelMaximized()
+    if (localUIState.chatContentWidth <= 768) hideFilePanel()
+    return mainThread.value?.appendDraftText(text)
+  },
   selectThreadFromRoute: (threadId) => mainThread.value?.selectThreadFromRoute(threadId),
-  openSessionFromRoute
+  openSessionFromRoute,
+  navigateToSession
 })
 
 watch(
@@ -1104,6 +1317,8 @@ watch(
 </script>
 
 <style lang="less" scoped>
+.assistant-tab-content { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+
 .chat-container {
   display: flex;
   width: 100%;
@@ -1112,7 +1327,8 @@ watch(
 }
 
 .chat {
-  --header-height: 40px;
+  --header-height: var(--session-header-height, 40px);
+  --docked-panel-width: var(--file-panel-width);
 
   position: relative;
   flex: 1;
@@ -1124,31 +1340,12 @@ watch(
   transition: all 0.3s ease;
 
   .chat-header {
-    user-select: none;
-    z-index: 10;
-    height: var(--header-height);
-    min-height: var(--header-height);
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 0 8px;
-    flex-shrink: 0; /* Prevent header from shrinking */
-    transition: padding-right 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    padding-inline-end: var(--session-header-padding-inline, 8px);
+    transition: padding-inline-end .3s cubic-bezier(.4, 0, .2, 1);
 
-    .header__left,
-    .header__right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .switch-icon {
-      color: var(--gray-500);
-      transition: all 0.2s ease;
-    }
-
-    .agent-nav-btn:hover .switch-icon {
-      color: var(--main-500);
+    .agent-nav-btn:focus-visible {
+      outline: 2px solid var(--main-color);
+      outline-offset: -2px;
     }
 
     .session-title {
@@ -1172,7 +1369,7 @@ watch(
     }
   }
 
-  &:not(.has-file-panel) .chat-header.has-active-thread {
+  &:not(.has-file-panel, .has-workspace-navigation) .chat-header.has-active-thread {
     margin-bottom: calc(-1 * var(--header-height));
     background: linear-gradient(
       to bottom,
@@ -1186,13 +1383,13 @@ watch(
     );
     pointer-events: none;
 
-    .header__left,
-    .header__right {
+    :deep(.header__left),
+    :deep(.header__right) {
       pointer-events: auto;
     }
 
-    .header__left:not(:empty),
-    .header__right:not(:empty) {
+    :deep(.header__left:not(:empty)),
+    :deep(.header__right:not(:empty)) {
       background: var(--bg-page);
       border-radius: 8px;
       box-shadow: 0 0 8px 4px var(--bg-page);
@@ -1229,9 +1426,18 @@ watch(
   margin-right: var(--file-panel-width);
 }
 
-.chat-main.has-embedded-state {
+.assistant-mode .chat-content-container.has-file-panel {
   box-sizing: border-box;
-  padding-right: 364px;
+  padding-right: var(--file-panel-width);
+
+  .chat-main {
+    margin-right: 0;
+  }
+}
+
+.chat-content-container.has-embedded-state::after {
+  content: '';
+  flex: 0 0 364px;
 }
 
 .chat.has-maximized-panel .chat-main {
@@ -1276,6 +1482,7 @@ watch(
   top: 0;
   right: 0;
   bottom: 0;
+  width: var(--docked-panel-width);
   z-index: 30;
   display: flex;
   height: auto;
@@ -1451,6 +1658,10 @@ watch(
     min-width: 0;
   }
 
+  .assistant-mode .chat-content-container.has-file-panel {
+    padding-right: 0;
+  }
+
   .side-panel--file {
     top: calc(var(--header-height) + 4px);
   }
@@ -1493,12 +1704,63 @@ watch(
   }
 
   .chat-header {
-    .header__left {
+    :deep(.header__left) {
       .text {
         display: none;
       }
     }
   }
+}
+
+.chat.has-workspace-navigation {
+  .chat-header, .chat-before-content {
+    width: calc(100% - var(--docked-panel-width));
+    transition: width .24s cubic-bezier(.16, 1, .3, 1);
+  }
+
+  .chat-header {
+    padding-inline-end: var(--session-header-padding-inline, 8px);
+  }
+
+  .chat-content-container {
+    box-sizing: border-box;
+    padding-inline-end: var(--docked-panel-width);
+    transition: padding-inline-end .24s cubic-bezier(.16, 1, .3, 1);
+  }
+
+  .side-panel--file {
+    top: 0;
+    max-width: 100%;
+    transform: none;
+  }
+
+  &.is-resizing-file-panel {
+    .chat-header, .chat-before-content, .chat-content-container { transition: none; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat,
+  .chat > .side-panel,
+  .chat > .chat-header,
+  .chat.has-workspace-navigation > :is(.chat-header, .chat-before-content, .chat-content-container) {
+    transition: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .chat.has-workspace-navigation:not(.has-maximized-panel) {
+    --docked-panel-width: min(var(--file-panel-width), max(0px, calc(100% - 128px)));
+  }
+}
+
+@container (max-width: 240px) {
+  .workspace-header .hide-text { display: none; }
+}
+
+@container (max-width: 160px) {
+  .workspace-header :deep(.header__right) { gap: 4px; }
+  .workspace-header .agent-nav-btn { padding-inline: 4px; }
 }
 
 // 智能体选择器的图标对齐
@@ -1525,8 +1787,8 @@ watch(
 <style lang="less">
 .agent-nav-btn {
   display: flex;
-  gap: 5px;
-  padding: 4px 7px;
+  gap: 6px;
+  padding: 4px 8px;
   height: 28px;
   justify-content: center;
   align-items: center;
@@ -1536,12 +1798,19 @@ watch(
   width: auto;
   font-size: 14px;
   line-height: 20px;
-  transition: background-color 0.3s;
   border: none;
   background: transparent;
 
+  @media (prefers-reduced-motion: no-preference) {
+    transition: background-color .16s ease;
+  }
+
   &:hover:not(.is-disabled) {
     background-color: var(--gray-100);
+  }
+
+  &:active:not(.is-disabled) {
+    background-color: var(--gray-150);
   }
 
   &.is-disabled {
@@ -1622,6 +1891,12 @@ watch(
 .state-refresh-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
+}
+
+.state-refresh-btn:focus-visible { outline: 2px solid var(--main-color); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  .state-refresh-btn, .agent-switcher-btn { transition: none; }
+  .state-refresh-btn .is-spinning { animation: none; opacity: .6; }
 }
 
 @media (hover: none) {

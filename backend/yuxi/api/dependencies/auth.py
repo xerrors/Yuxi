@@ -11,6 +11,7 @@ from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.identity.services.public_auth import verify_api_key
 from yuxi.modules.knowledge.mcp import KNOWLEDGE_MCP_PATH
 from yuxi.shared.datetime import utc_now
+from yuxi.shared.errors import PermissionDeniedError
 
 KNOWLEDGE_TOOL_PATHS = frozenset(
     f"/api/v1/knowledge/tools/{name}"
@@ -90,7 +91,6 @@ async def get_current_user(
     if payload.get("oidc_sid"):
         from yuxi.modules.identity.oidc import get_oidc_config
         from yuxi.modules.identity.repositories.oidc import OIDCRepository
-        from yuxi.shared.errors import PermissionDeniedError
 
         try:
             oidc_config = get_oidc_config()
@@ -128,6 +128,17 @@ async def get_required_user(user: User | None = Depends(get_current_user)):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="当前用户未绑定部门",
         )
+    return user
+
+
+async def require_personal_user(
+    request: HTTPConnection,
+    user: User = Depends(get_required_user),
+    end_user_id: str | None = Header(default=None, alias="X-End-User-Id"),
+) -> User:
+    """排除 App 凭据和端用户标识，保留产品 JWT 与本人 Key 的作用域。"""
+    if getattr(request.state, "app_id", None) is not None or end_user_id is not None:
+        raise PermissionDeniedError("请使用本人身份访问此功能")
     return user
 
 

@@ -2,13 +2,13 @@ import { agentApi } from '@/apis'
 
 /** 将回答或审批提交给用户操作的持久等待点。 */
 export async function resumeSessionWaitpoint({
-  threadId, turnId, runId, waitpointId, kind, actionRequests, answer, isCurrent
+  threadId, turnId, runId, waitpointId, kind, actionRequests, answer, isCurrent, sessionApi = agentApi
 }) {
   if (!threadId || !turnId || !runId || !waitpointId) {
     throw new Error('当前线程没有等待中的 Turn')
   }
   const callIds = actionRequests?.map((call) => call.call_id) || []
-  const turn = await agentApi.getThreadTurn(threadId, turnId)
+  const turn = await sessionApi.getThreadTurn(threadId, turnId)
   const waitpoint = turn.yuxi?.waitpoint
   if (
     !isCurrent() ||
@@ -55,7 +55,7 @@ export async function resumeSessionWaitpoint({
       }))
     }
   }
-  const accepted = await agentApi.resumeThreadTurn(threadId, {
+  const accepted = await sessionApi.resumeThreadTurn(threadId, {
     turn_id: turnId,
     waitpoint_id: waitpointId,
     response,

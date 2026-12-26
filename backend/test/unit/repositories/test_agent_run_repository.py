@@ -3,19 +3,19 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-
-from test.support.sqlite import create_utc_sqlite_engine
 import pytest_asyncio
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
-from yuxi.modules.agents.models.turns import AgentTurn
+from test.support.sqlite import create_utc_sqlite_engine
 from yuxi.infrastructure.postgres.base import Base
 from yuxi.infrastructure.postgres.models import load_models
-from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.messages import Message
+from yuxi.modules.agents.models.runs import AgentRun, AgentRunAttempt
+from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.runs import AgentRunRepository
+from yuxi.modules.channels.models import ChannelDelivery
 from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
@@ -353,20 +353,20 @@ async def _seed_thread_run(db, *, thread_id: str, run_id: str, status: str, run_
     return run
 
 
-async def test_get_latest_top_level_runs_for_threads_picks_latest_chat_resume(session):
+async def test_get_latest_unread_candidate_runs_for_threads_picks_latest_chat_resume(session):
     await _seed_thread_run(session, thread_id="t1", run_id="t1-old", status="completed")
     await _seed_thread_run(session, thread_id="t1", run_id="t1-running", status="running")
     await _seed_thread_run(session, thread_id="t2", run_id="t2-sub", status="running", run_type="chat")
     await _seed_thread_run(session, thread_id="t2", run_id="t2-done", status="completed")
     await session.commit()
 
-    result = await AgentRunRepository(session).get_latest_top_level_runs_for_threads("user-1", ["t1", "t2"])
+    result = await AgentRunRepository(session).get_latest_unread_candidate_runs_for_threads("user-1", ["t1", "t2"])
 
     assert result["t1"] == ("t1-running", "running")
     assert result["t2"] == ("t2-done", "completed")
 
 
-async def test_get_latest_top_level_runs_for_threads_scopes_by_user(session):
+async def test_get_latest_unread_candidate_runs_for_threads_scopes_by_user(session):
     await _seed_thread_run(session, thread_id="t1", run_id="t1-done", status="completed")
     session.add(AgentTurn(id="turn-other", thread_id="t1", uid="user-2", status="running"))
     session.add(
@@ -384,13 +384,13 @@ async def test_get_latest_top_level_runs_for_threads_scopes_by_user(session):
     )
     await session.commit()
 
-    result = await AgentRunRepository(session).get_latest_top_level_runs_for_threads("user-1", ["t1"])
+    result = await AgentRunRepository(session).get_latest_unread_candidate_runs_for_threads("user-1", ["t1"])
 
     assert result["t1"] == ("t1-done", "completed")
 
 
-async def test_get_latest_top_level_runs_for_threads_empty_input(session):
-    result = await AgentRunRepository(session).get_latest_top_level_runs_for_threads("user-1", [])
+async def test_get_latest_unread_candidate_runs_for_threads_empty_input(session):
+    result = await AgentRunRepository(session).get_latest_unread_candidate_runs_for_threads("user-1", [])
     assert result == {}
 
 
@@ -929,3 +929,60 @@ async def test_lock_memory_write_requires_current_top_level_lease_owner(session)
             thread_id="attempt-thread",
             now=now + timedelta(seconds=2),
         )
+
+
+async def _published_send(db, run, output):
+    """构造一条有发件登记的公开回复，允许模拟损坏的历史结果。"""
+    item = {"type": "function_call_output", "status": "completed", "call_id": "notify", "output": output}
+    message = Message(
+        session_record_id=1,
+        run_id=run.id,
+        turn_id=run.turn_id,
+        role="tool",
+        message_type="tool_audit",
+        operation_id="notify",
+        execution_status="completed",
+        content="",
+        extra_metadata={"tool_name": "send", "public_items": {"output": item}},
+    )
+    db.add(message)
+    await db.flush()
+    db.add(ChannelDelivery(message_id=message.id, source="background", target="web", status="sent"))
+
+
+@pytest.mark.parametrize(
+    "source,channel,external_id",
+    [
+        ("assistant_wakeup", "internal", "wake-1"),
+        ("assistant_inbox", "inbox", "inbox-1"),
+        ("public_api", "web", None),
+        ("scheduled_agent", "worker", "schedule-1"),
+        ("cooperation", "internal", None),
+    ],
+)
+@pytest.mark.parametrize("status,notified", [("completed", False), ("completed", True), ("failed", False)])
+async def test_only_silent_successful_background_runs_are_excluded_from_unread(session, source, channel, external_id, status, notified):
+    """普通消息、失败与成功的显式交付保持未读；后台静默成功没有未读。"""
+    run = await _seed_thread_run(session, thread_id="inbox-unread", run_id="background-run", status=status)
+    run.source, run.channel, run.external_id = source, channel, external_id
+    if notified:
+        await _published_send(session, run, {"content": "交付"})
+    await session.commit()
+    result = await AgentRunRepository(session).get_latest_unread_candidate_runs_for_threads("user-1", [run.thread_id])
+    if source in {"assistant_wakeup", "assistant_inbox"} and status == "completed" and not notified:
+        assert result == {}
+    else:
+        assert result[run.thread_id] == (run.id, status)
+
+
+async def test_invalid_newer_delivery_preserves_previous_unread_candidate(session):
+    """最新后台交付损坏时仍应找到较早的有效未读 Run。"""
+    original = await _seed_thread_run(session, thread_id="inbox-unread", run_id="original", status="completed")
+    latest = await _seed_thread_run(session, thread_id=original.thread_id, run_id="latest", status="completed")
+    latest.source, latest.channel, latest.external_id = "assistant_inbox", "inbox", "inbox-1"
+    await _published_send(session, latest, "invalid json")
+    await session.commit()
+
+    found = await AgentRunRepository(session).get_latest_unread_candidate_runs_for_threads("user-1", [latest.thread_id])
+
+    assert found == {original.thread_id: (original.id, "completed")}

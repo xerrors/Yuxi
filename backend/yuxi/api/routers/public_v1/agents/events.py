@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db
+from yuxi.api.routers.public_v1.agents.assistant import assistant_session_router
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS, SSE_RESPONSE
 from yuxi.api.routers.public_v1.agents.schemas import (
@@ -58,7 +59,29 @@ async def submit_public_event(
     return event_receipt(result)
 
 
-async def submit_thread_event(*, db: AsyncSession, scope: ActorScope, thread_id: str, event: ThreadEvent, idempotency_key: str) -> dict:
+@assistant_session_router.post("/sessions/{session_id}/events", status_code=202, summary="提交消息或控制事件", response_model=EventAccepted)
+async def submit_assistant_event(
+    session_id: str,
+    payload: SessionEventCreate,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    context: PublicAgentContext = Depends(require_public_context),
+    db: AsyncSession = Depends(get_db),
+):
+    """本人助理沿用会话协议，只由已验证的访问身份确定来源。"""
+    result = await submit_thread_event(
+        db=db,
+        scope=context.scope,
+        thread_id=session_id,
+        event=payload.events[0],
+        idempotency_key=idempotency_key,
+        channel="web" if context.scope.api_key_id is None else "api",
+    )
+    return event_receipt(result)
+
+
+async def submit_thread_event(
+    *, db: AsyncSession, scope: ActorScope, thread_id: str, event: ThreadEvent, idempotency_key: str, channel: str = "api"
+) -> dict:
     """把已规范化事件交给唯一的生命周期用例。"""
     if isinstance(event, TreeControlEvent):
         from yuxi.modules.agents.services.cooperation import control_tree
@@ -76,6 +99,7 @@ async def submit_thread_event(*, db: AsyncSession, scope: ActorScope, thread_id:
             scope=scope,
             thread_id=thread_id,
             idempotency_key=idempotency_key,
+            channel=channel,
             mode=event.yuxi.mode,
             messages=input_messages_to_domain(event.input),
             attachment_file_ids=event.yuxi.attachment_file_ids,
@@ -112,6 +136,12 @@ async def submit_thread_event(*, db: AsyncSession, scope: ActorScope, thread_id:
 
 
 @router.get(
+    "/sessions/{session_id}/events",
+    summary="订阅会话事件",
+    response_class=StreamingResponse,
+    responses={200: SSE_RESPONSE},
+)
+@assistant_session_router.get(
     "/sessions/{session_id}/events",
     summary="订阅会话事件",
     response_class=StreamingResponse,

@@ -6,9 +6,11 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db
+from yuxi.api.routers.public_v1.agents.assistant import assistant_session_router
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import (
+    ConversationList,
     EventAccepted,
     InputResponse,
     ItemList,
@@ -22,6 +24,7 @@ from yuxi.modules.agents.services.public_items import list_session_items
 from yuxi.modules.agents.services.public_resources import event_receipt
 from yuxi.modules.agents.services.runs import get_run_snapshot
 from yuxi.modules.agents.services.turns import get_turn_snapshot, list_turn_page
+from yuxi.modules.assistant.services.conversation import list_assistant_conversation
 
 router = APIRouter(dependencies=[Depends(require_public_context)], responses=PUBLIC_ERRORS)
 
@@ -49,7 +52,37 @@ async def list_public_session_items(
     return await list_session_items(db=db, scope=context.scope, thread_id=session_id, after=after, limit=limit, order=order)
 
 
+@assistant_session_router.get(
+    "/sessions/{session_id}/conversation",
+    summary="分页读取助理主聊天",
+    response_model=ConversationList,
+    responses={400: {"model": PublicError, "description": "after 不是当前助理对话的来源消息。"}},
+)
+async def list_public_assistant_conversation(
+    session_id: str,
+    after: str | None = Query(default=None, description="上一页 last_id，即来源消息 ID；读取所选排序下其后的消息。"),
+    limit: int = Query(default=20, ge=1, le=100, description="每页最多来源消息数量。一条消息展开的气泡留在同一页。"),
+    order: Literal["asc", "desc"] = Query(default="desc", description="来源消息顺序；desc 为最新优先。"),
+    context: PublicAgentContext = Depends(require_public_context),
+    db: AsyncSession = Depends(get_db),
+):
+    """读取助理主聊天的用户消息、成功交付和新建会话入口。
+
+    只适用于助理主会话。内部唤醒、收件、未交付正文和其他工具不在结果中。
+    用 last_id 作为下一页 after。完整轨迹继续读取 items。
+    """
+    return await list_assistant_conversation(
+        db=db,
+        scope=context.scope,
+        thread_id=session_id,
+        after=after,
+        limit=limit,
+        order=order,
+    )
+
+
 @router.get("/sessions/{session_id}/receipt", summary="按幂等键恢复接收回执", response_model=EventAccepted)
+@assistant_session_router.get("/sessions/{session_id}/receipt", summary="按幂等键恢复接收回执", response_model=EventAccepted)
 async def retrieve_public_receipt(
     session_id: str,
     idempotency_key: str = Query(min_length=1, description="原请求的 Idempotency-Key；不存在返回 404，可重放原请求。"),
@@ -61,6 +94,7 @@ async def retrieve_public_receipt(
 
 
 @router.get("/sessions/{session_id}/turns", summary="分页读取轮次", response_model=TurnList)
+@assistant_session_router.get("/sessions/{session_id}/turns", summary="分页读取轮次", response_model=TurnList)
 async def list_public_turns(
     session_id: str,
     after: str | None = Query(default=None, description="上一页 last_id；必须属于当前 Session。"),
@@ -95,6 +129,7 @@ async def retrieve_public_run(
 
 
 @router.get("/sessions/{session_id}/inputs/{input_id}", summary="读取输入消费归属", response_model=InputResponse)
+@assistant_session_router.get("/sessions/{session_id}/inputs/{input_id}", summary="读取输入消费归属", response_model=InputResponse)
 async def retrieve_public_input(
     session_id: str,
     input_id: str,
@@ -106,6 +141,7 @@ async def retrieve_public_input(
 
 
 @router.get("/sessions/{session_id}/turns/{turn_id}", summary="读取本轮状态与最终结果", response_model=TurnResponse)
+@assistant_session_router.get("/sessions/{session_id}/turns/{turn_id}", summary="读取本轮状态与最终结果", response_model=TurnResponse)
 async def retrieve_public_turn(
     session_id: str,
     turn_id: str,

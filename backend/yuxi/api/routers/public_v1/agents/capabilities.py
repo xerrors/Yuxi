@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db
 from yuxi.api.responses.files import render_file_result
+from yuxi.api.routers.public_v1.agents.assistant import assistant_session_router
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS
 from yuxi.api.routers.public_v1.agents.schemas import FileResponse
@@ -122,6 +123,7 @@ async def compress_thread_context(
 
 
 @router.get("/sessions/{session_id}/attachments")
+@assistant_session_router.get("/sessions/{session_id}/attachments")
 async def list_thread_attachments(
     session_id: str,
     context: PublicAgentContext = Depends(require_public_context),
@@ -169,6 +171,7 @@ async def save_thread_artifact(
 
 
 @router.get("/sessions/{session_id}/artifacts/{path:path}")
+@assistant_session_router.get("/sessions/{session_id}/artifacts/{path:path}")
 async def retrieve_thread_artifact(
     session_id: str,
     path: str,

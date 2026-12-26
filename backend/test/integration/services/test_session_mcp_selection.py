@@ -76,6 +76,8 @@ async def test_connector_directory_projects_runtime_availability_with_knowledge_
             db.add(
                 MCPServer(
                     slug=slug,
+                    # 内置连接按发布身份入库，运行时能力开关不改变目录归属。
+                    code_owned=slug == "knowledge",
                     name=slug,
                     transport="streamable_http",
                     url="https://example.com/mcp",

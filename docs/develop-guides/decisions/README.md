@@ -4,6 +4,8 @@
 
 ## 近期已实施的决策
 
+- [站内信只按明确回复归组](./implemented/2026-12-26-assistant-mail-threads.md) 说明如何核对往来、保留同名旧信并隔离双方各自的处理记录。
+- [个人助理分别核实工作、回复和工作笔记](./implemented/2026-12-25-assistant-simplification.md) 说明飞书延迟时怎样继续办理、站内信为何只展示原件，以及如何保留用户手改的决定。
 - [每条观看连接固定一种权限](./implemented/2026-12-16-cube-viewer.md) 说明切换时为什么要重连，以及输入和画面分别如何回收。
 - [分开维护 aBridge 业务和智能体插件](./implemented/2026-12-15-plugin-organization.md) 说明个人浏览器如何授权、在使用时唤醒，以及设备页如何独立查询已授权设备。
 

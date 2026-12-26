@@ -109,9 +109,10 @@ async def save_messages_from_langgraph_state(
                         tool_call_id=tool_call_id,
                         reason=tool_result_text(msg_dict.get("content")),
                     )
-                    from yuxi.modules.agents.repositories.public_items import PublicItemRepository
+                    from yuxi.modules.agents.services.public_items import publish_public_item
 
-                    await PublicItemRepository(db).save(
+                    await publish_public_item(
+                        db,
                         run_id=run_id,
                         worker_id=worker_id,
                         operation_id=tool_call_id,
@@ -340,11 +341,12 @@ async def _reconcile_tool_error_from_state(
         duration_ms=None,
         finished_sequence=None,
     )
-    from yuxi.modules.agents.repositories.public_items import PublicItemRepository
+    from yuxi.modules.agents.services.public_items import publish_public_item
     from yuxi.modules.agents.tool_results import normalize_tool_result
 
     result = normalize_tool_result(output)
-    await PublicItemRepository(db).save(
+    await publish_public_item(
+        db,
         run_id=run_id,
         worker_id=worker_id,
         operation_id=tool_call_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from datetime import datetime, timedelta
@@ -18,7 +19,7 @@ from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay, tool_idempotency_key
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
-from yuxi.modules.agents.repositories.definitions import AgentRepository
+from yuxi.modules.agents.repositories.definitions import DEFAULT_AGENT_SLUG, AgentRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
@@ -29,18 +30,21 @@ from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.directory import list_public_agents
 from yuxi.modules.agents.services.input_config import resolve_agent_context_snapshot
 from yuxi.modules.agents.services.inputs import accept_locked
-from yuxi.modules.agents.services.message_origins import navigation_target
+from yuxi.modules.agents.services.message_origins import navigation_targets
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
 from yuxi.modules.agents.services.run_creation import create_resume_run, steer_api_key_id
 from yuxi.modules.agents.services.run_lifecycle import lock_ready_steer, settle_waiting_cancel
 from yuxi.modules.agents.services.scheduler import deliver, dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
+from yuxi.modules.agents.services.cooperation_policy import CooperationDelegation, DefaultCooperationDelegation
 from yuxi.modules.agents.services.thread_history import task_result
 from yuxi.modules.agents.services.turns import cancel_locked_turn, require_running_session
 from yuxi.modules.identity.models import User
 from yuxi.modules.system.options import system_options
+from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.repositories.projects import ProjectRepository
 from yuxi.modules.workspace.services.bindings import ensure_session_workdir_available, session_workdir_is_available
+from yuxi.modules.workspace.services.projects import create_implicit_project, materialize_implicit_project
 from yuxi.shared.datetime import format_utc_datetime, utc_now
 from yuxi.shared.errors import InvalidOperationError, ResourceNotFoundError, StateConflictError
 
@@ -57,8 +61,39 @@ class SessionCooperationService:
         self.config_snapshot = config_snapshot
         self.repo = CooperationRepository(db)
 
-    async def create_session(self, *, title: str, description: str, call_id: str, agent_id: str | None = None, mode: str = "child") -> dict:
-        """创建直属成员或继承当前项目的独立顶层会话。"""
+    async def create_task(
+        self,
+        *,
+        name: str,
+        description: str,
+        call_id: str,
+        agent_id: str | None = None,
+        delegation: CooperationDelegation | None = None,
+    ) -> dict:
+        """委派独立任务：默认普通 Agent，创建自己的 Project，不继承调用方配置。"""
+        result = await self.create_session(
+            title=name,
+            description=description,
+            call_id=call_id,
+            agent_id=DEFAULT_AGENT_SLUG if agent_id is None else agent_id,
+            mode="root",
+            new_project=True,
+            delegation=delegation,
+        )
+        return {**result, "session_id": result["thread_id"]}
+
+    async def create_session(
+        self,
+        *,
+        title: str,
+        description: str,
+        call_id: str,
+        agent_id: str | None = None,
+        mode: str = "child",
+        new_project: bool = False,
+        delegation: CooperationDelegation | None = None,
+    ) -> dict:
+        """创建协作成员或独立会话，统一拥有授权、锁、幂等和输入派发。"""
         if mode not in {"child", "root"}:
             raise ValueError("创建模式必须是 child 或 root")
         title = title.strip()
@@ -75,12 +110,14 @@ class SessionCooperationService:
         agent = await AgentRepository(self.db).get_visible_by_slug(slug=selected_agent_id, user=user, for_key_share=True)
         if agent is None:
             raise ValueError("Agent 不存在或无权限运行")
+        await self._validate_target(run, agent)
         project = await ProjectRepository(self.db).lock_active_for_user(caller.project_id, self.uid)
         if project is None:
             raise ValueError("Project 已不可访问")
         caller = await SessionRepository(self.db).lock_session_by_thread_id(caller.thread_id)
         await self.caller()
         child = await self.db.scalar(select(Session).where(Session.thread_id == child_id))
+        created_project = None
         if child is None:
             maximum = (await system_options.get(self.db))["max_cooperation_depth"]
             depth = await self.repo.child_depth(caller) if mode == "child" else 0
@@ -94,11 +131,13 @@ class SessionCooperationService:
             else:
                 snapshot = await resolve_agent_context_snapshot(
                     None,
-                    run_snapshot["tool_approval_mode"],
+                    await self._approval_mode(run, agent),
                     agent,
                     get_agent_backend(agent.backend_id),
                     self.db,
                 )
+            if new_project:
+                created_project = project = await create_implicit_project(uid=run.uid, db=self.db)
             child = Session(
                 thread_id=child_id,
                 tree_root_thread_id=caller.tree_root_thread_id if mode == "child" else child_id,
@@ -107,7 +146,7 @@ class SessionCooperationService:
                 agent_id=selected_agent_id,
                 uid=run.uid,
                 app_id=run.app_id,
-                project_id=caller.project_id,
+                project_id=project.id,
                 title=title,
                 status="active",
                 config_snapshot=copy.deepcopy(snapshot),
@@ -119,29 +158,64 @@ class SessionCooperationService:
             raise ValueError("幂等创建请求的模式或 Agent 已变化")
         # 标题可由用户修改，重放时用首次创建的请求指纹核对参数。
         intent = control_intent_hash("create_session", title, description, mode, selected_agent_id)
-        payload = await self._accept(target=child, content=description, mode="follow_up", call_id=call_id, intent=intent)
-        return {"title": child.title, **payload}
+        payload = await self._accept(
+            target=child,
+            content=description,
+            mode="follow_up",
+            call_id=call_id,
+            intent=intent,
+            created_project=created_project,
+            delegation=delegation,
+        )
+        return {"title": child.title, "project_id": child.project_id, **payload} if new_project else {"title": child.title, **payload}
 
-    async def send_message(self, *, thread_id: str, content: str, call_id: str, mode: Literal["steer", "follow_up"] = "steer") -> dict:
+    async def send_message(
+        self,
+        *,
+        thread_id: str,
+        content: str,
+        call_id: str,
+        mode: Literal["steer", "follow_up"] = "steer",
+        delegation: CooperationDelegation | None = None,
+    ) -> dict:
         """将定向消息作为授权会话的输入，按引导或排队方式投递。"""
         if not content.strip() or len(content) > 100000:
             raise ValueError("协作消息不能为空且不能超过 100000 字符")
         if mode not in {"steer", "follow_up"}:
             raise ValueError("协作消息的 mode 必须是 steer 或 follow_up")
-        _, caller = await self.caller()
+        run, caller = await self.caller()
         member = await self.require_target(caller, thread_id)
         agent = await AgentRepository(self.db).get_by_slug(member.agent_id, for_key_share=True)
         if agent is None:
             raise ValueError("Agent 已删除")
-        return await self._accept(target=member, content=content, mode=mode, call_id=call_id, intent=control_intent_hash(mode, content))
+        await self._validate_target(run, agent)
+        return await self._accept(
+            target=member,
+            content=content,
+            mode=mode,
+            call_id=call_id,
+            intent=control_intent_hash(mode, content),
+            delegation=delegation,
+        )
 
-    async def list_sessions(self, *, scope: Literal["project", "all"] = "project", offset: int = 0) -> dict:
-        """默认返回当前项目目录，历史会话按十条分页。"""
-        if scope not in {"project", "all"}:
-            raise ValueError("会话查询范围必须是 project 或 all")
+    async def get_result(self, *, input_id: str | None = None, turn_id: str | None = None) -> dict:
+        """读取精确提交或轮次的结果，不随下一轮工作改变。"""
+        if bool(input_id) == bool(turn_id):
+            raise ValueError("必须且只能提供 input_id 或 turn_id")
+        _, caller = await self.caller()
+        results = await read_task_results(self.db, caller, input_ids=[input_id] if input_id else None, turn_id=turn_id)
+        return results[0]
+
+    async def list_sessions(self, *, scope: Literal["project", "all", "delegated"] = "project", offset: int = 0) -> dict:
+        """读取项目、历史或本人委派树，范围由当前执行会话确定。"""
+        if scope not in {"project", "all", "delegated"}:
+            raise ValueError("会话查询范围必须是 project、all 或 delegated")
         if offset < 0:
             raise ValueError("offset 不能为负数")
         _, caller = await self.caller()
+        if scope == "delegated":
+            snapshot = await tree_snapshot(self.db, caller, delegated=True)
+            return {"scope": scope, **snapshot}
         rows = await self.repo.directory(caller, all_projects=scope == "all", offset=offset)
         return {
             "scope": scope,
@@ -206,13 +280,33 @@ class SessionCooperationService:
         if target_turn is None:
             raise ResourceNotFoundError("Turn 不存在")
         # 双向取消按相同 Run 顺序领取，避免各持来源 Run 后等待对方。
-        run = await self._lock_source_run(member, target_turn.current_run_id)
+        run = await self.lock_source_run(member, target_turn.current_run_id)
         key = tool_idempotency_key(f"cooperation:{run.turn_id}:{call_id}")
         existing = await self.repo.lock_tool_receipt(run, member, key)
         receipt = await cancel_locked_turn(
             db=self.db, agent_session=member, turn=target_turn, requested_turn_id=turn_id, idempotency_key=key, existing=existing
         )
         return {"thread_id": receipt["thread_id"], "turn_id": receipt["turn_id"], "status": receipt["status"]}
+
+    async def _source_backend(self, run: AgentRun):
+        """读取来源 Run 的后端扩展，普通后端返回通用默认行为。"""
+        backend_id = ((run.manifest or {}).get("agent") or {}).get("backend_id")
+        if not backend_id:
+            return None
+        return get_agent_backend(backend_id)
+
+    async def _validate_target(self, run: AgentRun, target) -> None:
+        """让来源后端核对其特有的委派边界。"""
+        backend = await self._source_backend(run)
+        if backend is not None:
+            await backend.validate_cooperation_target(db=self.db, run=run, target=target)
+
+    async def _approval_mode(self, run: AgentRun, target) -> str | None:
+        """读取来源后端为新会话选择的审批模式。"""
+        backend = await self._source_backend(run)
+        if backend is None:
+            return None
+        return await backend.cooperation_approval_mode(db=self.db, run=run, target=target)
 
     async def caller(self) -> tuple[AgentRun, Session]:
         """核验当前协作调用的执行身份。"""
@@ -225,27 +319,41 @@ class SessionCooperationService:
             raise ValueError("目标 Session 不存在或不属于当前用户与 APP 授权范围")
         return member
 
-    async def _accept(self, *, target: Session, content: str, mode: Literal["steer", "follow_up"], call_id: str, intent: str) -> dict:
+    async def _accept(
+        self,
+        *,
+        target: Session,
+        content: str,
+        mode: Literal["steer", "follow_up"],
+        call_id: str,
+        intent: str,
+        created_project: Project | None = None,
+        delegation: CooperationDelegation | None = None,
+    ) -> dict:
         """复用 Input/Receipt 接收，不为排队输入提前创建 Turn。"""
         target = await SessionRepository(self.db).lock_session_by_thread_id(target.thread_id)
 
-        run = await self._lock_source_run(target)
+        run = await self.lock_source_run(target)
         if target.tree_root_thread_id != run.runtime_scope_id and await self.repo.is_tree_stopped(target.tree_root_thread_id):
             raise StateConflictError("协作树已停止，不能提交新工作")
 
+        delegation = delegation or DefaultCooperationDelegation()
+        accepted_intent = delegation.intent_hash(intent, mode=mode)
         key = tool_idempotency_key(f"cooperation:{run.turn_id}:{call_id}")
         existing = await self.repo.lock_tool_receipt(run, target, key)
         if existing is not None:
-            require_receipt_replay(existing, "agent.session.input.message", intent)
-            return {"thread_id": existing.thread_id, "input_id": existing.input_id}
-        await ensure_session_workdir_available(agent_session=target, uid=run.uid, db=self.db)
+            return await delegation.replay(self.db, run, existing, intent=intent, accepted_intent=accepted_intent)
+
+        content, delivery = await delegation.prepare(self.db, run, target, content, creating=created_project is not None)
+        if created_project is None:
+            await ensure_session_workdir_available(agent_session=target, uid=run.uid, db=self.db)
         receipt = await accept_locked(
             db=self.db,
             scope=ActorScope(uid=run.uid, app_id=run.app_id, api_key_id=run.api_key_id),
             agent_session=target,
             idempotency_key=key,
             event_type="agent.session.input.message",
-            intent_hash=intent,
+            intent_hash=accepted_intent,
             mode=mode,
             messages=[build_chat_input_message(content).with_metadata({"cooperation_sender_thread_id": run.thread_id})],
             model_spec=None,
@@ -255,11 +363,14 @@ class SessionCooperationService:
             external_id=None,
             origin_metadata={"created_by_run_id": run.id, "cooperation_dispatch": mode == "follow_up"},
         )
+        payload = await delegation.accepted(self.db, run, receipt, delivery)
+        if created_project is not None:
+            await asyncio.to_thread(materialize_implicit_project, created_project)
         await self.db.commit()
         await dispatch_next_input(uid=run.uid, agent_slug=target.agent_id, thread_id=target.thread_id)
-        return {"thread_id": receipt.thread_id, "input_id": receipt.input_id}
+        return payload
 
-    async def _lock_source_run(self, target: Session, target_run_id: str | None = None) -> AgentRun:
+    async def lock_source_run(self, target: Session | None = None, target_run_id: str | None = None) -> AgentRun:
         """按稳定顺序锁定工具涉及的 Run，将来源身份保护到副作用事务提交。"""
         repo = AgentRunRepository(self.db)
         source = None
@@ -268,7 +379,7 @@ class SessionCooperationService:
             if run_id == self.run_id:
                 source = run
         # 同树停止会先锁住目标会话。跨树时按 Run → 树的顺序保护来源，直到副作用提交。
-        if source is not None and source.runtime_scope_id != target.tree_root_thread_id:
+        if source is not None and (target is None or source.runtime_scope_id != target.tree_root_thread_id):
             await self.repo.lock_tree(source.runtime_scope_id)
         if source is None or not source.has_running_lease(self.worker_id):
             raise StateConflictError("协作来源 Run 已失效，不能执行工具副作用")
@@ -288,20 +399,22 @@ def session_identity(member: Session) -> dict:
     }
 
 
-async def tree_snapshot(db, caller: Session) -> dict:
+async def tree_snapshot(db, caller: Session, *, delegated: bool = False, active_only: bool = False) -> dict:
     """公开接口保留原有导航字段。路径仅供旧客户端展示，业务寻址只用会话 ID。"""
-    rows = await CooperationRepository(db).summary(caller)
+    rows = await CooperationRepository(db).summary(caller, delegated=delegated, active_only=active_only)
+    targets = await navigation_targets(db, scope=ActorScope(uid=caller.uid, app_id=caller.app_id), members=(member for member, *_ in rows))
     sessions = []
     paths = {}
     for member, turn, run_status, pending in rows:
-        target = navigation_target(member)
+        target = targets[member.thread_id]
         # 成员按先序排列，标题中的斜杠不能让旧客户端多算一层。
         label = target["name"].replace("%", "%25").replace("/", "%2F")
-        path = f"{paths[member.parent_thread_id]}/{label}" if member.parent_thread_id else "/root"
+        path = f"{paths[member.parent_thread_id]}/{label}" if member.parent_thread_id in paths else "/root"
         paths[member.thread_id] = path
         sessions.append(
             {
                 **target,
+                **({"project_id": member.project_id} if delegated else {}),
                 "thread_id": member.thread_id,
                 "path": path,
                 "title": member.title,
@@ -324,6 +437,49 @@ async def get_cooperation_summary(*, db, scope: ActorScope, thread_id: str) -> d
 
     caller = await require_thread(db=db, scope=scope, thread_id=thread_id)
     return await tree_snapshot(db, caller)
+
+
+async def read_task_results(db, caller: Session, *, input_ids: list[str] | None = None, turn_id: str | None = None) -> list[dict]:
+    """从精确任务事实与同一查询快照回读正文。"""
+    return await _read_tasks(db, caller, input_ids=input_ids, turn_id=turn_id, include_output=True)
+
+
+async def read_task_states(db, caller: Session, *, input_ids: list[str]) -> list[dict]:
+    """只读取唤醒条件需要的精确任务状态，不加载输入、运行或结果正文。"""
+    return await _read_tasks(db, caller, input_ids=input_ids, include_output=False)
+
+
+async def _read_tasks(db, caller: Session, *, input_ids: list[str] | None, include_output: bool, turn_id: str | None = None) -> list[dict]:
+    """共享授权、结果归属、终态和请求顺序，正文是否读取由调用用例决定。"""
+    rows = await CooperationRepository(db).task_rows(caller, input_ids=input_ids, turn_id=turn_id, include_output=include_output)
+    if not rows or (input_ids is not None and {row.input_id for row in rows} != set(input_ids)):
+        raise ValueError("任务不存在或不属于当前用户与 APP 授权范围")
+    results = []
+    for row in rows:
+        if row.message_id is not None and (
+            row.message_turn_id != row.turn_id or row.message_run_id != row.run_id or row.message_session_record_id != row.session_record_id
+        ):
+            raise ValueError("协作结果消息的 Turn/Run 归属不一致")
+        status = row.turn_status if row.turn_id else row.input_status
+        result = {
+            "session_id": row.session_id,
+            "input_id": row.input_id,
+            "input_status": row.input_status,
+            "turn_id": row.turn_id,
+            "status": status,
+            "terminal": status in {"completed", "failed", "cancelled"},
+            "current_run_id": row.current_run_id,
+            "result_run_id": row.result_run_id,
+        }
+        if include_output:
+            result["output"] = row.output
+            result["waitpoint"] = row.waitpoint if status == "waiting" else None
+        result["error"] = {"type": row.error_type, "message": row.error_message} if row.error_type else None
+        results.append(result)
+    if input_ids is not None:
+        by_input = {result["input_id"]: result for result in results}
+        return [by_input[input_id] for input_id in dict.fromkeys(input_ids)]
+    return results
 
 
 async def recover_cooperation_waits() -> None:
@@ -392,7 +548,8 @@ async def recover_cooperation_wait(turn_id: str) -> None:
         if await repo.is_tree_stopped(member.tree_root_thread_id):
             return
         waits = turn.waitpoint["waits"]
-        input_batch = await lock_ready_steer(db, agent_session=member, turn=turn)
+        previous = await db.get(AgentRun, turn.current_run_id)
+        input_batch = await lock_ready_steer(db, agent_session=member, turn=turn, current_run=previous)
         message_reason = None
         if input_batch:
             message_reason = "user_message" if any(item.source != "cooperation" for item in input_batch) else "session_message"
@@ -405,7 +562,6 @@ async def recover_cooperation_wait(turn_id: str) -> None:
                 response[entry["interrupt_id"]] = value
         if not response or not await session_workdir_is_available(agent_session=member, db=db):
             return
-        previous = await db.get(AgentRun, turn.current_run_id)
         run = await create_resume_run(
             db=db,
             agent_session=member,

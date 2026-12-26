@@ -3,6 +3,9 @@
 import json
 from typing import Any
 
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages.utils import count_tokens_approximately, trim_messages
+
 from yuxi.modules.agents.message_preview import build_message_search_snippet
 from yuxi.modules.agents.models.messages import MODEL_AUDIT_MESSAGE_TYPE
 from yuxi.modules.agents.repositories.messages import MessageRepository
@@ -38,6 +41,24 @@ class ThreadHistoryService:
         """绑定查询仓储，不提交事务。"""
         self.repository = ThreadHistoryRepository(db)
         self.messages = MessageRepository(db)
+
+    async def load_assistant_recent_dialogue(self, *, uid: str, thread_id: str, exclude_turn_id: str) -> list[HumanMessage | AIMessage]:
+        """按约三千 token 预算装配本助理新 Turn 的近期纯文字对话。"""
+        max_tokens = 3000
+        # 只读最近候选，避免为短上下文拉取大量旧正文。
+        rows = await self.repository.recent_assistant_dialogue(uid=uid, thread_id=thread_id, exclude_turn_id=exclude_turn_id, limit=100)
+        messages = []
+        for row in rows:
+            message_type = HumanMessage if row.role == "user" else AIMessage
+            messages.append(message_type(content=row.content))
+        return trim_messages(
+            messages,
+            max_tokens=max_tokens,
+            token_counter=count_tokens_approximately,
+            strategy="last",
+            allow_partial=True,
+            text_splitter=list,
+        )
 
     async def search_messages(self, *, uid: str, app_id: str | None = None, query: str, limit: int = 5) -> dict:
         """搜索当前用户可见的普通主 Agent 历史消息。"""

@@ -3,7 +3,7 @@
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yuxi.modules.abridge.config import AbridgeConfig
 from yuxi.modules.identity.services.provider import ProviderService
@@ -45,6 +45,7 @@ class Device(BaseModel):
     kind: Literal["computer", "browser"]
     status: Literal["online", "offline"]
     paused: bool
+    capabilities: list[str] = Field(default_factory=list)
     platform: str | None
     last_seen: float | None
 

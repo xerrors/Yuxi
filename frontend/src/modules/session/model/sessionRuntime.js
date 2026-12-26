@@ -13,6 +13,8 @@ import { getStreamingReasoning, itemsToMessages, mergeItemSnapshot } from './age
 import { pendingInterruptFromWaitpoint } from './toolApproval'
 import { useSessionFeedbackStore } from './sessionFeedback'
 import { isCooperationWaitRun } from './runProcessGrouping'
+import { createDefaultSessionAdapters } from './sessionAdapters'
+import { normalizeSessionKind, SESSION_KINDS } from './sessionAdapter'
 
 /** 协作摘要与首读使用相同的轮次、执行段和等待状态进行核对。 */
 const executionSnapshot = (turnId, status, currentRunId, resultRunId, runStatus, waitingFor) =>
@@ -25,11 +27,62 @@ const sameExecution = (a, b) =>
 
 const isSettled = (status) => ['completed', 'failed', 'cancelled'].includes(status)
 
+/** 按服务端身份更新同一条记录，读取旧页与补齐新页共用这一条合并路径。 */
+function mergeById(current, incoming) {
+  const byId = new Map(current.map((item) => [item.id, item]))
+  for (const item of incoming) {
+    const displayKey = byId.get(item.id)?.displayKey
+    byId.set(item.id, displayKey ? { ...item, displayKey } : item)
+  }
+  return [...byId.values()]
+}
+
+/** 只在最新一页内回退 20 个来源。来源未必产生气泡，不能从更早的可见页反推增量起点。 */
+function conversationTail(page, order, fallback) {
+  const cursors = [...new Set(page.data.map(item => item.cursor))]
+  return cursors.at(order === 'desc' ? 20 : -21) ?? fallback
+}
+
+/** 先追上最新进度，再从已读区间下界查找提交时间晚于排序时间的旧记录。 */
+async function refreshConversationWindow(paging, messages, readPage, { fresh, poll }) {
+  const pending = [...new Set(messages.filter(item => item.refresh).map(item => item.cursor))]
+  const offset = paging.refreshOffset < pending.length ? paging.refreshOffset : 0
+  let refreshIds = pending.slice(offset, offset + 100)
+  const tail = paging.tail
+  let after = tail
+  while (true) {
+    const page = await readPage(after, 'asc', refreshIds)
+    if (!page) return
+    if (refreshIds.length) paging.refreshOffset = offset + refreshIds.length
+    paging.tail = conversationTail(page, 'asc', after)
+    if (!page.has_more || !page.last_id || page.last_id === after) break
+    after = page.last_id
+    refreshIds = []
+  }
+
+  // 每五次轮询额外回查一页，重连则一直读到本轮增量起点。翻页位置只由用户加载旧页时更新。
+  const oldest = paging.hasMore ? paging.after : undefined
+  if (poll) paging.polls++
+  const shouldRecheck = fresh || (poll && paging.polls % 5 === 0)
+  if (tail === oldest || !shouldRecheck) return
+  if (fresh || !paging.recheck) paging.recheck = { after: oldest, until: tail }
+  do {
+    const { after, until } = paging.recheck
+    const page = await readPage(after, 'asc')
+    if (!page) return
+    // 整页没有可见气泡时，仍由来源游标推进。
+    const done = !page.has_more || !page.last_id || page.last_id === after ||
+      page.last_id === until || page.data.some(item => item.cursor === until)
+    paging.recheck = done ? null : { after: page.last_id, until }
+  } while (fresh && paging.recheck)
+}
+
 /** 每个 Thread 共享运行数据和订阅，视图仅注册展示回调。 */
 export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   const user = useUserStore()
   const chatThreads = useChatThreadsStore()
   const feedback = useSessionFeedbackStore()
+  const sessionAdapters = createDefaultSessionAdapters()
   const chatState = reactive({ threadStates: {} })
   const threadMessages = computed(() =>
     Object.fromEntries(
@@ -42,6 +95,14 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   )
   const threadRuns = ref({})
   const historyPages = reactive({})
+  const conversationPages = reactive({})
+  const conversationSnapshots = reactive({})
+  const conversationMessages = computed(() =>
+    Object.fromEntries(Object.entries(conversationSnapshots).map(([id, snapshot]) => [id, snapshot.messages]))
+  )
+  const conversationRuns = computed(() =>
+    Object.fromEntries(Object.entries(conversationSnapshots).map(([id, snapshot]) => [id, snapshot.runs]))
+  )
   const pendingSends = reactive({})
   const observers = new Map()
   const requests = new Map()
@@ -73,6 +134,19 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   }
   const isCurrentThreadState = (threadId, state) => chatState.threadStates[threadId] === state
   const peekThreadState = (threadId) => chatState.threadStates[threadId] || null
+  const sessionAdapterFor = (threadId, legacyConversation = false) => {
+    const state = peekThreadState(threadId)
+    const kind = normalizeSessionKind(state?.sessionKind, legacyConversation)
+    return sessionAdapters[kind]
+  }
+  const sessionApiFor = (threadId) => sessionAdapterFor(threadId).api
+  const inputPolicyFor = (threadId) => sessionAdapterFor(threadId).input
+  const isConversationState = (state) => Boolean(sessionAdapters[state?.sessionKind]?.conversation)
+  const timelinePolicyFor = (threadId, legacyAssistant = false) => {
+    const state = peekThreadState(threadId)
+    const kind = normalizeSessionKind(state?.sessionKind, legacyAssistant)
+    return sessionAdapters[kind].timeline
+  }
 
   /** 较早发起的详情读取不能覆盖更新的读取或修改回执。 */
   const publishThreadDetail = (threadId, detail, state, version) => {
@@ -108,7 +182,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   const readThreadDetail = async (threadId, state) => {
     const version = ++detailVersion
     const runVersion = state.runStateVersion
-    const detail = await agentApi.getPublicThread(threadId)
+    const detail = await sessionApiFor(threadId).getPublicThread(threadId)
     const unread = state.viewedVersion > version ? state.detail.yuxi.unread : detail.yuxi.unread
     if (publishThreadDetail(threadId, { ...detail, yuxi: { ...detail.yuxi, unread } }, state, version)) {
       const { title, is_pinned, archived } = detail.yuxi
@@ -144,7 +218,8 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     return pending
   }
 
-  const readPage = (threadId, after, turnId) => agentApi.getSessionItems(threadId, { after, turnId, limit: 100 })
+  const readPage = (threadId, after, turnId) =>
+    sessionAdapterFor(threadId).items.getSessionItems(threadId, { after, turnId, limit: 100 })
 
   /** 持久内容与所属 Run 一起合并；正式结果来自明确的 Turn 快照。 */
   const createHistoryMerge = (threadId, state) => {
@@ -190,7 +265,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
       if (resumedRunIds.has(run.id)) continue
 
       void once(`cooperation-history:${turnId}:${threadId}`, async () => {
-        const turn = await agentApi.getThreadTurn(threadId, turnId)
+        const turn = await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
         if (!isCurrentThreadState(threadId, state) || turn.id !== turnId) return
         rememberSettledCooperationTurn(state, turn)
       }).catch(() => {
@@ -259,7 +334,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
       if (!isCurrentThreadState(threadId, state)) return
     }
     const turnId = session.yuxi.current_turn?.id
-    const turn = turnId && await agentApi.getThreadTurn(threadId, turnId)
+    const turn = turnId && await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
     if (!isCurrentThreadState(threadId, state)) return
     if (turn) {
       merge.items(turn.yuxi.output, turn.yuxi.runs)
@@ -271,7 +346,86 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     if (opening) return { current, settled: settled ? turn : null }
   }, opening ? undefined : 'latest')
 
-  const refreshThreadHistory = (threadId) => readLatestWindow(threadId)
+  /** 首读和旧页倒序，刷新从已读尾部正序补齐。轮询与事件回读共享同一份对话快照。 */
+  const fetchAssistantConversation = async ({ threadId, fresh = false, more = false, poll = false }) => {
+    if (!threadId || !observers.has(threadId)) return
+    const state = getThreadState(threadId)
+    if (!isConversationState(state)) return false
+    const adapter = sessionAdapterFor(threadId)
+    const conversation = adapter.conversation
+    const conversationPolicy = adapter.conversationPolicy
+    const key = `conversation:${threadId}`
+    // 刷新和翻页可能都在等首读结束。每次等待后重新检查，避免其中一个方向被合并掉。
+    while ((fresh || more || poll) && requests.has(key)) {
+      await requests.get(key).catch(() => {})
+      if (!isCurrentThreadState(threadId, state) || !isConversationState(state)) return false
+    }
+    return once(key, async () => {
+      if (!isCurrentThreadState(threadId, state) || !isConversationState(state)) return false
+      conversationPages[threadId] ||= {
+        after: null, hasMore: false, loading: false, refreshOffset: 0, polls: 0, recheck: null
+      }
+      conversationSnapshots[threadId] ||= { messages: [], runs: [] }
+      const paging = conversationPages[threadId]
+      const snapshot = conversationSnapshots[threadId]
+      if (more && !paging.hasMore) return
+      const readPage = async (after, order, refreshIds = []) => {
+        if (!isConversationState(state)) return
+        const page = await conversation(threadId, { after, order, limit: 100, refreshIds })
+        if (!isCurrentThreadState(threadId, state) || !isConversationState(state)) return
+        const incoming = conversationPolicy.toMessages([...page.data, ...(page.yuxi?.refreshed || [])])
+        if (incoming.length) {
+          const pending = pendingSends[threadId]
+          if (!more && pending?.confirmReceipt && incoming.some(message =>
+            message.type === 'human' && message.input_id && !message.inbox_id &&
+            !snapshot.messages.some(item => item.id === message.id)
+          )) {
+            await pending.confirmReceipt()
+            if (!isCurrentThreadState(threadId, state) || !isConversationState(state)) return
+          }
+          // Web 每次只提交一条用户消息。只交接对应气泡的渲染键，不改消息身份或合并同一 Input 的其他记录。
+          for (const message of incoming) {
+            if (message.type !== 'human' || !message.input_id) continue
+            const local = state.optimisticInputs[message.input_id]?.[0]
+            if (local) {
+              message.displayKey = local.id
+              delete state.optimisticInputs[message.input_id]
+            }
+          }
+          snapshot.messages = mergeById(snapshot.messages, incoming).sort(conversationPolicy.compareItems)
+        }
+        if (page.yuxi?.runs?.length) snapshot.runs = mergeById(snapshot.runs, page.yuxi.runs)
+        return page
+      }
+      paging.loading = !poll
+      try {
+        if (!more && state.conversationLoaded) {
+          await refreshConversationWindow(paging, snapshot.messages, readPage, { fresh, poll })
+          return
+        }
+        const page = await readPage(more ? paging.after : undefined, 'desc')
+        if (!page) return
+        paging.after = page.last_id
+        paging.hasMore = page.has_more
+        if (!more) paging.tail = conversationTail(page, 'desc', paging.hasMore ? paging.after : undefined)
+        state.conversationLoaded = true
+      } catch (error) {
+        if (!poll) handleChatError(error, 'load')
+        throw error
+      } finally {
+        if (isCurrentThreadState(threadId, state)) paging.loading = false
+      }
+    })
+  }
+
+  /** 分别更新公开轨迹与已打开的助理主聊天。 */
+  const refreshThreadHistory = async (threadId) => {
+    const state = peekThreadState(threadId)
+    if (!isConversationState(state) || state.historyLoaded) await readLatestWindow(threadId)
+    if (isConversationState(state) && state.conversationLoaded) {
+      await fetchAssistantConversation({ threadId, fresh: true })
+    }
+  }
 
   /** 分页仅使用所读 Thread 的游标，不重新读取会话详情和当前轮。 */
   const loadOlderHistory = (threadId) => scheduleHistoryRead(threadId, async (state) => {
@@ -290,15 +444,26 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   }, 'older')
 
   /** 回读明确的 Turn；保留阅读窗口、当前运行和其他轮次状态。 */
-  const reconcileTurnHistory = (threadId, turnId) => scheduleHistoryRead(threadId, async (state) => {
+  const reconcileTurnHistory = (threadId, turnId, { fullTrace = false } = {}) => scheduleHistoryRead(threadId, async (state) => {
     const merge = createHistoryMerge(threadId, state)
+    // 事件面板只订阅一轮。该轮终态同样须补齐轨迹，其他轮次只刷新主聊天。
+    const traceObserved = [...observers.get(threadId)].some(observer => observer.traceTurnId === turnId)
+    if (!fullTrace && isConversationState(state) &&
+        !traceObserved && state.conversationLoaded && !state.historyLoaded) {
+      await fetchAssistantConversation({ threadId, fresh: true })
+      if (!isCurrentThreadState(threadId, state)) return
+      return sessionApiFor(threadId).getThreadTurn(threadId, turnId)
+    }
     await readTurnHistory(threadId, state, merge, turnId)
     if (!isCurrentThreadState(threadId, state)) return
-    const turn = await agentApi.getThreadTurn(threadId, turnId)
+    const turn = await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
     if (!isCurrentThreadState(threadId, state)) return
     merge.items(turn.yuxi.output, turn.yuxi.runs)
     rememberSettledCooperationTurn(state, turn)
     merge.finish(true)
+    if (!fullTrace && isConversationState(state) && state.conversationLoaded) {
+      await fetchAssistantConversation({ threadId, fresh: true })
+    }
     return turn
   })
 
@@ -328,7 +493,14 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
 
   const { handlePublicEvent } = useAgentStreamHandler({
     getThreadState,
+    sessionAdapterFor,
     streamSmoother,
+    onConversationDelivery: (threadId) => {
+      // 已提交的工具输出触发回读，展示内容仍由助理对话接口决定。
+      void fetchAssistantConversation({ threadId, poll: true }).catch((error) => {
+        console.warn('Failed to refresh assistant conversation after delivery:', error)
+      })
+    },
     processApprovalInStream: (event, threadId) => {
       const state = getThreadState(threadId)
       state.pendingInterrupt = pendingInterruptFromWaitpoint(event.waitpoint, threadId)
@@ -337,6 +509,8 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   })
   const stream = useAgentRunStream({
     getThreadState,
+    sessionApiFor,
+    inputPolicyFor,
     isThreadActive: (threadId) => observers.has(threadId),
     handlePublicEvent: (event, threadId) => {
       const result = handlePublicEvent(event, threadId)
@@ -366,7 +540,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
         const state = getThreadState(threadId)
         const turnId = state.currentTurnId
         const version = state.runStateVersion
-        const waiting = turn || (turnId && (await agentApi.getThreadTurn(threadId, turnId)))
+        const waiting = turn || (turnId && (await sessionApiFor(threadId).getThreadTurn(threadId, turnId)))
         if (
           !isCurrentThreadState(threadId, state) ||
           state.currentTurnId !== turnId ||
@@ -392,6 +566,9 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   })
   const queue = useAgentInputQueue({
     getThreadState,
+    pendingSends,
+    sessionApiFor,
+    inputPolicyFor,
     isCurrentThreadState,
     isThreadActive: (threadId) => observers.has(threadId),
     onInputConsumed: (threadId) => resumeActiveRunForThread(threadId, { fresh: true })
@@ -459,35 +636,51 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     }
   }
 
-  /** 阅读者只指定 Thread；首读、持久运行恢复和队列观察共享一次装载。 */
-  const loadThread = (threadId, { fresh = false } = {}) => {
+  /** 轨迹读公开历史，助理主对话读交付记录，两者共用会话身份和运行状态。 */
+  const loadThread = (threadId, { fresh = false, sessionKind, assistant = false, fullTrace = false } = {}) => {
     if (!threadId || !observers.has(threadId)) return Promise.resolve(false)
     const state = getThreadState(threadId)
-    if (state.readingReady && !fresh) return Promise.resolve(true)
-    return once(`reading:${threadId}`, async () => {
-      if (!isCurrentThreadState(threadId, state)) return false
-      const readHistory = !state.historyLoaded || (!state.readingReady && state.readingError)
-      state.readingLoading = true
-      state.readingError = null
+    const kind = sessionKind === undefined && !assistant
+      ? (state.sessionKind || SESSION_KINDS.AGENT)
+      : normalizeSessionKind(sessionKind, assistant)
+    state.sessionKind = kind
+    const isConversation = !fullTrace && Boolean(sessionAdapters[kind].conversation)
+    const readyKey = isConversation ? 'conversationReady' : 'readingReady'
+    const loadingKey = isConversation ? 'conversationReading' : 'readingLoading'
+    const errorKey = isConversation ? 'conversationError' : 'readingError'
+    if (state[readyKey] && !fresh) return Promise.resolve(true)
+    return once(`${isConversation ? 'conversation-reading' : 'reading'}:${threadId}`, async () => {
+      const historyLoaded = isConversation ? state.conversationLoaded : state.historyLoaded
+      const readHistory = !historyLoaded || (!state[readyKey] && state[errorKey])
+      state[loadingKey] = true
+      state[errorKey] = null
       try {
         const version = state.runStateVersion
         // 初始化失败后重读会话窗口，补上期间提交的新输入。
-        const initialHistory = readHistory ? await readLatestWindow(threadId, true) : null
+        if (isConversation && (readHistory || fresh)) {
+          await Promise.all([
+            fetchAssistantConversation({ threadId, fresh }),
+            readThreadDetail(threadId, state)
+          ])
+        }
+        const initialHistory = !isConversation && readHistory
+          ? await readLatestWindow(threadId, true)
+          : null
         if (!isCurrentThreadState(threadId, state)) return false
         await resumeActiveRunForThread(threadId, {
-          fresh: fresh && state.readingReady,
+          fresh: !isConversation && fresh && state[readyKey],
           initialHistory: state.runStateVersion === version ? initialHistory : null
         })
         if (!isCurrentThreadState(threadId, state)) return false
         await resumeQueuedInputs(threadId)
         if (!isCurrentThreadState(threadId, state)) return false
-        state.readingReady = true
+        state[readyKey] = true
         return true
       } catch (error) {
-        if (isCurrentThreadState(threadId, state)) state.readingError = error
+        if (isCurrentThreadState(threadId, state)) state[errorKey] = error
         throw error
       } finally {
-        if (isCurrentThreadState(threadId, state)) state.readingLoading = false
+        if (isCurrentThreadState(threadId, state)) state[loadingKey] = false
       }
     })
   }
@@ -522,12 +715,15 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   }
 
   /** 最后一个消费者释放时终止观察；读取视图和在途提交共享同一状态。 */
-  const observeThread = (threadId, observer) => {
+  const observeThread = (threadId, observer, { sessionKind, assistant = false } = {}) => {
     if (!threadId) return () => {}
     if (!observers.has(threadId)) observers.set(threadId, new Set())
     const listeners = observers.get(threadId)
     listeners.add(observer)
-    getThreadState(threadId)
+    const state = getThreadState(threadId)
+    state.sessionKind = sessionKind === undefined && !assistant
+      ? (state.sessionKind || SESSION_KINDS.AGENT)
+      : normalizeSessionKind(sessionKind, assistant)
     return () => {
       listeners.delete(observer)
       if (listeners.size || observers.get(threadId) !== listeners) return
@@ -537,6 +733,8 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
       cleanupThreadState(threadId)
       delete threadRuns.value[threadId]
       delete historyPages[threadId]
+      delete conversationPages[threadId]
+      delete conversationSnapshots[threadId]
       for (const key of requests.keys()) {
         if (key.endsWith(`:${threadId}`)) requests.delete(key)
       }
@@ -547,6 +745,8 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     for (const id of Object.keys(chatState.threadStates)) cleanupThreadState(id)
     threadRuns.value = {}
     for (const id of Object.keys(historyPages)) delete historyPages[id]
+    for (const id of Object.keys(conversationPages)) delete conversationPages[id]
+    for (const id of Object.keys(conversationSnapshots)) delete conversationSnapshots[id]
     for (const id of Object.keys(pendingSends)) delete pendingSends[id]
     observers.clear()
     cooperationSnapshots.clear()
@@ -559,13 +759,21 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     threadMessages,
     threadRuns,
     historyPages,
+    conversationMessages,
+    conversationRuns,
+    conversationPages,
     pendingSends,
     getThreadState,
     peekThreadState,
+    sessionApiFor,
+    sessionAdapterFor,
+    inputPolicyFor,
+    timelinePolicyFor,
     applyThreadDetail,
     applyThreadViewed,
     isCurrentThreadState,
     resetThreadExecution,
+    fetchAssistantConversation,
     fetchAgentState,
     restoreThreadWaitpoint,
     loadThread,

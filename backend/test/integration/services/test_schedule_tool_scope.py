@@ -18,8 +18,9 @@ from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
+from yuxi.modules.assistant.models.binding import Assistant
 from yuxi.modules.extensions.plugins.schedules import tools as schedules
-from yuxi.modules.identity.models import Department, User
+from yuxi.modules.identity.models import APIKey, Department, User
 from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.schedules.service import build_stable_id, create_scheduled_job, run_scheduled_job_now, update_scheduled_job
 from yuxi.modules.workspace.models import Project
@@ -30,7 +31,7 @@ from yuxi.shared.errors import ResourceNotFoundError, StateConflictError
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
-async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_path):
+async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, enabled_assistant, tmp_path):
     """相同创建调用可重放，失效身份、越界任务及审批提权都不能改写事实。"""
     schema, admin, engine, manager = await create_isolated_manager("schedule_tools")
     manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
@@ -126,6 +127,7 @@ async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_p
             async with manager.AsyncSession() as db:
                 assert getattr(await db.get(ScheduledAgentJob, job_id), field) is None
 
+        await _assert_personal_key_scope(manager, runtime, job_id)
         await _assert_single_run_uses_trusted_session(manager, context)
         await _assert_lease_expires_while_waiting(manager, job_id, runtime)
         await _assert_competing_manual_request(manager, sibling["job_id"], job_id)
@@ -247,6 +249,70 @@ async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_p
             assert await db.scalar(select(ScheduledAgentJob.id).where(ScheduledAgentJob.creation_request_id == "concurrent-create")) is None
     finally:
         await drop_isolated_schema(schema, admin, engine)
+
+
+async def _assert_personal_key_scope(manager, runtime, job_id):
+    """本人 Key 只能在登记的助理主会话执行调度工具，并在写入时复核有效性。"""
+    async with manager.get_async_session_context() as db:
+        user = await db.scalar(select(User).where(User.uid == "owner"))
+        key = APIKey(
+            name="手机", key_hash="fixture-key-hash", key_prefix="fixture", user_id=user.id, created_by=user.uid, access_level="agents"
+        )
+        other_user = User(uid="other", username="other", password_hash="unused", department_id=user.department_id)
+        db.add_all([key, other_user])
+        await db.flush()
+        key_id, other_user_id = key.id, other_user.id
+        (await db.get(AgentRun, "run")).api_key_id = key_id
+        agent = await db.scalar(select(Agent).where(Agent.slug == "agent"))
+        agent.backend_id = "Assistant"
+        db.add(Session(thread_id="assistant-main", uid=user.uid, agent_id=agent.slug, project_id="current"))
+        await db.flush()
+        db.add(Assistant(uid=user.uid, agent_id=agent.id, project_id="current", main_thread_id="assistant-main"))
+    pause = schedules.pause_scheduled_task.coroutine
+    with pytest.raises(ToolException, match="有效运行会话"):
+        await pause(job_id, runtime)
+
+    async with manager.get_async_session_context() as db:
+        (await db.get(Assistant, "owner")).main_thread_id = "thread"
+    assert (await schedules.list_scheduled_tasks.coroutine(runtime, job_id))["tasks"][0]["job_id"] == job_id
+    reminder_runtime = SimpleNamespace(context=runtime.context, tool_call_id="assistant-reminder")
+    fields = {"name": "提醒", "prompt": "提醒我查看周报", "cron_expression": "0 9 * * *", "timezone": "UTC"}
+    create = schedules.upsert_scheduled_task.coroutine
+    reminder = await create(reminder_runtime, **fields)
+    assert reminder["target"] == "this_session"
+    assert (await create(reminder_runtime, **fields))["job_id"] == reminder["job_id"]
+    async with manager.get_async_session_context() as db:
+        assert (await db.get(ScheduledAgentJob, reminder["job_id"])).reuse_thread_id == runtime.context.thread_id
+    await schedules.delete_scheduled_task.coroutine(reminder["job_id"], reminder_runtime)
+    separate = SimpleNamespace(context=runtime.context, tool_call_id="separate")
+    created = await create(separate, **fields, target="new")
+    with pytest.raises(ToolException, match="其他定时任务创建意图"):
+        await create(separate, **fields)
+    await schedules.delete_scheduled_task.coroutine(created["job_id"], separate)
+
+    for field, value in (
+        ("user_id", other_user_id),
+        ("app_id", "app"),
+        ("access_level", "knowledge"),
+        ("is_enabled", False),
+        ("expires_at", utc_now()),
+        ("revoked_at", utc_now()),
+    ):
+        async with manager.get_async_session_context() as db:
+            key = await db.get(APIKey, key_id)
+            previous = getattr(key, field)
+            setattr(key, field, value)
+        with pytest.raises(ToolException, match="有效运行会话"):
+            await pause(job_id, runtime)
+        async with manager.get_async_session_context() as db:
+            assert (await db.get(ScheduledAgentJob, job_id)).enabled
+            setattr(await db.get(APIKey, key_id), field, previous)
+
+    async with manager.get_async_session_context() as db:
+        (await db.get(AgentRun, "run")).api_key_id = None
+        await db.delete(await db.get(Assistant, "owner"))
+        agent = await db.scalar(select(Agent).where(Agent.slug == "agent"))
+        agent.backend_id = "ChatbotAgent"
 
 
 async def _assert_single_run_uses_trusted_session(manager, context):

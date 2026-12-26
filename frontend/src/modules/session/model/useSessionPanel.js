@@ -7,10 +7,10 @@ import {
   upsertAgentPanelSection
 } from './agentPanelSections'
 
-const defaultPanelRatio = 0.5
-
 /** 根工作区拥有停靠与标签，文件预览按来源 Thread 或个人空间寻址。 */
-export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
+export function useSessionPanel({
+  threadId, statePanelOpen, containerWidth, showStart = ref(true), defaultPanelRatio = 0.5
+}) {
   const user = useUserStore()
   const isFilePanelOpen = ref(false)
   const isAgentPanelMaximized = ref(false)
@@ -22,8 +22,8 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
   const filePreviews = useFilePreviewSession(threadId)
   const accountVersion = ref(0)
   const filesystemRefreshVersions = shallowRef(new Map())
-  const agentPanelSections = ref([START_SECTION])
-  const agentPanelActiveSectionKey = ref(START_SECTION.key)
+  const agentPanelSections = ref(showStart.value ? [START_SECTION] : [])
+  const agentPanelActiveSectionKey = ref(showStart.value ? START_SECTION.key : '')
   const activeAgentPanelSection = computed(
     () => agentPanelSections.value.find((section) => section.key === agentPanelActiveSectionKey.value)
   )
@@ -72,7 +72,7 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
   const showStartPanel = () => showSection(START_SECTION)
   const restorePanelSelection = () => {
     if (agentPanelActiveSectionKey.value === 'main-session') {
-      agentPanelActiveSectionKey.value = agentPanelSections.value[0].key
+      agentPanelActiveSectionKey.value = agentPanelSections.value[0]?.key || ''
     }
   }
   const openPanelPreview = (file, sourceThreadId = threadId.value) => {
@@ -92,7 +92,7 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
     }
   }
   const dismissSection = (key) => {
-    const next = closeSection(agentPanelSections.value, agentPanelActiveSectionKey.value, key)
+    const next = closeSection(agentPanelSections.value, agentPanelActiveSectionKey.value, key, showStart.value)
     agentPanelSections.value = next.sections
     agentPanelActiveSectionKey.value = next.activeKey
   }
@@ -105,6 +105,7 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
     const section = agentPanelSections.value.find((item) => item.key === key)
     if (section?.previewKey) filePreviews.close(section.previewKey)
     dismissSection(key)
+    if (!showStart.value && !agentPanelSections.value.length) hideFilePanel()
   }
   const closePanelPreviewPath = (path, sourceThreadId = threadId.value) => {
     if (!sourceThreadId) return
@@ -129,8 +130,8 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
     statePanelOpen.value = false
     panelRatio.value = defaultPanelRatio
     filesystemRefreshVersions.value = new Map()
-    agentPanelSections.value = [START_SECTION]
-    agentPanelActiveSectionKey.value = START_SECTION.key
+    agentPanelSections.value = showStart.value ? [START_SECTION] : []
+    agentPanelActiveSectionKey.value = showStart.value ? START_SECTION.key : ''
   }, { flush: 'sync' })
   const toggleAgentPanelMaximized = () => {
     if (isResizing.value) return

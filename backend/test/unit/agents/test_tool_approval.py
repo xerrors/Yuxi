@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from yuxi.modules.agents.runtime import graph as runtime_graph
 from yuxi.modules.agents.runtime.agent_backends.chatbot import graph as chatbot_graph
 from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware, normalize_tool_approval_mode
 
@@ -58,17 +59,7 @@ def test_default_mode_without_current_project_keeps_writes_behind_approval():
 
 @pytest.mark.asyncio
 async def test_chatbot_graph_assembles_approval_with_current_project(monkeypatch):
-    monkeypatch.setattr(chatbot_graph, "create_agent_filesystem_middleware", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(
-        chatbot_graph,
-        "create_summary_middleware_from_context",
-        lambda _context, **_kwargs: object(),
-    )
-
-    async def no_optional_middleware(_context):
-        return None
-
-    monkeypatch.setattr(chatbot_graph, "create_memory_middleware", no_optional_middleware)
+    monkeypatch.setattr(runtime_graph, "create_summary_middleware_from_context", lambda _context, **kwargs: object())
     context = SimpleNamespace(
         model="test-provider:test-model",
         tool_approval_mode="default",
@@ -76,16 +67,15 @@ async def test_chatbot_graph_assembles_approval_with_current_project(monkeypatch
         workdir_relative_path="projects/11111111-1111-4111-8111-111111111111",
     )
 
-    middlewares = await chatbot_graph._build_middlewares(context, object())
+    middlewares = await chatbot_graph.build_chatbot_middlewares(context, object())
     assert {"execute", "wait_command", "stop_command"} <= context.middleware_tool_names
-
     approval = next(middleware for middleware in middlewares if hasattr(middleware, "interrupt_on"))
 
     assert _requires_approval(approval, "write_file", f"{PROJECT_ROOT}/report.md") is False
     assert _requires_approval(approval, "write_file", "/home/user/workspace/projects/other/report.md") is True
     assert _requires_approval(approval, "execute") is True
 
-    await chatbot_graph._build_middlewares(context, None, cleanup_model=object())
+    await chatbot_graph.build_chatbot_middlewares(context, None, cleanup_model=object())
     assert not {"execute", "wait_command", "stop_command"} & context.middleware_tool_names
 
 

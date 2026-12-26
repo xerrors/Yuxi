@@ -22,6 +22,7 @@ from yuxi.shared.errors import PermissionDeniedError, StateConflictError, Upstre
 class PersonalBrowserStatus(BaseModel):
     """设备在线状态由设备列表展示，休眠不影响授权。"""
 
+    device_id: str | None = None
     status: Literal["not_authorized", "authorized", "reauthorize", "paused", "revoked", "unavailable"]
 
 
@@ -40,11 +41,13 @@ async def personal_browser_status(uid: str) -> PersonalBrowserStatus:
         raise
     if binding is None:
         return PersonalBrowserStatus(status="not_authorized")
-    if binding.status in {"revoked", "paused"}:
-        return PersonalBrowserStatus(status=binding.status)
+    if binding.status == "revoked":
+        return PersonalBrowserStatus(status="revoked")
+    if binding.status == "paused":
+        return PersonalBrowserStatus(status="paused", device_id=binding.device_id)
     if not binding.key_issued or instance is None or binding.installation_id != instance.installation_id:
         return PersonalBrowserStatus(status="reauthorize")
-    return PersonalBrowserStatus(status="authorized")
+    return PersonalBrowserStatus(status="authorized", device_id=binding.device_id)
 
 
 class BrowserExecution(BaseModel):

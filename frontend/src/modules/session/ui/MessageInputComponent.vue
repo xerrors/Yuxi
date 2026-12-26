@@ -1,7 +1,7 @@
 <template>
   <div
     class="input-box"
-    :class="[customClasses, { 'dragging-files': isDraggingFiles }]"
+    :class="[customClasses, { 'dragging-files': isDraggingFiles, 'compact-composer': compact }]"
     @click="handleInputBoxClick"
     @dragenter="handleDragEnter"
     @dragover="handleDragOver"
@@ -222,7 +222,7 @@
         </div>
 
         <!-- 对话列表 -->
-        <div class="mention-group session-mention-group">
+        <div v-if="mentionEnabled" class="mention-group session-mention-group">
           <div class="mention-group-title">
             对话 <span class="session-search-hint">{{ mentionQuery ? '仅搜索标题' : '最近对话 · 输入标题搜索' }}</span>
           </div>
@@ -375,6 +375,7 @@ const props = defineProps({
     default: ''
   },
   enableUploads: { type: Boolean, default: false },
+  compact: { type: Boolean, default: false },
   showOptionsLeft: {
     type: Boolean,
     default: true
@@ -557,6 +558,15 @@ const renderEditorMention = (container) => {
     type,
     value,
     class: 'mention-ref-editable',
+    removable: type === 'work' && !props.disabled,
+    onRemove: () => {
+      if (props.disabled) return
+      const start = getRawOffsetBeforeNode(container)
+      if (start === null) return
+      const raw = getEditorRawValue()
+      const end = start + getRawNodeLength(container)
+      updateRawValue(replaceRawRange(raw, start, end + Number(raw[end] === ' '), ''), start)
+    },
     label: getMentionDisplayLabel(type, value, mentionDisplayLabels.value),
     agent: props.mention?.agents?.find((agent) => agent.agent_id === value)
   })
@@ -572,7 +582,7 @@ const createEditorMentionElement = (segment) => {
   token.dataset.mentionType = segment.type
   token.dataset.mentionValue = segment.value
   token.dataset.vueMention = 'true'
-  token.title = segment.type === 'session'
+  token.title = ['session', 'work'].includes(segment.type)
     ? getMentionDisplayLabel(segment.type, segment.value, mentionDisplayLabels.value)
     : segment.raw
   renderEditorMention(token)
@@ -784,6 +794,12 @@ const updateMentionItems = (query = '') => {
   activeAbortController?.abort()
   activeAbortController = null
   const currentId = ++searchRequestId.value
+  if (!mentionEnabled.value) {
+    mentionItems.value = { sessions: [], files: [], knowledgeBases: [], mcps: [], skills: [], agents: [] }
+    sessionSearchLoading.value = false
+    sessionSearchError.value = false
+    return
+  }
   sessionSearchLoading.value = true
   sessionSearchError.value = false
 
@@ -1000,7 +1016,7 @@ const handleMentionNavigation = (e) => {
   }
 }
 
-const hasOptionsLeft = computed(() => props.showOptionsLeft && mentionEnabled.value)
+const hasOptionsLeft = computed(() => props.showOptionsLeft && (mentionEnabled.value || props.enableUploads))
 const addActions = computed(() => {
   if (!props.enableUploads || props.disabled) return []
   return [
@@ -1294,6 +1310,10 @@ const adjustTextareaHeight = () => {
   }
 
   const textarea = inputRef.value
+  if (props.compact) {
+    textarea.style.height = ''
+    return
+  }
   textarea.style.height = 'auto'
   textarea.style.height = `${textarea.scrollHeight}px`
 }
@@ -1341,6 +1361,8 @@ watch(
   },
   { deep: true }
 )
+
+watch(() => props.compact, () => nextTick(adjustTextareaHeight))
 
 // 监听输入值变化
 watch(inputValue, (value) => {
@@ -1393,6 +1415,15 @@ onBeforeUnmount(() => {
 defineExpose({
   focus: () => inputRef.value?.focus(),
   insertMention: commitMention,
+  appendSessionReference(session) {
+    if (!inputRef.value || props.disabled) return false
+    const current = getEditorRawValue()
+    const title = session.title || session.name || '委派任务'
+    const token = formatMentionToken('session', `${session.session_id} ${title}`)
+    const draft = current + (current && !/\s$/.test(current) ? ' ' : '') + token + ' '
+    updateRawValue(draft, draft.length)
+    return true
+  },
   closeOptions: () => {
     mentionPopupVisible.value = false
   }
@@ -1522,6 +1553,44 @@ defineExpose({
 
   &[contenteditable='false'] {
     cursor: not-allowed;
+  }
+}
+
+.input-box.compact-composer {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto;
+  grid-template-areas:
+    'top top top'
+    'options input send'
+    'bottom bottom bottom';
+  align-items: end;
+  gap: 0 8px;
+  padding: 7px 8px;
+  border-radius: 12px;
+  box-shadow: none;
+
+  &:focus-within:not(.dragging-files) {
+    border-color: var(--main-300);
+  }
+
+  .send-button.ant-btn-icon-only {
+    border-radius: 8px;
+    box-shadow: none;
+  }
+
+  .user-input {
+    min-width: 0;
+    min-height: 22.5px;
+    max-height: 180px;
+    margin: 4.75px 0;
+  }
+
+  .bottom-slot {
+    grid-area: bottom;
+  }
+
+  .user-input.mention-editor:empty::before {
+    color: var(--gray-500);
   }
 }
 

@@ -70,6 +70,7 @@ export function useThreadTurnAction({ threadId, enabled, runtime, onExecutionErr
         ...target,
         runId,
         answer,
+        sessionApi: runtime.sessionApiFor?.(id),
         isCurrent: () => sameWaitpoint() && !current.cancellationPending
       })
       if (!sameWaitpoint() || current.cancellationPending) return true

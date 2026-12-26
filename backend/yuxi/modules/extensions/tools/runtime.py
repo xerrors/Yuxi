@@ -9,7 +9,7 @@ from yuxi.modules.extensions.tools.builtin import BASE_TOOL_NAMES
 from yuxi.modules.extensions.tools.catalog import get_tool_instances_by_category
 
 
-async def resolve_configured_runtime_tools(context) -> list[Any]:
+async def resolve_configured_runtime_tools(context, *, include_base_tools: bool = True) -> list[Any]:
     """构图前装配工具并记录授权检查使用的真实来源。"""
     from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools
 
@@ -26,7 +26,8 @@ async def resolve_configured_runtime_tools(context) -> list[Any]:
     for name in {"web_search", "web_fetch"} - available_web:
         builtin_tools.pop(name, None)
 
-    for tool_name in (*BASE_TOOL_NAMES, *(getattr(context, "tools", None) or [])):
+    base_tools = BASE_TOOL_NAMES if include_base_tools else ()
+    for tool_name in (*base_tools, *(getattr(context, "tools", None) or [])):
         if not isinstance(tool_name, str) or tool_name in context.registered_builtin_tool_names:
             continue
         tool = builtin_tools.get(tool_name)

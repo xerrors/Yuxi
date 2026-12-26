@@ -379,6 +379,7 @@ async def test_web_input_origins_and_navigation_reject_other_users(test_client, 
             "session_id": child_id,
             "tree_root_session_id": root_id,
             "parent_session_id": root_id,
+            "is_assistant_main": False,
             "name": "member",
         }
         for endpoint, params in [("/input-origins", {"input_ids": input_id}), ("/navigation", {})]:

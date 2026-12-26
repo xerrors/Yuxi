@@ -195,11 +195,13 @@ onMounted(async () => {
     </Teleport>
 
     <AgentManageSplit list-label="智能体列表" :expanded="Boolean(selectedAgentId)">
-      <AgentManageFilters
-        v-model="visibilityFilter"
-        :options="visibilityFilterOptions"
-        aria-label="智能体范围筛选"
-      />
+      <div class="agent-filter-row">
+        <AgentManageFilters
+          v-model="visibilityFilter"
+          :options="visibilityFilterOptions"
+          aria-label="智能体范围筛选"
+        />
+      </div>
 
       <div v-if="!visibleAgents.length" class="agent-empty-state">
         <a-empty
@@ -323,6 +325,11 @@ onMounted(async () => {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+}
+
+.agent-filter-row {
+  padding: 10px 14px 12px;
+  background: var(--gray-0);
 }
 
 .agent-compact-list {

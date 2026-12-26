@@ -30,4 +30,4 @@ HTTP 入口在 `backend/yuxi/api/routers/identity/users.py`，identity 服务执
 
 真实 HTTP 集成测试 `test/integration/api/test_apikey_router.py` 的概览用例覆盖未认证 401、已绑定部门的普通用户和管理员精确返回 403、超过 500 个 Key 的完整明细、凭据有效性、停用用户及内部协作输入排除。计数使用提交到 PostgreSQL 的独立样本和精确预期值。
 
-`frontend/test/browser/apiIntegrationSurfaces.js` 在真实 Chromium 中使用合成响应，核对运行 OpenAPI、浅深主题及 1280/1024px 布局、错误恢复、无效 Key 状态和剪贴板实际回读。MCP 弹窗到 API Key 设置的入口由 `frontend/test/browser/systemManagement.js` 验证。外部 MCP 客户端及公网部署需要各自的环境验证。
+API 集成页在真实 Chromium 中使用合成响应，核对运行 OpenAPI、浅深主题及 1280/1024px 布局、错误恢复、无效 Key 状态和剪贴板实际回读。MCP 弹窗到 API Key 设置的入口已在同一轮浏览器验收中核对。外部 MCP 客户端及公网部署需要各自的环境验证。

@@ -7,7 +7,7 @@ const hasVisibleAssistantBody = (message) => {
 
   const { content } = MessageProcessor.parseAssistantMessageBody(message)
   return Boolean(
-    content || message.error_type || message.extra_metadata?.error_type || message.isStoppedByUser
+    content || message.parts?.length || message.error_type || message.extra_metadata?.error_type || message.isStoppedByUser
   )
 }
 
@@ -35,7 +35,7 @@ export const getMessageGroupDisplayItems = (
       flushToolGroup()
       items.push({
         type: 'message',
-        key: message.id || `message-${index}`,
+        key: message.displayKey || message.id || `message-${index}`,
         message,
         sourceIndex: index
       })

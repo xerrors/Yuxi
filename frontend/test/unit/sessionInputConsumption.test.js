@@ -4,11 +4,11 @@ import { setImmediate } from 'node:timers/promises'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { createTestServer } from '../helpers/createTestServer.js'
 
-let server, api, useRuntime, ErrorHandler
+let server, api, assistantSessionApi, useRuntime, ErrorHandler
 before(async () => {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   server = await createTestServer({ server: { middlewareMode: true, hmr: false } })
-  ;({ agentApi: api } = await server.ssrLoadModule('/src/apis/index.js'))
+  ;({ agentApi: api, assistantSessionApi } = await server.ssrLoadModule('/src/apis/index.js'))
   ;({ ErrorHandler } = await server.ssrLoadModule('/src/shared/lib/errorHandler.js'))
   ;({ useSessionRuntimeStore: useRuntime } = await server.ssrLoadModule(
     '/src/modules/session/model/sessionRuntime.js'
@@ -137,6 +137,47 @@ test('当前 Input 消费通过持久 current Turn 启动新轮次，并可推�
   assert.equal(h.subscriptions[0].signal.aborted, true)
   assert.equal(h.subscriptions[1].signal.aborted, false)
   assert.deepEqual(h.runtime.threadMessages.child.map((message) => message.input_id), ['first-input', 'following-input'])
+})
+
+test('助理输入消费后，只有对应用户消息进入对话快照才能接替本地消息', async (t) => {
+  const h = setup(t)
+  h.current.status = 'completed'
+  const response = deferred()
+  const conversationItem = (id, role, inputId, sourceId) => ({
+    id, type: 'message', role, input_id: inputId, source_message_id: sourceId,
+    source_index: 0, turn_id: 'new-turn', run_id: 'new-run',
+    created_at: '2026-11-07T00:00:00Z',
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text: id }]
+  })
+  const page = (data) => ({ data, has_more: false, last_id: null, yuxi: { runs: [] } })
+  api.getAssistantConversation = () => response.promise
+  assistantSessionApi.getThreadInput = async () => consumed('input', 'new-turn', 'new-run')
+  const state = h.runtime.getThreadState('child')
+  state.sessionKind = 'assistant'
+  state.conversationLoaded = true
+  state.queuedInputs = [{ input_id: 'input', status: 'pending' }]
+  state.optimisticInputs.input = [{
+    id: 'input', type: 'human', content: '本地消息', delivery_status: 'queued',
+    extra_metadata: { input_id: 'input' }
+  }]
+  h.runtime.startInputMonitor('child', 'input')
+  await settle()
+  assert.equal(state.queuedInputs.length, 0, '已领取的输入不再留在等待队列')
+  assert.equal(state.optimisticInputs.input[0].content, '本地消息', '回读期间不能消失')
+
+  response.resolve(page([
+    conversationItem('other-user', 'user', 'other-input', 1),
+    conversationItem('assistant-output', 'assistant', 'input', 2)
+  ]))
+  await settle()
+  assert.equal(state.isStreaming, false)
+  assert.ok(state.optimisticInputs.input, '无关输入和助理消息不能接替用户输入，终态重置也不能移除')
+
+  api.getAssistantConversation = async () => page([conversationItem('persisted-user', 'user', 'input', 3)])
+  await h.runtime.fetchAssistantConversation({ threadId: 'child', fresh: true })
+  assert.equal(state.optimisticInputs.input, undefined)
+  assert.ok(h.runtime.conversationMessages.child.some((message) =>
+    message.type === 'human' && message.input_id === 'input' && message.content === 'persisted-user'))
 })
 
 test('同 Turn 已 steer 或恢复到新 Run 后，旧消费 Run 不使执行倒退且沿用唯一 SSE', async (t) => {

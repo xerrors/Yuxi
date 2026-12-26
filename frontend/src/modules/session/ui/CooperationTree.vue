@@ -1,5 +1,5 @@
 <template>
-  <section class="cooperation" :class="{ 'is-compact': compact }" aria-label="协作会话">
+  <section class="cooperation" :class="{ 'is-compact': compact, 'is-assistant': assistantSessionId }" aria-label="协作会话">
     <div :class="compact ? 'cooperation-overview' : 'list-header'">
       <button
         v-if="compact"
@@ -65,7 +65,9 @@
             :title="item.name"
             @click="$emit('open', item.session.session_id)"
           >
+            <AgentNavIcon v-if="item.session.session_id === assistantSessionId" :size="18" />
             <FallbackAvatar
+              v-else
               :name="item.name"
               :seed="item.session.session_id"
               kind="session"
@@ -105,10 +107,12 @@ import { ChevronRight, LoaderCircle, Play, Square } from '@lucide/vue'
 import { message } from 'ant-design-vue'
 import { agentApi } from '@/apis'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
+import AgentNavIcon from '@/shared/ui/AgentNavIcon.vue'
 const controlling = ref(false)
 const props = defineProps({
   sessions: { type: Array, default: () => [] },
   currentId: { type: String, default: '' },
+  assistantSessionId: { type: String, default: '' },
   error: { type: String, default: '' },
   compact: { type: Boolean, default: false },
   continueDisabled: { type: Boolean, default: false }
@@ -438,6 +442,26 @@ const control = async (stopped) => {
 .queue-hint {
   flex-shrink: 0;
   color: var(--color-warning-900);
+}
+.is-assistant {
+  .session-row[aria-current='true'] {
+    background: var(--gray-50);
+  }
+
+  .session-heading {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+  }
+
+  .status-label {
+    grid-area: 1 / 2;
+  }
+
+  .session-task,
+  .queue-hint {
+    grid-column: 1 / -1;
+  }
 }
 .cooperation-error,
 .empty-state {

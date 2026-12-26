@@ -140,7 +140,7 @@ export const scheduleStatus = (job) => job.status ?? (job.enabled ? 'active' : '
 
 const scheduleStatusOrder = { active: 0, paused: 1, ended: 2 }
 
-/** 依次排列已开启、已暂停和已结束任务，已开启任务按服务端下次执行时间排序。 */
+/** 已开启任务按服务端下次执行时间排序，其后为已暂停和已结束的任务。 */
 export function compareScheduledJobs(left, right) {
   const status = scheduleStatus(left)
   const order = scheduleStatusOrder[status] - scheduleStatusOrder[scheduleStatus(right)]

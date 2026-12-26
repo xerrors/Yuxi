@@ -12,11 +12,13 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    and_,
 )
 from sqlalchemy.ext.hybrid import hybrid_property
 
 from yuxi.infrastructure.postgres.base import JSON_VALUE
 from yuxi.infrastructure.postgres.base import BusinessBase as Base
+from yuxi.modules.agents.input_sources import INDEPENDENT_EXECUTION_MODE, ROUTED_INPUT_SOURCES, requires_separate_turn
 from yuxi.shared.datetime import utc_now
 
 
@@ -51,6 +53,19 @@ class AgentInput(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     consumed_at = Column(DateTime(timezone=True), nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
+
+    @hybrid_property
+    def allows_steer(self) -> bool:
+        """带有交付渠道或计划约束的输入需按原来源独立消费。"""
+        return not requires_separate_turn(self)
+
+    @allows_steer.expression
+    def allows_steer(cls):
+        """判断引导队头时也应跳过固定用途输入。"""
+        return and_(
+            cls.source.not_in(ROUTED_INPUT_SOURCES),
+            cls.input_payload["execution_mode"].as_string().is_distinct_from(INDEPENDENT_EXECUTION_MODE),
+        )
 
     @hybrid_property
     def resumes_queue(self) -> bool:

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yuxi.api.dependencies.auth import get_db, get_required_user
+from yuxi.api.dependencies.auth import get_db, get_required_user, require_personal_user
 from yuxi.modules.identity.models import User
 from yuxi.modules.schedules.service import (
     create_scheduled_job,
@@ -17,7 +17,7 @@ from yuxi.modules.schedules.service import (
     update_scheduled_job,
 )
 
-scheduled_agents = APIRouter(prefix="/scheduled-tasks", tags=["scheduled-tasks"])
+scheduled_agents = APIRouter(prefix="/scheduled-tasks", tags=["scheduled-tasks"], dependencies=[Depends(require_personal_user)])
 
 
 class ScheduledAgentCreate(BaseModel):

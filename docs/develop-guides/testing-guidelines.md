@@ -16,6 +16,8 @@
 
 高风险 Agent 主链路优先使用不依赖外部密钥的 deterministic assembled-path E2E；真实模型、浏览器和外部服务用于手工或周期探针。E2E 需要经过实际 API、worker、SSE 和最终持久化事实，不能用进程内 monkeypatch 代替。
 
+个人助理的真实模型页面验收使用[助理界面端到端验收规程](./assistant-ui-acceptance.md)。必测场景、等待窗口、平台与模型的分别判定，以及可复制的结果记录模板由该规程拥有；自动化回放通过不能替代其中未执行的人工验收。
+
 ## 如何选择目录
 
 - 只调用纯 Python 逻辑、fake repository 或临时目录：放 `unit`。
@@ -81,7 +83,7 @@ test_agent_bubble_sort_run_creates_expected_artifacts
 - 同一文件内复用的准备逻辑优先写本地 helper；多个文件需要时再放对应层级的 `conftest.py`。
 - 通用 marker 由 `backend/pyproject.toml` 注册；`backend/test/conftest.py` 只装配测试路径和插件，不绑定真实服务。
 - integration fixture 负责创建 `test_client`、测试用户和测试资源；不要依赖数据库里碰巧存在的 Agent、模型或知识库。
-- integration 默认执行共享 schema 检查和 API/沙盒清理。仅当用例不需要这些共享 session fixture，且自行创建并回收资源时，才可显式声明 `self_managed_resources` 豁免这些依赖；它不承诺独立数据库 schema。混合批次只要包含未标记用例，仍执行共享检查和清理。
+- integration 默认在首个依赖共享环境的用例运行前检查 Schema 并清理共享 API 测试资源，整批结束后再清理一次。自行创建和回收全部资源的用例可以标记 `self_managed_resources`。混跑时，共享环境初始化失败只阻止依赖它的用例。标记本身不会创建独立 Schema。涉及工作目录或系统配置时，可参考[会话资源测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_public_session_resources.py)，为每个用例分配临时目录、独立 Schema 和缓存前缀。
 - E2E fixture 负责真实入口、账号和资源清理。测试结束后删除自己创建的对话、文件、Run 和外部对象。
 - 不在测试或文档中写真实账号、密码、Token、用户数据和本地绝对路径。
 
@@ -135,6 +137,8 @@ docker compose logs --tail=100 api
 `docker compose up -d` 和 `make up` 都按 `SANDBOX_BACKEND` 启动 Runner。默认使用 Container。选择 Cube 时，先准备执行节点。
 
 后端按 unit、integration/api、其余 integration 子树、E2E 分批运行。各套件的模块和 helper 按当前目录加载。脚本的 `integration` 与 `all` 同样分批执行。确定性 E2E 的用例集合由 `backend/test/run_tests.sh` 唯一维护，CI 复用此入口，避免重复执行相同文件。`e2e-cooperation` 与 `e2e-core` 把同一集合拆成两个并行拓扑的子集，`e2e` 仍等于二者之和。涉及不兼容 Schema 时，先使用[独立槽位](./parallel-worktree-environments.md)装配完整环境，再运行测试；脚本只负责选择和执行套件。
+
+确定性 E2E 包含助理工作区与媒体交付。运行该套件前，在独立槽位设置 `YUXI_ASSISTANT_ENABLED=true` 并重新创建 API、worker，使路由和执行能力同时生效；系统测试 workflow 显式启用此能力，产品部署默认值不变。
 
 后台作业启动恢复由 `system-tests.yml` 的现有拓扑步骤单独验证。先停止 worker，保存未发布 intent，再启动 worker 并回读领域结果。`test_background_job_worker_path.py` 的这组跨进程阶段不进入普通 integration 批次。通用脚本不会重启正在使用的服务。完整系统验证须同时完成该拓扑步骤。
 

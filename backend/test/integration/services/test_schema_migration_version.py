@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -34,13 +34,19 @@ from yuxi.migrations.schema import (
     create_schema_version_table,
     record_schema_version,
 )
+from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.assistant.models.binding import Assistant
+from yuxi.modules.assistant.models.inbox import AgentInbox
+from yuxi.modules.assistant.models.wakeups import SessionWakeup
 from yuxi.modules.knowledge.models import KnowledgeBase
 from yuxi.modules.sandbox.models import UserSandbox
+from yuxi.modules.schedules.models import ScheduledAgentJob
+from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
-@pytest.mark.parametrize("business,knowledge", [(2, 1), (2, 2), (4, 2)])
+@pytest.mark.parametrize("business,knowledge", [(2, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (BUSINESS_SCHEMA_VERSION + 1, 2)])
 async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatch, business, knowledge):
     """初始化器不隐式升级旧库，业务数据与两个域的版本均须保持原值。"""
     schema, admin, engine, manager = await _create_isolated_manager("pytest_old_business")
@@ -236,4 +242,379 @@ async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_
             assert await conn.scalar(text("SELECT count(*) FROM knowledge_bases")) == 2
     finally:
         await pool.close()
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v4_upgrade_preserves_v3_data_and_is_repeatable():
+    """正式 v3 离线升级到 v4：既有会话与计划保留，新增结构可由 ORM 写入，重复执行不再改写。"""
+    from yuxi.migrations.business_v4 import upgrade
+    from yuxi.migrations.business_v5 import upgrade as upgrade_channels
+    from yuxi.migrations.business_v6 import upgrade as upgrade_coordination
+    from yuxi.migrations.business_v7 import upgrade as upgrade_mail
+    from yuxi.migrations.business_v8 import upgrade as upgrade_threads
+
+    schema, admin, engine, manager = await _create_isolated_manager("business_v4_upgrade")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        async with engine.begin() as conn:
+            await _downgrade_to_business_v3(conn)
+            await conn.execute(
+                text(
+                    "INSERT INTO users (username,uid,password_hash,role,login_failed_count,is_deleted) "
+                    "VALUES ('owner','owner','hash','user',0,0)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) "
+                    "VALUES ('project','owner','implicit','work','managed')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO agents (slug,backend_id,name,pics,config_json,share_config,visibility,is_builtin,is_default,created_by) "
+                    "VALUES ('agent','ChatbotAgent','旧智能体','[]','{}','{}','private',false,false,'owner')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) "
+                    "VALUES ('thread','thread','owner','agent','project','active',false)"
+                )
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO scheduled_agent_jobs (
+                        id,uid,creation_request_id,creation_intent_hash,project_id,agent_slug,name,prompt,tool_approval_mode,
+                        cron_expression,timezone,enabled,next_run_at,created_at,updated_at
+                    ) VALUES (
+                        'job','owner','request','hash','project','agent','旧计划','开始','default',
+                        '0 7 * * *','UTC',true,'2030-06-01T07:00:00Z',now(),now()
+                    )
+                """)
+            )
+        await record_schema_version(manager, "business", 3)
+        await record_schema_version(manager, "knowledge", 2)
+
+        await upgrade(manager)
+        async with engine.connect() as conn:
+            v4_applied = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+        await upgrade(manager)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == v4_applied
+        await upgrade_channels(manager)
+        async with engine.connect() as conn:
+            applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+        await upgrade_channels(manager)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == applied_at
+        await upgrade_coordination(manager)
+        async with engine.connect() as conn:
+            applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+        await upgrade_coordination(manager)
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == applied_at
+            # 还原已部署 v6 的旧表，保留一封未投递原件。
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN IF EXISTS sender_uid, DROP COLUMN IF EXISTS sender_name"))
+            await conn.execute(
+                text(
+                    "INSERT INTO agent_inbox (id,uid,thread_id,source,title,content,created_at) "
+                    "VALUES ('before','owner','thread','agent','原件','待投递',now())"
+                )
+            )
+        await upgrade_mail(manager)
+        async with engine.connect() as conn:
+            applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+            old = await conn.execute(text("SELECT content,sender_uid,sender_name,input_id FROM agent_inbox WHERE id='before'"))
+            assert old.one() == ("待投递", None, None, None)
+        await upgrade_mail(manager)
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == applied_at
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN IF EXISTS reply_to_inbox_id, DROP COLUMN IF EXISTS mail_root_id"))
+            await conn.execute(text("DROP INDEX IF EXISTS ix_agent_inbox_sent"))
+            await conn.execute(
+                text(
+                    "INSERT INTO agent_inbox (id,uid,thread_id,source,sender_uid,title,content,created_at) "
+                    "VALUES ('old-mail','owner','thread','assistant_mail','sender','同一主题','旧信',now())"
+                )
+            )
+        await upgrade_threads(manager)
+        async with engine.connect() as conn:
+            applied_at = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+            old = await conn.execute(text("SELECT content,sender_uid,reply_to_inbox_id,mail_root_id FROM agent_inbox WHERE id='old-mail'"))
+            assert old.one() == ("旧信", "sender", None, None)
+        await upgrade_threads(manager)
+        await require_current_schema(manager)
+        assert await get_schema_versions(manager) == {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == applied_at
+            job = await conn.execute(text("SELECT name, cron_expression, project_id FROM scheduled_agent_jobs WHERE id='job'"))
+            assert job.one() == ("旧计划", "0 7 * * *", "project")
+            assert await conn.scalar(text("SELECT count(*) FROM sessions WHERE thread_id='thread'")) == 1
+
+        async with sessions.begin() as db:
+            agent_id = await db.scalar(select(Agent.id).where(Agent.slug == "agent"))
+            db.add(Assistant(uid="owner", agent_id=agent_id, project_id="project", main_thread_id="thread"))
+            db.add(AgentInbox(id="letter", uid="owner", thread_id="thread", source="github", title="来信", content="正文"))
+            db.add(
+                SessionWakeup(
+                    id="wakeup",
+                    thread_id="thread",
+                    uid="owner",
+                    kind="github_watch",
+                    due_at=utc_now(),
+                    reason="检查",
+                    instruction="继续",
+                    idempotency_key="wakeup",
+                    intent_hash="wakeup",
+                )
+            )
+        async with sessions() as db:
+            assert (await db.get(Assistant, "owner")).main_thread_id == "thread"
+            assert (await db.get(AgentInbox, "letter")).content == "正文"
+            assert (await db.get(SessionWakeup, "wakeup")).condition_data == {}
+            assert (await db.get(ScheduledAgentJob, "job")).name == "旧计划"
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v4_upgrade_rejects_retired_development_versions():
+    """已退役的开发版本没有升级路径，版本与结构均保持原样。"""
+    from yuxi.migrations.business_v4 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("business_v4_version_guard")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 19)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.connect() as conn:
+            original_table = await conn.scalar(text("SELECT 'assistants'::regclass::oid"))
+
+        with pytest.raises(RuntimeError, match="仅支持正式 business v3"):
+            await upgrade(manager)
+
+        assert await get_schema_versions(manager) == {"business": 19, "knowledge": 2}
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT 'assistants'::regclass::oid")) == original_table
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v4_upgrade_rejects_v3_number_with_assistant_structure():
+    """版本号同为 v3 但已含助理结构的开发库没有升级路径。"""
+    from yuxi.migrations.business_v4 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("business_v4_structure_guard")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 3)
+        await record_schema_version(manager, "knowledge", 2)
+
+        with pytest.raises(RuntimeError, match="已包含助理结构"):
+            await upgrade(manager)
+
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def _downgrade_to_business_v3(conn) -> None:
+    """用当前 ORM 表构造正式 v3 结构：移除助理、唤醒和渠道表。"""
+    await conn.execute(
+        text(
+            "DROP TABLE channel_deliveries, channel_replies, channel_wakeups, channel_routes, channel_pairings, channel_bindings, "
+            "assistants, agent_inbox, session_wakeups"
+        )
+    )
+
+
+async def test_business_v4_rejects_incomplete_target_and_rolls_back_partial_upgrade():
+    """同号库缺列时不误报完成，旧库最后一步冲突也要回滚前面的建表。"""
+    from sqlalchemy.exc import ProgrammingError
+
+    from yuxi.migrations.business_v4 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("business_v4_partial")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 4)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE session_wakeups DROP COLUMN condition_data"))
+        with pytest.raises(ProgrammingError, match="condition_data"):
+            await upgrade(manager)
+        await record_schema_version(manager, "business", BUSINESS_SCHEMA_VERSION)
+        for check in (schema_bootstrap.initialize_schema, require_current_schema):
+            with pytest.raises(ProgrammingError, match="condition_data"):
+                await check(manager)
+
+        async with engine.begin() as conn:
+            await _downgrade_to_business_v3(conn)
+            # 在最后一张表建索引时制造冲突，验证前面建立的表也会回滚。
+            await conn.execute(text("CREATE INDEX ix_session_wakeups_due ON sessions (thread_id)"))
+        await record_schema_version(manager, "business", 3)
+        with pytest.raises(ProgrammingError, match="ix_session_wakeups_due"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('assistants') IS NULL"))
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_channel_migration_checks_registered_schema():
+    """同版本缺少租约列时，启动与离线重跑均拒绝。"""
+    from sqlalchemy.exc import ProgrammingError
+
+    from yuxi.migrations.business_v8 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("channel_partial")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", BUSINESS_SCHEMA_VERSION)
+        await record_schema_version(manager, "knowledge", KNOWLEDGE_SCHEMA_VERSION)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE channel_bindings DROP COLUMN lease_until"))
+        for check in (upgrade, require_current_schema):
+            with pytest.raises(ProgrammingError, match="lease_until"):
+                await check(manager)
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v6_migration_preserves_inflight_replies_and_rolls_back_failed_upgrade():
+    """真实 v5 约束和排队中的旧回信。注入最后一步冲突，检验同事务回滚和重试。"""
+    from sqlalchemy.exc import ProgrammingError
+
+    from yuxi.migrations.business_v6 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("assistant_upgrade")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 5)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            for statement in (
+                "ALTER TABLE channel_replies DROP COLUMN delivery_message_id, ALTER COLUMN message_id SET NOT NULL",
+                "DROP TABLE channel_deliveries",
+                """ALTER TABLE session_wakeups
+                     DROP CONSTRAINT ck_session_wakeup_condition, DROP CONSTRAINT ck_session_wakeup_status,
+                     ADD CONSTRAINT ck_session_wakeup_condition CHECK (
+                          (kind='input_terminal' AND target_input_id IS NOT NULL) OR
+                          (kind IN ('at','heartbeat','github_watch') AND target_input_id IS NULL)),
+                     ADD CONSTRAINT partial_status CHECK (status IN ('pending','submitted','cancelled','failed'))""",
+                """INSERT INTO users (username,uid,password_hash,role,login_failed_count,is_deleted)
+                     VALUES ('old','old','fixture','user',0,0)""",
+                """INSERT INTO channel_bindings (id,uid,provider,account,credential,status)
+                     VALUES ('original','old','feishu','test','fixture','connected')""",
+                """INSERT INTO channel_replies (binding_id,message_id,dedup_key,body,position,attempts,due_at)
+                     VALUES ('original','message','key','pending',2,3,NOW())""",
+            ):
+                await conn.execute(text(statement))
+        with pytest.raises(ProgrammingError, match="ck_session_wakeup_status"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 5, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('channel_deliveries')")) is None
+            assert await conn.scalar(
+                text("SELECT attnotnull FROM pg_attribute WHERE attrelid='channel_replies'::regclass AND attname='message_id'")
+            )
+            await conn.execute(text("ALTER TABLE session_wakeups RENAME CONSTRAINT partial_status TO ck_session_wakeup_status"))
+        await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 6, "knowledge": 2}
+        await upgrade(manager)
+        async with engine.begin() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT binding_id,message_id,dedup_key,body,position,attempts,due_at IS NOT NULL,delivery_message_id "
+                    "FROM channel_replies"
+                )
+            )
+            assert result.one() == ("original", "message", "key", "pending", 2, 3, True, None)
+            await conn.execute(text("ALTER TABLE session_wakeups DROP CONSTRAINT ck_session_wakeup_condition"))
+        from yuxi.migrations.business_v7 import upgrade as upgrade_mail
+
+        for check in (upgrade, upgrade_mail):
+            with pytest.raises(RuntimeError, match="约束不完整"):
+                await check(manager)
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v7_rejects_partial_sender_schema_without_advancing_version():
+    """半成品列的类型冲突不能发布版本；同事务新增的列也必须回滚。"""
+    from yuxi.migrations.business_v7 import upgrade
+    from yuxi.migrations.business_v8 import upgrade as upgrade_threads
+
+    schema, admin, engine, manager = await _create_isolated_manager("mail_partial")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 6)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN sender_uid, ALTER COLUMN sender_name TYPE text"))
+        with pytest.raises(RuntimeError, match="站内信"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 6, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert not await conn.scalar(
+                text("""
+                SELECT EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid='agent_inbox'::regclass AND attname='sender_uid' AND NOT attisdropped)
+            """)
+            )
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN sender_name"))
+        await upgrade(manager)
+        await upgrade_threads(manager)
+        await require_current_schema(manager)
+    finally:
+        await _drop_isolated_schema(schema, admin, engine)
+
+
+async def test_business_v8_rejects_partial_mail_thread_schema():
+    """错误列不能发布新版本，失败时新增列回滚，版本登记后仍检查索引。"""
+    from yuxi.migrations.business_v8 import upgrade
+
+    schema, admin, engine, manager = await _create_isolated_manager("mail_thread_partial")
+    try:
+        await create_business_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 7)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN reply_to_inbox_id, ALTER COLUMN mail_root_id TYPE text"))
+        with pytest.raises(RuntimeError, match="往来"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 7, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert not await conn.scalar(
+                text(
+                    "SELECT 1 FROM pg_attribute WHERE attrelid='agent_inbox'::regclass AND attname='reply_to_inbox_id' AND NOT attisdropped"
+                )
+            )
+            await conn.execute(text("ALTER TABLE agent_inbox DROP COLUMN mail_root_id"))
+            await conn.execute(text("ALTER TABLE agent_inbox ADD COLUMN mail_root_id varchar(64)"))
+            await conn.execute(
+                text("CREATE UNIQUE INDEX ix_agent_inbox_mail_root ON agent_inbox(mail_root_id) WHERE mail_root_id IS NOT NULL")
+            )
+        with pytest.raises(RuntimeError, match="往来"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 7, "knowledge": 2}
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP INDEX ix_agent_inbox_mail_root"))
+        await upgrade(manager)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP INDEX ix_agent_inbox_sent"))
+        for check in (upgrade, require_current_schema):
+            with pytest.raises(RuntimeError, match="往来"):
+                await check(manager)
+    finally:
         await _drop_isolated_schema(schema, admin, engine)

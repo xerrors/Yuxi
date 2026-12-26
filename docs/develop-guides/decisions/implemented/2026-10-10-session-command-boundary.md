@@ -47,4 +47,4 @@ SessionWorkspace 同时装配页面、管理草稿、解释 Input Receipt 与等
 
 将 Token 用量面板的模板、展开状态、展示计算与样式收敛到 ContextUsagePanel；输入环和面板共用用量计算。组件只接收 usage、compressing、compressionDisabled，并发出 compress，网络操作和运行状态仍由 SessionWorkspace 拥有。保留 1024 展示单位、未知上限和缺失遥测的语义。验证包含前端 unit、lint/build 与真实页面的展开、禁用和用量展示。
 
-最新 main bf9130f7 上重新运行完整前后端测试、工程 verifier/64 unit 和 docs build。真实浏览器再次完成问答及审批恢复；contextUsagePanel.js 验证真实回复用量展示，并用显式组件夹具验证模型累计/缓存、禁用/压缩中、compress事件、缺失遥测及展开状态保持。浅色、深色与375px响应式截图见 PR 交付材料。Workspace 从5496行减少到4587行；总代码量并非等量减少，收益是完整展示职责及其依赖从页面移出。
+最新 main bf9130f7 上重新运行完整前后端测试、工程 verifier/64 unit 和 docs build。真实浏览器再次完成问答及审批恢复；用量面板验收验证真实回复用量展示，并用显式组件夹具验证模型累计/缓存、禁用/压缩中、compress事件、缺失遥测及展开状态保持。浅色、深色与375px响应式截图见 PR 交付材料。Workspace 从5496行减少到4587行；总代码量并非等量减少，收益是完整展示职责及其依赖从页面移出。

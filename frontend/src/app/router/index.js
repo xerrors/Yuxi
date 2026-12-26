@@ -97,6 +97,10 @@ const router = createRouter({
       ]
     },
     {
+      path: '/assistant',
+      redirect: (to) => ({ name: 'AgentManageComp', query: { ...to.query, tab: 'assistant' }, hash: to.hash })
+    },
+    {
       path: '/workspace',
       name: 'workspace',
       component: AppLayout,
@@ -130,7 +134,7 @@ const router = createRouter({
           path: '',
           name: 'AgentManageComp',
           component: () => import('../../pages/AgentManageView.vue'),
-          ...requireAuth({ keepAlive: false })
+          ...requireAuth({ keepAlive: true })
         }
       ]
     },
@@ -209,6 +213,15 @@ router.beforeEach((to) => {
   const { tab, agent } = to.query
   if (tab === 'providers' || tab === 'integration') {
     return { name: 'SystemManage', query: to.query, hash: to.hash }
+  }
+  // 计划任务属于专家智能体工作区，旧书签从助理页迁移到扩展页。
+  if (tab === 'schedules') {
+    return { name: 'ExtensionsComp', query: { ...to.query, tab: 'schedules' }, hash: to.hash }
+  }
+  if (tab === 'tasks') {
+    const query = { ...to.query }
+    delete query.tab
+    return { name: 'AgentManageComp', query: { ...query, workboard: 'tasks' }, hash: to.hash }
   }
   // 智能体配置已并入扩展页，带智能体的书签仍要打开对应编辑器。
   if (tab === 'agents' || (agent && tab !== 'schedules')) {

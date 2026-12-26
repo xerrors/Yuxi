@@ -1,5 +1,5 @@
 <template>
-  <ActionDropdown :upward="upward" :width="280" v-model:open="open">
+  <ActionDropdown :upward="upward" :align="dropdownAlign" :width="280" v-model:open="open">
     <template #trigger>
       <ActionTrigger
         :label="saving ? '正在保存审批模式' : currentOption.label"
@@ -48,6 +48,7 @@ import { DEFAULT_TOOL_APPROVAL_MODE } from '@/modules/session/model/toolApproval
 
 const props = defineProps({
   upward: { type: Boolean, default: false },
+  dropdownAlign: { type: String, default: 'start' },
   modelValue: { type: String, default: DEFAULT_TOOL_APPROVAL_MODE },
   saving: { type: Boolean, default: false }
 })

@@ -41,7 +41,7 @@ frontend 容器中 `pnpm run lint:check`、`pnpm run test:unit`、`pnpm run buil
 | 注销说明限定于公开登录 403，其他错误继续脱敏 | apis/base.js | api_boundary unit；登录 403 协议故障注入的 DOM | 恢复旧映射后文案断言失败；普通接口拒绝保留脱敏文案 | Passed |
 | 同名上传有可见失败反馈，原文件未被覆盖 | WorkspaceView.vue | 真实上传两次、下载读回原文、清理后文件树回读 | 第二次上传使用不同内容，仍读取首次内容 | Passed |
 | 无权限导航有反馈，初始路由加载可见；扩展标签与 URL 一致 | router/index.js、App.vue、ExtensionsView.vue | 真实普通用户 dashboard 深链接、延迟身份读取、管理员四标签及普通用户禁用标签 DOM | 普通用户直接访问受限路由 | Passed |
-| 安装汇总有分隔，零用量不伪装成采集结果 | SkillInstallFlowModal.vue、ContextUsagePanel.vue | 实际组件边界夹具、安装汇总 DOM 与 contextUsagePanel 浏览器断言 | 零累计数据保持隐藏；恢复零值展示后实际组件 unit 断言失败 | Passed |
+| 安装汇总有分隔，零用量不伪装成采集结果 | SkillInstallFlowModal.vue、ContextUsagePanel.vue | 实际组件边界夹具与安装汇总 DOM 验收 | 零累计数据保持隐藏；恢复零值展示后实际组件 unit 断言失败 | Passed |
 
 浏览器截图覆盖 404、搜索空态、用户表单和上传错误的亮暗主题及关键小屏状态，另核对 MCP、智能体计数、项目目录和图谱引导。安装汇总、图谱空态、失败基准和累计用量采用实际组件的边界夹具；登录注销采用协议故障注入。没有新建 Skill、知识库或项目，没有运行图谱索引、生成评估、发起模型请求或创建真实注销账号。真实注销账号拒绝原因只读核对现有后端 adapter，并由端点映射测试验证。
 

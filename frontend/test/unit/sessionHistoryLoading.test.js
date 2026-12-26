@@ -233,3 +233,28 @@ test('历史读取失败仍由 refresh 返回，且不通知宿主准备输入',
 
   assert.deepEqual(notifications, [])
 })
+
+test('助理按可见消息的停顿和上海日期分隔，同轮主动交付也显示时间', async (t) => {
+  const { state, runtime, server } = await mountThreadTimeline(t, undefined, {
+    props: { sessionMode: 'conversation' }
+  })
+  const { agentApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
+  const data = [
+    ['user', '2025-03-01T15:58:00'],
+    ['assistant', '2025-03-01T15:59:00Z'],
+    ['assistant', '2025-03-01T16:01:00Z'],
+    ['assistant', '2025-03-01T16:11:00Z'],
+    ['assistant', '2025-03-01T16:11:00Z'],
+    ['user', '2025-03-02T00:15:00+08:00']
+  ].map(([role, created_at], index) => ({
+    id: String(index + 1), source_message_id: index + 1, role, created_at,
+    run_id: index === 5 ? 'next' : 'first',
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text: '消息' }]
+  }))
+  t.mock.method(agentApi, 'getAssistantConversation', async () => ({ data, has_more: false }))
+  await runtime.fetchAssistantConversation({ threadId: 'thread' })
+  const items = state.messageGroupRows.value.flatMap(row => row.displayItems)
+  assert.deepEqual(items.map(item => item.timeLabel?.slice(-5) || ''), [
+    '23:58', '', '00:01', '00:11', '', ''
+  ])
+})

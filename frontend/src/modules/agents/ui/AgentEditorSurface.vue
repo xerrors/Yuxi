@@ -3,7 +3,9 @@ defineProps({
   inline: { type: Boolean, default: false },
   open: { type: Boolean, required: true },
   editing: { type: Boolean, default: false },
-  title: { type: String, required: true }
+  title: { type: String, required: true },
+  width: { type: Number, default: undefined },
+  busy: { type: Boolean, default: false }
 })
 defineEmits(['cancel', 'after-open-change'])
 </script>
@@ -23,14 +25,17 @@ defineEmits(['cancel', 'after-open-change'])
     class="agent-edit-modal"
     :aria-label="title"
     :class="{ 'create-agent-modal': !editing }"
-    :width="editing ? 820 : 740"
+    :width="width ?? (editing ? 820 : 740)"
     :centered="!editing"
-    :footer="null"
+    :footer="$slots.footer ? undefined : null"
+    :mask-closable="!busy"
+    :keyboard="!busy"
     :closable="false"
     @cancel="$emit('cancel')"
     @after-open-change="$emit('after-open-change', $event)"
   >
-    <template #title><slot name="title" /></template>
+    <template #title><slot name="title">{{ title }}</slot></template>
+    <template v-if="$slots.footer" #footer><slot name="footer" /></template>
     <slot />
   </a-modal>
 </template>
@@ -78,5 +83,42 @@ defineEmits(['cancel', 'after-open-change'])
     opacity: 0;
     transform: translateX(10px);
   }
+}
+:global(.agent-edit-modal .ant-modal-content) {
+  overflow: hidden;
+  padding: 0;
+}
+
+:global(:root.dark .agent-edit-modal .ant-modal-content) {
+  border: 0;
+  box-shadow: none;
+}
+
+:global(.agent-edit-modal .ant-modal-header) {
+  margin: 0;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--gray-150);
+}
+
+:global(.agent-edit-modal:not(.create-agent-modal) .ant-modal-header) {
+  padding: 16px 24px;
+  border-bottom: 0;
+}
+
+:global(.agent-edit-modal .ant-modal-title) {
+  width: 100%;
+}
+
+:global(.agent-edit-modal .ant-modal-body) {
+  padding: 0;
+}
+:global(.create-agent-modal .ant-modal-header) { padding: 16px 24px 8px; border-bottom: 0; }
+@media (max-width: 768px) {
+  :global(.create-agent-modal .ant-modal-header) { padding: 8px 16px; }
+}
+
+:global(.agent-edit-modal .ant-modal-footer) {
+  margin: 0;
+  padding: 0 24px 16px;
 }
 </style>

@@ -3,8 +3,9 @@
 import asyncio
 import inspect
 import time
+from functools import partial
 
-from yuxi.bootstrap.capabilities import knowledge_enabled
+from yuxi.bootstrap.capabilities import assistant_enabled, knowledge_enabled
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.schema import require_current_schema
@@ -25,6 +26,11 @@ from yuxi.modules.agents.services.leases import (
     reconcile_pending_runtime_cleanups,
 )
 from yuxi.modules.agents.services.scheduler import recover_pending_dispatches
+from yuxi.modules.assistant.services.channel_worker import supervise_channels
+from yuxi.modules.assistant.services.github import scan_github_watches
+from yuxi.modules.assistant.services.inbox import scan_inbox_events
+from yuxi.modules.assistant.services.wakeups import scan_session_wakeups
+from yuxi.modules.extensions.triggers.github_watch import GitHubWatchBatch
 from yuxi.modules.identity.provider import require_provider_config
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.knowledge.mcp.auth import require_knowledge_delegation_config
@@ -41,6 +47,10 @@ _WORKSPACE_USAGE_TASK_KEY = "workspace_usage_task"
 CHECKPOINT_SWEEP_INTERVAL_SECONDS = 24 * 3600
 CHECKPOINT_SWEEP_SLOT_KEY = "yuxi:checkpoint-sweep:slot"
 WORKSPACE_USAGE_SCAN_INTERVAL_SECONDS = 300
+_WAKEUP_TASK_KEY = "session_wakeup_task"
+_INBOX_TASK_KEY = "assistant_inbox_task"
+_CHANNEL_TASK_KEY = "assistant_channels_task"
+_GITHUB_WATCH_TASK_KEY = "assistant_github_watch_task"
 
 
 async def startup(ctx: dict) -> None:
@@ -49,6 +59,7 @@ async def startup(ctx: dict) -> None:
     if not isinstance(ctx, dict):
         raise TypeError("ARQ worker context 必须是字典")
     ctx["worker_id"] = WORKER_ID
+    assistant = assistant_enabled()
     knowledge = knowledge_enabled()
     if knowledge:
         require_knowledge_delegation_config()
@@ -77,6 +88,13 @@ async def startup(ctx: dict) -> None:
     ctx[_RUN_CLEANUP_TASK_KEY] = asyncio.create_task(_reconcile_run_cleanups_forever())
     ctx[_CHECKPOINT_SWEEP_TASK_KEY] = asyncio.create_task(_sweep_checkpoint_garbage_forever())
     ctx[_WORKSPACE_USAGE_TASK_KEY] = asyncio.create_task(_scan_workspace_usage_forever())
+    if assistant:
+        ctx[_INBOX_TASK_KEY] = asyncio.create_task(_scan_assistant_forever("inbox", scan_inbox_events))
+        ctx[_CHANNEL_TASK_KEY] = asyncio.create_task(supervise_channels())
+        ctx[_WAKEUP_TASK_KEY] = asyncio.create_task(_scan_assistant_forever("wakeups", scan_session_wakeups))
+        ctx[_GITHUB_WATCH_TASK_KEY] = asyncio.create_task(
+            _scan_assistant_forever("github-watches", partial(scan_github_watches, GitHubWatchBatch()))
+        )
 
 
 async def shutdown(ctx: dict) -> None:
@@ -89,6 +107,10 @@ async def shutdown(ctx: dict) -> None:
             ctx.pop(_RUN_CLEANUP_TASK_KEY, None),
             ctx.pop(_CHECKPOINT_SWEEP_TASK_KEY, None),
             ctx.pop(_WORKSPACE_USAGE_TASK_KEY, None),
+            ctx.pop(_WAKEUP_TASK_KEY, None),
+            ctx.pop(_INBOX_TASK_KEY, None),
+            ctx.pop(_CHANNEL_TASK_KEY, None),
+            ctx.pop(_GITHUB_WATCH_TASK_KEY, None),
         ]
         reconciliation_tasks = [task for task in reconciliation_tasks if task is not None]
         for task in reconciliation_tasks:
@@ -224,3 +246,13 @@ async def _sweep_checkpoint_garbage_forever() -> None:
         except Exception:
             logger.exception("Checkpoint garbage sweep failed")
         await asyncio.sleep(CHECKPOINT_SWEEP_INTERVAL_SECONDS)
+
+
+async def _scan_assistant_forever(component, scan) -> None:
+    """单次异常不终止后续检查。"""
+    while True:
+        try:
+            await scan()
+        except Exception:
+            logger.exception("Assistant background reconciliation failed: component={}", component)
+        await asyncio.sleep(5)

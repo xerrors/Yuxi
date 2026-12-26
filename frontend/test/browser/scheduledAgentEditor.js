@@ -25,6 +25,7 @@ async page => {
       const payload = request.postDataJSON()
       updates.push(payload)
       created = { ...created, ...payload }
+      if (payload.agent_slug === agent.agent_id) Object.assign(created, { is_assistant: false, agent_name: null })
       if ('enabled' in payload) {
         created.schedule_enabled = payload.enabled
         if (created.status === 'ended') {
@@ -72,7 +73,7 @@ async page => {
   const refresh = () => submit(page.getByRole('button', { name: '刷新计划任务', exact: true }), 'GET')
   try {
     await page.setViewportSize({ width: 1600, height: 960 })
-    await page.goto(origin + '/agent-manage?tab=schedules')
+    await page.goto(origin + '/extensions?tab=schedules')
     await page.getByRole('button', { name: '新建任务', exact: true }).click()
     const name = page.getByRole('textbox', { name: '任务名称', exact: true })
     await name.waitFor()
@@ -175,6 +176,22 @@ async page => {
     await close.click()
     await page.getByRole('button', { name: '放弃并离开', exact: true }).click()
     await prompt.waitFor({ state: 'hidden' })
+
+    // 另建会话执行的计划可切换智能体。普通智能体不应继承助理固定的完全授权。
+    created = {
+      ...attempts[0], id: 'replayed-plan', name: '检查待办', enabled: true, status: 'active', target: 'new',
+      agent_slug: 'assistant-sample', agent_name: '我的助理', is_assistant: true, tool_approval_mode: 'always_trust'
+    }
+    await refresh()
+    await page.getByText(created.name, { exact: true }).first().click()
+    const runner = page.getByRole('button', { name: created.agent_name, exact: true })
+    await runner.waitFor()
+    check(!await page.getByRole('button', { name: /^(请求审批|完全信任)$/ }).count(), '助理计划不应提供可修改的审批选项')
+    await runner.click()
+    await page.getByRole('menuitemradio', { name: agent.name }).click()
+    await submit(save, 'PATCH', '/replayed-plan')
+    const change = updates.at(-1)
+    check(change.agent_slug === agent.agent_id && change.tool_approval_mode === 'default', '切换普通智能体时应恢复审批')
   } finally {
     await page.goto('about:blank')
     await page.unrouteAll({ behavior: 'wait' })

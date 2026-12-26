@@ -11,6 +11,9 @@ const controlKey = () =>
 /** 将持久 Input 队列投影到当前 Thread，并跟踪领取结果。 */
 export function useAgentInputQueue({
   getThreadState,
+  pendingSends = {},
+  sessionApiFor = () => agentApi,
+  inputPolicyFor = () => ({}),
   isCurrentThreadState = (threadId, state) => getThreadState(threadId) === state,
   isThreadActive = () => true,
   onInputConsumed,
@@ -63,19 +66,19 @@ export function useAgentInputQueue({
       for (const currentInputId of [...monitor.inputIds]) {
         if (signal.aborted) return
         try {
-          const input = await agentApi.getThreadInput(threadId, currentInputId, { signal })
+          const input = await sessionApiFor(threadId).getThreadInput(threadId, currentInputId, { signal })
           if (signal.aborted) return
           if (input.status === 'consumed' && input.run_id) {
             advanceSnapshot(threadId)
             const state = getThreadState(threadId)
             removeInput(state, currentInputId)
             mergeItemSnapshot(state.itemState, input.items || [])
-            delete state.optimisticInputs[currentInputId]
-            if (state.pendingInputId === currentInputId) state.pendingInputId = null
-            // Input 只拥有历史归属；当前执行由持久 Turn 恢复入口选择。
+            if (!inputPolicyFor(threadId).retainOptimisticUntilConversation) delete state.optimisticInputs[currentInputId]
+            // Input 只拥有历史归属。保持本次交接身份，直到持久 Turn 接管进度。
             const resumed = await onInputConsumed?.(threadId)
             // 恢复期间可能已重置观察，旧轮询的结果不能清理新观察。
             if (signal.aborted) return
+            if (state.pendingInputId === currentInputId) state.pendingInputId = null
             if (resumed !== false) stopInputMonitor(threadId, currentInputId)
             continue
           }
@@ -112,10 +115,21 @@ export function useAgentInputQueue({
     const ts = getThreadState(threadId)
     if (!ts) return
     const version = advanceSnapshot(threadId)
+    const isCurrent = () =>
+      isThreadActive(threadId) && getThreadState(threadId) === ts && snapshotVersions.get(threadId) === version
     try {
-      const snapshot = await agentApi.getThreadQueue(threadId)
-      if (!isThreadActive(threadId) || getThreadState(threadId) !== ts || snapshotVersions.get(threadId) !== version) return
+      const snapshot = await sessionApiFor(threadId).getThreadQueue(threadId)
+      if (!isCurrent()) return
       const inputs = snapshot?.inputs || []
+      const pending = pendingSends[threadId]
+      const inputPolicy = inputPolicyFor(threadId)
+      if (pending?.confirmReceipt && inputs.some(input =>
+        (inputPolicy.isVisibleInput?.(input) ?? true) &&
+        !ts.queuedInputs.some(item => item.input_id === input.input_id)
+      )) {
+        await pending.confirmReceipt()
+        if (!isCurrent()) return
+      }
       const knownIds = new Set(inputs.map((input) => input.input_id))
       ts.queuedInputs = [
         ...inputs.map((input) => {
@@ -152,7 +166,7 @@ export function useAgentInputQueue({
     const key = `${threadId}:${inputId}:${action}`
     if (!commandKeys.has(key)) commandKeys.set(key, controlKey())
     try {
-      const command = action === 'promote' ? agentApi.promoteThreadInput : agentApi.cancelThreadInput
+      const command = action === 'promote' ? sessionApiFor(threadId).promoteThreadInput : sessionApiFor(threadId).cancelThreadInput
       await command(threadId, inputId, commandKeys.get(key))
       if (!isCurrentThreadState(threadId, ts)) return false
       commandKeys.delete(key)
@@ -185,7 +199,7 @@ export function useAgentInputQueue({
     if (!ts || ts.continueQueueInFlight) return false
     ts.continueQueueInFlight = true
     try {
-      await agentApi.continueThreadQueue(threadId, controlKey())
+      await sessionApiFor(threadId).continueThreadQueue(threadId, controlKey())
       if (!isCurrentThreadState(threadId, ts)) return false
       await syncQueuedInputs(threadId)
       return isCurrentThreadState(threadId, ts)

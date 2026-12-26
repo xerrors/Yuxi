@@ -7,8 +7,6 @@ import {
   ArrowRight,
   FileArchive,
   Plus,
-  RefreshCw,
-  Upload,
   User,
   Users,
   X
@@ -20,12 +18,12 @@ import { skillApi } from '@/apis/skill_api'
 import { isAllAgentResourceSelection, normalizeAgentConfigurableItems, resolveAgentContextConfig } from '@/modules/agents/model/agentConfigUtils'
 import McpFormModal from '@/modules/extensions/ui/McpFormModal.vue'
 import SkillInstallFlowModal from '@/modules/extensions/ui/SkillInstallFlowModal.vue'
-import AgentEditorSurface from '@/modules/agents/ui/AgentEditorSurface.vue'
+import AgentEditorSurface from './AgentEditorSurface.vue'
+import AgentProfileFields from './AgentProfileFields.vue'
 import AgentBoundSkillPanel from '@/modules/agents/ui/AgentBoundSkillPanel.vue'
 import AgentRuntimeConfigForm from '@/modules/agents/ui/AgentRuntimeConfigForm.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
 import { cloneShareConfig } from '@/modules/agents/model/shareConfig'
-import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import CollapseTransition from '@/shared/ui/CollapseTransition.vue'
 import { isBuiltinAgent, useAgentStore } from '@/modules/agents/model/agent'
 import { useUserStore } from '@/modules/identity'
@@ -85,7 +83,7 @@ let createConfigRevision = 0
 let modalOpenRevision = 0
 const agentShareConfigFormRef = ref(null)
 const shareConfigNeedsRepair = ref(false)
-const agentNameInputRef = ref(null)
+const agentProfileFieldsRef = ref(null)
 const agentModalContentRef = ref(null)
 const agentModalMainRef = ref(null)
 const agentShareConfig = ref({
@@ -266,11 +264,11 @@ const resetAgentForm = () => {
 
 const focusAgentNameInput = async () => {
   await nextTick()
-  let el = agentNameInputRef.value
+  let el = agentProfileFieldsRef.value?.nameInput
   if (!el) {
     // after-open-change 可能在 input 还没挂载时触发，这里兜底
     await new Promise((resolve) => setTimeout(resolve, 50))
-    el = agentNameInputRef.value
+    el = agentProfileFieldsRef.value?.nameInput
   }
   if (!el) return
   el.focus?.()
@@ -729,70 +727,33 @@ defineExpose({
           message="共享配置无效。已暂设为仅所有者，请检查共享范围并保存。"
         />
         <section v-show="editingAgentId || !createAdvancedOpen" class="agent-modal-section" :inert="saving || boundSkillSaving">
-          <div class="agent-profile-header">
-            <div class="agent-icon-preview" aria-label="智能体图标与名称">
-              <div class="agent-profile-main">
-                <div class="agent-avatar-column">
-                <a-upload
-                  :show-upload-list="false"
-                  :before-upload="beforeAgentIconUpload"
-                  :disabled="agentIconUploading || saving || resourceCreationOpen"
-                  accept="image/*"
-                >
-                  <div
-                    class="agent-icon-upload"
-                    :class="{
-                      uploading: agentIconUploading
-                    }"
-                  >
-                    <FallbackAvatar
-                      :src="agentForm.icon"
-                      :name="agentPreviewName"
-                      :seed="editingAgentId || agentForm.slug || agentForm.name"
-                      kind="agent"
-                      :size="56"
-                      shape="rounded"
-                      :alt="`${agentForm.name || '智能体'}图标`"
-                      class="agent-icon-preview-avatar"
-                    />
-                    <div class="agent-icon-mask">
-                      <RefreshCw v-if="agentIconUploading" :size="16" class="spinning" />
-                      <Upload v-else :size="16" />
-                      <span>{{ agentForm.icon ? '更换图标' : '上传图标' }}</span>
-                    </div>
-                  </div>
-                </a-upload>
-                </div>
-                <div class="agent-icon-preview-text">
-                  <input
-                    id="agent-profile-name"
-                    ref="agentNameInputRef"
-                    v-model="agentForm.name"
-                    class="agent-inline-name-input"
-                    type="text"
-                    :aria-required="!editingAgentId"
-                    placeholder="点击输入智能体名称"
-                    aria-label="智能体名称"
-                  />
-                  <div v-if="!editingAgentId && backendOptions.length > 1" class="create-profile-details">
-                    <div class="create-profile-field">
-                      <label for="agent-profile-backend" class="create-field-label">智能体后端</label>
-                      <a-select
-                        id="agent-profile-backend"
-                        v-model:value="agentForm.backend_id"
-                        class="agent-backend-select"
-                        :options="backendOptions"
-                        :disabled="saving || resourceCreationOpen"
-                      />
-                    </div>
-                  </div>
-                  <span v-if="editingAgentId" class="agent-inline-slug">{{
-                    agentForm.slug || editingAgentId
-                  }}</span>
-                </div>
+          <AgentProfileFields
+            ref="agentProfileFieldsRef"
+            v-model:name="agentForm.name"
+            :icon="agentForm.icon"
+            :seed="editingAgentId || agentForm.slug || agentForm.name"
+            :preview-name="agentPreviewName"
+            :creating="!editingAgentId"
+            :uploading="agentIconUploading"
+            :upload-disabled="agentIconUploading || saving || resourceCreationOpen"
+            :before-upload="beforeAgentIconUpload"
+          >
+            <div v-if="!editingAgentId && backendOptions.length > 1" class="create-profile-details">
+              <div class="create-profile-field">
+                <label for="agent-profile-backend" class="create-field-label">智能体后端</label>
+                <a-select
+                  id="agent-profile-backend"
+                  v-model:value="agentForm.backend_id"
+                  class="agent-backend-select"
+                  :options="backendOptions"
+                  :disabled="saving || resourceCreationOpen"
+                />
               </div>
             </div>
-          </div>
+            <span v-if="editingAgentId" class="agent-inline-slug">{{
+              agentForm.slug || editingAgentId
+            }}</span>
+          </AgentProfileFields>
           <div class="modal-form">
             <label class="form-label full-width">
               <span>描述</span>
@@ -941,16 +902,6 @@ defineExpose({
 .create-mode {
   .agent-modal-section { background: transparent; }
   .agent-profile-header { margin-bottom: 24px; }
-  .agent-icon-upload { border: 0; background: transparent; }
-  .agent-icon-preview { align-items: flex-start; }
-  .agent-profile-main { align-items: center; flex: 1; gap: 16px; }
-  .agent-icon-preview-text { flex: 1; gap: 8px; }
-  .agent-icon-upload { margin-top: 0; }
-  .agent-inline-name-input { width: 100%; min-height: 40px; padding: 8px 12px; border-color: var(--gray-200); border-radius: 6px; background: transparent; font-family: inherit; font-size: 14px; font-weight: 400; }
-  .agent-inline-name-input {
-    &:hover { border-color: var(--gray-200); }
-    &:focus { border-color: var(--main-color); box-shadow: 0 0 0 3px var(--main-50); }
-  }
   .agent-description-textarea { background: transparent; }
   .form-label > span:first-child { font-size: 14px; }
   .agent-backend-select { width: 100%; margin: 0; :deep(.ant-select-selector) { min-height: 36px; background: var(--gray-0) !important; } :deep(.ant-select-selection-item) { font-weight: 400; } }
@@ -1139,120 +1090,6 @@ defineExpose({
   margin-bottom: 32px;
 }
 
-.agent-icon-preview {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  min-width: 0;
-  gap: 16px;
-
-  :deep(.ant-upload) {
-    display: block;
-  }
-}
-
-.agent-profile-main {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  gap: 10px;
-}
-
-.agent-icon-upload {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 56px;
-  height: 56px;
-  overflow: hidden;
-  border: 1px solid var(--gray-200);
-  border-radius: 12px;
-  background: var(--main-30);
-  cursor: pointer;
-  transition:
-    border-color 0.16s ease,
-    box-shadow 0.16s ease;
-
-  .agent-icon-preview-avatar {
-    width: 100%;
-    height: 100%;
-    border: 0;
-  }
-
-  &:hover,
-  &:focus-within,
-  &.uploading {
-    border-color: var(--main-300);
-    box-shadow: 0 0 0 3px var(--main-50);
-  }
-
-  &:hover .agent-icon-mask,
-  &:focus-within .agent-icon-mask,
-  &.uploading .agent-icon-mask {
-    opacity: 1;
-  }
-}
-
-.agent-icon-mask {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  background: color-mix(in srgb, var(--gray-900) 62%, transparent);
-  color: var(--gray-0);
-  font-size: 11px;
-  font-weight: 600;
-  opacity: 0;
-  transition: opacity 0.16s ease;
-}
-
-.agent-icon-preview-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 4px;
-  line-height: 1.25;
-}
-
-.agent-inline-name-input {
-  width: 200px;
-  max-width: 100%;
-  padding: 1px 4px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--gray-900);
-  caret-color: var(--main-700);
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.35;
-  transition:
-    border-color 0.16s ease,
-    background 0.16s ease,
-    box-shadow 0.16s ease;
-
-  &::placeholder {
-    color: var(--gray-400);
-  }
-
-  &:hover {
-    border-color: var(--gray-300);
-    background: var(--gray-0);
-  }
-
-  &:focus {
-    border-color: var(--main-300);
-    background: var(--gray-0);
-    box-shadow: 0 0 0 3px var(--main-50);
-    outline: none;
-  }
-}
-
 .agent-inline-slug {
   padding: 1px 4px;
   width: 200px;
@@ -1353,36 +1190,13 @@ defineExpose({
   grid-column: 1 / -1;
 }
 
-.spinning {
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @media (max-width: 768px) {
-  .agent-icon-preview {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .agent-profile-main {
-    width: 100%;
-  }
-
   .agent-modal-content {
     height: min(78vh, 680px);
 
     &.create-mode {
       height: auto;
       max-height: calc(100dvh - 210px);
-      .agent-icon-upload { margin-top: 0; }
     }
   }
 
@@ -1396,43 +1210,7 @@ defineExpose({
 
 @media (max-width: 600px) {
   .create-profile-details { grid-template-columns: minmax(0, 1fr); }
-  .create-mode .agent-icon-preview-text { display: contents; }
-  .create-mode .agent-profile-main { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 8px 16px; }
-  .create-mode .agent-avatar-column { grid-row: 1 / 3; align-self: start; }
-  .create-mode .create-profile-details { grid-column: 1 / -1; margin-top: 8px; }
-  .create-mode .agent-inline-name-input, .create-mode .agent-backend-select :deep(.ant-select-selector), .create-skill-upload :deep(.ant-btn) { min-height: 40px; }
-}
-
-:global(.agent-edit-modal .ant-modal-content) {
-  overflow: hidden;
-  padding: 0;
-}
-
-:global(:root.dark .agent-edit-modal .ant-modal-content) {
-  border: 0;
-  box-shadow: none;
-}
-
-:global(.agent-edit-modal .ant-modal-header) {
-  margin: 0;
-  padding: 10px 24px;
-  border-bottom: 1px solid var(--gray-150);
-}
-
-:global(.agent-edit-modal:not(.create-agent-modal) .ant-modal-header) {
-  padding: 16px 24px;
-  border-bottom: 0;
-}
-
-:global(.agent-edit-modal .ant-modal-title) {
-  width: 100%;
-}
-
-:global(.agent-edit-modal .ant-modal-body) {
-  padding: 0;
-}
-:global(.create-agent-modal .ant-modal-header) { padding: 16px 24px 8px; border-bottom: 0; }
-@media (max-width: 768px) {
-  :global(.create-agent-modal .ant-modal-header) { padding: 8px 16px; }
+  .create-profile-details { grid-column: 1 / -1; margin-top: 8px; }
+  .create-mode .agent-backend-select :deep(.ant-select-selector), .create-skill-upload :deep(.ant-btn) { min-height: 40px; }
 }
 </style>

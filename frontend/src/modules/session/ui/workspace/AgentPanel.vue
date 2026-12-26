@@ -41,6 +41,10 @@
             @keydown="handleTabKey($event, section)"
           >
             <FileTypeIcon v-if="section.type === 'file'" :name="section.path" :size="15" />
+            <AgentNavIcon
+              v-else-if="assistantMode && (section.type === 'main-session' || (section.type === 'session' && section.sessionId === threadId))"
+              :size="18"
+            />
             <component v-else-if="sectionIcons[section.type]" :is="sectionIcons[section.type]" :size="15" />
             <FallbackAvatar
               v-else
@@ -91,6 +95,7 @@
           <Maximize2 v-else :size="15" />
         </button>
         <button
+          v-if="showClose"
           class="header-action-btn"
           title="隐藏侧边栏"
           aria-label="隐藏侧边栏"
@@ -116,6 +121,7 @@
             <component :is="sectionIcons[section.type]" :size="18" aria-hidden="true" />
             <span>{{ section.title }}</span>
           </button>
+          <slot name="start-actions" :focus-active-tab="focusActiveTab" />
         </div>
       </div>
       <section v-show="activeSection?.type === 'file-tree'" class="tree-pane" aria-label="工作区文件">
@@ -341,7 +347,11 @@ import {
   Download,
   Folder,
   Folders,
+  Activity,
+  CalendarClock,
   Globe,
+  Inbox,
+  ListTodo,
   Maximize2,
   Minimize2,
   PanelRight,
@@ -358,6 +368,7 @@ import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import GlobalSearchModal from '@/modules/session/ui/GlobalSearchModal.vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
+import AgentNavIcon from '@/shared/ui/AgentNavIcon.vue'
 import {
   createFilesystemRefreshGate,
   expandedKeysAfterFilesystemRefresh,
@@ -393,6 +404,7 @@ defineOptions({
 })
 
 const props = defineProps({
+  assistantMode: { type: Boolean, default: false },
   threadId: {
     type: String,
     default: null
@@ -422,6 +434,7 @@ const props = defineProps({
     default: () => new Map()
   },
   maximized: { type: Boolean, default: false },
+  showClose: { type: Boolean, default: true },
   sections: { type: Array, default: () => [] },
   startSections: { type: Array, default: () => [] },
   activeSectionKey: { type: String, default: '' },
@@ -466,6 +479,10 @@ const fileSearchScope = ref('thread')
 const sectionIcons = {
   start: Compass,
   browser: Globe,
+  activity: Activity,
+  inbox: Inbox,
+  tasks: ListTodo,
+  schedules: CalendarClock,
   'file-tree': Folder,
   'workspace-tree': Folders,
   'message-debug': Bug,
@@ -533,6 +550,7 @@ const focusActiveTab = async () => {
   await nextTick()
   sectionTabsRef.value?.querySelector('[role="tab"][aria-selected="true"]')?.focus()
 }
+defineExpose({ focusActiveTab })
 const closeTab = (section) => {
   emit('close-section', section.key)
   void focusActiveTab()
@@ -1575,7 +1593,6 @@ watch(
     min-width: 0;
     overflow: hidden;
     font-size: 12px;
-    font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -1694,7 +1711,8 @@ watch(
   color: var(--gray-500);
 }
 
-.panel-start-action {
+.panel-start-action,
+:slotted(.panel-start-action) {
   display: flex;
   align-items: center;
   gap: 12px;

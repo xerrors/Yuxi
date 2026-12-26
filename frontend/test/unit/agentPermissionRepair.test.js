@@ -396,7 +396,7 @@ for (const invalid of ['name', 'share']) {
     await form.toggleCreateAdvanced()
     let focused = false
     const target = { focus() { focused = true } }
-    if (invalid === 'name') form.agentNameInputRef.value = target
+    if (invalid === 'name') form.agentProfileFieldsRef.value = { nameInput: target }
     else {
       form.shareConfigHeadingRef.value = target
       form.agentShareConfigFormRef.value = { validate: () => ({ valid: false, message: '请选择共享范围' }) }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { createRenderer, h, ssrContextKey } from 'vue'
+import { createRenderer, h, inject, ssrContextKey } from 'vue'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { setImmediate } from 'node:timers/promises'
 import { createTestServer } from '../helpers/createTestServer.js'
@@ -62,9 +62,11 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     nextSibling: () => null
   })
   const router = createRouter({ history: createMemoryHistory(), routes: [] })
-  let layout, extensions
+  let layout, extensions, navigation
   const renderPlaceholder = () => h('div')
-  let root = { ...Layout, render: renderPlaceholder }
+  const child = { setup() { navigation = inject('assistantNavigation'); return renderPlaceholder } }
+  router.addRoute({ path: '/manage', name: 'AgentManageComp', component: child })
+  let root = { ...Layout, render: () => h(child) }
   if (withExtensions) {
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     useUserStore(pinia).userRole = 'admin'
@@ -99,7 +101,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
   await Promise.resolve()
   await setImmediate()
   return {
-    calls, requests, interval, clear, visibility, layout, extensions, router,
+    calls, requests, interval, clear, visibility, layout, extensions, navigation, router, server,
     unmount() { app.unmount(); app = null }
   }
 }
@@ -117,9 +119,14 @@ test('布局导航不等待品牌或知识库，卸载后清理状态同步计�
 })
 
 test('知识库关闭或能力未明确开启时跳过布局管理列表，普通导航继续加载', async (t) => {
-  for (const features of [{ knowledge: false }, {}]) {
+  for (const features of [{ knowledge: false }, { knowledge: false, assistant: true }, {}]) {
     await t.test(JSON.stringify(features), async t => {
       const h = await mountLayout(t, async () => ({ capabilities: { features } }))
+      const tick = h.interval.mock.calls[0].arguments[0]
+      tick()
+      await setImmediate()
+      assert.equal(h.navigation.enabled.value, features.assistant === true)
+      assert.deepEqual(h.requests, ['/api/system/discovery'], '已确认的部署能力不再重试')
       assert.equal(h.calls.includes('loadKnowledgeBases'), false)
       assert.ok(h.calls.includes('loadThreads'))
       assert.ok(h.calls.includes('loadProjects'))
@@ -163,6 +170,28 @@ test('留在可见页面时，导航刷新也能恢复能力发现', async (t) =
   tick()
   await setImmediate()
   assert.equal(attempts, 2)
+})
+
+test('能力发现失败不阻塞导航，可见页面的下一次刷新恢复助理入口', async (t) => {
+  let attempts = 0
+  let retry
+  const h = await mountLayout(t, async () => {
+    if (++attempts === 1) throw new Error('discovery unavailable')
+    return new Promise(resolve => { retry = resolve })
+  })
+  assert.equal(h.calls.includes('loadKnowledgeBases'), false)
+  assert.ok(h.calls.includes('loadThreads'))
+  assert.ok(h.calls.includes('loadProjects'))
+  assert.ok(h.calls.includes('refreshConfig'))
+  assert.equal(h.navigation.enabled.value, null)
+  const tick = h.interval.mock.calls[0].arguments[0]
+  tick()
+  tick()
+  await setImmediate()
+  assert.equal(attempts, 2, '复用在途重试')
+  retry({ capabilities: { features: { assistant: true, knowledge: true } } })
+  await setImmediate()
+  assert.equal(h.navigation.enabled.value, true)
   assert.equal(h.calls.filter(method => method === 'loadKnowledgeBases').length, 1)
 })
 
@@ -188,4 +217,19 @@ test('知识库关闭时，管理员的扩展入口显示技能并接住旧知�
   assert.equal(extensions.extensionTabs.value.some(tab => tab.key === 'knowledge'), false)
   assert.equal(extensions.activeTab.value, 'skills')
   assert.equal(router.currentRoute.value.fullPath, '/extensions?tab=skills')
+})
+
+test('助理导航不再轮询计划任务摘要', async (t) => {
+  const layout = await mountLayout(t, async () => ({ capabilities: { features: { assistant: true } } }))
+  const { useUserStore } = await layout.server.ssrLoadModule('/src/modules/identity/model/user.js')
+  const user = useUserStore()
+  await layout.router.push({ name: 'AgentManageComp' })
+  const tick = layout.interval.mock.calls[0].arguments[0]
+  user.token = 'first'
+  tick()
+  assert.equal(layout.requests.length, 1, '只读取一次部署能力')
+  await layout.router.push({ name: 'AgentManageComp', query: { tab: 'tasks' } })
+  tick()
+  tick()
+  assert.equal(layout.requests.length, 1, '切换助理内部视图不增加导航请求')
 })

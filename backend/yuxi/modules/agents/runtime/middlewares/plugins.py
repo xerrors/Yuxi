@@ -63,8 +63,8 @@ class PluginLoaderMiddleware(AgentMiddleware):
 
     state_schema = PluginsState
 
-    def __init__(self):
-        """注册无外部副作用的统一加载入口。"""
+    def __init__(self, *, expose_activation_tool: bool = True):
+        """装配插件与 MCP 刷新；按当前 Backend 策略开放激活工具。"""
 
         self._discovery_locks: dict[str, asyncio.Lock] = {}
 
@@ -118,7 +118,7 @@ class PluginLoaderMiddleware(AgentMiddleware):
                 }
             )
 
-        self.tools = [StructuredTool.from_function(coroutine=load_plugin)]
+        self.tools = [StructuredTool.from_function(coroutine=load_plugin)] if expose_activation_tool else []
 
     async def awrap_model_call(self, request, handler):
         """注入插件目录并装配已经激活的 MCP 工具。"""

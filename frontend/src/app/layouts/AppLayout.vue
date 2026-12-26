@@ -4,6 +4,7 @@ import { useElementSize, useMediaQuery } from '@vueuse/core'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import {
   ClipboardList,
+  Bot,
   LibraryBig,
   HardDrive,
   PanelLeft,
@@ -17,7 +18,7 @@ import {
 import { healthApi } from '@/apis/system_api'
 import { useConfigStore } from '@/modules/settings/model/config'
 import { useAgentStore } from '@/modules/agents/model/agent'
-import { useChatThreadsStore } from '@/modules/session/model/chatThreads'
+import { useChatThreadsStore } from '@/modules/session'
 import { useChatUIStore } from '@/modules/session/model/chatUI'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { useInfoStore } from '@/modules/settings/model/info'
@@ -29,7 +30,7 @@ import UserInfoComponent from '@/modules/settings/ui/UserInfoComponent.vue'
 import BackgroundJobsDrawer from '@/modules/background-jobs/ui/BackgroundJobsDrawer.vue'
 import SettingsModal from '@/modules/settings/ui/SettingsModal.vue'
 import SessionNavigation from '@/modules/session/ui/SessionNavigation.vue'
-import AgentNavIcon from './AgentNavIcon.vue'
+import AgentNavIcon from '@/shared/ui/AgentNavIcon.vue'
 import { createSessionRouteCache } from './sessionRouteCache'
 
 const configStore = useConfigStore()
@@ -44,6 +45,11 @@ const userStore = useUserStore()
 const { activeCount: activeCountRef, isDrawerOpen } = storeToRefs(jobsStore)
 
 // Add state for settings modal
+const knowledgeEnabled = ref(null)
+provide('knowledgeEnabled', knowledgeEnabled)
+const assistantEnabled = ref(null)
+const discoveryFailed = ref(false)
+let discoveryRequest = null
 const showSettingsModal = ref(false)
 const settingsInitialTab = ref('')
 
@@ -102,6 +108,38 @@ const getRemoteKnowledgeBase = async () => {
   }
 }
 
+/** 部署发现独立于账号，未知时在下次可见刷新重试。 */
+async function refreshAssistantNavigation() {
+  if (assistantEnabled.value === null) {
+    if (discoveryRequest) return
+    discoveryFailed.value = false
+    const request = healthApi.getDiscovery()
+    discoveryRequest = request
+    try {
+      const data = await request
+      if (request !== discoveryRequest) return
+      const features = data?.capabilities?.features
+      assistantEnabled.value = features?.assistant === true
+      knowledgeEnabled.value = features?.knowledge === true
+      if (knowledgeEnabled.value) void getRemoteKnowledgeBase()
+    } catch (error) {
+      if (request !== discoveryRequest) return
+      discoveryFailed.value = true
+      console.warn('加载系统能力失败，下次刷新时重试:', error)
+    } finally {
+      if (request === discoveryRequest) discoveryRequest = null
+    }
+  }
+}
+
+/** 返回浏览器时重新读取后台期间的助理状态。 */
+function refreshAssistantOnVisibility() {
+  if (document.visibilityState === 'visible' && assistantEnabled.value === null) void refreshAssistantNavigation()
+}
+provide('assistantNavigation', {
+  enabled: assistantEnabled, discoveryFailed, retryDiscovery: refreshAssistantNavigation
+})
+
 const handleGlobalKeydown = (e) => {
   // Ctrl+Shift+D or Cmd+Shift+D: Toggle Debug Modal for SuperAdmin
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
@@ -112,35 +150,10 @@ const handleGlobalKeydown = (e) => {
   }
 }
 
-let discoveryRequest = null
-const knowledgeEnabled = ref(null)
-provide('knowledgeEnabled', knowledgeEnabled)
-
-/** 页面可见时重试未完成的能力发现，共用在途请求。 */
-async function discoverDeployment() {
-  if (knowledgeEnabled.value !== null || discoveryRequest) return
-  const request = healthApi.getDiscovery()
-  discoveryRequest = request
-  try {
-    const data = await request
-    if (discoveryRequest !== request) return
-    knowledgeEnabled.value = data?.capabilities?.features?.knowledge === true
-    if (knowledgeEnabled.value) void getRemoteKnowledgeBase()
-  } catch (error) {
-    if (discoveryRequest === request) console.warn('加载系统能力失败，将在页面可见时重试:', error)
-  } finally {
-    if (discoveryRequest === request) discoveryRequest = null
-  }
-}
-
-function handleDiscoveryVisibility() {
-  if (document.visibilityState === 'visible') void discoverDeployment()
-}
-
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown)
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleDiscoveryVisibility)
-  void discoverDeployment()
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refreshAssistantOnVisibility)
+  void refreshAssistantNavigation()
   // 各 Store 自行处理错误，导航不等待无依赖的品牌或配置请求。
   void infoStore.loadInfoConfig()
   void initAgentNavigation()
@@ -160,15 +173,15 @@ const startThreadStatusSync = () => {
   if (threadStatusSyncTimer) return
   threadStatusSyncTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-    void discoverDeployment()
+    if (assistantEnabled.value === null) void refreshAssistantNavigation()
     if (sessionsVisible.value) void chatThreadsStore.syncThreadStatuses()
   }, THREAD_STATUS_SYNC_INTERVAL_MS)
 }
 
 onUnmounted(() => {
   discoveryRequest = null
-  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleDiscoveryVisibility)
   window.removeEventListener('keydown', handleGlobalKeydown)
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refreshAssistantOnVisibility)
   if (threadStatusSyncTimer) {
     clearInterval(threadStatusSyncTimer)
     threadStatusSyncTimer = null
@@ -191,9 +204,7 @@ const primaryNavItem = computed(() => {
       activePaths: ['/agent'],
       // 只有停在新建页才算激活，router-link 的包含匹配会把会话路由也算进来。
       exactActive: true,
-      linkActiveClass: '',
-      icon: MessageCirclePlus,
-      activeIcon: MessageCirclePlus
+      icon: MessageCirclePlus
     }
   }
   return {
@@ -202,9 +213,7 @@ const primaryNavItem = computed(() => {
       ? router.resolve({ name: 'AgentCompWithThreadId', params: { thread_id: lastThreadId.value } }).path
       : '/agent',
     activePaths: ['/agent'],
-    linkActiveClass: 'active',
-    icon: MessageCircle,
-    activeIcon: MessageCircle
+    icon: MessageCircle
   }
 })
 
@@ -214,15 +223,13 @@ const secondaryNavItems = computed(() => {
   items.push({
     name: '助理',
     path: '/agent-manage',
-    icon: AgentNavIcon,
-    activeIcon: AgentNavIcon
+    icon: AgentNavIcon
   })
 
   items.push({
     name: '个人空间',
     path: '/workspace',
-    icon: HardDrive,
-    activeIcon: HardDrive
+    icon: HardDrive
   })
 
   items.push({
@@ -233,16 +240,23 @@ const secondaryNavItems = computed(() => {
         ? '/extensions?tab=knowledge'
         : '/extensions?tab=skills',
     activePaths: ['/extensions'],
-    icon: LibraryBig,
-    activeIcon: LibraryBig
+    activeTabs: userStore.isAdmin && knowledgeEnabled.value ? ['knowledge'] : ['skills'],
+    icon: LibraryBig
+  })
+
+  items.push({
+    name: '专家智能体',
+    path: '/extensions?tab=agents',
+    activePaths: ['/extensions'],
+    activeTabs: ['agents', 'schedules'],
+    icon: Bot
   })
 
   if (userStore.isAdmin) {
     items.push({
       name: '系统管理',
       path: '/system-manage',
-      icon: UserRoundCog,
-      activeIcon: UserRoundCog
+      icon: UserRoundCog
     })
   }
 
@@ -251,6 +265,7 @@ const secondaryNavItems = computed(() => {
 })
 
 const isNavItemActive = (item) => {
+  if (item.activeTabs && !item.activeTabs.includes(route.query.tab || 'agents')) return false
   const activePaths = item.activePaths || [item.path]
   if (item.exactActive) {
     return activePaths.some((path) => route.path === path)
@@ -358,16 +373,14 @@ provide('settingsModal', {
           class="nav-item"
           :class="{ active: isNavItemActive(primaryNavItem) }"
           :aria-label="primaryNavItem.name"
-          :active-class="primaryNavItem.linkActiveClass"
+          active-class=""
           @click.stop
         >
           <a-tooltip placement="right" :open="sidebarCollapsed ? undefined : false">
             <template #title>{{ primaryNavItem.name }}</template>
             <component
               class="icon"
-              :is="
-                isNavItemActive(primaryNavItem) ? primaryNavItem.activeIcon : primaryNavItem.icon
-              "
+              :is="primaryNavItem.icon"
               size="18"
               aria-hidden="true"
             />
@@ -378,18 +391,17 @@ provide('settingsModal', {
           v-for="(item, index) in secondaryNavItems"
           :key="index"
           :to="item.path"
-          v-show="!item.hidden"
           class="nav-item"
           :class="{ active: isNavItemActive(item) }"
           :aria-label="item.name"
-          :active-class="item.action ? '' : 'active'"
+          active-class=""
           @click.stop
         >
           <a-tooltip placement="right" :open="sidebarCollapsed ? undefined : false">
             <template #title>{{ item.name }}</template>
             <component
               class="icon"
-              :is="isNavItemActive(item) ? item.activeIcon : item.icon"
+              :is="item.icon"
               size="18"
               aria-hidden="true"
             />
@@ -675,6 +687,7 @@ div.header,
   }
 
   .nav-item {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: flex-start;
@@ -953,6 +966,7 @@ div.header,
         pointer-events: none;
       }
 
+
       &.user-info {
         // 收起时用户卡片收窄居中，与图标导航项一致，避免悬停卡片贴满侧栏两边
         width: 40px;
@@ -970,8 +984,13 @@ div.header,
     }
   }
 }
+.header .nav a.nav-item:focus-visible { outline: 2px solid var(--main-color); outline-offset: -2px; }
+.header .nav a.nav-item:active { background: var(--gray-150); color: var(--main-color); }
 @media (prefers-reduced-motion: reduce) {
-  .header {
+  .header,
+  .header .nav-item,
+  .header .nav-item .nav-text,
+  .header .sidebar-header-action {
     transition: none;
   }
 }

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, load_only
 
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.runs import active_personal_tool_run
 from yuxi.modules.identity.models import User
 from yuxi.modules.schedules.models import (
     CHECK_OCCURRENCE_STATUSES,
@@ -39,6 +40,11 @@ class ScheduledAgentRepository:
         stmt = self._visible_jobs(uid, agent_session).order_by(ScheduledAgentJob.created_at.desc(), ScheduledAgentJob.id.desc())
         return list((await self.db.scalars(stmt.limit(limit).offset(offset))).all())
 
+    async def referenced_jobs(self, uid: str, job_ids: tuple[str, ...]) -> list[ScheduledAgentJob]:
+        """只读取事项明确引用的、仍对本人可见的计划。"""
+        statement = self._visible_jobs(uid, None).where(ScheduledAgentJob.id.in_(job_ids))
+        return list(await self.db.scalars(statement))
+
     async def list_jobs_with_check_state(self, uid: str) -> list[tuple[ScheduledAgentJob, bool]]:
         """读取计划与可暂停的自动检查，使用同一份数据库快照。"""
         pending = (
@@ -53,36 +59,36 @@ class ScheduledAgentRepository:
         stmt = self._visible_jobs(uid, None).add_columns(pending).order_by(ScheduledAgentJob.created_at.desc(), ScheduledAgentJob.id.desc())
         return list((await self.db.execute(stmt)).tuples().all())
 
-    async def get_tool_caller(self, *, uid: str, thread_id: str, run_id: str, worker_id: str, lock: bool = False):
+    async def get_tool_caller(
+        self,
+        *,
+        uid: str,
+        thread_id: str,
+        run_id: str,
+        worker_id: str,
+        lock: bool = False,
+        api_key_session_condition: ColumnElement[bool] | None = None,
+    ):
         """从持久执行身份读取个人范围；提交前在取得 Run 锁后重新检查。"""
         if lock:
             await self.db.scalar(select(AgentRun.id).where(AgentRun.id == run_id).with_for_update())
-        return (
-            await self.db.execute(
-                select(User, Session, AgentRun.turn_id)
-                .select_from(AgentRun)
-                .join(Session, Session.id == AgentRun.session_record_id)
-                .join(User, User.uid == AgentRun.uid)
-                .where(
-                    AgentRun.id == run_id,
-                    AgentRun.uid == uid,
-                    AgentRun.thread_id == thread_id,
-                    AgentRun.status == "running",
-                    AgentRun.worker_id == worker_id,
-                    AgentRun.worker_id.is_not(None),
-                    AgentRun.lease_expires_at > func.clock_timestamp(),
-                    AgentRun.app_id.is_(None),
-                    AgentRun.api_key_id.is_(None),
-                    Session.uid == uid,
-                    Session.app_id.is_(None),
-                    Session.status == "active",
-                    Session.agent_id == AgentRun.agent_slug,
-                    User.is_deleted == 0,
-                    User.user_kind == "human",
-                    User.department_id.is_not(None),
-                )
+        api_key_scope = AgentRun.api_key_id.is_(None)
+        if api_key_session_condition is not None:
+            api_key_scope = or_(api_key_scope, api_key_session_condition)
+        statement = active_personal_tool_run(uid=uid, thread_id=thread_id, run_id=run_id, worker_id=worker_id).where(
+            AgentRun.worker_id.is_not(None),
+            api_key_scope,
+            Session.thread_id == AgentRun.thread_id,
+            Session.app_id.is_(None),
+            Session.agent_id == AgentRun.agent_slug,
+            User.department_id.is_not(None),
+        )
+        statement = statement.with_only_columns(User, Session, AgentRun).options(
+            load_only(
+                AgentRun.uid, AgentRun.turn_id, AgentRun.thread_id, AgentRun.session_record_id, AgentRun.source, AgentRun.origin_metadata
             )
-        ).one_or_none()
+        )
+        return (await self.db.execute(statement)).one_or_none()
 
     async def get_job(
         self,
@@ -127,6 +133,24 @@ class ScheduledAgentRepository:
                 ScheduledAgentJob.creation_request_id == request_id,
             )
         )
+
+    async def latest_workboard_runs(self, uid: str, job_ids: tuple[str, ...]) -> list:
+        """批量读取本人关联计划最近一次触发及其精确执行状态。"""
+        statement = (
+            select(ScheduledAgentRun, AgentInput.status, AgentTurn.status, AgentRun.status, AgentRun.error_message)
+            .join(ScheduledAgentJob, ScheduledAgentJob.id == ScheduledAgentRun.job_id)
+            .outerjoin(AgentInput, AgentInput.id == ScheduledAgentRun.input_id)
+            .outerjoin(AgentTurn, AgentTurn.id == AgentInput.turn_id)
+            .outerjoin(AgentRun, AgentRun.id == AgentTurn.current_run_id)
+            .where(
+                ScheduledAgentRun.job_id.in_(job_ids),
+                ScheduledAgentJob.uid == uid,
+                ScheduledAgentJob.deleted_at.is_(None),
+            )
+            .distinct(ScheduledAgentRun.job_id)
+            .order_by(ScheduledAgentRun.job_id, ScheduledAgentRun.scheduled_for.desc(), ScheduledAgentRun.id.desc())
+        )
+        return list((await self.db.execute(statement)).all())
 
     async def add_job(self, job: ScheduledAgentJob) -> ScheduledAgentJob:
         self.db.add(job)
@@ -239,8 +263,10 @@ class ScheduledAgentRepository:
             return None
         user, job_id = owner
         job = await self.db.get(ScheduledAgentJob, job_id, with_for_update=True)
+        if job is None:
+            return None
         record = await self.db.get(ScheduledAgentRun, occurrence_id, with_for_update=True)
-        if job is None or record is None:
+        if record is None:
             return None
         return user, job, record
 
@@ -352,7 +378,7 @@ class ScheduledAgentRepository:
 
     async def list_dispatching_runs(self, *, now: datetime, before: datetime, limit: int = 100) -> list[ScheduledAgentRun]:
         """按到期顺序补做首次提交和暂缓重试，阻塞任务让出早期批次名额。"""
-        result = await self.db.execute(
+        statement = (
             select(ScheduledAgentRun)
             .where(
                 ScheduledAgentRun.status == "dispatching",
@@ -364,7 +390,7 @@ class ScheduledAgentRepository:
             .order_by(func.coalesce(ScheduledAgentRun.retry_after, ScheduledAgentRun.created_at), ScheduledAgentRun.id)
             .limit(limit)
         )
-        return list(result.scalars().all())
+        return list(await self.db.scalars(statement))
 
     async def cancel_checks(self, job_id: str, *, reason: str, include_manual: bool = False) -> None:
         """计划锁内撤销未登记触发的检查，防止旧检查恢复。"""

@@ -1,6 +1,7 @@
 <script setup>
 import { onUnmounted, ref, watch } from 'vue'
 import { ExternalLink, RefreshCw } from '@lucide/vue'
+import { runStatusLabel, runStatusTone } from '../model/scheduleRun'
 import { scheduledAgentApi } from '@/apis/scheduled_agent_api'
 
 const props = defineProps({
@@ -22,24 +23,6 @@ const historyKinds = [
   { label: '检查', value: 'check' }
 ]
 let requestVersion = 0
-
-const RUN_STATUS_LABELS = {
-  checking: '检查中',
-  dispatching: '提交中',
-  submitted: '已提交',
-  queued: '排队中',
-  dispatched: '已派发',
-  pending: '等待中',
-  running: '运行中',
-  completed: '已完成',
-  skipped: '已跳过',
-  failed: '失败',
-  rejected: '已拒绝',
-  cancelled: '已取消',
-  waiting: '等待处理',
-  cancelling: '取消中',
-  interrupted: '已中断'
-}
 
 /** 分页请求仅可更新仍在查看的任务，失败后重试原目标页。 */
 async function load(nextOffset = 0) {
@@ -92,17 +75,6 @@ function formatRunTime(value) {
   }).format(date)
 }
 
-function runStatusLabel(run) {
-  return RUN_STATUS_LABELS[run.status] || run.status
-}
-
-function runStatusTone(run) {
-  if (run.status === 'completed') return 'success'
-  if (['failed', 'rejected', 'cancelled', 'interrupted'].includes(run.status)) return 'danger'
-  if (run.status === 'skipped') return 'warning'
-  return 'active'
-}
-
 function canOpenSession(run) {
   return Boolean(run.session_available && run.thread_id)
 }
@@ -121,14 +93,11 @@ function runRecordLabel(run) {
 <template>
   <section class="history-section" aria-labelledby="runs-heading" :aria-busy="loading">
     <header>
-      <div>
-        <h3 id="runs-heading">运行历史记录</h3>
-        <p>点击记录进入对应对话。复用会话会包含多次运行。</p>
-      </div>
+      <h3 id="runs-heading">运行历史记录</h3>
       <div class="history-actions">
         <a-segmented v-model:value="kind" :options="historyKinds" aria-label="记录类型" size="small" />
         <span>{{ total }} 条</span>
-        <button type="button" :disabled="loading" aria-label="刷新运行历史" @click="load(0)">
+        <button type="button" class="lucide-icon-btn" :disabled="loading" aria-label="刷新运行历史" @click="load(0)">
           <RefreshCw :size="14" aria-hidden="true" />
         </button>
       </div>
@@ -150,12 +119,11 @@ function runRecordLabel(run) {
         :aria-label="runRecordLabel(run)"
         @click="emit('open-session', run)"
       >
-        <span class="run-status" :class="runStatusTone(run)">{{ runStatusLabel(run) }}</span>
         <span class="run-copy">
           <strong>{{ triggerLabel(run) }}</strong>
           <small v-if="run.error_message" :title="run.error_message">{{ run.error_message }}</small>
-          <small v-else>{{ canOpenSession(run) ? '打开对应对话' : '尚未创建对话' }}</small>
         </span>
+        <span class="run-status" :class="runStatusTone(run)">{{ runStatusLabel(run) }}</span>
         <time :datetime="run.scheduled_for">{{ formatRunTime(run.scheduled_for) }}</time>
         <ExternalLink v-if="canOpenSession(run)" :size="15" aria-hidden="true" />
         <span v-else class="no-session">无对话</span>
@@ -182,57 +150,40 @@ function runRecordLabel(run) {
 
 <style lang="less" scoped>
 .history-section {
-  padding: 0 22px 24px;
+  max-width: var(--plan-content-width);
+  margin-inline: auto;
+  padding: 0 var(--plan-content-padding) 24px;
 
   > header {
     display: flex;
-    padding: 10px 0 6px;
-    border-bottom: 1px solid var(--gray-150);
-    align-items: flex-end;
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--border-surface);
+    align-items: center;
     justify-content: space-between;
 
     h3 {
       margin: 0;
-      color: var(--gray-700);
-      font-size: 12px;
-      font-weight: 500;
-    }
-
-    p {
-      margin: 2px 0 0;
-      color: var(--gray-400);
-      font-size: 11px;
-    }
-
-    > span {
-      color: var(--gray-400);
-      font-size: 11px;
+      color: var(--gray-800);
+      font-size: 14px;
+      font-weight: 600;
     }
   }
-}
-
-.run-list {
-  border-bottom: 1px solid var(--gray-100);
 }
 
 .run-row {
   display: grid;
   width: 100%;
   min-height: 44px;
-  padding: 10px 12px;
+  padding: 8px 4px;
   border: 0;
-  border-bottom: 1px solid var(--gray-100);
+  border-bottom: 1px solid var(--border-surface);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
-  grid-template-columns: 58px minmax(0, 1fr) auto 36px;
+  grid-template-columns: minmax(0, 1fr) 60px 100px 36px;
   align-items: center;
   gap: 10px;
-
-  &:last-child {
-    border-bottom: 0;
-  }
 
   &.actionable {
     cursor: pointer;
@@ -250,21 +201,24 @@ function runRecordLabel(run) {
   time,
   svg,
   .no-session {
-    color: var(--gray-400);
-    font-size: 11px;
+    color: var(--gray-600);
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
+
+  svg,
   .no-session {
+    justify-self: end;
     white-space: nowrap;
   }
 }
 
 .run-status {
   color: var(--color-info-700);
-  font-size: 11px;
+  font-size: 12px;
 
   &.success {
-    color: var(--color-success-700);
+    color: var(--gray-700);
   }
 
   &.danger {
@@ -290,25 +244,23 @@ function runRecordLabel(run) {
 
   strong {
     color: var(--gray-800);
-    font-size: 12px;
-    font-weight: 550;
+    font-size: 13px;
+    font-weight: 500;
   }
 
   small {
-    color: var(--gray-400);
-    font-size: 11px;
+    color: var(--gray-600);
+    font-size: 12px;
   }
 }
 
 .runs-empty {
   margin: 0;
   padding: 22px 0;
-  border-bottom: 1px solid var(--gray-100);
-  color: var(--gray-400);
-  font-size: 12px;
+  color: var(--gray-600);
+  font-size: 13px;
 }
 
-.history-actions,
 .history-pagination,
 .history-error {
   display: flex;
@@ -341,17 +293,35 @@ function runRecordLabel(run) {
   }
 }
 .history-actions {
-  padding: 0;
-}
-@media (max-width: 640px) {
-  .history-section {
-    padding-inline: 16px;
-  }
-  .run-row {
-    grid-template-columns: 52px minmax(0, 1fr) 18px;
-    time,
-    .no-session {
-      display: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--gray-600);
+  font-size: 12px;
+
+  button {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--gray-600);
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background: var(--gray-50);
+      color: var(--gray-900);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--main-color);
+      outline-offset: 2px;
     }
   }
 }

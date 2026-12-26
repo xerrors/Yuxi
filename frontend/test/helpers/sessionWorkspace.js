@@ -50,18 +50,21 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
   setActivePinia(pinia)
   const { useSessionRuntimeStore } = await server.ssrLoadModule('/src/modules/session/model/sessionRuntime.js')
   const runtime = useSessionRuntimeStore()
-  t.mock.method(runtime, 'loadThread', async () => true)
+  if (!options.realLoading) t.mock.method(runtime, 'loadThread', async () => true)
   t.mock.method(runtime, 'refreshThreadHistory', readHistory)
   for (const [name, replacement] of Object.entries(options.runtime || {})) t.mock.method(runtime, name, replacement)
-  const { threadApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
-  const { agentApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
+  const { threadApi, agentApi, assistantSessionApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
   t.mock.method(threadApi, 'getThreadAttachments', async () => ({ attachments: [] }))
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
   useUserStore().userId = 'test-user'
   useUserStore().token = 'test-token'
   const { mcpApi } = await server.ssrLoadModule('/src/apis/mcp_api.js')
   t.mock.method(mcpApi, 'getMcpServers', async () => ({ success: true, data: [] }))
+  t.mock.method(agentApi, 'getAssistantConversation', async () => ({
+    data: [], has_more: false, last_id: null, yuxi: { runs: [] }
+  }))
   t.mock.method(agentApi, 'getPublicThread', async (id) => ({ id, agent: { id: 'agent' }, yuxi: {} }))
+  t.mock.method(assistantSessionApi, 'getPublicThread', async (id) => ({ id, agent: { id: 'agent' }, yuxi: {} }))
   t.mock.method(agentApi, 'checkThreadWorkdir', async () => {})
   t.mock.method(threadApi, 'getThreads', async () => ({ data: [], has_more: false }))
   const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
@@ -80,7 +83,8 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
   app = renderer.createApp({ ...component, render: () => h('div') }, { isNewSession: true, active: true, ...(options.root ? { visible: true } : {}), ...options.props })
   app.provide(ssrContextKey, { modules: new Set() })
   app.use(pinia)
-  app.use(options.router || createRouter({ history: createMemoryHistory(), routes: [] }))
+  const router = options.router || createRouter({ history: createMemoryHistory(), routes: [] })
+  app.use(router)
   app.mount({})
   mounted = true
   const state = toRaw(app._instance.setupState)
@@ -92,5 +96,5 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
     }
   }
   if (options.send) t.mock.method(state.sessionInput, 'send', options.send)
-  return { state, runtime, agentStore, agentApi, component, props: app._instance.props }
+  return { state, runtime, agentStore, agentApi, assistantSessionApi, component, server, router, props: app._instance.props }
 }

@@ -241,10 +241,8 @@ class TreeControlEvent(WireModel):
     type: Literal["yuxi.session.tree.stop", "yuxi.session.tree.continue"]
 
 
-ThreadEvent = Annotated[
-    MessageEvent | ResumeEvent | CancelEvent | ContinueEvent | PromoteInputEvent | CancelInputEvent | TreeControlEvent,
-    Field(discriminator="type"),
-]
+ControlEvent = ResumeEvent | CancelEvent | ContinueEvent | PromoteInputEvent | CancelInputEvent | TreeControlEvent
+ThreadEvent = Annotated[MessageEvent | ControlEvent, Field(discriminator="type")]
 
 
 class SessionEventCreate(WireModel):
@@ -414,6 +412,75 @@ class ItemList(BaseModel):
     last_id: str | None
     has_more: bool
     yuxi: dict[str, Any] = Field(description="runs 只包含当前页 item 引用的轻量执行段。")
+
+
+class ConversationPart(BaseModel):
+    """已交付的文本或媒体段，保留路径、地址和大小等展示字段。"""
+
+    model_config = ConfigDict(extra="allow")
+    type: str
+
+
+class ConversationSessionRef(BaseModel):
+    """新建会话入口只暴露可打开的会话身份和名称。"""
+
+    id: str
+    name: str
+
+
+class ConversationDelivery(BaseModel):
+    """助理对话的来源、目标渠道和逐条发送状态。"""
+
+    source: str
+    target: str | None = None
+    status: str | None = None
+    error: str | None = None
+
+
+class ConversationMessage(BaseModel):
+    """助理主聊天中的一条用户消息或成功交付。"""
+
+    id: str
+    type: Literal["message"]
+    role: Literal["user", "assistant"]
+    source_message_id: int = Field(description="展开气泡的持久消息 ID，分页游标使用该 ID。")
+    source_index: int = Field(description="同一来源消息内的气泡顺序。")
+    turn_id: str | None = None
+    run_id: str | None = None
+    created_at: str | None = None
+    content: list[Annotated[InputTextContent | InputImageContent | OutputTextPart, Field(discriminator="type")]]
+    parts: list[ConversationPart] | None = None
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    input_id: str | None = None
+    inbox_id: str | None = Field(default=None, description="已核实的本人渠道来信编号，用于替换待处理项。")
+    received_at: str | None = Field(default=None, description="本人来信的原始接收时间。")
+    message_type: str | None = None
+    delivery_status: str | None = None
+    delivery: ConversationDelivery | None = None
+
+
+class ConversationSessionCard(BaseModel):
+    """成功创建会话后的入口，不包含工具参数或内部正文。"""
+
+    id: str
+    type: Literal["created_session"]
+    source_message_id: int
+    source_index: int
+    turn_id: str | None = None
+    run_id: str | None = None
+    created_at: str | None = None
+    session: ConversationSessionRef
+
+
+class ConversationList(BaseModel):
+    """按来源消息分页的助理对话。"""
+
+    object: Literal["list"] = "list"
+    data: list[Annotated[ConversationMessage | ConversationSessionCard, Field(discriminator="type")]]
+    first_id: str | None = Field(description="本页第一条来源消息 ID；没有来源消息时为 null。")
+    last_id: str | None = Field(description="本页最后一条来源消息 ID，作为下一页 after。")
+    has_more: bool
+    yuxi: dict[str, Any] = Field(description="runs 包含本页消息引用的 Run，以及该页时间范围内失败或取消的 Run。")
 
 
 class TurnExtension(BaseModel):

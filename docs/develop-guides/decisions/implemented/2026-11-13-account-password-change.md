@@ -31,6 +31,6 @@ Owner：backend/yuxi/modules/identity/services/users.py
 ## 验证
 
 - `Passed`：`docker compose exec api uv run --no-sync --group test pytest test/integration/services/test_identity_usecase_transactions.py -k password -q`，13 项通过。真实 TCP HTTP 与隔离 PostgreSQL schema 验证三种本地角色改密、旧密码拒绝和新密码登录、错误原密码、短密码、未登录、额外目标 ID、企业/已删除/终端身份拒绝、并发原密码刷新及提交失败回滚；通过新数据库会话回读哈希。
-- `Passed`：`playwright-cli -s=account-compact run-code --filename=frontend/test/browser/accountActions.js`。复用真实设置页面，API 使用浏览器合成响应；浅深色与 768、1024、1440、1920px 验证菜单与弹窗边界、365 个日期、格子等宽高和星期对齐、剪贴板完整 ID、表单拒绝与服务错误恢复、关闭后清空密码、企业账号禁用，并生成最终截图。此证据不替代后端持久化测试。
+- `Passed`：改密界面使用真实设置页面，API 使用浏览器合成响应；浅深色与 768、1024、1440、1920px 验证菜单与弹窗边界、365 个日期、格子等宽高和星期对齐、剪贴板完整 ID、表单拒绝与服务错误恢复、关闭后清空密码、企业账号禁用，并生成最终截图。此证据不替代后端持久化测试。
 - `Passed`：前端 `lint:check`、1073 项 unit 与 build；后端 Ruff check、format 与 import 检查，unit 为 3766 项通过、127 项跳过；工程契约检查及其 56 项单测、文档 build 与 `git diff --check`。
 - 扩大执行完整身份事务 integration 为 31 项通过、1 项既有失败：`test_http_key_replay_permissions_and_tombstone` 预期更新 API Key `access_level` 返回 422，当前接口模型允许该字段并返回 200。该断言和接口不属于本人改密范围。

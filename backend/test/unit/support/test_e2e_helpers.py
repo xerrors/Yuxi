@@ -1,6 +1,10 @@
 """E2E Turn 清理使用覆盖单次 HTTP 请求的总等待预算。"""
 
 import asyncio
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -180,3 +184,59 @@ async def test_archive_thread_cancels_blocked_status_request_at_deadline(monkeyp
 
     with pytest.raises(pytest.fail.Exception, match="测试 Turn 取消后未收敛"):
         await e2e_helpers.archive_public_thread(BlockedClient(), {}, "blocked-thread", turn_id="blocked-turn")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["provider_cache", "assistant_setup", "user_cleanup"])
+async def test_assistant_fixture_restores_resources_after_partial_failure(monkeypatch, failure):
+    """准备或清理中途失败时，已创建的其他资源仍独立恢复。"""
+    from test.e2e import test_assistant_e2e as suite
+
+    original = {"assistant_model": "previous-assistant", "default_model": "previous-default"}
+    options, providers, users = original.copy(), set(), set()
+    db = SimpleNamespace(close=AsyncMock())
+    cache_error = RuntimeError("provider_cache") if failure == "provider_cache" else None
+    monkeypatch.setattr(e2e_helpers, "wait_model_provider_cache", AsyncMock(side_effect=cache_error))
+    monkeypatch.setattr(suite, "serve_replay_handler", lambda _: nullcontext("http://replay.test/v1"))
+    monkeypatch.setattr(suite, "postgres_dsn", lambda: "")
+    monkeypatch.setattr(suite.asyncpg, "connect", AsyncMock(return_value=db))
+
+    def respond(request):
+        """以独立状态记录服务端已经完成的写入。"""
+        path = request.url.path
+        if path == "/api/system/config":
+            return httpx.Response(200, json=options)
+        if path == "/api/system/config/update":
+            options.update(json.loads(request.content))
+        elif path == "/api/system/model-providers":
+            providers.add(json.loads(request.content)["provider_id"])
+        elif path.startswith("/api/system/model-providers/"):
+            providers.remove(path.rsplit("/", 1)[1])
+        elif path == "/api/departments":
+            return httpx.Response(200, json=[{"id": 1}])
+        elif path == "/api/auth/users":
+            users.add(1)
+            return httpx.Response(200, json={"id": 1, "uid": "test-user"})
+        elif path == "/api/auth/users/1":
+            if failure == "user_cleanup":
+                return httpx.Response(500, text="user_cleanup")
+            users.remove(1)
+        elif path == "/api/auth/token":
+            return httpx.Response(200, json={"access_token": "test-token"})
+        elif path == "/api/assistant":
+            if failure == "assistant_setup":
+                return httpx.Response(404, text="assistant_setup")
+            return httpx.Response(200, json={"assistant": {"thread_id": "test-thread"}})
+        else:
+            pytest.fail(f"未预期的请求：{request.method} {path}")
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test") as client:
+        runtime = suite.assistant_runtime.__wrapped__(client, {}, SimpleNamespace(param="inbox"))
+        with pytest.raises((RuntimeError, AssertionError), match=failure):
+            await anext(runtime)
+            await runtime.aclose()
+    assert options == original and not providers
+    assert users == ({1} if failure == "user_cleanup" else set())
+    if failure == "user_cleanup":
+        db.close.assert_awaited_once()

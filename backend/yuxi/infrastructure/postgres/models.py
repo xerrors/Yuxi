@@ -6,6 +6,10 @@ from yuxi.infrastructure.postgres.base import BusinessBase, KnowledgeBase
 
 MODEL_MODULES = (
     "yuxi.modules.agents.models.definitions",
+    "yuxi.modules.assistant.models.binding",
+    "yuxi.modules.agents.models.inbox",
+    "yuxi.modules.channels.models",
+    "yuxi.modules.agents.models.wakeups",
     "yuxi.modules.agents.models.sessions",
     "yuxi.modules.agents.models.cooperation",
     "yuxi.modules.agents.models.inputs",

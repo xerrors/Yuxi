@@ -1,8 +1,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { CalendarClock, Clock3, Pause, Play, Save, Trash2, X, Zap } from '@lucide/vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { CalendarClock, Clock3, Pause, Play, Plus, Save, Trash2, X, Zap } from '@lucide/vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { scheduledAgentApi } from '@/apis/scheduled_agent_api'
 import ScheduledAgentEditor from '@/modules/agents/ui/ScheduledAgentEditor.vue'
@@ -13,8 +13,8 @@ import {
   newScheduledAgentRequestId,
   scheduledAgentPatch
 } from '@/modules/agents/ui/scheduledAgentRequests'
+import AgentListToolbar from '@/modules/agents/ui/AgentListToolbar.vue'
 import AgentManageFilters from '@/modules/agents/ui/AgentManageFilters.vue'
-import AgentManageHeader from '@/modules/agents/ui/AgentManageHeader.vue'
 import AgentManageSplit from '@/modules/agents/ui/AgentManageSplit.vue'
 import InfoCard from '@/shared/ui/InfoCard.vue'
 import ExtensionCardGrid from '@/modules/extensions/ui/ExtensionCardGrid.vue'
@@ -26,10 +26,9 @@ import {
 } from '@/modules/agents/model/scheduleFrequency'
 
 const router = useRouter()
+const route = useRoute()
+const missingLinkedJob = ref(false)
 const agentStore = useAgentStore()
-defineProps({
-  title: { type: String, default: '' }
-})
 const jobs = ref([])
 const historyRevision = ref(0)
 const loading = ref(false)
@@ -45,11 +44,14 @@ const creatingDraft = ref(false)
 const pendingCreate = ref(null)
 const activeActionId = ref('')
 const searchQuery = ref('')
+const toolbar = ref(null)
 const statusFilter = ref('all')
 const runNowRequests = createRetriableRequestIds()
 let latestListRead = null
 let discardConfirmOpen = false
 const statusLabels = { active: '已开启', paused: '已暂停', ended: '已结束' }
+// 只有运行中的任务用绿色，暂停用警告色，其余保持中性的信息等级。
+const statusLevels = { active: 'success', paused: 'warning', ended: 'info' }
 const stopReasons = {
   trigger_limit: '已达到最大执行次数',
   deadline: '截止时间内没有可执行的排期',
@@ -131,9 +133,8 @@ async function load({ silent = false, refreshHistory = true } = {}) {
 }
 
 function agentLabel(job) {
-  return (
-    availableAgents.value.find((agent) => agent.agent_id === job.agent_slug)?.name || job.agent_slug
-  )
+  if (job.is_assistant) return job.agent_name || '助理'
+  return availableAgents.value.find((agent) => agent.agent_id === job.agent_slug)?.name || job.agent_slug
 }
 
 /** 使用服务端回执更新列表和详情。 */
@@ -362,10 +363,31 @@ function warnBeforeUnload(event) {
   event.returnValue = ''
 }
 
+/** 事项可直接定位到关联计划，切换目标前仍检查未保存的草稿。 */
+async function openLinkedJob() {
+  const id = route.query.schedule_id
+  missingLinkedJob.value = false
+  if (typeof id !== 'string' || !id || listError.value) return
+  const job = jobs.value.find((item) => item.id === id)
+  if (!job) {
+    missingLinkedJob.value = true
+    return
+  }
+  await selectJob(job)
+  if (selectedJobId.value === id) {
+    searchQuery.value = ''
+    statusFilter.value = 'all'
+  }
+}
+
+watch(() => route.query.schedule_id, openLinkedJob)
+defineExpose({ beforeLeave: canDismissEditor })
+
 onMounted(async () => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   if (!agentStore.isInitialized) await agentStore.initialize()
   await load()
+  await openLinkedJob()
 })
 
 onUnmounted(() => window.removeEventListener('beforeunload', warnBeforeUnload))
@@ -374,33 +396,40 @@ onBeforeRouteLeave(canDismissEditor)
 
 <template>
   <div class="scheduled-view">
-    <AgentManageHeader
-      v-model:search="searchQuery"
-      :title="title"
-      search-label="搜索已安排任务"
-      refresh-label="刷新计划任务"
-      create-label="新建任务"
-      :loading="loading"
-      :saving="saving"
-      @refresh="load()"
-      @create="openCreate"
-    />
-
     <AgentManageSplit
       list-label="计划任务列表"
       :expanded="detailOpen"
     >
+      <AgentListToolbar
+        ref="toolbar"
+        v-model:search="searchQuery"
+        search-label="搜索已安排任务"
+        refresh-label="刷新计划任务"
+        :loading="loading"
+        :compact-search="detailOpen"
+        @refresh="load()"
+      >
+        <template #controls>
+          <AgentManageFilters
+            v-model="statusFilter"
+            :options="filterOptions"
+            aria-label="任务状态筛选"
+          />
+        </template>
+        <template #actions>
+          <a-button :type="detailOpen ? 'default' : 'primary'" @click="openCreate">
+            <template #icon><Plus :size="14" aria-hidden="true" /></template>
+            新建任务
+          </a-button>
+        </template>
+      </AgentListToolbar>
+
       <a-alert v-if="listError" class="list-alert" type="error" show-icon :message="listError">
         <template #action><a-button size="small" @click="load()">重新加载</a-button></template>
       </a-alert>
 
       <template v-else>
-        <AgentManageFilters
-          v-model="statusFilter"
-          :options="filterOptions"
-          class="schedule-filters"
-          aria-label="任务状态筛选"
-        />
+        <a-alert v-if="missingLinkedJob" class="linked-job-alert" type="warning" show-icon closable message="关联的计划任务不可访问或已删除" />
 
         <div v-if="loading" role="status" aria-label="正在加载计划任务">
           <div v-if="detailOpen" class="task-list">
@@ -420,7 +449,7 @@ onBeforeRouteLeave(canDismissEditor)
             :default-icon="CalendarClock"
             :status="{
               label: statusLabels[scheduleStatus(job)],
-              level: scheduleStatus(job) === 'active' ? 'success' : 'info',
+              level: statusLevels[scheduleStatus(job)],
               showDot: false
             }"
             class="task-card"
@@ -463,8 +492,10 @@ onBeforeRouteLeave(canDismissEditor)
         </div>
 
         <div v-else class="list-empty">
+          <CalendarClock :size="24" aria-hidden="true" />
           <strong>{{ jobs.length ? '没有匹配的任务' : '还没有计划任务' }}</strong>
-          <span>{{ jobs.length ? '调整搜索或筛选条件。' : '使用右上角的新建任务开始。' }}</span>
+          <span>{{ jobs.length ? '调整搜索或筛选条件。' : '使用上方的“新建任务”开始。' }}</span>
+          <button v-if="searchQuery.trim()" type="button" class="empty-action" @click="searchQuery = ''; toolbar?.focusSearch()">清除搜索</button>
         </div>
       </template>
       <template #detail>
@@ -492,7 +523,7 @@ onBeforeRouteLeave(canDismissEditor)
                     title="使用已保存的任务配置"
                     @click="runNow(selectedJob)"
                   >
-                    <Zap :size="15" aria-hidden="true" />
+                    <Zap :size="14" aria-hidden="true" />
                     立即运行
                   </button>
                   <button
@@ -501,8 +532,8 @@ onBeforeRouteLeave(canDismissEditor)
                     :disabled="actionBusy"
                     @click="toggle(selectedJob)"
                   >
-                    <Pause v-if="canPauseSelected" :size="15" aria-hidden="true" />
-                    <Play v-else :size="15" aria-hidden="true" />
+                    <Pause v-if="canPauseSelected" :size="14" aria-hidden="true" />
+                    <Play v-else :size="14" aria-hidden="true" />
                     {{ canPauseSelected ? '暂停' : '恢复' }}
                   </button>
                   <button
@@ -512,7 +543,7 @@ onBeforeRouteLeave(canDismissEditor)
                     :disabled="actionBusy"
                     @click="remove(selectedJob)"
                   >
-                    <Trash2 :size="15" aria-hidden="true" />
+                    <Trash2 :size="14" aria-hidden="true" />
                   </button>
                 </template>
                 <button
@@ -521,7 +552,7 @@ onBeforeRouteLeave(canDismissEditor)
                   :disabled="actionBusy || Boolean(removedJob) || (!creatingDraft && !hasUnsavedChanges)"
                   @click="saveEditor"
                 >
-                  <Save :size="15" aria-hidden="true" />
+                  <Save :size="14" aria-hidden="true" />
                   保存
                 </button>
                 <button
@@ -578,15 +609,13 @@ onBeforeRouteLeave(canDismissEditor)
   margin: 20px;
 }
 
-.schedule-filters {
-  position: sticky;
-  z-index: 1;
-  top: 0;
+.linked-job-alert {
+  margin: 12px;
 }
 
 .task-card-schedule,
 .task-card-next-run {
-  color: var(--gray-600);
+  color: var(--color-text-secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
@@ -606,8 +635,13 @@ onBeforeRouteLeave(canDismissEditor)
 
 .task-list {
   display: grid;
-  padding: 8px 12px;
+  /* 行盒与工具栏首个 chip 对齐，行内文字与 chip 文字对齐，右侧收在工具栏内容边。 */
+  padding: 8px var(--page-padding) 8px 10px;
   gap: 4px;
+}
+
+.task-list .task-row.manage-split-row {
+  padding-inline: 7px;
 }
 
 .task-copy {
@@ -625,19 +659,19 @@ onBeforeRouteLeave(canDismissEditor)
   strong {
     color: var(--gray-900);
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
   }
 
   small {
-    color: var(--gray-400);
+    color: var(--color-text-secondary);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
 }
 
 .task-state {
-  color: var(--gray-400);
-  font-size: 11px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
 }
 
 .task-skeleton-row,
@@ -656,28 +690,56 @@ onBeforeRouteLeave(canDismissEditor)
 
 .list-empty {
   display: grid;
-  min-height: 240px;
-  color: var(--gray-400);
-  place-content: center;
+  align-content: start;
   justify-items: center;
-  gap: 5px;
+  gap: 8px;
+  margin: 0;
+  padding: 48px 12px;
+  color: var(--color-text-secondary);
+  text-align: center;
 
   strong {
-    color: var(--gray-700);
-    font-size: 14px;
+    color: var(--color-text);
   }
 
   span {
+    color: var(--color-text-tertiary);
     font-size: 12px;
   }
 }
 
+.empty-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--gray-50);
+    color: var(--color-text);
+  }
+
+  &:active {
+    background: var(--gray-150);
+  }
+}
+
 .detail-pane {
+  --plan-content-width: 820px;
+  --plan-content-padding: 22px;
   flex: 1;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  background: var(--gray-0);
+  /* 与列表工具栏同底色，粘性页头滚动时不出现色带。 */
+  background: var(--bg-page);
 }
 
 .detail-toolbar {
@@ -685,10 +747,11 @@ onBeforeRouteLeave(canDismissEditor)
   z-index: 2;
   top: 0;
   display: flex;
-  min-height: 48px;
-  padding: 0 16px 0 22px;
-  background: var(--gray-0);
-  border-bottom: 1px solid var(--gray-100);
+  /* 与列表工具栏同高同底色，两侧内缩跟随正文的居中宽度。 */
+  min-height: 49px;
+  padding: 0 max(var(--plan-content-padding), calc((100% - var(--plan-content-width)) / 2 + var(--plan-content-padding)));
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-surface);
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -727,7 +790,7 @@ onBeforeRouteLeave(canDismissEditor)
   font-size: 12px;
 
   &.inactive {
-    color: var(--gray-500);
+    color: var(--color-text-secondary);
   }
 }
 
@@ -738,14 +801,14 @@ onBeforeRouteLeave(canDismissEditor)
 
   button {
     display: inline-flex;
-    height: 30px;
+    height: 32px;
     padding: 0 8px;
     border: 1px solid transparent;
-    border-radius: 5px;
+    border-radius: var(--radius-control);
     background: transparent;
-    color: var(--gray-700);
+    color: var(--color-text-secondary);
     font: inherit;
-    font-size: 12px;
+    font-size: 13px;
     cursor: pointer;
     align-items: center;
     justify-content: center;
@@ -757,7 +820,7 @@ onBeforeRouteLeave(canDismissEditor)
 
     &:hover:not(:disabled) {
       background: var(--gray-50);
-      color: var(--gray-1000);
+      color: var(--color-text);
     }
 
     &:focus-visible {
@@ -772,7 +835,7 @@ onBeforeRouteLeave(canDismissEditor)
   }
 
   .icon-button {
-    width: 30px;
+    width: 32px;
     padding: 0;
   }
 
@@ -830,7 +893,7 @@ onBeforeRouteLeave(canDismissEditor)
   }
 
   .detail-actions button:not(.icon-button):not(.save-button) {
-    width: 30px;
+    width: 32px;
     padding: 0;
     font-size: 0;
     gap: 0;

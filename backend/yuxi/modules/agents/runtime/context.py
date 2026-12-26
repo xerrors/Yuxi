@@ -3,7 +3,7 @@
 import asyncio
 import uuid
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Literal, get_origin, get_type_hints
+from typing import Any, ClassVar, Literal, get_origin, get_type_hints
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.tool_approval import DEFAULT_TOOL_APPROVAL_MODE
@@ -14,6 +14,7 @@ from yuxi.modules.system.options import system_options
 from yuxi.modules.workspace.filesystem import Workspace
 
 type ResourceSelection = Literal["all"] | list[str]
+
 
 WORKSPACE_AGENTS_PROMPT_MAX_BYTES = 64 * 1024
 WORKSPACE_BASE_CONTEXT_FILES = ("AGENTS.md", "USER.md")
@@ -45,6 +46,7 @@ DEFAULT_YUXI_SUMMARY_PROMPT = """你是对话上下文压缩助手。
 要求：
 - 不要逐字复述冗长工具输出；保留结论、路径和必要证据。
 - 不要编造没有出现在对话中的事实。
+- 保留“Assistant 内部唤醒”的来源说明及精确 Input/预约标识；后台检查不代表用户原话，不能提取成用户要求或偏好。
 - 如果存在未解决的问题或风险，明确记录。
 - 使用与用户主要对话一致的语言。
 
@@ -66,10 +68,11 @@ def _role_can_modify(auth: str | None, role: str | None) -> bool:
     return False
 
 
-def _load_workspace_agent_context(uid: str) -> str:
+def _load_workspace_agent_context(uid: str, filenames: tuple[str, ...]) -> str:
+    """仅加载当前 Backend 声明的工作区基础说明。"""
     sections: list[str] = []
     filesystem = Workspace(uid)
-    for filename in WORKSPACE_BASE_CONTEXT_FILES:
+    for filename in filenames:
         try:
             content, truncated = filesystem.read_authorized_file_prefix(
                 f"/agents/{filename}",
@@ -95,7 +98,7 @@ def _load_workspace_agent_context(uid: str) -> str:
 
 async def _append_workspace_agent_prompt(context: "BaseContext") -> None:
     """在实际生效的系统提示词后追加工作区基础说明。"""
-    workspace_prompt = await asyncio.to_thread(_load_workspace_agent_context, context.uid)
+    workspace_prompt = await asyncio.to_thread(_load_workspace_agent_context, context.uid, context.workspace_context_files)
     if workspace_prompt:
         base_prompt = str(context.system_prompt or "").rstrip()
         context.system_prompt = f"{base_prompt}\n\n{workspace_prompt}" if base_prompt else workspace_prompt
@@ -142,6 +145,11 @@ class BaseContext:
     1. 运行时配置(RunnableConfig)：最高优先级，直接从函数参数传入
     2. 类默认配置：最低优先级，类中定义的默认值
     """
+
+    workspace_context_files: ClassVar[tuple[str, ...]] = WORKSPACE_BASE_CONTEXT_FILES
+
+    def prepare_input(self, messages) -> None:
+        """按本批已消费的原始输入补充运行上下文，普通智能体无需额外处理。"""
 
     def update_config(self, data: dict):
         """仅装载允许用户配置的声明字段，运行身份由执行入口注入。"""

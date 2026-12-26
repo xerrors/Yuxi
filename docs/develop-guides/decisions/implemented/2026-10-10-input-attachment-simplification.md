@@ -14,7 +14,7 @@ Owner：backend/yuxi/modules/agents/services/inputs.py
 
 Input 保存有序原始 messages、提交级 attachment_file_ids 和冻结配置。HTTP 创建 Session 与消息事件统一在 yuxi.attachment_file_ids 接收最多 20 个文件，拒绝旧逐消息字段；同一幂等键的正文或附件列表变化返回冲突。附件只在接收时绑定 input_id，消费事务创建完整消息后一次绑定该 Input 最后一条用户 Message。保留 Message.input_position 的原始定位和唯一约束，附件复合外键保证最终消息来自同一 Input。
 
-模型输入按本批正式 Message 的附件关联补充文件名与路径：单 Input 多消息时仅补到该 Input 的末条用户 Message，多个 Input 合批时分别使用自己的锚点。执行器不扫描全线程附件，不把历史附件重挂到新消息，也不按 Backend 区分策略。原文件继续经授权工具读取；不改变原始 Input 或 Message 正文。
+模型输入按本批正式 Message 的附件关联补充文件名与路径：单 Input 多消息时仅补到该 Input 的末条用户 Message，多个 Input 合批时分别使用自己的锚点。执行器不扫描全线程附件，不把历史附件重挂到新消息，也不按 Backend 区分策略。历史附件提示随原执行消息或 checkpoint 保留，原文件继续经授权工具读取；不改变原始 Input 或 Message 正文。
 
 Receipt 固定记录命令意图及目标，提交、转换、取消输入只指向 Input；消费不修改回执。执行控制保留自己的 Turn/Run 目标，输入的执行归属由 Input 查询和 Run 生命周期事件读取。Web、CLI、Demo、协作和定时任务同步采用该读取方式。正式历史直接按 message_id 装配附件；pending/cancelled Input 返回原文、原始文件 ID 与现存附件，items 为空。
 
@@ -32,6 +32,12 @@ Receipt 固定记录命令意图及目标，提交、转换、取消输入只指
 协议与 Schema 不兼容，每次提交的附件上限从逐消息计数收紧为总计 20。连续 steer 当前没有合批体积上限，文件准备仍持有 Session 锁。文件处于共享 Workdir，未消费只意味着未自动注入模型上下文，不是工具读取权限隔离。文件删除后原始引用不可回放；取消且准备持续失败时沿用现有重试与删除限制。本决定不扩大这些边界。
 
 ## 验证
+
+模型输入归属验证（2026-11-03）：执行与 replay oracle 单元测试 82 项通过；后端全量 unit 3807 passed、1 skipped（未配置 RapidOCR 预置模型目录）；真实 PostgreSQL 附件与优先输入测试 36 项通过。
+
+真实 worker 的普通 Agent 单 Input 多消息、两个 Input 合批、消费后崩溃补投及 Assistant 附件场景共 5 项通过。两个临时故障 worker 分别恢复历史附件兜底和附件全挂 Run 末条，真实模型请求分别被 `attachment_on_non_anchor_message` 与 `attachment_anchor_missing` 拒绝；消息顺序及 PNG 保持正确，失败不来自测试装配异常。恢复正式 worker 后，普通 Agent 两个目标场景再次通过。
+
+独立回读 25 个 Input、30 条原始 Message 与 14 份附件，跨 Input、错误末条锚点和正文被注入附件提示的数量均为 0；测试文件字节及公开引用仍可读取。本段验证使用真实 PostgreSQL、HTTP、ARQ worker 和确定性模型回放；不证明外部模型或视觉服务能力。相关工程契约、56 项检查器单测、生产 Ruff 与文档构建通过；全新上下文 Reviewer 独立核对源码、模型请求与持久结果。下方保留提交级附件初始实现的历史结果。
 
 旧能力不存在：删除逐消息附件协议、Attachment.input_position、消费时 Receipt 执行归属回填；不保留兼容路径。
 

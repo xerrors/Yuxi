@@ -30,7 +30,7 @@ Owner：frontend/src/assets/css/settings.less
 
 ## 验证
 
-`frontend/test/browser/settingsStyles.html` 装配真实生产组件、主题和完整样式入口，配套脚本读取 DOM、computed style 与布局边界。浅深主题各覆盖八个设置菜单及 1440、1024、768px 视口，并检查四个独立面板、500px 表单与服务容器、480px 页头、三个管理面板的 loading、empty、error。定时任务与 Skill 详情使用真实组件证明旧类未受污染；模型供应商列表和 Debug 基础控件完成浅深色检查。注入旧弹窗说明覆盖规则或恢复紧凑控件的纵向 260px flex basis 时，对应断言明确失败，清理后通过。样式脚本的 HTTP 响应均由浏览器内固定数据提供，业务写入请求为零。
+设置验收装配真实生产组件、主题和完整样式入口，配套脚本读取 DOM、computed style 与布局边界。浅深主题各覆盖八个设置菜单及 1440、1024、768px 视口，并检查四个独立面板、500px 表单与服务容器、480px 页头、三个管理面板的 loading、empty、error。定时任务与 Skill 详情使用真实组件证明旧类未受污染；模型供应商列表和 Debug 基础控件完成浅深色检查。注入旧弹窗说明覆盖规则或恢复紧凑控件的纵向 260px flex basis 时，对应断言明确失败，清理后通过。样式脚本的 HTTP 响应均由浏览器内固定数据提供，业务写入请求为零。
 
 网络搜索浏览器回归覆盖编辑、取消、保存、测试失败与恢复，所有请求均被拦截。前端 `lint:check`、全量 unit（809 项）、生产 build、工程契约检查及其 66 项单测通过。验证使用挂载当前工作区的 `yuxi-container-e2e-frontend-1` 容器执行 `docker exec … pnpm run …`。真实供应商请求与完整登录链路未验证；本决定不改变这两处业务边界。
 

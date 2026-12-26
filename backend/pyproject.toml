@@ -67,6 +67,7 @@ dependencies = [
     "mdit-py-plugins>=0.4.0",
     "scikit-learn>=1.3.0",
     "beautifulsoup4>=4.12.0",
+    "lark-oapi>=1.5,<2",
 ]
 
 

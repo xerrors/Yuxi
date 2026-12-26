@@ -14,6 +14,9 @@ from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.extensions.web import web_tools
 from yuxi.api.routers.system import system
 from yuxi.bootstrap.options import ensure_options_in_db
+from yuxi.modules.agents.runtime.middlewares.tool_error_guard import ToolErrorGuardMiddleware
+from yuxi.modules.assistant.runtime.graph import AssistantContext
+from yuxi.modules.extensions.tools.builtin.web_search import web_search
 from yuxi.modules.extensions.web.services import get_web_configuration
 from yuxi.modules.system.models import ConfigOption
 from yuxi.shared.errors import DomainError
@@ -100,6 +103,36 @@ async def test_invalid_defaults_and_non_superadmin_requests_are_rejected(setting
     ):
         rejected = await client.request(method, url, json=body)
         assert rejected.status_code == 403, rejected.text
+
+
+async def test_assistant_web_search_keeps_default_provider_after_rejections(settings_http, httpx_mock):
+    """两家均可用时，首选供应商的参数限制和额度错误直接返回，后续调用仍走首选。"""
+    client, _, _ = settings_http
+    for provider in ("tavily", "deepseek"):
+        response = await client.put(
+            f"/api/system/config/options/{provider}_search_opts", json={"value": {"api_key": f"{provider}-test-key"}}
+        )
+        assert response.status_code == 200
+    assert (await client.post("/api/system/config/update", json={"web_search_provider": ""})).status_code == 200
+    context = AssistantContext(uid="alice")
+
+    async def search(index, count=10):
+        call = {"type": "tool_call", "id": f"search-{index}", "name": "web_search", "args": {"query": "q", "count": count}}
+        runtime = SimpleNamespace(context=context, config={}, stream_writer=lambda event: None)
+        request = SimpleNamespace(runtime=runtime, tool_call=call)
+        return await ToolErrorGuardMiddleware().awrap_tool_call(request, lambda req: web_search.ainvoke(req.tool_call, req.runtime.config))
+
+    invalid = await search(0, count=30)
+    assert invalid.status == "error" and "Tavily" in invalid.content and not httpx_mock.get_requests()
+    url = "https://api.tavily.com/search"
+    for index in (1, 2):
+        httpx_mock.add_response(url=url, status_code=402, text="private-response")
+        rejected = await search(index)
+        assert rejected.status == "error" and "余额不足" in rejected.content and "private-response" not in rejected.content
+    httpx_mock.add_response(url=url, json={"results": []})
+    result = await search(3)
+    assert result.status == "success" and json.loads(result.content)["provider"] == "tavily"
+    assert [request.headers["authorization"] for request in httpx_mock.get_requests()] == ["Bearer tavily-test-key"] * 3
 
 
 async def test_draft_search_and_fetch_use_real_service_without_persistence(settings_http, httpx_mock):

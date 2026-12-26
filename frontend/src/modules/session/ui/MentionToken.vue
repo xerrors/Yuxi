@@ -1,5 +1,17 @@
 <template>
-  <span class="mention-ref-token" :class="`mention-ref-${type}`">
+  <span v-if="reference" class="work-token" @keydown.stop>
+    <button type="button" :title="label" @click.stop="openReference">
+      <component :is="workIcons[reference.kind]" :size="14" aria-hidden="true" />
+      <span class="mention-ref-label">{{ label }}</span>
+    </button>
+    <button v-if="reference.kind !== 'inbox'" type="button" :aria-label="'查看源文件 ' + label" title="查看源文件" @click.stop="openReference($event, true)">
+      <FileCode2 :size="13" aria-hidden="true" />
+    </button>
+    <button v-if="removable" type="button" :aria-label="'移除引用 ' + label" @click.stop="emit('remove')">
+      <X :size="13" aria-hidden="true" />
+    </button>
+  </span>
+  <span v-else class="mention-ref-token" :class="`mention-ref-${type}`">
     <span class="mention-ref-icon" aria-hidden="true">
       <FileTypeIcon
         v-if="type === 'file'"
@@ -37,15 +49,59 @@ import {
   MENTION_ICON_STROKE_WIDTH
 } from '@/modules/session/model/mention_icon_utils'
 
-defineProps({
+import { computed } from 'vue'
+import { FileCode2, Inbox, ListTodo, X } from '@lucide/vue'
+import { useRouter } from 'vue-router'
+import { openWorkReference, parseWorkReference } from '../model/workReference'
+
+const router = useRouter()
+const workIcons = { task: ListTodo, inbox: Inbox }
+const emit = defineEmits(['remove'])
+const props = defineProps({
+  removable: Boolean,
   type: { type: String, required: true },
   value: { type: String, required: true },
   label: { type: String, required: true },
   agent: { type: Object, default: null }
 })
+const reference = computed(() => props.type === 'work' && parseWorkReference(props.value))
+
+function openReference(event, source = false) {
+  openWorkReference(event.currentTarget, { ...reference.value, source }, router)
+}
 </script>
 
 <style lang="less" scoped>
+.work-token {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  max-width: min(100%, 290px);
+  background: var(--gray-75, var(--gray-100));
+  border-radius: 6px;
+  padding: 0 3px;
+  color: var(--color-text);
+  line-height: 22px;
+  button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    padding: 1px 4px;
+    color: inherit;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+    &:hover { background: var(--gray-150); }
+    &:focus-visible { outline: 2px solid var(--main-color); }
+    &:not(:first-child), svg { flex: none; color: var(--color-text-secondary); }
+  }
+}
+
 .mention-ref-token {
   display: inline-flex;
   align-items: baseline;

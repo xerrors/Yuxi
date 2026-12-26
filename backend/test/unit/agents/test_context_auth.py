@@ -325,7 +325,7 @@ async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_expl
 async def test_prepare_agent_runtime_context_filters_resources_and_derives_runtime_scope(monkeypatch):
     from yuxi.modules.agents.runtime import context as context_module
 
-    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: "workspace policy")
+    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid, filenames: "workspace policy")
 
     async def fake_get_knowledge_bases_by_user(_user):
         return [{"key": "kb-a", "name": "kb-a", "description": ""}, {"key": "kb-b", "name": "kb-b", "description": ""}]
@@ -483,7 +483,7 @@ async def test_prepare_agent_runtime_context_filters_resources_and_derives_runti
 async def test_prepare_agent_runtime_context_clears_resources_for_missing_user(monkeypatch):
     from yuxi.modules.agents.runtime import context as context_module
 
-    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: "")
+    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid, filenames: "")
 
     class FakeSessionContext:
         async def __aenter__(self):
@@ -720,10 +720,33 @@ async def test_workspace_prompt_excludes_memory_from_shared_context(
     assert "长期记忆" not in context.system_prompt
 
 
+@pytest.mark.asyncio
+async def test_assistant_workspace_prompt_excludes_agents_and_rejects_config_override(tmp_path, monkeypatch):
+    """助理保留用户资料，配置与运行参数均不能重新启用共享 AGENTS。"""
+    from yuxi.modules.assistant.runtime.graph import AssistantContext
+
+    monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path / "threads"))
+    ensure_user_workspace("user-1")
+    agents_dir = tmp_path / "threads" / "shared" / "user-1" / "workspace" / "agents"
+    (agents_dir / "AGENTS.md").write_text("不可注入的工作约定", encoding="utf-8")
+    (agents_dir / "USER.md").write_text("用户提供的资料", encoding="utf-8")
+
+    context = AssistantContext(thread_id="thread-1", uid="user-1", system_prompt="助理个性化内容")
+    override = {"workspace_context_files": ["AGENTS.md", "USER.md"]}
+    context.update_config(override)
+    context.update(override)
+    await context_module._append_workspace_agent_prompt(context)
+
+    assert context.system_prompt == "助理个性化内容\n\n用户工作区 agents/USER.md 内容：\n用户提供的资料"
+    assert "不可注入的工作约定" not in context.system_prompt
+    assert context_module.filter_declared_config({"context": override}, AssistantContext) == {"context": {}}
+    assert "workspace_context_files" not in AssistantContext.get_configurable_items(user_role="superadmin")
+
+
 @pytest.mark.parametrize("workspace_text", ["用户工作区策略", ""])
 async def test_workspace_prompt_appends_only_available_agent_context(monkeypatch, workspace_text):
     """运行快照保留系统提示词，工作区内容只追加到同一 Context。"""
-    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: workspace_text)
+    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid, filenames: workspace_text)
     context = BaseContext(thread_id="thread-1", uid="user-1")
     context.update_config({"system_prompt": "快照中的系统提示词", "temperature": 0.1})
     await context_module._append_workspace_agent_prompt(context)
@@ -760,3 +783,49 @@ async def test_refresh_does_not_pair_replaced_bound_skill_with_old_body(monkeypa
     monkeypatch.setattr(skill_runtime, "resolve_runtime_skills_for_context", resolve)
     await context_module.refresh_agent_context_resources(context, db=None, user=None)
     assert context.skill_runtime_snapshot["preloaded_skill_contents"]["bound"] == "new body"
+
+
+async def test_assistant_empty_shared_selection_keeps_personal_skills(monkeypatch, tmp_path):
+    """助理不选择共享 Skill，个人 Skill 仍经普通解析加入且不扩大已选工具。"""
+    from langchain_core.tools import StructuredTool
+
+    from yuxi.modules.agents.runtime.middlewares.authorization import tool_allowed
+    from yuxi.modules.assistant.runtime.graph import AssistantContext
+    from yuxi.modules.extensions.mcp.names import MCPToolSource
+    from yuxi.modules.extensions.skills import runtime as skills_runtime
+    from yuxi.modules.extensions.skills.resolved import ResolvedSkill
+
+    (tmp_path / "SKILL.md").write_text("# 私人工作指南\n")
+    item = ResolvedSkill(
+        id="personal-guide",
+        slug="personal-guide",
+        name="私人指南",
+        description="测试",
+        source_type="local",
+        source_scope="personal",
+        source_dir=tmp_path,
+        enabled=True,
+        created_by="person",
+        share_config=None,
+    )
+    monkeypatch.setattr(
+        context_module, "resolve_agent_resource_options", AsyncMock(return_value={"tools": [{"key": "web_search"}], "plugins": []})
+    )
+    monkeypatch.setattr(skills_runtime, "list_personal_skills", AsyncMock(return_value=[item]))
+    monkeypatch.setattr(skills_runtime, "lock_accessible_shared_skills_for_runtime", AsyncMock(return_value=[]))
+    context = AssistantContext(uid="person")
+    await context_module.refresh_agent_context_resources(context, db=object(), user=types.SimpleNamespace(uid="person"))
+    assert context.tools == ["web_search"]
+    assert context.mcps == context.preload_skills == []
+    assert context.knowledges == "all"
+    assert context.skills == ["personal-guide"]
+    assert context.skill_runtime_snapshot["effective_skills"] == ["personal-guide"]
+    assert context.skill_runtime_snapshot["preloaded_skills"] == []
+    context.registered_builtin_tool_names = {"web_search"}
+    remote = StructuredTool.from_function(lambda: "remote", name="remote_tool", description="远端测试工具")
+    context.mcp_tool_sources = {"mcp__remote__remote_tool": MCPToolSource(server="remote", raw_name="remote_tool", tool=remote)}
+    policy = {"remote": set()}
+    for name in ("present_artifacts", "ask_user_question", "mcp__remote__remote_tool"):
+        assert not tool_allowed(context, name, {}, policy)
+        assert not tool_allowed(context, name, {"activated_plugins": ["personal-guide"]}, policy)
+        assert not tool_allowed(context, name, {"activated_skills": ["unselected"]}, policy)

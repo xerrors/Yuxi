@@ -5,7 +5,7 @@ import asyncio
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
-from yuxi.modules.agents.runtime.agent_backends import get_agent_backend
+from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.runtime.context import parse_resource_selection, resolve_agent_resource_options
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.thread_access import require_thread
@@ -47,10 +47,15 @@ async def list_session_mention_resources(*, db, scope: ActorScope, thread_id: st
     if agent_session.config_snapshot is None:
         raise ValueError("Session 缺少配置快照")
 
-    defaults = get_agent_backend(agent.backend_id).context_schema()
+    try:
+        backend = get_agent_backend(agent.backend_id)
+    except AgentBackendNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    defaults = backend.context_schema()
+    config = agent_session.config_snapshot
+    config = backend.prepare_resource_config(agent_item=agent, config=config)
     selections = {
-        field: parse_resource_selection(field, agent_session.config_snapshot.get(field, getattr(defaults, field)))
-        for field in ("plugins", "skills", "knowledges")
+        field: parse_resource_selection(field, config.get(field, getattr(defaults, field))) for field in ("plugins", "skills", "knowledges")
     }
     fields_to_load = {field for field, selection in selections.items() if selection}
     options = await resolve_agent_resource_options(fields_to_load - {"knowledges"}, db=db, user=user, agent_id=agent.id)

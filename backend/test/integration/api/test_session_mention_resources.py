@@ -11,12 +11,16 @@ from test.integration.support.module_audit import isolated_audit_store, serve_ht
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.agents.management import agent_router
 from yuxi.api.routers.agents.mentions import mention_router
+from yuxi.api.routers.public_v1.agents import public_agents_router
 from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.runtime.agent_backends.chatbot.graph import ChatBotContext
+from yuxi.modules.agents.runtime import agent_backends
+from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
 from yuxi.modules.agents.runtime.context import normalize_agent_context_config
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.mentions import list_session_mention_resources
+from yuxi.modules.assistant.models.binding import Assistant
 from yuxi.modules.extensions.plugins import registry
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
 from yuxi.modules.extensions.plugins.knowledge.plugin import KnowledgePlugin
@@ -29,7 +33,7 @@ from yuxi.shared.errors import DomainError
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.self_managed_resources]
 
 
-async def test_resource_mentions_use_session_selection_and_current_visibility(monkeypatch):
+async def test_resource_mentions_use_session_selection_and_current_visibility(monkeypatch, enabled_assistant):
     """定义编辑不改变旧会话选择；私有、停用、错误绑定及越权身份都不可读取。"""
     monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
     knowledge_bases = [
@@ -158,7 +162,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                 ("mention-thread", None, "active", snapshot),
                 ("mention-app-thread", "external-app", "active", snapshot),
                 ("mention-deleted-thread", None, "deleted", snapshot),
-                ("mention-knowledge-thread", None, "active", {"plugins": ["new-plugin", "knowledge-base"], "knowledges": []}),
+                ("mention-knowledge-thread", None, "active", {"plugins": ["new-plugin", "knowledge-base"], "skills": [], "knowledges": []}),
                 ("mention-empty-thread", None, "active", {"plugins": [], "skills": [], "knowledges": []}),
                 ("mention-legacy-thread", None, "active", {"skills": [], "mcps": []}),
                 ("mention-broken-thread", None, "active", None),
@@ -179,6 +183,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
         app.add_exception_handler(DomainError, domain_error_handler)
         app.include_router(mention_router, prefix="/api")
         app.include_router(agent_router, prefix="/api")
+        app.include_router(public_agents_router, prefix="/api")
         path = "/api/mention/resources"
         empty_directory = {"plugins": [], "skills": [], "knowledges": []}
         async with serve_http(app) as client:
@@ -211,6 +216,7 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                 options = detail.json()["agent"]["configurable_items"]["plugins"]["options"]
                 assert ("knowledge-base" in {option["key"] for option in options}) == (enabled == "true")
                 if enabled == "false":
+                    # 新增关闭的插件会被拒绝，保存其他可用选择仍保留定义中原有的知识库。
                     patch = {"config_json": {"context": {"plugins": ["knowledge-base"]}}}
                     rejected = await client.put("/api/agent/mention-target", headers=owner_headers, json=patch)
                     assert rejected.status_code == 422 and "无权新增智能体资源 plugins: knowledge-base" in rejected.text
@@ -275,3 +281,48 @@ async def test_resource_mentions_use_session_selection_and_current_visibility(mo
                     )
             broken = await client.get(path, params={"thread_id": "mention-broken-thread"}, headers=owner_headers)
             assert broken.status_code == 500
+
+            # 助理主会话缺省选择部署插件；候选仍排除停用、私有及绑定其他 Agent 的入口。
+            async with sessions() as db:
+                assistant = await db.scalar(select(Agent).where(Agent.slug == "mention-other-agent"))
+                assistant.backend_id = "Assistant"
+                assistant.config_json = {"context": {}}
+                db.add(
+                    Session(thread_id="assistant-thread", uid=owner.uid, project_id=project.id, agent_id=assistant.slug, config_snapshot={})
+                )
+                await db.flush()
+                db.add(Assistant(uid=owner.uid, agent_id=assistant.id, project_id=project.id, main_thread_id="assistant-thread"))
+                await db.commit()
+            monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "false")
+            params = {"thread_id": "assistant-thread"}
+            available = await client.get(path, params=params, headers=owner_headers)
+            assert available.status_code == 200, available.text
+            assert [item["key"] for item in available.json()["plugins"]] == ["new-plugin", "other-bound-plugin"]
+            assert [item["key"] for item in available.json()["skills"]] == ["new-skill"]
+
+            async with sessions() as db:
+                assistant = await db.get(Agent, assistant.id)
+                assistant.config_json = {"context": {"plugins": ["other-bound-plugin", "private-plugin", "knowledge-base"]}}
+                await db.commit()
+            configured = await client.get(path, params=params, headers=owner_headers)
+            assert [item["key"] for item in configured.json()["plugins"]] == ["other-bound-plugin"]
+
+            async with sessions() as db:
+                thread = await db.scalar(select(Session).where(Session.thread_id == "assistant-thread"))
+                thread.config_snapshot = {"plugins": [], "skills": []}
+                db.add(Message(session_record_id=thread.id, role="user", content="关闭助理前的历史消息"))
+                await db.commit()
+            disabled = await client.get(path, params=params, headers=owner_headers)
+            assert disabled.json() == empty_directory
+
+            # 停用后的部署不再注册 Assistant；保留历史会话与普通智能体的可用目录。
+            monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
+            monkeypatch.setenv("YUXI_ASSISTANT_ENABLED", "false")
+            monkeypatch.delitem(agent_backends.AGENT_BACKENDS, "Assistant")
+            unavailable = await client.get(path, params=params, headers=owner_headers)
+            assert unavailable.status_code == 404 and unavailable.json()["detail"] == "智能体后端 Assistant 不存在"
+            ordinary = await client.get(path, params={"thread_id": "mention-legacy-thread"}, headers=owner_headers)
+            assert ordinary.status_code == 200 and [item["key"] for item in ordinary.json()["knowledges"]] == ["new-kb"]
+            history = await client.get("/api/v1/agents/sessions/assistant-thread/items", headers=owner_headers)
+            assert history.status_code == 200
+            assert history.json()["data"][0]["content"] == [{"type": "input_text", "text": "关闭助理前的历史消息"}]

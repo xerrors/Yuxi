@@ -533,6 +533,10 @@
             </div>
           </div>
 
+          <div v-if="canSimulateInbox" v-show="state.activeTab === 'inbox'" class="tab-pane">
+            <AssistantInboxDebug />
+          </div>
+
           <!-- ==================== TAB 5: 测试用例 ==================== -->
           <div v-show="state.activeTab === 'testcases'" class="tab-pane testcases-pane">
             <div class="pane-toolbar">
@@ -696,7 +700,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onActivated, onUnmounted, nextTick, watch } from 'vue'
+import { ref, reactive, computed, inject, onMounted, onActivated, onUnmounted, nextTick, watch } from 'vue'
 import { useConfigStore } from '@/modules/settings/model/config'
 import { useUserStore } from '@/modules/identity'
 import { useKnowledgeBaseStore } from '@/modules/knowledge'
@@ -725,7 +729,8 @@ import {
   Plus,
   Eye,
   Edit3,
-  FlaskConical
+  FlaskConical,
+  Inbox
 } from '@lucide/vue'
 import dayjs from '@/shared/lib/time'
 import { configApi } from '@/apis/system_api'
@@ -734,11 +739,14 @@ import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import { isLogContainerAtBottom } from '@/shared/lib/logScroll'
 import { testCases, testCaseCategories, difficultyLabels } from '../model/testCases'
+import AssistantInboxDebug from './AssistantInboxDebug.vue'
 
 const showModal = defineModel('show')
 
 const configStore = useConfigStore()
 const userStore = useUserStore()
+const { enabled: assistantEnabled } = inject('assistantNavigation', { enabled: ref(false) })
+const canSimulateInbox = computed(() => assistantEnabled.value === true && userStore.isSuperAdmin)
 const knowledgeBaseStore = useKnowledgeBaseStore()
 const agentStore = useAgentStore()
 const infoStore = useInfoStore()
@@ -828,6 +836,7 @@ const tabs = computed(() => [
   { key: 'logs', label: '系统日志', icon: FileText, badge: processedLogs.value.length || null },
   { key: 'config', label: '系统配置', icon: Settings },
   { key: 'user', label: '用户与会话', icon: User },
+  ...(canSimulateInbox.value ? [{ key: 'inbox', label: '模拟事件', icon: Inbox }] : []),
   {
     key: 'storage',
     label: '本地存储',
@@ -988,6 +997,10 @@ function switchTab(tabKey) {
     loadLocalStorageItems()
   }
 }
+
+watch(canSimulateInbox, available => {
+  if (!available && state.activeTab === 'inbox') state.activeTab = 'logs'
+})
 
 // 监听弹窗可见性，关闭后不保留日志轮询。
 watch(showModal, (isOpen) => {

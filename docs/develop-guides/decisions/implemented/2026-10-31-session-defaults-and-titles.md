@@ -32,7 +32,7 @@ Owner：frontend/src/modules/session/model/toolApproval.js
 
 | 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
 |---|---|---|---|---|---|
-| 前端缺省为完全信任，显式请求审批仍保留 | 多入口默认值漂移或覆盖已有选择 | session/toolApproval、ScheduledAgentEditor | `cd frontend && pnpm run test:unit`；mainUiFixes 浏览器检查 | 缺省值恢复 default 后断言失败 | Passed |
+| 前端缺省为完全信任，显式请求审批仍保留 | 多入口默认值漂移或覆盖已有选择 | session/toolApproval、ScheduledAgentEditor | `cd frontend && pnpm run test:unit` | 缺省值恢复 default 后断言失败 | Passed |
 | mini 在目录加载后仍只显示最后一段 | 目录别名优先返回 | ModelSelectorComponent | modelSelectorAlias unit 与聊天页面 | 目录 display_name 包含多个斜杠 | Passed |
 | 生成、超时和错误回退均不显示会话协议标记 | 临时标题原样截取消息 | agents/services/titles.py | `pytest test/integration/services/test_session_title_generation.py -q`；`pytest test/e2e/test_session_mentions_e2e.py -q` | 引用开头、无标签、模型返回协议串、手动改名 | Passed |
 

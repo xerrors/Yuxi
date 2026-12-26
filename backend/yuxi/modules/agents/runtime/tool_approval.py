@@ -8,6 +8,8 @@ from yuxi.modules.workspace.runtime_paths import normalize_runtime_path
 ToolApprovalMode = Literal["default", "always_trust"]
 
 DEFAULT_TOOL_APPROVAL_MODE: ToolApprovalMode = "default"
+# 个人助理固定完全授权，只覆盖助理自身执行，不改变普通 Agent 的默认审批。
+ASSISTANT_TOOL_APPROVAL_MODE: ToolApprovalMode = "always_trust"
 TOOL_APPROVAL_MODES = frozenset({"default", "always_trust"})
 _ALLOWED_DECISIONS = ["approve", "reject"]
 

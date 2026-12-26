@@ -26,6 +26,6 @@ Owner：docs/develop-guides/contributing.md
 
 ## 验证
 
-`frontend/test/browser/systemManagement.js` 在 1440 和 1024 CSS 像素通过，覆盖系统管理、API Key 设置和知识库 MCP 入口。系统概览在 1024×720 仍检查滚动和切换标签后的滚动位置。`frontend/test/browser/apiIntegrationSurfaces.js` 在 1280 和 1024 CSS 像素的浅深主题下通过，APP 表格使用长名称样本。两个脚本都用真实浏览器和合成业务数据。
+系统管理页面在 1440 和 1024 CSS 像素通过，覆盖系统管理、API Key 设置和知识库 MCP 入口。系统概览在 1024×720 仍检查滚动和切换标签后的滚动位置。API 集成页在 1280 和 1024 CSS 像素的浅深主题下通过，APP 表格使用长名称样本。两次页面验收均使用真实浏览器和合成业务数据。
 
 核对 `frontend/test/browser` 的固定视口、尺寸矩阵、截图名和结果摘要。Chromium 回归中，知识库文件详情在桌面视口内验证不同容器宽度。页头单行挤压的负向样式在 768px 触发遮挡断言，设备实例表单在 768px 验证纵向布局。设置弹窗在 768px 触发 900px 导航断点，验证 API Key 导航和内容布局。常规截图使用支持范围内的桌面视口。

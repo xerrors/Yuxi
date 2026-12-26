@@ -1,9 +1,15 @@
+from yuxi.bootstrap.capabilities import assistant_enabled
 from yuxi.modules.agents.runtime.agent_backends.chatbot.graph import ChatbotAgent
 from yuxi.modules.agents.runtime.base import BaseAgent
 
 AGENT_BACKENDS: dict[str, type[BaseAgent]] = {
     "ChatbotAgent": ChatbotAgent,
 }
+
+if assistant_enabled():
+    from yuxi.modules.assistant.runtime.graph import Assistant
+
+    AGENT_BACKENDS["Assistant"] = Assistant
 
 
 class AgentBackendNotFoundError(ValueError):
@@ -24,4 +30,5 @@ async def list_agent_backend_info() -> list[dict]:
     return [
         {**await get_agent_backend(backend_id).get_info(include_configurable_items=False), "backend_id": backend_id}
         for backend_id in AGENT_BACKENDS
+        if get_agent_backend(backend_id).visible_in_directory
     ]

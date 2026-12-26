@@ -1,4 +1,5 @@
 import { createItemState } from './agentItems.js'
+import { SESSION_KINDS } from './sessionAdapter.js'
 
 const IDLE_QUEUE_SNAPSHOT = Object.freeze({
   status: 'ready',
@@ -51,12 +52,17 @@ export function useAgentThreadState({
         readingReady: false,
         readingLoading: false,
         readingError: null,
+        conversationLoaded: false,
+        conversationReady: false,
+        conversationReading: false,
+        conversationError: null,
         agentState: null,
         contextCompressing: false,
         queuedInputs: [],
         queueSnapshot: { ...IDLE_QUEUE_SNAPSHOT },
         continueQueueInFlight: false,
-        inputQueueMonitor: null
+        inputQueueMonitor: null,
+        sessionKind: SESSION_KINDS.AGENT
       }
     }
     return chatState.threadStates[threadId]
@@ -86,7 +92,7 @@ export function useAgentThreadState({
     delete chatState.threadStates[threadId]
   }
 
-  const resetThreadExecution = (threadId, { preserveInputMonitors = false } = {}) => {
+  const resetThreadExecution = (threadId, { preserveInputMonitors = false, preserveOptimisticInputs = false } = {}) => {
     const threadState = getThreadState(threadId)
     if (!threadState) return
 
@@ -104,7 +110,7 @@ export function useAgentThreadState({
       abortAllInputMonitors(threadState)
     }
 
-    threadState.optimisticInputs = {}
+    if (!preserveOptimisticInputs) threadState.optimisticInputs = {}
     resetThreadUiState(threadState)
   }
 

@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.repositories.sessions import ordinary_session_condition
 from yuxi.modules.workspace.models import Project
 
 
@@ -75,11 +76,7 @@ class ProjectRepository:
         result = await self.db.execute(
             select(Session, Project.workdir_path)
             .join(Project, (Project.uid == Session.uid) & (Project.id == Session.project_id))
-            .where(
-                Session.uid == str(uid),
-                Session.status == "active",
-                Project.status == "active",
-            )
+            .where(ordinary_session_condition(uid), Project.status == "active")
             .order_by(Session.updated_at.desc(), Session.id.desc())
         )
         return list(result.all())

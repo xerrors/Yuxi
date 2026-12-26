@@ -1,6 +1,6 @@
 <template>
   <section class="project-selection" :aria-label="ariaLabel">
-    <ActionDropdown :upward="upward" v-model:open="dropdownOpen" :disabled="disabled" :width="300">
+    <ActionDropdown :upward="upward" :align="dropdownAlign" v-model:open="dropdownOpen" :disabled="disabled" :width="300">
       <template #trigger>
         <ActionTrigger
           :label="currentProjectLabel"
@@ -30,7 +30,6 @@
             </div>
             <template v-else>
               <button
-                v-if="allowAuto"
                 type="button"
                 class="project-option"
                 :class="{ selected: !modelValue || modelValue === AUTO_PROJECT_ID }"
@@ -174,9 +173,11 @@ import {
 
 const props = defineProps({
   upward: { type: Boolean, default: false },
+  dropdownAlign: { type: String, default: 'start' },
   modelValue: { type: String, default: AUTO_PROJECT_ID },
   disabled: { type: Boolean, default: false },
-  allowAuto: { type: Boolean, default: true },
+  autoLabel: { type: String, default: '选择项目' },
+  autoHint: { type: String, default: '不使用项目（发送时创建独立目录）' },
   eagerLoad: { type: Boolean, default: false },
   ariaLabel: { type: String, default: '新对话项目' }
 })
@@ -211,11 +212,11 @@ const currentProject = computed(() =>
   projects.value.find((project) => project.id === props.modelValue)
 )
 const currentProjectLabel = computed(() =>
-  isAutoOrEmpty.value ? '选择项目' : currentProject.value?.name || '未命名项目'
+  isAutoOrEmpty.value ? props.autoLabel : currentProject.value?.name || '未命名项目'
 )
 const currentProjectHint = computed(() => {
   if (isAutoOrEmpty.value) {
-    return props.allowAuto ? '不使用项目（发送时创建独立目录）' : '请选择任务使用的项目'
+    return props.autoHint
   }
   if (currentProject.value?.directory_mode === 'linked') return '个人空间已有目录'
   return '系统管理目录'

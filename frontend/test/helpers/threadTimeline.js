@@ -77,5 +77,5 @@ export async function mountThreadTimeline(t, loadOlderHistory = async () => {}, 
   app.mount({})
   mounted = true
   const state = toRaw(app._instance.setupState)
-  return { state, runtime, component, props: app._instance.props }
+  return { state, runtime, component, server, props: app._instance.props }
 }

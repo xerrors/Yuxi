@@ -710,11 +710,16 @@ async def test_committed_tree_stop_blocks_wakeup_before_member_cancellation(tree
         assert await db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.turn_id == turn_id)) == 1
 
 
-async def test_promoted_follow_up_wakes_wait_without_consuming_other_queued_input(tree):
-    """两条普通消息保持排队；转引导只唤醒并消费选中的输入。"""
+@pytest.mark.parametrize("route", [None, ("assistant_channel", "feishu"), ("assistant_wakeup", "internal")])
+async def test_promoted_follow_up_only_wakes_an_ordinary_cooperation_wait(tree, route):
+    """普通轮次只消费选中的引导，专属轮次等协作结果且保留网页输入。"""
     factory, run_id, root_id, uid = tree
     target = await child(tree)
     async with factory.begin() as db:
+        if route:
+            current = await db.get(AgentRun, run_id)
+            current.source, current.channel = route
+            current.external_id = "original"
         turn_id = await interrupt_waits(db, tree, [target])
 
     scope = ActorScope(uid=uid, app_id=None)
@@ -727,6 +732,7 @@ async def test_promoted_follow_up_wakes_wait_without_consuming_other_queued_inpu
                 thread_id=root_id,
                 idempotency_key=f"queue-{len(queued)}",
                 mode="follow_up",
+                channel="web",
                 messages=[build_chat_input_message(text)],
             )
             queued.append(receipt["input_id"])
@@ -735,14 +741,24 @@ async def test_promoted_follow_up_wakes_wait_without_consuming_other_queued_inpu
         promoted = await promote_input(db=db, **options)
         assert await promote_input(db=db, **options) == promoted
 
+    if route:
+        async with factory() as db:
+            assert (await db.get(AgentTurn, turn_id)).waiting_for_cooperation
+        await complete_member(factory, target, "协作结果")
+        await recover_cooperation_wait(turn_id)
     async with factory() as db:
         assert (await db.get(AgentInput, queued[0])).status == "pending"
         wake_input = await db.get(AgentInput, queued[1])
-        assert wake_input.kind == "steer" and wake_input.status == "consumed" and wake_input.turn_id == turn_id
-        resumed = await db.get(AgentRun, wake_input.consumed_run_id)
+        assert wake_input.kind == "steer"
+        turn = await db.get(AgentTurn, turn_id)
+        resumed = await db.get(AgentRun, turn.current_run_id)
         assert resumed.status == "pending" and resumed.resume_from_run_id == run_id
-        assert (await db.get(AgentTurn, turn_id)).current_run_id == resumed.id
         payload = (await db.get(Message, resumed.input_message_id)).extra_metadata["resume"]["wait-0"]
+        if route:
+            assert (resumed.source, resumed.external_id, payload["reason"]) == (route[0], "original", "results_ready")
+            assert wake_input.status == "pending" and wake_input.consumed_run_id is None
+            return
+        assert (wake_input.status, wake_input.turn_id, wake_input.consumed_run_id) == ("consumed", turn_id, resumed.id)
         assert payload["reason"] == "user_message" and "现在处理" not in str(payload)
         [message] = await AgentInputRepository(db).list_messages(wake_input.id)
         assert (message.role, message.content, message.run_id) == ("user", "现在处理", resumed.id)

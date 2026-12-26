@@ -65,7 +65,7 @@ class ToolErrorGuardMiddleware(AgentMiddleware):
         return result
 
     def _publish_tool_result(self, request: ToolCallRequest, result: Any, observation: _ToolObservation) -> None:
-        """最终结果决定失败与恢复；成功时保留压缩前正文。"""
+        """工具最终结果决定成败，成功时保留压缩前正文。"""
         call_id = request.tool_call["id"]
         output = unwrap_tool_result(result, tool_call_id=call_id)
         # 失败优先使用最终错误，避免再次解析已被中间件处理的无效原始 Command。

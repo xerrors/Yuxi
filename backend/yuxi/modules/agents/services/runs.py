@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from yuxi.modules.agents.input_sources import requires_separate_turn
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
@@ -21,7 +22,7 @@ async def should_yield_for_steer(run_id: str) -> bool:
 
     async with pg_manager.get_async_session_context() as db:
         run = await AgentRunRepository(db).get_run(run_id)
-        if run is None or run.status != "running":
+        if run is None or run.status != "running" or requires_separate_turn(run):
             return False
         agent_session = await SessionRepository(db).get_session_by_thread_id(run.thread_id)
         if agent_session is None or agent_session.queue_paused:

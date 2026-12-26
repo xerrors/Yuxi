@@ -13,6 +13,7 @@ from yuxi.modules.workspace.errors import FileTransferLimitError
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.paths import get_user_skills_root_dir, normalize_workdir_path, user_workspace_dir
 from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH, normalize_runtime_path
+from yuxi.shared.files import detect_media_type, sniff_media_type
 
 MAX_FILE_BYTES = 100 * 1024 * 1024
 
@@ -75,6 +76,19 @@ class RuntimeFiles:
             overwrite=overwrite,
             root=self._write_root(scope),
         )
+
+    def describe(self, path: str, max_bytes: int, *, kind: str) -> dict:
+        """读取普通文件的头部与大小，生成交付描述而不复制完整内容。"""
+        normalized, root, parts, _ = self.route(path)
+        with open_regular_file_fd(root, parts) as (source_fd, info):
+            if info.st_size > max_bytes:
+                raise FileTransferLimitError("file exceeds transfer limit")
+            head = os.read(source_fd, 16 * 1024)
+        name = PurePosixPath(normalized).name
+        mime = detect_media_type(name, head) if kind == "file" else sniff_media_type(head)
+        if kind != "file" and (not mime or not mime.startswith(f"{kind}/")):
+            raise ValueError(f"文件内容不是支持的 {kind} 媒体，请使用 file 类型发送")
+        return {"path": normalized, "name": name, "mime_type": mime, "size": info.st_size}
 
     def download_to_path(self, path: str, target_path: str, max_bytes: int) -> int:
         """将当前用户挂载中的普通文件有界导出到服务临时文件。"""

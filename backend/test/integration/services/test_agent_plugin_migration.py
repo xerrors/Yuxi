@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from test.integration.support.postgres_schema import create_isolated_manager, create_legacy_sandbox_commands, drop_isolated_schema
-from yuxi.infrastructure.postgres.schema import require_current_schema
+from yuxi.infrastructure.postgres.schema import BUSINESS_SCHEMA_VERSION, require_current_schema
 from yuxi.migrations.agent_plugins import apply_plugin_migration, export_plugin_migration
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, create_schema_version_table, record_schema_version
 
@@ -27,6 +27,12 @@ async def create_legacy_schema(manager):
     await create_schema_version_table(manager)
     async with manager.async_engine.begin() as conn:
         await conn.execute(text("ALTER TABLE user_sandboxes DROP COLUMN pause_check_required"))
+        await conn.execute(
+            text(
+                "DROP TABLE channel_deliveries, channel_replies, channel_wakeups, channel_routes, channel_pairings, channel_bindings, "
+                "assistants, agent_inbox, session_wakeups"
+            )
+        )
         await conn.execute(
             text("""
                 ALTER TABLE scheduled_agent_jobs
@@ -198,9 +204,8 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             self._initialized = True
 
         PostgresManager.initialize = initialize_isolated
-        if os.environ.get("PLUGIN_CLI_OMIT_MODELS") == "1":
-            models.load_models = lambda: None
         runpy.run_module(sys.argv.pop(1), run_name="__main__")
+        assert set(models.MODEL_MODULES) <= sys.modules.keys()
     ''')
     review = tmp_path / "review"
     isolated_env = {
@@ -210,7 +215,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
     }
     try:
         await create_legacy_schema(manager)
-        with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
+        with pytest.raises(RuntimeError, match=rf"business=2 \(required {BUSINESS_SCHEMA_VERSION}\)"):
             await require_current_schema(manager)
         snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
         async with engine.begin() as conn:
@@ -245,33 +250,45 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 """)
             )
 
-        for action, omit_models in (("export", "1"), ("export", "0"), ("apply", "0")):
+        for action in ("export", "apply"):
             result = await asyncio.to_thread(
                 subprocess.run,
                 [sys.executable, "-c", script, "yuxi.migrations.agent_plugins", action, str(review)],
-                env={**isolated_env, "PLUGIN_CLI_OMIT_MODELS": omit_models},
+                env=isolated_env,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-            if omit_models == "1":
-                assert result.returncode != 0
-                assert "InvalidRequestError" in result.stderr and "AgentEnv" in result.stderr, result.stderr
-                assert not review.exists()
-            else:
-                assert result.returncode == 0, result.stderr
-                assert json.loads((review / "plan.json").read_text()) == {
-                    "source_version": 2,
-                    "confirmed_legacy_builtins": [],
-                    "legacy_builtin_mcps": {},
-                    "skills": [],
-                    "configs": [],
-                }
+            assert result.returncode == 0, result.stderr
+            assert json.loads((review / "plan.json").read_text()) == {
+                "source_version": 2,
+                "confirmed_legacy_builtins": [],
+                "legacy_builtin_mcps": {},
+                "skills": [],
+                "configs": [],
+            }
             async with engine.connect() as conn:
                 assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == {
                     "business": 3 if action == "apply" else 2,
                     "knowledge": 2,
                 }
+        async with engine.connect() as conn:
+            version_row = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
+        await apply_plugin_migration(manager, review)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == version_row
+
+        from yuxi.migrations.business_v4 import upgrade
+        from yuxi.migrations.business_v5 import upgrade as upgrade_channels
+        from yuxi.migrations.business_v6 import upgrade as upgrade_coordination
+        from yuxi.migrations.business_v7 import upgrade as upgrade_mail
+        from yuxi.migrations.business_v8 import upgrade as upgrade_threads
+
+        await upgrade(manager)
+        await upgrade_channels(manager)
+        await upgrade_coordination(manager)
+        await upgrade_mail(manager)
+        await upgrade_threads(manager)
         await require_current_schema(manager)
         async with engine.begin() as conn:
             sandbox = await conn.execute(
@@ -321,10 +338,6 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             assert await conn.scalar(text("SELECT config_json FROM agents WHERE slug='agent'")) == {"context": snapshot}
             assert await conn.scalar(text("SELECT config_snapshot FROM sessions WHERE thread_id='thread'")) == snapshot
             await assert_migrated_schedule(conn)
-            version_row = await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'"))
-        await apply_plugin_migration(manager, review)
-        async with engine.connect() as conn:
-            assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == version_row
     finally:
         await drop_isolated_schema(schema, admin, engine)
 

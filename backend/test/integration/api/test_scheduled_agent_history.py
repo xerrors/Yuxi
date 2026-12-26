@@ -21,6 +21,7 @@ from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services import input_config, inputs
 from yuxi.modules.identity.models import Department, User
 from yuxi.modules.identity.security import AuthUtils
+from yuxi.modules.identity.services.api_keys import create_api_key
 from yuxi.modules.schedules import service as scheduled_tasks
 from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
@@ -32,6 +33,42 @@ from yuxi.shared.errors import DomainError
 from yuxi.shared.hashing import json_intent_hash
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
+
+
+async def test_personal_schedule_access_excludes_app_credentials_and_end_users(assistant_http):
+    """绑定应用的 full Key 不能借普通计划向本人助理主对话派发工作。"""
+    client, sessions, tokens = assistant_http
+    async with sessions() as db:
+        owner = await db.scalar(select(User).where(User.uid == "other-user"))
+        keys = {}
+        for app_id in (None, "reports"):
+            key = await create_api_key(
+                db, actor=owner, request_id=f"schedule-{app_id}", name="计划权限", app_id=app_id, access_level="full"
+            )
+            keys[app_id] = {"Authorization": "Bearer " + key["secret"]}
+
+    path = "/api/scheduled-tasks"
+    jobs = (await client.get(path, headers=keys[None])).json()["jobs"]
+    assert len(jobs) == 2 and all(job["target"] == "this_session" for job in jobs)
+    job = jobs[0]
+    target = f"{path}/{job['id']}"
+    for method, url, payload in (
+        ("GET", path, None),
+        (
+            "POST",
+            path,
+            {"request_id": "app-plan", "name": "新计划", "agent_slug": job["agent_slug"], "prompt": "运行", "cron_expression": "0 8 * * *"},
+        ),
+        ("GET", f"{target}/runs", None),
+        ("PATCH", target, {"prompt": "替换交办内容"}),
+        ("POST", f"{target}/run-now", {"request_id": "untrusted-request"}),
+        ("DELETE", target, None),
+    ):
+        denied = await client.request(method, url, headers=keys["reports"], json=payload)
+        assert denied.status_code == 403, (method, url, denied.status_code)
+    personal = tokens[owner.uid]
+    assert (await client.get(path, headers={**personal, "X-End-User-Id": "visitor"})).status_code == 403
+    assert (await client.get(path, headers=personal)).json()["jobs"] == jobs
 
 
 async def test_history_pages_all_occurrences_and_enforces_owner(monkeypatch):

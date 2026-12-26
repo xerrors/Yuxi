@@ -361,7 +361,9 @@ async def test_personal_browser_status_reads_registered_device_without_guest_com
     monkeypatch.setattr(personal_browser, "read_binding", AsyncMock(return_value=binding))
     monkeypatch.setattr(personal_browser, "browser_status", guest)
 
-    assert (await personal_browser.personal_browser_status("owner")).status == expected
+    result = await personal_browser.personal_browser_status("owner")
+    assert result.status == expected
+    assert result.device_id == ("browser" if expected in {"authorized", "paused"} else None)
     client.inspect_browser.assert_awaited_once_with("owner")
     guest.assert_not_awaited()
 

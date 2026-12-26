@@ -18,6 +18,7 @@
       :mention="mention"
       :thread-id="threadId"
       enable-uploads
+      :compact="compact"
       @upload-attachment="handleAttachmentUpload"
       @add-images="openImagePicker"
       @send="handleSend"
@@ -117,6 +118,8 @@ const props = defineProps({
   sendLabel: { type: String, default: '' },
   mention: { type: Object, default: () => null },
   threadId: { type: String, default: '' },
+  compact: { type: Boolean, default: false },
+  placeholder: { type: String, default: '问点什么？使用 @ 可以引用设备、对话、文件等。' },
   showExtra: { type: Boolean, default: false },
   attachments: {
     type: Array,
@@ -137,7 +140,6 @@ const inputRef = ref(null)
 const currentImages = ref([])
 let localIdSeed = 0
 const nextLocalId = () => `image-${(localIdSeed += 1)}`
-const placeholder = '问点什么？使用 @ 可以引用设备、对话、文件等。'
 
 const previewAttachments = computed(() => normalizeAttachmentPreviews(props.attachments))
 const updateValue = (val) => {
@@ -274,6 +276,7 @@ defineExpose({
   submit: handleSend,
   hasImages: computed(() => currentImages.value.length > 0),
   focus: () => inputRef.value?.focus(),
+  appendSessionReference: (session) => inputRef.value?.appendSessionReference(session),
   closeOptions: () => inputRef.value?.closeOptions(),
   restoreImages
 })

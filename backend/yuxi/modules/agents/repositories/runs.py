@@ -7,9 +7,14 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from yuxi.modules.agents.deliveries import read_published_delivery
 from yuxi.modules.agents.models.messages import AUDIT_MESSAGE_TYPES, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun, AgentRunAttempt
+from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.persistence_policies import background_run_condition, published_delivery_condition
+from yuxi.modules.identity.models import User
+from yuxi.modules.identity.repositories.api_keys import active_personal_agents_key
 from yuxi.shared.datetime import utc_now
 
 TERMINAL_RUN_STATUSES = set(AGENT_RUN_TERMINAL_STATUSES)
@@ -22,6 +27,30 @@ RUN_STATUS_TO_DELIVERY_STATUS = {
 }
 
 TOP_LEVEL_RUN_TYPES = ("chat", "resume")
+
+
+def active_personal_tool_run(*, uid: str, thread_id: str, run_id: str, worker_id: str):
+    """查询个人工具调用的当前执行身份，业务权限由各工具补充。"""
+    return (
+        select(User, Session, AgentRun.turn_id)
+        .select_from(AgentRun)
+        .join(Session, Session.id == AgentRun.session_record_id)
+        .join(User, User.uid == AgentRun.uid)
+        .where(
+            AgentRun.id == run_id,
+            AgentRun.uid == uid,
+            AgentRun.thread_id == thread_id,
+            AgentRun.status == "running",
+            AgentRun.worker_id == worker_id,
+            AgentRun.lease_expires_at > func.clock_timestamp(),
+            AgentRun.app_id.is_(None),
+            or_(AgentRun.api_key_id.is_(None), active_personal_agents_key(AgentRun.api_key_id, User.id)),
+            Session.uid == uid,
+            Session.status == "active",
+            User.is_deleted == 0,
+            User.user_kind == "human",
+        )
+    )
 
 
 class AgentRunRepository:
@@ -107,35 +136,63 @@ class AgentRunRepository:
         )
         return result.scalar_one_or_none()
 
-    async def get_latest_top_level_runs_for_threads(self, uid: str, thread_ids: list[str]) -> dict[str, tuple[str, str]]:
-        """批量读取各线程最新顶层 chat/resume run，返回 thread_id -> (run_id, status)。
+    async def get_latest_unread_candidate_runs_for_threads(self, uid: str, thread_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """批量读取各线程最新未读候选，返回 thread_id -> (run_id, status)。
 
-        使用窗口函数一次查询完成，避免对每个线程执行 N+1 查询。
+        后台执行中仍可阅读之前的交付；后台成功后只纳入有效交付，其他终态沿用既有语义。
         """
         if not thread_ids:
             return {}
 
-        ranked = (
+        background = background_run_condition()
+        needs_delivery = and_(background, AgentRun.status == "completed")
+        candidates = (
             select(
                 AgentRun.id,
                 AgentRun.status,
                 AgentRun.thread_id,
-                func.row_number()
-                .over(
-                    partition_by=AgentRun.thread_id,
-                    order_by=(AgentRun.created_at.desc(), AgentRun.id.desc()),
-                )
-                .label("rn"),
+                needs_delivery.label("needs_delivery"),
+                Message.role,
+                Message.extra_metadata["public_items"]["output"]["output"].label("delivery"),
+                func.dense_rank()
+                .over(partition_by=AgentRun.thread_id, order_by=(AgentRun.created_at.desc(), AgentRun.id.desc()))
+                .label("rank"),
+            )
+            .select_from(AgentRun)
+            .outerjoin(
+                Message,
+                and_(
+                    needs_delivery,
+                    Message.run_id == AgentRun.id,
+                    published_delivery_condition(),
+                ),
             )
             .where(
                 AgentRun.uid == str(uid),
-                AgentRun.thread_id.in_(thread_ids),
                 AgentRun.run_type.in_(TOP_LEVEL_RUN_TYPES),
+                or_(~background, AgentRun.status.in_(AGENT_RUN_TERMINAL_STATUSES)),
+                or_(~needs_delivery, Message.id.is_not(None)),
             )
-            .subquery()
         )
-        result = await self.db.execute(select(ranked).where(ranked.c.rn == 1))
-        return {row.thread_id: (row.id, row.status) for row in result.all()}
+        found = {}
+        pending = set(thread_ids)
+        skipped = set()
+        while pending:
+            query = candidates.where(AgentRun.thread_id.in_(pending))
+            if skipped:
+                query = query.where(AgentRun.id.not_in(skipped))
+            ranked = query.subquery()
+            rows = await self.db.execute(select(ranked).where(ranked.c.rank == 1))
+            pending = set()
+            for row in rows:
+                if not row.needs_delivery or row.role == "assistant" or read_published_delivery(row.delivery) is not None:
+                    found[row.thread_id] = (row.id, row.status)
+                else:
+                    # 历史输出损坏时继续向前找；同一 Run 任一有效交付即可显示未读。
+                    pending.add(row.thread_id)
+                    skipped.add(row.id)
+            pending.difference_update(found)
+        return found
 
     async def get_active_run_by_thread_for_user(
         self,

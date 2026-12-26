@@ -223,6 +223,46 @@ async def test_existing_schema_initializes_in_a_cold_process(isolated_app):
     await persisted_facts(engine, root)
 
 
+async def test_cold_process_restores_missing_builtin_skill(isolated_app):
+    """已有库在全新进程中可完成共享初始化并恢复缺失的内置 Skill。"""
+    manager, engine, root = isolated_app
+    await app_init.main()
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+    expected = await persisted_facts(engine, root)
+    next(root.rglob("SKILL.md")).unlink()
+    script = textwrap.dedent("""
+        import asyncio
+        import os
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from yuxi.bootstrap import app as initializer
+        from yuxi.infrastructure.postgres.manager import pg_manager
+
+        async def run():
+            pg_manager.initialize()
+            await pg_manager.async_engine.dispose()
+            pg_manager.async_engine = create_async_engine(
+                os.environ["POSTGRES_URL"],
+                connect_args={"server_settings": {"search_path": os.environ["APP_INIT_TEST_SCHEMA"]}},
+            )
+            pg_manager.AsyncSession = async_sessionmaker(pg_manager.async_engine, expire_on_commit=False)
+            await initializer.main()
+
+        asyncio.run(run())
+    """)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script],
+        env={**os.environ, "APP_INIT_TEST_SCHEMA": schema},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert await get_schema_versions(manager) == {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+    assert await persisted_facts(engine, root) == expected
+
+
 async def test_app_lock_covers_shared_writes_until_completion(isolated_app, monkeypatch):
     """第一个部署停在共享写入阶段时，第二个部署不能进入 Schema 阶段。"""
     _, engine, root = isolated_app

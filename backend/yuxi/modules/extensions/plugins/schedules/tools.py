@@ -7,8 +7,11 @@ from typing import Literal
 from langchain_core.tools import ToolException, tool
 from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
+from sqlalchemy import select
 
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.extensions.plugins.base import StrictToolInput
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.shared.errors import DomainError
@@ -37,7 +40,7 @@ async def list_scheduled_tasks(runtime: ToolRuntime, job_id: str | None = None, 
     列表包含暂停、结束和从未运行的任务。trigger_count 是累计登记次数，max_trigger_count 是次数上限。
     配置脚本时，next_run_at_local 是下次检查时间。
     """
-    async with _schedule_caller(runtime) as (db, user, session, _):
+    async with _schedule_caller(runtime) as (db, user, session, _, _):
         repo = ScheduledAgentRepository(db)
         if job_id is not None:
             job = await repo.get_job(job_id, user.uid, agent_session=session)
@@ -98,7 +101,7 @@ async def upsert_scheduled_task(
 ) -> dict:
     """为当前项目和智能体创建、修改或恢复计划任务，返回任务 ID 和摘要。
 
-    创建时填写 name、prompt 和排期，省略 job_id。target 默认是 new，max_trigger_count 默认不限。
+    创建时填写 name、prompt 和排期，省略 job_id。助理主会话默认沿用 this_session，其他会话默认 new。max_trigger_count 默认不限。
     更新时填写 job_id，只传要改的字段。普通编辑保留启停状态，恢复任务时传 resume=true。
 
     单次排期填 at，周期排期填 cron_expression 和 timezone。at 与 cron_expression 互斥。
@@ -129,7 +132,7 @@ async def upsert_scheduled_task(
             continue
         data[field] = value
 
-    async with _schedule_caller(runtime, write=True) as (db, user, session, turn_id):
+    async with _schedule_caller(runtime, write=True) as (db, user, session, turn_id, backend):
         if job_id is None:
             if resume:
                 raise ToolException("恢复已有任务需要 job_id")
@@ -140,6 +143,10 @@ async def upsert_scheduled_task(
                 project_id=session.project_id,
                 agent_slug=session.agent_id,
             )
+            if target is None and backend is not None:
+                default_target = await backend.schedule_tool_default_target(db=db, session=session)
+                if default_target is not None:
+                    data["target"] = default_target
             job = await create_scheduled_job(db=db, user=user, data=data, agent_session=session)
             if (job["project_id"], job["agent_slug"]) != (data["project_id"], data["agent_slug"]):
                 raise ToolException("这次调用创建的定时任务已移出当前项目或智能体")
@@ -161,7 +168,7 @@ async def pause_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     """暂停新定时检查和触发，已经登记计次的执行继续投递。"""
     from yuxi.modules.schedules.service import update_scheduled_job
 
-    async with _schedule_caller(runtime, write=True) as (db, user, session, _):
+    async with _schedule_caller(runtime, write=True) as (db, user, session, _, _):
         job = await update_scheduled_job(db=db, user=user, job_id=job_id, data={"enabled": False}, agent_session=session)
         if job is None:
             raise ToolException("当前项目和智能体下找不到该定时任务")
@@ -173,7 +180,7 @@ async def delete_scheduled_task(job_id: str, runtime: ToolRuntime) -> dict:
     """软删除指定任务，停止后续定时触发，保留已经产生的会话与执行记录。"""
     from yuxi.modules.schedules.service import delete_scheduled_job
 
-    async with _schedule_caller(runtime, write=True) as (db, user, session, _):
+    async with _schedule_caller(runtime, write=True) as (db, user, session, _, _):
         if not await delete_scheduled_job(db=db, user=user, job_id=job_id, agent_session=session):
             raise ToolException("当前项目和智能体下找不到该定时任务")
         return {"job_id": job_id, "deleted": True}
@@ -195,7 +202,7 @@ async def list_recent_scheduled_runs(
 
     kind=execution 查已登记执行，kind=check 查脚本检查，kind=all 查全部记录。
     """
-    async with _schedule_caller(runtime) as (db, user, session, _):
+    async with _schedule_caller(runtime) as (db, user, session, _, _):
         return {"runs": await ScheduledAgentRepository(db).recent_run_summaries(user.uid, session, job_id, limit, kind=kind)}
 
 
@@ -231,12 +238,38 @@ async def _schedule_caller(runtime: ToolRuntime, *, write: bool = False):
     identity = dict(uid=context.uid, thread_id=context.thread_id, run_id=context.run_id, worker_id=context.worker_id)
     try:
         async with pg_manager.get_async_session_context() as db:
+            backend = await _backend_for_thread(db, context.thread_id)
             repo = ScheduledAgentRepository(db)
-            caller = await repo.get_tool_caller(**identity)
+            condition = backend.schedule_tool_api_key_session_condition() if backend is not None else None
+            caller = await repo.get_tool_caller(**identity, api_key_session_condition=condition)
             if caller is None:
                 raise ToolException("定时任务管理需要个人账号的有效运行会话")
-            yield db, *caller
-            if write and await repo.get_tool_caller(**identity, lock=True) is None:
+            user, session, run = caller
+            if write and backend is not None and not await backend.schedule_tool_write_allowed(db=db, run=run):
+                raise ToolException("收件通知不能代替本人创建或修改定时任务")
+            yield db, user, session, run.turn_id, backend
+            if (
+                write
+                and await repo.get_tool_caller(
+                    **identity,
+                    lock=True,
+                    api_key_session_condition=condition,
+                )
+                is None
+            ):
                 raise ToolException("定时任务管理需要个人账号的有效运行会话")
     except DomainError as exc:
         raise ToolException(exc.message) from exc
+
+
+async def _backend_for_thread(db, thread_id: str):
+    """按当前持久会话解析执行后端，缺失或已下线时回到通用策略。"""
+    from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
+
+    agent = await db.scalar(select(Agent).join(Session, Session.agent_id == Agent.slug).where(Session.thread_id == thread_id))
+    if agent is None:
+        return None
+    try:
+        return get_agent_backend(agent.backend_id)
+    except AgentBackendNotFoundError:
+        return None

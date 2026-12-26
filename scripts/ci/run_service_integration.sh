@@ -51,6 +51,16 @@ uv run --locked --group test pytest \
     test/integration/services/test_agent_plugin_migration.py \
     test/integration/services/test_agent_state_projection_flow.py \
     test/integration/services/test_plugin_content_sync.py \
+    test/integration/services/test_github_inbox_trigger.py \
+    test/integration/api/test_assistant_channels.py \
+    test/integration/api/test_assistant_inbox_http.py \
+    test/integration/services/test_assistant_inbox.py \
+    test/integration/services/test_assistant_registration.py \
+    test/integration/services/test_assistant_cooperation.py \
+    test/integration/services/test_memory_service.py \
+    test/integration/services/test_session_wakeups.py \
+    test/integration/api/test_assistant_delegation_attention.py \
+    test/integration/api/test_input_origins.py \
     test/integration/api/test_error_information_boundary.py \
     test/integration/api/test_viewer_filesystem_router.py::test_viewer_download_preserves_range_protocol_and_removes_prepared_file \
     test/integration/api/test_knowledge_url_import_options.py \
@@ -82,6 +92,7 @@ uv run --locked --group test pytest \
     test/integration/services/test_run_admission.py \
     test/integration/services/test_agent_feedback.py \
     test/integration/services/test_session_cooperation.py \
+    test/integration/services/test_cooperation_task_waitpoints.py \
     test/integration/services/test_oidc_login_transaction.py \
     test/integration/services/test_password_login_boundary.py \
     test/integration/services/test_knowledge_metadata_boundary.py \

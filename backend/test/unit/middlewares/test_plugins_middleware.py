@@ -268,6 +268,7 @@ async def test_mcp_tool_name_collision_isolates_server_before_model(context, mon
 @pytest.mark.asyncio
 async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypatch):
     """模型和 ToolNode 不能把已撤权插件的静态执行对象认作后发现的同名 MCP。"""
+    from yuxi.modules.agents.runtime import graph as runtime_graph
     from yuxi.modules.agents.runtime.agent_backends.chatbot import graph as chatbot
 
     remote_calls = []
@@ -275,10 +276,10 @@ async def test_revoked_plugin_keeps_its_compiled_name_reserved(context, monkeypa
     context.run_id = None
     context.workdir_relative_path = "projects/11111111-1111-4111-8111-111111111111"
     context.mcps = ["deepwiki-official"]
-    monkeypatch.setattr(chatbot, "get_plugins", lambda: (ExamplePlugin,))
-    monkeypatch.setattr(chatbot, "create_memory_middleware", AsyncMock(return_value=None))
-    monkeypatch.setattr(chatbot, "create_summary_middleware_from_context", lambda *_args, **_kwargs: object())
-    middlewares = await chatbot._build_middlewares(context, None)
+    monkeypatch.setattr(runtime_graph, "get_plugins", lambda: (ExamplePlugin,))
+    monkeypatch.setattr(runtime_graph, "create_memory_middleware", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime_graph, "create_summary_middleware_from_context", lambda *_args, **_kwargs: object())
+    middlewares = await chatbot.build_chatbot_middlewares(context, None)
     execution = [
         mw
         for mw in middlewares

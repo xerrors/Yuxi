@@ -20,7 +20,7 @@ from yuxi.modules.agents.services.definitions import (
     ensure_default_agent_definition,
     get_agent_definition_by_slug,
     get_visible_agent_definition,
-    list_visible_agent_definitions,
+    list_directory_agent_definitions,
     serialize_agent_definition,
     set_default_agent_definition,
     update_agent_definition,
@@ -95,7 +95,7 @@ async def list_agents(
     current_user: User = Depends(get_required_user),
     db: AsyncSession = Depends(get_db),
 ):
-    items = await list_visible_agent_definitions(db, user=current_user)
+    items = await list_directory_agent_definitions(db, user=current_user)
     backend_info_cache: dict[tuple[str, bool, str], dict] = {}
     agents = [await _serialize_agent(db, item, current_user, backend_info_cache=backend_info_cache) for item in items]
     return {"agents": agents}

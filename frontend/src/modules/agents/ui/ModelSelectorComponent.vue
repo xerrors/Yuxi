@@ -1,6 +1,7 @@
 <template>
   <ActionDropdown
     :upward="upward"
+    :align="dropdownAlign"
     :block="resolvedSize !== 'nano'"
     :open="dropdownOpen"
     v-model:search="modelSearchKeyword"
@@ -195,6 +196,7 @@ const props = defineProps({
     validator: (value) => ['chat', 'embedding', 'rerank'].includes(value)
   },
   upward: { type: Boolean, default: false },
+  dropdownAlign: { type: String, default: 'start' },
   model_spec: {
     type: String,
     default: ''

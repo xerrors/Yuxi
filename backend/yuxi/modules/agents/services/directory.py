@@ -13,7 +13,7 @@ from yuxi.shared.errors import ResourceNotFoundError
 
 async def list_public_agents(*, user: User, db: AsyncSession) -> list[Agent]:
     """列出当前身份可调用的主 Agent。"""
-    agents = await AgentRepository(db).list_visible(user=user)
+    agents = await AgentRepository(db).list_directory_agents(user=user)
     return [agent for agent in agents if agent.visibility == "shared" or user_can_run_agent(user, agent)]
 
 

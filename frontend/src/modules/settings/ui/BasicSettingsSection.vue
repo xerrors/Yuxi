@@ -20,6 +20,22 @@
               />
             </div>
           </div>
+          <div v-if="assistantEnabled" class="settings-form-row">
+            <div class="settings-form-copy">
+              <div class="settings-form-label">助理模型</div>
+              <p class="settings-form-description">所有助理共用。选定模型后，用户才能向助理发送消息。</p>
+            </div>
+            <div class="settings-form-control">
+              <ModelSelectorComponent
+                display-name="mini"
+                :model_spec="configStore.config?.assistant_model || ''"
+                :disabled="assistantModelSaving"
+                placeholder="请选择助理模型"
+                @select-model="saveAssistantModel"
+              />
+              <p v-if="assistantModelError" class="assistant-model-error" role="alert">{{ assistantModelError }}</p>
+            </div>
+          </div>
           <div class="settings-form-row">
             <div class="settings-form-copy">
               <div class="settings-form-label">{{ items?.fast_model?.des || '快速响应模型' }}</div>
@@ -138,7 +154,7 @@
 
 <script setup>
 import { message } from 'ant-design-vue'
-import { computed, ref } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { useConfigStore } from '@/modules/settings/model/config'
 import {
   COOPERATION_CONCURRENCY_KEY,
@@ -157,6 +173,23 @@ const DEFAULT_COOPERATION_CONCURRENCY = 12
 
 const configStore = useConfigStore()
 const userStore = useUserStore()
+const { enabled: assistantEnabled } = inject('assistantNavigation', { enabled: ref(false) })
+const assistantModelSaving = ref(false)
+const assistantModelError = ref('')
+
+/** 保存后以服务端配置刷新选择，不用乐观值代替最终结果。 */
+async function saveAssistantModel(spec) {
+  assistantModelSaving.value = true
+  assistantModelError.value = ''
+  try {
+    await configStore.setConfigValue('assistant_model', spec || '')
+  } catch (error) {
+    assistantModelError.value = error.message || '助理模型保存失败，请重试。'
+  } finally {
+    assistantModelSaving.value = false
+  }
+}
+
 const items = computed(() => configStore.config?._config_items || {})
 const saving = ref(false)
 const handleChange = async (key, value) => {
@@ -193,3 +226,7 @@ const handleFastModelSelect = (spec) => {
   }
 }
 </script>
+
+<style scoped>
+.assistant-model-error { margin: 6px 0 0; color: var(--color-error-700); font-size: 12px; }
+</style>

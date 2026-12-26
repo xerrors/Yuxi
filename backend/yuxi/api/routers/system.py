@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi import get_version
 from yuxi.api.dependencies.auth import get_db, get_required_user, get_superadmin_user
 from yuxi.api.routers.agents.feedback import FeedbackAgentOptions, FeedbackPage
-from yuxi.bootstrap.capabilities import knowledge_enabled
+from yuxi.bootstrap.capabilities import assistant_enabled, knowledge_enabled
 from yuxi.bootstrap.options import get_option_definitions
 from yuxi.infrastructure.observability.logging import LOG_FILE, logger
 from yuxi.modules.agents.scope import ActorScope
@@ -60,7 +60,7 @@ async def discovery():
         "version": get_version(),
         "api_prefix": "/api",
         "capabilities": {
-            "features": {"knowledge": enabled},
+            "features": {"knowledge": enabled, "assistant": assistant_enabled()},
             "cli": {
                 "min_cli_version": "0.1.0",
                 "browser_login": True,

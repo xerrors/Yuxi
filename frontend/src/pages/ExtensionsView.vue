@@ -18,6 +18,9 @@
       <div v-if="activeTab === 'agents'" class="tab-panel tab-panel--split">
         <AgentManagePanel ref="agentsRef" :focus-agent="String(route.query.agent || '')" />
       </div>
+      <div v-if="activeTab === 'schedules'" class="tab-panel tab-panel--split">
+        <ScheduledAgentsView ref="schedulesRef" />
+      </div>
       <div v-if="canManageKnowledge && activeTab === 'knowledge'" class="tab-panel">
         <KnowledgeBaseView ref="knowledgeRef" embedded />
       </div>
@@ -40,6 +43,7 @@ import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import McpCardList from '@/modules/extensions/ui/McpCardList.vue'
 import SkillCardList from '@/modules/extensions/ui/SkillCardList.vue'
 import AgentManagePanel from '@/modules/agents/ui/AgentManagePanel.vue'
+import ScheduledAgentsView from '@/modules/agents/ui/ScheduledAgents.vue'
 import PageHeader from '@/shared/ui/PageHeader.vue'
 import KnowledgeBaseView from '@/modules/knowledge/ui/KnowledgeCatalog.vue'
 import { useUserStore } from '@/modules/identity/model/user'
@@ -50,12 +54,13 @@ const userStore = useUserStore()
 const knowledgeEnabled = inject('knowledgeEnabled')
 const canManageKnowledge = computed(() => userStore.isAdmin && knowledgeEnabled.value === true)
 const agentsRef = ref(null)
+const schedulesRef = ref(null)
 const knowledgeRef = ref(null)
 const skillsRef = ref(null)
 const mcpRef = ref(null)
 
 const extensionTabs = computed(() => {
-  const tabs = [{ key: 'agents', label: '专家智能体' }]
+  const tabs = [{ key: 'agents', label: '专家智能体' }, { key: 'schedules', label: '计划任务' }]
   if (canManageKnowledge.value) tabs.push({ key: 'knowledge', label: '知识库' })
   tabs.push({ key: 'skills', label: '技能' })
   tabs.push({ key: 'mcp', label: '连接器' })
@@ -108,6 +113,7 @@ onBeforeRouteUpdate((to) => {
 const activeChildLoading = computed(() => {
   const refMap = {
     agents: agentsRef,
+    schedules: schedulesRef,
     knowledge: knowledgeRef,
     skills: skillsRef,
     mcp: mcpRef

@@ -5,14 +5,17 @@ import { createTestServer } from '../helpers/createTestServer.js'
 import { createPinia, setActivePinia, disposePinia } from 'pinia'
 import { message as toast } from 'ant-design-vue'
 
-let server, api, useRuntime, ErrorHandler
+let server, api, assistantSessionApi, useRuntime, useProjection, ErrorHandler
 before(async () => {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   server = await createTestServer({ server: { middlewareMode: true, hmr: false } })
-  ;({ agentApi: api } = await server.ssrLoadModule('/src/apis/index.js'))
+  ;({ agentApi: api, assistantSessionApi } = await server.ssrLoadModule('/src/apis/index.js'))
   ;({ ErrorHandler } = await server.ssrLoadModule('/src/shared/lib/errorHandler.js'))
   ;({ useSessionRuntimeStore: useRuntime } = await server.ssrLoadModule(
     '/src/modules/session/model/sessionRuntime.js'
+  ))
+  ;({ useThreadMessageProjection: useProjection } = await server.ssrLoadModule(
+    '/src/modules/session/model/threadMessageProjection.js'
   ))
 })
 after(async () => {
@@ -1082,4 +1085,298 @@ test('旧身份的在途历史与恢复不能写回同名 Thread 的新身份', 
   resolveOld(page('旧身份历史'))
   assert.equal(await oldRead, false)
   assert.deepEqual(runtime.threadMessages.same.map((message) => message.content), ['新身份历史'])
+})
+
+test('读取助理对话不会加载完整轨迹，显式打开轨迹时仍可读取', async (t) => {
+  const { runtime } = setup(t)
+  t.after(runtime.observeThread('assistant', {}))
+  const trace = t.mock.method(api, 'getSessionItems')
+  api.getAssistantConversation = async () => ({
+    data: [{ id: '8:send:call', cursor: 'message:8', type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: '已交付' }] }], has_more: false
+  })
+  t.mock.method(assistantSessionApi, 'getPublicThread', async () => ({ yuxi: { current_turn: null } }))
+  t.mock.method(assistantSessionApi, 'getThreadQueue', api.getThreadQueue)
+  await runtime.loadThread('assistant', { assistant: true })
+  assert.deepEqual(runtime.conversationMessages.assistant.map(message => message.content), ['已交付'])
+  assert.equal(trace.mock.callCount(), 0)
+  await runtime.loadThread('assistant', { fullTrace: true })
+  assert.equal(trace.mock.callCount(), 1)
+  assert.equal(runtime.sessionApiFor('assistant'), assistantSessionApi)
+})
+
+test('助理切回普通智能体后刷新历史不会调用助理对话适配器', async (t) => {
+  const { runtime } = setup(t)
+  t.after(runtime.observeThread('assistant', {}))
+  api.getAssistantConversation = async () => ({ data: [], has_more: false, yuxi: { runs: [] } })
+  t.mock.method(assistantSessionApi, 'getPublicThread', async () => ({ yuxi: { current_turn: null } }))
+  t.mock.method(assistantSessionApi, 'getThreadQueue', api.getThreadQueue)
+
+  await runtime.loadThread('assistant', { assistant: true })
+  await runtime.loadThread('assistant', { sessionKind: 'agent' })
+
+  await assert.doesNotReject(() => runtime.refreshThreadHistory('assistant'))
+  assert.equal(runtime.getThreadState('assistant').sessionKind, 'agent')
+})
+
+test('运行中的助理只在成功交付后显示已发布的对话气泡', async (t) => {
+  const { runtime, emit } = setup(t)
+  t.after(runtime.observeThread('thread', {}, { assistant: true }))
+  t.mock.method(assistantSessionApi, 'streamThreadEvents', api.streamThreadEvents)
+  const bubble = { id: '8:send:progress', type: 'message', role: 'assistant', source_message_id: 8,
+    run_id: 'run', turn_id: 'turn', content: [{ type: 'output_text', text: '正在核对项目文件。' }] }
+  let data = []
+  api.getAssistantConversation = async () => ({ data, has_more: false, yuxi: { runs: [] } })
+  await runtime.fetchAssistantConversation({ threadId: 'thread' })
+  void runtime.startRunStream('thread', 'run', null, { turnId: 'turn' })
+  await tick()
+
+  // 输出通过 call_item_id 指向声明，恢复在后续 Run 也用同一关联。
+  const send = (item) => emit({ type: 'agent.session.turn.item.done', session_id: 'thread', turn_id: 'turn',
+    event_id: item.id, yuxi: { run_id: 'run' }, item })
+  const call = { id: 'call', type: 'function_call', name: 'send', arguments: { content: '未确认文字' },
+    status: 'completed', yuxi: { run_id: 'previous-run' } }
+  const output = { id: 'output', type: 'function_call_output', status: 'completed',
+    output: '内部工具输出', yuxi: { run_id: 'run', call_item_id: call.id } }
+  data = [bubble]
+  send(call)
+  send({ ...output, id: 'failed', status: 'failed' })
+  send({ ...call, id: 'read', name: 'read_file' })
+  send({ ...output, id: 'read-output', yuxi: { run_id: 'run', call_item_id: 'read' } })
+  await tick()
+  assert.deepEqual(runtime.conversationMessages.thread, [])
+
+  send(output)
+  await tick()
+  assert.equal(runtime.getThreadState('thread').isStreaming, true)
+  assert.deepEqual(runtime.conversationMessages.thread.map(item => item.content), ['正在核对项目文件。'])
+
+  // 旧轮次的调用回放仍按服务端登记结果刷新，不能把工具参数当正文。
+  data = [{ ...bubble, id: '7:send:legacy', source_message_id: 7, content: [{ type: 'output_text', text: '已收到文件。' }] }]
+  send({ ...call, id: 'legacy', name: 'send_to_user' })
+  send({ ...output, id: 'legacy-output', yuxi: { run_id: 'run', call_item_id: 'legacy' } })
+  await tick()
+  assert.deepEqual(runtime.conversationMessages.thread.map(item => item.content), ['已收到文件。', '正在核对项目文件。'])
+})
+
+/** 从时间线实际使用的投影读取消息，保留交付、来信和本地输入的显示顺序。 */
+function setupConversation(t) {
+  const { runtime } = setup(t)
+  t.after(runtime.observeThread('assistant', {}, { assistant: true }))
+  const { runGroups } = useProjection({ value: 'assistant' }, () => true)
+  const messages = () => runGroups.value.flatMap(group => group.messages)
+  const read = options => runtime.fetchAssistantConversation({ threadId: 'assistant', ...options })
+  return { runtime, read, messages, runGroups }
+}
+
+test('助理提交中先读到别人的同文输入，随后队列与正式消息抢先到达，只交接自己的气泡', async (t) => {
+  const { runtime, read, messages, runGroups } = setupConversation(t)
+  const { createSessionInput } = await server.ssrLoadModule('/src/modules/session/model/sessionInput.js')
+  const data = []
+  api.getAssistantConversation = async () => ({ data, has_more: false, yuxi: {} })
+  await read()
+  const post = Promise.withResolvers(), earlier = Promise.withResolvers(), receipt = Promise.withResolvers()
+  const submit = t.mock.method(assistantSessionApi, 'sendThreadMessage', () => post.promise)
+  const lookup = t.mock.method(assistantSessionApi, 'getSessionReceipt', () => receipt.promise)
+  lookup.mock.mockImplementationOnce(() => earlier.promise)
+  t.mock.method(assistantSessionApi, 'getThreadQueue', async () => ({
+    inputs: [{ input_id: 'own', status: 'pending', content: '同文', attachment_status: 'preparing' }]
+  }))
+  t.mock.method(assistantSessionApi, 'getThreadInput', async () => ({ status: 'pending' }))
+  const sending = createSessionInput({ runtime }).send('assistant', { text: '同文', images: [], attachments: [] })
+  const original = runGroups.value[0].displayKey
+  const trace = useProjection({ value: 'assistant' })
+  assert.deepEqual(trace.runGroups.value, [], '主对话的本地气泡不进入只读执行轨迹')
+  const user = (id, input_id) => ({ id, input_id, type: 'message', role: 'user', source_message_id: id,
+    content: [{ type: 'input_text', text: '同文' }] })
+  assert.equal(lookup.mock.callCount(), 0)
+  data.push(user(1, 'other'))
+  const first = read({ poll: true })
+  await tick()
+  // 队列在前一次查询发出后才读到自己的输入，迟到的 404 不能放行新快照。
+  const queue = runtime.resumeQueuedInputs('assistant')
+  await tick()
+  earlier.reject(Object.assign(Error(), { status: 404 }))
+  await first
+  assert.deepEqual(runGroups.value.map(group => group.displayKey), [1, original])
+  data.push(user(2, 'own'), user(3, 'other'))
+  const refresh = Promise.all([queue, read({ poll: true })])
+  await tick()
+  assert.equal(lookup.mock.callCount(), 2, '队列与对话共享第二次核对')
+  assert.equal(lookup.mock.calls[1].arguments[1], submit.mock.calls[0].arguments[1].idempotency_key)
+  assert.equal(messages().length, 2, '核对中只保留一条本地输入和前一条同文历史')
+  receipt.resolve({ input_id: 'own' })
+  await refresh
+  assert.equal(await sending, true)
+  const state = runtime.getThreadState('assistant')
+  assert.deepEqual(state.queuedInputs.map(input => input.attachment_status), ['preparing'])
+  assert.deepEqual(messages().map(item => item.id), [1, 2, 3], '同一 Input 的其他正式消息必须保留')
+  assert.deepEqual(state.optimisticInputs, {})
+  state.isStreaming = true
+  post.resolve({ input_id: 'own' })
+  await read({ poll: true })
+  assert.deepEqual(runGroups.value.map(group => group.displayKey), [1, original, 3])
+  assert.equal(state.isStreaming, true)
+})
+
+test('私聊消费和分段投递只更新原气泡，同一 Run 中间收到的站内信保持原位', async (t) => {
+  const { read, messages } = setupConversation(t)
+  const letter = {
+    id: 'inbox:letter', cursor: 'inbox:letter', inbox_id: 'letter', type: 'message', role: 'user',
+    status: 'received', refresh: true, delivery: { source: 'feishu' },
+    created_at: '2026-12-24T08:00:00Z', content: [{ type: 'input_text', text: '本人私聊' }]
+  }
+  const web = {
+    id: 'web', cursor: 'message:7', type: 'message', role: 'user', source_message_id: 7, run_id: 'web',
+    created_at: '2026-12-24T08:00:00.125Z', content: [{ type: 'input_text', text: '网页恢复队列' }]
+  }
+  const older = { ...letter, id: 'inbox:old', cursor: 'inbox:old', inbox_id: 'old', refresh: false,
+    status: 'unbound', created_at: '2026-12-23T09:00:00Z' }
+  const delivery = { source: 'web', target: 'feishu', status: 'retrying' }
+  const progress = [0, 1].map(index => ({
+    id: 'progress-' + index, cursor: 'message:8', type: 'message', role: 'assistant', source_message_id: 8,
+    source_index: index, refresh: true, run_id: 'web', delivery,
+    created_at: '2026-12-24T09:00:00Z', content: [{ type: 'output_text', text: '进度' + index }]
+  }))
+  const card = {
+    id: 'inbox:third-party', cursor: 'inbox:third-party', type: 'assistant_mail', inbox_id: 'third-party',
+    sender: { uid: 'sender', username: '已核实发件人' }, title: '交付计划', excerpt: '我明天交付',
+    created_at: '2026-12-24T08:30:00Z'
+  }
+  const queued = { ...letter, status: 'queued', input_id: 'input' }
+  const consumed = { ...queued, status: 'consumed', refresh: false, source_message_id: 10, run_id: 'channel' }
+  const failed = progress.map(part => ({ ...part, refresh: false, delivery: { ...delivery, status: 'failed' } }))
+  const updates = [[queued, ...failed], [consumed]]
+  const refreshes = []
+  api.getAssistantConversation = async (_, { after, order, refreshIds }) => {
+    if (order === 'asc') {
+      refreshes.push(refreshIds)
+      return { data: [], yuxi: { refreshed: updates.shift() || [] } }
+    }
+    if (after === letter.cursor) return { data: [older], has_more: false }
+    return { data: [...progress, card, web, letter], last_id: letter.cursor, has_more: true,
+      yuxi: { runs: [{ id: 'web', status: 'completed' }, { id: 'channel', status: 'completed' }] } }
+  }
+  await read()
+  await read({ more: true })
+  await read({ poll: true })
+  assert.equal(messages()[1].incoming_status, 'queued')
+  assert.deepEqual(messages().slice(-2).map(item => item.delivery.status), ['failed', 'failed'])
+  await read({ fresh: true })
+  await read({ poll: true })
+  const visible = messages()
+  assert.deepEqual(visible.map(item => item.id), ['inbox:old', 'inbox:letter', 'web', card.id, 'progress-0', 'progress-1'])
+  assert.equal(visible[1].source_message_id, 10)
+  assert.equal(visible[1].created_at, letter.created_at)
+  assert.equal(visible[3].letter.inbox_id, card.inbox_id)
+  assert.equal(visible[3].content, undefined)
+  assert.deepEqual(refreshes.filter(ids => ids.length), [[letter.cursor, 'message:8'], [letter.cursor]])
+})
+
+function mail(id, time = '00Z') {
+  const cursor = 'inbox:' + String(id).padStart(4, '0')
+  return { id: cursor, cursor, type: 'assistant_mail', inbox_id: String(id), created_at: '2026-12-24T09:00:' + time }
+}
+
+test('首读在途时并发刷新与向前翻页，两个方向的来信都可读', async (t) => {
+  const { read, messages } = setupConversation(t)
+  const first = Promise.withResolvers()
+  api.getAssistantConversation = async (_, { after, order }) => {
+    if (!after) return first.promise
+    assert.equal(after, mail(2).cursor)
+    return { data: [mail(order === 'asc' ? 3 : 1)], has_more: false }
+  }
+  const pending = [read(), read({ fresh: true }), read({ more: true })]
+  first.resolve({ data: [mail(2)], last_id: mail(2).cursor, has_more: true })
+  await Promise.all(pending)
+  assert.deepEqual(messages().map(item => item.letter.inbox_id), ['1', '2', '3'])
+})
+
+/** 服务端先按来源分页，再投影可见气泡。游标只能来自这一组来源。 */
+function serveTimeline(stored) {
+  const requests = []
+  api.getAssistantConversation = async (_, { after, order, limit }) => {
+    requests.push({ after, order })
+    const rows = order === 'asc' ? stored : stored.toReversed()
+    const start = after ? rows.findIndex(item => item.cursor === after) + 1 : 0
+    if (after) assert.ok(start, '请求使用了不存在的来源游标')
+    const page = rows.slice(start, start + limit)
+    return {
+      data: page.filter(item => item.type), last_id: page.at(-1)?.cursor, has_more: start + page.length < rows.length,
+      yuxi: { runs: page.flatMap(item => item.runs || []) }
+    }
+  }
+  return requests
+}
+
+test('助理断线后能从空会话或已翻页的会话补齐多页消息', async (t) => {
+  const { runtime, read, messages } = setupConversation(t)
+  const stored = Array.from({ length: 140 }, (_, i) => mail(i))
+  const requests = serveTimeline(stored)
+  await read()
+  await read({ more: true })
+  stored.push(...Array.from({ length: 176 }, (_, i) => mail(i + 140)))
+  await read({ fresh: true })
+  assert.deepEqual(messages().map(item => item.id), stored.map(item => item.id))
+  requests.length = 0
+  stored.push(mail(316))
+  await read({ poll: true })
+  assert.equal(messages().at(-1).id, 'inbox:0316')
+  assert.equal(requests.length, 1, '重连后轮询不应重新遍历历史')
+
+  t.after(runtime.observeThread('empty', {}, { assistant: true }))
+  const initial = stored.splice(0)
+  await read({ threadId: 'empty' })
+  stored.push(...initial)
+  await read({ threadId: 'empty', fresh: true })
+  assert.deepEqual(runtime.conversationMessages.empty.map(item => item.id), initial.map(item => item.id))
+})
+
+test('同一时间的迟到原件不重复，轮询和重连跨过无气泡的来源页并保留翻页位置', async (t) => {
+  const { read, messages, runGroups } = setupConversation(t)
+  // 最新一页只有 20 个气泡，中间整页未通过展示校验，仍须保留失败提示。
+  const stored = Array.from({ length: 301 }, (_, i) => i < 100 || i > 280
+    ? mail(i * 10)
+    : { cursor: 'message:' + i, runs: i === 150 ? [{ id: 'failed', status: 'failed' }] : [] })
+  const requests = serveTimeline(stored)
+  const visible = () => messages().map(item => item.id)
+  const expected = () => stored.slice(1).filter(item => item.type).map(item => item.id)
+  await read()
+  stored.splice(-1, 0, mail(2995))
+  await read({ poll: true })
+  assert.deepEqual(visible().slice(-2), ['inbox:2995', 'inbox:3000'])
+  await read({ more: true })
+  await read({ more: true })
+  assert.deepEqual(runGroups.value.flatMap(group => group.run?.id || []), ['failed'])
+  stored.splice(41, 0, mail(405))
+  stored.splice(202, 0, mail(2005))
+  requests.length = 0
+  for (let i = 0; i < 15; i++) {
+    const before = requests.length
+    await read({ poll: true })
+    assert.ok(requests.length - before <= 2, '轮询至多额外回查一页')
+  }
+  assert.ok(requests.length < 30, '不在每次轮询回查旧页')
+  assert.deepEqual(visible(), expected())
+  stored.splice(203, 0, mail(2007))
+  await read({ fresh: true })
+  assert.deepEqual(visible(), expected())
+  await read({ more: true })
+  assert.equal(requests.at(-1).after, mail(10).cursor)
+  assert.equal(visible()[0], 'inbox:0000')
+})
+
+test('助理终态提示按时间和编号插入消息之间，未确认输入保留在最后', async (t) => {
+  const { runtime, read, runGroups } = setupConversation(t)
+  const failed = (id, time) => ({ id, status: 'failed', timing: { finished_at: '2026-12-24T09:00:' + time } })
+  runtime.getThreadState('assistant').optimisticInputs.local = [
+    { id: 'local', type: 'human', created_at: '2026-12-24T08:59:00Z', extra_metadata: { input_id: 'local' } }
+  ]
+  api.getAssistantConversation = async () => ({
+    data: [mail('last', '01Z'), mail('first')], has_more: false,
+    yuxi: { runs: [failed('c', '01.000001Z'), failed('b', '00.5Z'), failed('a', '00.500000Z'), failed('z', '00.000001Z')] }
+  })
+  await read()
+  assert.deepEqual(runGroups.value.map(group => group.run?.id || group.messages[0].id),
+    ['inbox:first', 'z', 'a', 'b', 'inbox:last', 'c', 'local'])
 })

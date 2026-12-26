@@ -19,6 +19,7 @@ from pydantic import Field
 from sqlalchemy import event, select, text
 
 from test.integration.support.module_audit import isolated_audit_store
+from yuxi.modules.agents.runtime import graph as runtime_graph
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.runtime.agent_backends.chatbot import graph as chatbot_graph
@@ -131,7 +132,7 @@ async def test_shipping_model_round_syncs_projection_once_and_checks_identity_af
     backend = CompositeBackend(default=StateBackend, routes={})
     try:
         # 使用正式 factory 的授权、Skill、重试和审批装配；摘要模型为本地可观察模型。
-        middlewares = await chatbot_graph._build_middlewares(fixture.context, backend, cleanup_model=model)
+        middlewares = await chatbot_graph.build_chatbot_middlewares(fixture.context, backend, cleanup_model=model)
         graph = create_agent(model=model, tools=fixture.tools, middleware=middlewares)
         result = await graph.ainvoke({"messages": [HumanMessage(content="hello")]}, context=fixture.context)
     finally:
@@ -174,7 +175,7 @@ async def test_summary_threshold_counts_authorized_preloaded_root(authorized_con
         graph = create_agent(
             model=model,
             tools=fixture.tools,
-            middleware=await chatbot_graph._build_middlewares(fixture.context, backend, cleanup_model=model),
+            middleware=await chatbot_graph.build_chatbot_middlewares(fixture.context, backend, cleanup_model=model),
             checkpointer=checkpointer,
         )
         config = {"configurable": {"thread_id": "isolated-summary-checkpoint"}}
@@ -348,7 +349,7 @@ async def test_skill_prompt_is_built_after_current_request_authorization(authori
         await projection.commit_skill_policy_and_refresh_projections(db, skill.slug)
     model = CapturingModel()
     backend = CompositeBackend(default=StateBackend, routes={})
-    middlewares = await chatbot_graph._build_middlewares(fixture.context, backend, cleanup_model=model)
+    middlewares = await chatbot_graph.build_chatbot_middlewares(fixture.context, backend, cleanup_model=model)
     graph = create_agent(model=model, tools=fixture.tools, middleware=middlewares)
     result = await graph.ainvoke({"messages": [HumanMessage(content="hello")]}, context=fixture.context)
     assert result["messages"][-1].content == "AUTHORIZATION_OK"
@@ -386,7 +387,7 @@ async def test_model_retry_rejects_changed_injected_skill_with_real_sources(auth
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="UNEXPECTED_OLD_PROMPT"))])
 
     model = ChangingModel()
-    middlewares = await chatbot_graph._build_middlewares(
+    middlewares = await chatbot_graph.build_chatbot_middlewares(
         fixture.context, CompositeBackend(default=StateBackend, routes={}), cleanup_model=model
     )
     for middleware in middlewares:
@@ -435,7 +436,7 @@ async def test_model_return_checks_permission_before_approval_interrupt(authoriz
     model = ApprovalModel()
     backend = CompositeBackend(default=StateBackend, routes={})
     graph = create_agent(
-        model=model, tools=fixture.tools, middleware=await chatbot_graph._build_middlewares(fixture.context, backend, cleanup_model=model)
+        model=model, tools=fixture.tools, middleware=await chatbot_graph.build_chatbot_middlewares(fixture.context, backend, cleanup_model=model)
     )
     if revoke:
         with pytest.raises(AgentExecutionRevoked, match="Agent 使用权限已撤销"):
@@ -542,7 +543,7 @@ async def test_shipping_graph_does_not_discover_unactivated_plugin_mcp(authorize
         skills = ("live-skill", "nested-skill")
         mcps = ("nested-mcp",)
 
-    for module in (registry, plugins, authorization, chatbot_graph):
+    for module in (registry, plugins, authorization, runtime_graph):
         monkeypatch.setattr(module, "get_plugins", lambda: (InactivePlugin,))
     fixture = authorized_context
     child_source = fixture.source.parent / "nested-skill"
@@ -588,7 +589,7 @@ async def test_shipping_graph_does_not_discover_unactivated_plugin_mcp(authorize
     await prepare_agent_runtime_context(context)
     tools = await resolve_configured_runtime_tools(context)
     model = CapturingModel()
-    middlewares = await chatbot_graph._build_middlewares(context, CompositeBackend(default=StateBackend, routes={}), cleanup_model=model)
+    middlewares = await chatbot_graph.build_chatbot_middlewares(context, CompositeBackend(default=StateBackend, routes={}), cleanup_model=model)
     graph = create_agent(model=model, tools=tools, middleware=middlewares)
     result = await graph.ainvoke({"messages": [HumanMessage(content="hello")]}, context=context)
     assert result["messages"][-1].content == "AUTHORIZATION_OK"

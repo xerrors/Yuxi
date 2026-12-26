@@ -4,7 +4,9 @@ import { applyAgentEvent } from '@/modules/session/model/agentItems'
 /** 主、子 Thread 共用公开事件消费入口。 */
 export function useAgentStreamHandler({
   getThreadState,
+  sessionAdapterFor = () => ({}),
   processApprovalInStream,
+  onConversationDelivery,
   streamSmoother
 }) {
   const handlePublicEvent = (event, threadId) => {
@@ -23,6 +25,12 @@ export function useAgentStreamHandler({
     const applied = applyAgentEvent(state.itemState, event)
     const item = state.itemState.items[event.item_id || event.item?.id]
     if (applied && item?.yuxi?.run_id === state.activeRunId) {
+      if (type === 'agent.session.turn.item.done' && item.type === 'function_call_output' && item.status === 'completed') {
+        const call = state.itemState.items[item.yuxi.call_item_id]
+        if (sessionAdapterFor(threadId).eventPolicy?.refreshConversationAfterTool?.({ item, call })) {
+          onConversationDelivery?.(threadId)
+        }
+      }
       const active = state.activeReasoning
       if (type === 'yuxi.session.turn.reasoning.delta' && event.delta) {
         if (!state.hiddenReasoningParts.has(`${item.id}:${event.content_index}`)) {

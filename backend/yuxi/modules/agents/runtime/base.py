@@ -11,6 +11,7 @@ from langgraph.stream.transformers import CustomTransformer
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.runtime.context import DEFAULT_MAX_EXECUTION_STEPS, BaseContext, resolve_agent_resource_options
+from yuxi.modules.agents.services.input_config import prepare_standard_input_payload, resolve_agent_context_snapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +34,8 @@ class BaseAgent(ABC):
 
     name = "base_agent"
     description = "base_agent"
+    system_managed = False
+    visible_in_directory = True
     context_schema: type[BaseContext] = BaseContext  # 智能体上下文 schema
 
     @property
@@ -71,6 +74,107 @@ class BaseAgent(ABC):
             "metadata": metadata,
             "configurable_items": configurable_items,
         }
+
+    async def initial_input_snapshot(self, *, db, agent_item, model_spec, tool_approval_mode):
+        """创建会话时冻结该后端的通用输入配置。"""
+        return await resolve_agent_context_snapshot(
+            model_spec=model_spec,
+            tool_approval_mode=tool_approval_mode,
+            agent_item=agent_item,
+            agent_backend=self,
+            db=db,
+        )
+
+    async def prepare_input_payload(
+        self,
+        *,
+        db,
+        agent_item,
+        agent_session,
+        current,
+        source,
+        event_type,
+        model_spec,
+        tool_approval_mode,
+        mcps,
+    ):
+        """准备一次输入的配置快照，特殊后端可覆盖此钩子。"""
+        return await prepare_standard_input_payload(
+            db=db,
+            agent_item=agent_item,
+            agent_backend=self,
+            agent_session=agent_session,
+            current=current,
+            source=source,
+            event_type=event_type,
+            model_spec=model_spec,
+            tool_approval_mode=tool_approval_mode,
+            mcps=mcps,
+        )
+
+    async def publish_tool_result(self, *, db, run, message, result) -> None:
+        """在公开工具结果提交前执行后端特有的交付登记。"""
+        return None
+
+    def prepare_resource_config(self, *, agent_item, config: dict) -> dict:
+        """返回资源查询使用的配置，默认沿用会话快照。"""
+        return config
+
+    async def update_definition(self, *, db, repository, agent, changes: dict):
+        """更新 Agent 定义，特殊后端可追加自己的绑定同步。"""
+        return await repository.update_record(agent, **changes)
+
+    async def on_run_interrupted(self, *, run) -> None:
+        """处理被中断 Run 的后端专属后续动作。"""
+        return None
+
+    async def on_turn_terminal(self, *, turn_id: str) -> None:
+        """处理终态 Turn 的后端专属后续动作。"""
+        return None
+
+    async def navigation_title(self, *, db, agent_item, member) -> str | None:
+        """返回会话导航需要的后端专属标题，普通 Agent 使用会话标题。"""
+        return None
+
+    def public_definition_fields(self) -> dict[str, Any]:
+        """返回 Agent 定义的后端扩展字段，默认不增加专属字段。"""
+        return {}
+
+    async def schedule_job_details(self, *, db, user, agent_item, job) -> dict:
+        """返回定时任务列表所需的后端专属摘要字段。"""
+        return {}
+
+    def schedule_tool_api_key_session_condition(self):
+        """返回该后端允许定时工具使用的 API Key 会话条件。"""
+        return None
+
+    async def schedule_tool_write_allowed(self, *, db, run) -> bool:
+        """判断当前运行是否可以写入定时任务。"""
+        return True
+
+    async def schedule_tool_default_target(self, *, db, session) -> str | None:
+        """返回未指定 target 时的后端默认目标。"""
+        return None
+
+    def normalize_thread_tool_approval(self, requested_mode: str) -> str:
+        """返回线程设置使用的审批模式。"""
+        return requested_mode
+
+    async def can_archive_thread(self, *, db, thread_id: str) -> bool:
+        """判断后端是否允许归档线程。"""
+        return True
+
+    async def on_input_cancelled(self, *, input_id: str) -> None:
+        """处理输入取消后的后端专属后续动作。"""
+        return None
+
+    async def validate_cooperation_target(self, *, db, run, target) -> None:
+        """核对来源后端是否允许向目标 Agent 委派。"""
+        return None
+
+    async def cooperation_approval_mode(self, *, db, run, target) -> str | None:
+        """返回来源后端创建协作会话时使用的审批模式。"""
+        return None
 
     async def _stream_input_with_state(
         self,

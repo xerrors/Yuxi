@@ -13,6 +13,8 @@ from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+from yuxi.modules.agents.models.inbox import AgentInbox
+from yuxi.modules.agents.models.wakeups import SessionWakeup
 from yuxi.shared.datetime import utc_now
 
 
@@ -67,7 +69,7 @@ class AgentInputRepository:
                     AgentInput.status == "pending",
                     AgentInput.received_seq > cutoff,
                 )
-                .order_by((AgentInput.kind == "steer").desc(), AgentInput.received_seq)
+                .order_by(and_(AgentInput.kind == "steer", AgentInput.allows_steer).desc(), AgentInput.received_seq)
             )
         )
         return sorted(
@@ -106,6 +108,7 @@ class AgentInputRepository:
                 AgentInput.uid == uid,
                 AgentInput.app_id == app_id,
                 AgentInput.kind == "steer",
+                AgentInput.allows_steer,
                 AgentInput.status == "pending",
             )
             .order_by(AgentInput.received_seq)
@@ -123,10 +126,10 @@ class AgentInputRepository:
         for item in pending:
             if preparation[item.id]["attachment_status"] != "ready":
                 break
-            if batch and item.kind != "steer":
+            if batch and (item.kind != "steer" or not item.allows_steer):
                 break
             batch.append(item)
-            if item.kind == "follow_up" or item.resumes_queue:
+            if item.kind == "follow_up" or not item.allows_steer or item.resumes_queue:
                 break
         return batch
 
@@ -158,11 +161,21 @@ class AgentInputRepository:
         return {app_id: total for app_id, total in rows if app_id}
 
     async def origins(self, *, thread_id: str, uid: str, app_id: str | None, input_ids: list[str]) -> list:
-        """只返回授权输入及同主体来源会话，原始 metadata 不作为显示身份。"""
+        """授权输入精确关联同主体的来源事实，原始 metadata 不作为显示身份。"""
         return list(
             (
                 await self.db.execute(
-                    select(AgentInput.id, AgentInput.source, AgentInput.api_key_id, AgentRun.id.label("source_run_id"), Session)
+                    select(
+                        AgentInput.id,
+                        AgentInput.source,
+                        AgentInput.api_key_id,
+                        AgentRun.id.label("source_run_id"),
+                        Session,
+                        AgentInbox.title,
+                        AgentInbox.content,
+                        SessionWakeup.reason,
+                        SessionWakeup.instruction,
+                    )
                     .outerjoin(
                         AgentRun,
                         and_(
@@ -179,6 +192,25 @@ class AgentInputRepository:
                             Session.uid == uid,
                             Session.app_id == app_id,
                             Session.status != "deleted",
+                        ),
+                    )
+                    .outerjoin(
+                        AgentInbox,
+                        and_(
+                            AgentInput.source == "assistant_inbox",
+                            AgentInbox.input_id == AgentInput.id,
+                            AgentInbox.thread_id == thread_id,
+                            AgentInbox.uid == uid,
+                        ),
+                    )
+                    .outerjoin(
+                        SessionWakeup,
+                        and_(
+                            AgentInput.source == "assistant_wakeup",
+                            SessionWakeup.input_id == AgentInput.id,
+                            SessionWakeup.thread_id == thread_id,
+                            SessionWakeup.uid == uid,
+                            SessionWakeup.app_id == app_id,
                         ),
                     )
                     .where(

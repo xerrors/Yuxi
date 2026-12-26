@@ -62,11 +62,11 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     threads.value[index] = { ...previous, ...summary, yuxi: { ...previous.yuxi, ...summary.yuxi } }
   }
 
-  const markThreadViewed = async (threadId) => {
+  const markThreadViewed = async (threadId, sessionApi = threadApi) => {
     if (!threadId) return
     const currentGeneration = threadListGeneration
     try {
-      const updatedThread = await threadApi.markThreadViewed(threadId)
+      const updatedThread = await sessionApi.markThreadViewed(threadId)
       if (currentGeneration !== threadListGeneration || !updatedThread?.yuxi) return null
       return updatedThread
     } catch (error) {

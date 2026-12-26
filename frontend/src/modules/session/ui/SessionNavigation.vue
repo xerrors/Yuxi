@@ -9,6 +9,7 @@ import { useChatThreadsStore } from '../model/chatThreads'
 import { useSessionRuntimeStore } from '../model/sessionRuntime'
 import { useChatUIStore } from '../model/chatUI'
 import { useProjectsStore } from '@/modules/projects'
+import { useAgentStore } from '@/modules/agents'
 import { useInfoStore } from '@/modules/settings'
 import { useUserStore } from '@/modules/identity'
 import { searchWorkspaceFiles } from '@/apis/workspace_api'
@@ -27,6 +28,7 @@ const route = useRoute()
 const router = useRouter()
 const chatThreadsStore = useChatThreadsStore()
 const runtime = useSessionRuntimeStore()
+const agentStore = useAgentStore()
 const projectsStore = useProjectsStore()
 const infoStore = useInfoStore()
 const userStore = useUserStore()
@@ -59,11 +61,14 @@ const panelActionLabel = computed(() => {
   return props.docked ? '收起对话侧栏' : '固定对话侧栏'
 })
 
-/** 侧栏与搜索只列顶层且未归档的会话；归档会话仍可经 URL 打开。 */
+/** 侧栏与搜索只列顶层、未归档且非 Assistant 的会话；归档与子会话仍可经 URL 打开。 */
 const visibleThreads = computed(() =>
-  hasLoadedThreads.value
-    ? threads.value.filter((thread) => !thread.yuxi?.parent_session_id && !thread.yuxi?.archived)
-    : []
+  hasLoadedThreads.value ? threads.value.filter(
+    (thread) =>
+      !thread.yuxi?.parent_session_id &&
+      !thread.yuxi?.archived &&
+      !agentStore.agentDetails[thread.agent?.id]?.is_assistant
+  ) : []
 )
 const chatsLoading = computed(() => !hasLoadedThreads.value && !threadsLoadError.value)
 let sessionCloseTimer

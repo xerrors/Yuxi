@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from sqlalchemy import JSON, String, and_, case, cast, column, func, literal, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -9,9 +11,6 @@ from sqlalchemy.orm import defer
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.repositories.pagination import order_page
-from yuxi.modules.agents.repositories.runs import AgentRunRepository
-from yuxi.modules.agents.repositories.sessions import SessionRepository
-from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.shared.datetime import format_utc_datetime
 from yuxi.shared.hashing import hash_id
 
@@ -23,45 +22,41 @@ class PublicItemRepository:
         """使用调用方的 owning transaction。"""
         self.db = db
 
-    async def save(
+    async def prepare(
         self,
         *,
-        run_id: str,
-        worker_id: str,
+        run: AgentRun,
+        turn,
         operation_id: str,
         role: str,
         key: str,
         item: dict,
-        content_index: int | None = None,
-        cancelled_partial: bool = False,
-    ) -> dict:
-        """首次分配身份和 output_index，后续只替换相同 item 的完整值。"""
-        run = await AgentRunRepository(self.db).get_run(run_id)
-        if run is None:
-            raise ValueError("公开输出缺少 Run")
-        agent_session = await SessionRepository(self.db).lock_session_by_thread_id(run.thread_id)
-        if agent_session is None or agent_session.uid != run.uid or agent_session.app_id != run.app_id:
-            raise ValueError("公开输出 Thread 归属不一致")
-        turn = await AgentTurnRepository(self.db).get_for_scope(
-            turn_id=run.turn_id,
-            thread_id=run.thread_id,
-            uid=run.uid,
-            app_id=run.app_id,
-            for_update=True,
-        )
-        if turn is None or turn.current_run_id != run.id:
-            raise ValueError("公开输出不属于当前 Turn")
-        run_repo = AgentRunRepository(self.db)
-        lock_output = run_repo.lock_cancel_snapshot if cancelled_partial else run_repo.lock_output_persistence
-        await lock_output(run_id, worker_id=worker_id, thread_id=run.thread_id)
+        content_index: int | None,
+        cancelled_partial: bool,
+    ) -> tuple[Message, dict]:
+        """调用方已锁定执行，按审计来源分配或复用公开身份和输出序号。"""
         message = await self.db.scalar(
             select(Message).where(
-                Message.run_id == run_id,
+                Message.run_id == run.id,
                 Message.operation_id == operation_id,
                 Message.role == role,
             )
         )
-        if message is None or message.turn_id != turn.id or message.session_record_id != agent_session.id:
+        return message, self.project(
+            message=message,
+            run=run,
+            turn=turn,
+            role=role,
+            key=key,
+            item=item,
+            content_index=content_index,
+            cancelled_partial=cancelled_partial,
+        )
+
+    @staticmethod
+    def project(*, message, run, turn, role, key, item, content_index=None, cancelled_partial=False) -> dict:
+        """对已锁定的正式消息分配或复用公开身份，直接输出与模型审计共用同一序号。"""
+        if message is None or message.turn_id != turn.id or message.session_record_id != run.session_record_id:
             raise ValueError("公开 item 缺少相同 Run 的审计来源")
         metadata = dict(message.extra_metadata or {})
         public = dict(metadata.get("public_items") or {})
@@ -74,6 +69,15 @@ class PublicItemRepository:
             or item.get("status") != "incomplete"
         ):
             raise ValueError("取消快照只能更新已经公开的 message，不能新增输出或执行工具")
+        # 事件流可以从调用声明或 tool-started 重放。已提交的工具结果不能退回处理中或失败。
+        if (
+            current is not None
+            and current.get("type") in {"function_call", "function_call_output"}
+            and current["type"] == item.get("type")
+            and current.get("status") == "completed"
+            and item.get("status") in {"in_progress", "failed"}
+        ):
+            return deepcopy(current)
         if current is None:
             identity = hash_id("item_", f"{run.id}:{message.id}:{key}", length=64)
             output_index = turn.next_output_index
@@ -105,21 +109,26 @@ class PublicItemRepository:
         }
         if content_index is not None:
             result["yuxi"]["source_content_index"] = content_index
-        if role == "tool":
+        return result
+
+    async def save(self, message: Message, key: str, result: dict) -> None:
+        """关联调用声明，保存此消息已核准的完整公开投影。"""
+        metadata = dict(message.extra_metadata or {})
+        public = dict(metadata.get("public_items") or {})
+        if message.role == "tool":
             declaration = await self.declared_call(message)
             if declaration is None:
                 raise ValueError("公开工具结果缺少已公开的调用声明")
             source_message, call = declaration
             result["yuxi"].update(call_item_id=call["id"], call_run_id=source_message.run_id)
-            if item["status"] != "in_progress":
+            if result["status"] != "in_progress":
                 source_metadata = dict(source_message.extra_metadata)
                 source_items = dict(source_metadata["public_items"])
-                source_items[f"call:{item['call_id']}"] = {**call, "status": item["status"]}
+                source_items[f"call:{result['call_id']}"] = {**call, "status": result["status"]}
                 source_message.extra_metadata = {**source_metadata, "public_items": source_items}
         public[key] = result
         message.extra_metadata = {**metadata, "public_items": public}
         await self.db.flush()
-        return result
 
     async def declared_call(self, tool_message: Message) -> tuple[Message, dict] | None:
         """仅使用工具审计已校验的声明身份关联恢复前的公开调用。"""

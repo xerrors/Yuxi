@@ -20,7 +20,7 @@
 ## 1. 准备生产配置
 
 ::: warning 升级前核对公开地址
-为兼容旧部署，缺少 `YUXI_PUBLIC_URL` 或 `ABRIDGE_PUBLIC_ORIGIN` 时，生产 Compose 仍会启动，缺失的来源默认指向 `https://localhost` 或 `https://localhost:18765`。远程用户登录 aBridge 时会跳转到自己的电脑。首次部署或升级前，请在生产环境文件中填写两个实际可访问的 HTTPS 来源，并按[接入指南](abridge.md#配置启动与访问)配置代理。修改后重新创建 API、worker 和 aBridge 容器。
+为兼容旧部署，缺少 `YUXI_PUBLIC_URL` 或 `ABRIDGE_PUBLIC_ORIGIN` 时，生产 Compose 仍会启动，缺失的来源默认指向 `https://localhost` 或 `https://localhost:18765`。远程用户登录 aBridge 时会跳转到自己的电脑。首次部署或升级前，请在生产环境文件中填写两个实际可访问的 HTTPS 来源，并按[接入指南](abridge.md#配置、启动与访问)配置代理。修改后重新创建 API、worker 和 aBridge 容器。
 :::
 
 本文适用于[当前源码](../intro/quick-start.md#_1-下载代码)。部署稳定版请按[对应版本指南](https://github.com/xerrors/Yuxi/blob/v0.8.0/docs/advanced/deployment.md)使用配套的 Compose 和镜像。已有正式版部署先阅读[数据库与文件目录](#_3-数据库与文件目录)。后续命令在仓库根目录执行。
@@ -129,7 +129,42 @@ API、Web 与 MinIO 的项目文件在构建时明确权限：源码和配置归
 docker compose --env-file .env.prod -f docker-compose.prod.yml --profile all up -d --build
 ```
 
-`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 3 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表。旧库只支持从正式 `v0.8.0` 离线升级，版本不匹配时初始化器拒绝启动。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+`app-init` 以 UID/GID 1000 运行，等待 PostgreSQL 健康与 `storage-init` 成功后，在数据库锁内初始化空库。当前数据库基线为 business 8 / knowledge 2，包含应用表、索引、约束和 LangGraph checkpoint 表。正式 `v0.8.0` 的基线为 business 2 / knowledge 2。已有库与镜像版本匹配时跳过建表。旧库按已登记的版本离线升级，版本不匹配时初始化器拒绝启动。随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，API 与 worker 等待全部步骤成功。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。历史编号重置的背景见[版本 1 基线决定](../develop-guides/decisions/implemented/2026-10-19-schema-baseline-one.md)。
+
+### 可选启用 Assistant
+
+Assistant 默认关闭。部署方在环境文件中设置 `YUXI_ASSISTANT_ENABLED=true`，并重新创建 API 和 worker 后，左侧导航会显示“助理”，进入管理页时打开助理主对话。超级管理员在系统设置的 Options 中选择“Assistant 模型”；该值用于新建会话或尚未选择模型的主会话首次输入，不覆盖已有会话模型。实际选用的模型不可用时，用户仍可创建助理和查看对话，但不能提交新的工作。专用默认值不回退到普通默认对话模型。
+
+部署目标版本时，已有库需要达到 business 8 / knowledge 2。升级入口见[助理结构迁移](#助理结构迁移)。
+
+每位用户拥有一个助理和固定主对话，工作记录位于个人空间 `agents/assistant`。资料编辑同步主会话名称和个性化说明，已接收输入保留原快照。助理默认选择部署目录中的插件，运行时按用户权限筛选并按需加载。工作材料以及日报和 Dreaming 的前端计划建议见[助理工作区](../mechanisms/assistant-memory.md)。具体工作委派给普通智能体的独立根会话，默认使用独立工作目录，进度、结果和失败可从完整轨迹查看。预约和回报见[会话唤醒](../mechanisms/session-wakeups.md)。
+
+关闭功能时，先等待正在执行的任务结束，再把环境值改为 `false` 并重新创建 API 和 worker。助理页面、发现及初始化接口不可用，执行 Backend 不再注册，唤醒和收件停止，其他智能体的计划继续运行。已有数据、预约和事件保留。会话历史仍按用户与 APP 作用域读取，遗留执行因 Backend 不可用而明确失败。收件与投递见[助理事件收件箱](../mechanisms/assistant-inbox.md)。
+
+#### 运行 GitHub Inbox trigger
+
+个人助理创建后，部署方可为该用户启动独立轮询进程。它每 15 分钟检查一次指定仓库（默认 `xerrors/Yuxi`），包括两次检查之间已关闭的 issue 和 PR。首次成功检查只记录基线。在生产仓库根目录执行以下命令。填入目标用户 UID，以及该部署实际使用的 `YUXI_STATE_DIR` 绝对路径，未自定义时为本仓库下的 `docker/volumes`。使用自定义环境文件或 Compose 叠加配置时，沿用启动该部署的参数。
+
+```bash
+trigger_state_dir='<本部署状态目录的绝对路径>/github-trigger'
+sudo install -d -m 0700 -o 1000 -g 1000 "$trigger_state_dir"
+trigger_id=$(docker compose --env-file .env.prod -f docker-compose.prod.yml --profile container run -d --no-deps \
+  -v "$trigger_state_dir:/trigger-state" \
+  app-init python -m yuxi.modules.assistant.services.github_inbox \
+  --uid '<助理用户 UID>' --repo '<owner/name>' --state-file /trigger-state/cursor.sqlite3)
+docker update --restart unless-stopped "$trigger_id"
+docker logs --tail 20 "$trigger_id"
+```
+
+更换仓库会建立独立基线，切回原仓库会从已保存的游标继续。空仓库的基线为零；验证时先确认日志显示“已建立基线”，再创建测试 issue。
+
+需要接收仓库后续讨论时，在上述命令的 `--state-file` 参数后追加 `--comments`。程序通过 `issues/comments` 接收整个仓库的 issue 评论和 PR「Conversation」页发表的顶层评论，包括已有条目上的新评论。程序先检查新建条目，再检查评论，整轮结束后等待 15 分钟。大量积压或 GitHub 限流会延后下一轮检查。PR 行内评审评论和评审结论均在采集范围之外。首次成功查询为评论建立独立基线；沿用原游标文件时，新建条目的进度继续有效。
+
+该命令复用 `app-init` 的镜像和数据库连接配置，容器直接运行 GitHub 轮询程序。检查轮询进度时运行 `docker logs --timestamps --tail 20 "$trigger_id"`。新游标的首次成功检查显示“已建立基线”，后续成功检查显示“已扫描”和游标。
+
+公开仓库支持匿名读取。需要提高 GitHub 请求额度时，可在启动前设置只读 `GITHUB_TOKEN` 并给 `docker compose run` 增加 `-e GITHUB_TOKEN`。游标目录只供 trigger 使用，应随部署保留。记录 `docker update` 返回的容器 ID，日后用 `docker stop <容器ID>` 和 `docker start <容器ID>` 停止、恢复该实例。提交收件后才推进游标，重试保留首次收件内容。在助理侧栏的[助理收件箱](../mechanisms/assistant-inbox.md)核对收件及其处理状态。打开来信可查看正文和处理轨迹。
+
+trigger 使用启动时的镜像和配置。关闭 Assistant 或进行数据库停写升级前，先停止该部署的 trigger。更换镜像或配置后，待目标服务就绪，再按上述命令用原游标目录创建新容器。已有实例若使用其他游标目录，重建时将 `trigger_state_dir` 指向该目录，以便从上次扫描处继续。
 
 ### 可选关闭知识库
 
@@ -171,7 +206,7 @@ API 和 worker 在各自进程内继续校验密钥及 Schema，创建连接、�
 
 ## 3. 数据库与文件目录
 
-当前基线为 business 3 / knowledge 2。已有部署需要短暂停机。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
+当前基线为 business 8 / knowledge 2。已有部署需要短暂停机。维护前核对旧部署的发行标签和 PostgreSQL 版本记录。
 
 ```sql
 SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
@@ -179,7 +214,7 @@ SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 
 停止接收新请求和定时触发，用旧版完成或取消未结束的任务和[旧协作工具调用](#切换会话协作插件)，排空待消费的 Input 和沙盒命令。等待旧 Runner 完成清理。Cube 部署还须让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。
 
-在旧版数据库确认下面的计数为零，再停止旧版。离线升级时会在事务内再次检查。若仍有占用，请让旧版完成清理后重试，不要删除记录或手工更改状态。
+仅从 business 2 升级时，在旧版数据库确认下面的计数为零，再停止旧版。离线升级时会在事务内再次检查。若仍有占用，请让旧版完成清理后重试，不要删除记录或手工更改状态。
 
 ```sql
 SELECT count(*) FROM sandbox_commands;
@@ -191,9 +226,9 @@ SELECT count(*) FROM sandbox_commands;
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres
 ```
 
-仅支持从正式 `v0.8.0`（business 2 / knowledge 2）直接升级。保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 在同一事务完成插件配置转换和业务表结构升级。已有 VM 保留原实例与代次，默认无需外部休眠检查。新旧版本的 API、Worker 和 Runner 不能混跑。
+已有 business 3、4、5、6 或 7 / knowledge 2 的库，备份后直接跳到[助理结构迁移](#助理结构迁移)。正式 `v0.8.0`（business 2 / knowledge 2）先执行插件迁移。保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 在同一事务完成插件配置转换和业务表结构升级。回读 business 3 / knowledge 2 后，保持停写，继续执行[助理结构迁移](#助理结构迁移)。已有 VM 保留原实例与代次，默认无需外部休眠检查。新旧版本的 API、Worker 和 Runner 不能混跑。
 
-按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 3 / knowledge 2，确认原会话可访问。使用 Cube 时还要核对已有 VM 的实例标识和代次。空库直接运行目标版本的 `app-init`。其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
+按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 8 / knowledge 2，确认原会话可访问。使用 Cube 时还要核对已有 VM 的实例标识和代次。空库直接运行目标版本的 `app-init`。其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
 
 应用不写入身份操作日志，初始 Schema 不创建 `operation_logs` 表。
 
@@ -245,6 +280,40 @@ Runner 从 PostgreSQL 接手已提交的对话命令，`SANDBOX_COMMAND_MAX_JOBS
 | `session_commands` | 按列读取命令和 Workdir，更新输出及游标，撤销旧版整表读取 |
 | 仅 Cube | 对 `user_sandboxes` 执行查询、插入和更新，额外读取 `agent_runs` 的 `worker_id` 和 `lease_expires_at` |
 
+### 助理结构迁移
+
+已有 business 7 / knowledge 2 的库只需执行最后一步站内信往来迁移。已有 business 6 / knowledge 2 的库从站内信发件身份迁移开始。已有 business 5 / knowledge 2 的库从协作迁移开始。已有 business 4 / knowledge 2 的库从渠道迁移开始。正式 business 3 / knowledge 2 先升级到 business 4 / knowledge 2。先完成[停写和备份](#_3-数据库与文件目录)。迁移补齐助理登记、收件、唤醒结构，并保留既有计划任务、会话与用户工作区文件。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps --entrypoint python api -m yuxi.migrations.business_v4
+```
+
+确认 business 4 / knowledge 2 并保持停写、备份后，用目标镜像增加渠道绑定、来信路由、预约关联和回复队列。关闭 Assistant 的部署同样需要迁移。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps --entrypoint python api -m yuxi.migrations.business_v5
+```
+
+确认 business 5 / knowledge 2 后继续保持停写，执行协作迁移。此步骤新增渠道交付状态和委派回报类型，保留已有回信及其重试进度。缺少交付记录的历史飞书消息显示送达状态未知。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps --entrypoint python api -m yuxi.migrations.business_v6
+```
+
+确认 business 6 / knowledge 2 后继续保持停写，执行站内信迁移。该步骤为收件箱增加两个可空字段，保存站内信发件时的账号和显示名。旧信保留原样，关闭助理的部署也需要升级。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps --entrypoint python api -m yuxi.migrations.business_v7
+```
+
+确认 business 7 / knowledge 2 后继续保持停写，执行站内信往来迁移。该步骤增加两个可空的引用字段及发件和往来索引，保留旧信原文，不推断旧信之间的关系。关闭助理的部署也需要升级。升级后旧版程序无法直接连接新库。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps --entrypoint python api -m yuxi.migrations.business_v8
+```
+
+回读 business 8 / knowledge 2 后，按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。已登记 business 8 的库重复执行往来迁移只做校验。API 和 worker 必须共用持久的 `YUXI_ENCRYPTION_KEY`，接入步骤见[飞书机器人私聊](../mechanisms/assistant-inbox.md#飞书机器人私聊)。标注为其他版本的库（包括中间开发版本）会被显式拒绝，需按成套备份单独处理。空库由目标版本直接初始化。
+
 ### 检查 PostgreSQL 会话时区
 
 Compose 自带的 PostgreSQL 默认使用 UTC，包括数据库日志。用新 Compose 配置启动 PostgreSQL 容器后，即使保留原数据卷，没有显式时区覆盖的新连接也会继承 UTC。不需要对每个旧库执行 `ALTER DATABASE`，也不需要迁移已存的时间戳。若 `POSTGRES_URL` 指向外部 PostgreSQL，Compose 不会改变外部实例的默认设置。
@@ -260,7 +329,6 @@ import os
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-
 async def main():
     engine = create_async_engine(os.environ["POSTGRES_URL"])
     try:
@@ -273,7 +341,6 @@ async def main():
             print(f"role={role}, database={database}, timezone={timezone}, source={source}")
     finally:
         await engine.dispose()
-
 
 asyncio.run(main())
 PYTHON
@@ -388,11 +455,12 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml restart worker
 
 本节适用于同一版本、同一组组件版本的整套状态恢复。备份必须同时包含 PostgreSQL、MinIO、Milvus/etcd、Neo4j、Redis、用户 Workspace、Skills 来源及投影，并单独安全保存环境文件、两个应用安全密钥和镜像版本或 digest。Container 的 Home 与临时软件在容器回收后清除。显式选择 Cube 时，应用目录不包含节点磁盘和 VM Home；需要保留用户安装的软件与配置时，按[沙盒运维](./sandbox-operations.md#运维与验证)另行备份节点，保留实例身份与原挂载路径。
 
-1. 关闭外部入口，等待正在执行的 Run、待派发 Input、后台作业和沙盒命令收敛；暂停定时任务的触发来源。确认用户 VM 已空闲，按执行节点的停机规程保存节点状态。
+1. 关闭外部入口，暂停定时任务的触发来源。若启用了 GitHub Inbox trigger，逐个记录容器 ID、目标 UID、仓库、是否开启 `--comments`、游标文件名和实际宿主目录，停止这些容器。等待正在执行的 Run、待派发 Input、后台作业和沙盒命令收敛；受暂停或审批阻挡的 Inbox 记录随 PostgreSQL 备份。确认用户 VM 已空闲，按执行节点的停机规程保存节点状态。
 2. 停止 Web、API、worker、Runner 和 aBridge，再停止全部本次部署的存储服务。不要复制仍在写入的 PostgreSQL、etcd、Neo4j 或对象目录。
 3. 对配置中的实际状态目录执行冷备份，保留数字属主、文件模式、符号链接和必要的扩展属性；外置共享目录或符号链接目标必须独立纳入同一批备份。同步备份 Compose 项目的 `abridge-data`、`abridge-identity`、`abridge-client`、`abridge-admin` 和 `abridge-host` 命名卷。旧部署若通过 `YUXI_OIDC_PROVIDER_PRIVATE_KEY_FILE` 挂载私钥，还须单独备份该文件。
 4. 把备份解到新的空目录，核对文件摘要与数字属主。在首次启动 `identity-init` 前恢复目标项目的命名卷和原有密钥，否则空卷会生成新凭据。所有 bind mount、节点共享路径和实例身份必须与恢复方案一致，不能让新旧实例同时写同一目录。
 5. 用相同镜像启动存储、`identity-init`、aBridge、`app-init`、Runner、API、worker 和 Web。核对 aBridge 登录和原有设备授权。核对 Schema、readiness、原用户登录、会话最终结果、反馈、知识文件正文与检索、原始对象字节、图谱及用户文件；再提交一条新对话，确认恢复后的写入链路可用。
+6. 演练期间让恢复实例的 GitHub 订阅保持停用，核对游标文件摘要与备份一致。正式恢复或切换时，确认原订阅已停、目标实例就绪，按记录的 UID、仓库、评论选项和文件名重建一次 trigger。启动命令使用恢复实例的 Compose 项目与环境文件，游标挂载指向解出的目录。检查每个已启用来源的首次成功日志应为“已扫描”，有新条目时在目标用户的助理收件箱中核对原链接。命令见[运行 GitHub Inbox trigger](#运行-github-inbox-trigger)。
 
 以下示例只处理本地状态目录和环境文件。命名卷与外置私钥位于 `STATE_DIR` 之外，需按上面的步骤另行备份和恢复。按现场环境设置绝对路径；环境文件含凭据，备份目录只允许运维身份读取。
 
@@ -401,6 +469,8 @@ STATE_DIR=/absolute/path/to/yuxi-state
 BACKUP_DIR=/absolute/path/to/backup
 RESTORE_DIR=/absolute/path/to/empty-restore-state
 
+# 若启用了 trigger，对每个记录的容器执行一次，再等待已接收的工作收敛。
+# docker stop '<原 trigger 容器 ID>'
 docker compose --env-file .env.prod -f docker-compose.prod.yml stop frontend api worker sandbox-runner
 docker compose --env-file .env.prod -f docker-compose.prod.yml stop
 sudo install -d -m 0700 "$BACKUP_DIR"

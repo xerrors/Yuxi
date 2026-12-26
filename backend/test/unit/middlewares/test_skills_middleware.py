@@ -52,7 +52,7 @@ async def _authorized_model_call(monkeypatch, middleware, request, handler, *, m
     context = request.runtime.context
     context.tools = getattr(context, "tools", [])
     context.mcps = getattr(context, "mcps", [])
-    context.middleware_tool_names = {"read_file"}
+    context.middleware_tool_names = {"read_file"} | getattr(context, "middleware_tool_names", set())
     context.registered_builtin_tool_names = {
         tool.name for tool in request.tools if tool.name not in context.mcp_tool_sources and tool.name != "read_file"
     }
@@ -177,8 +177,8 @@ async def test_preloaded_skill_injects_full_instructions_once_and_hides_lazy_rea
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run_id", [None, "test-run"])
-async def test_base_tools_are_registered_once_without_configuration_or_skill(run_id):
-    """基础工具来自同一注册循环，空配置可用，重复选择不会重复注册。"""
+async def test_tool_resolver_only_registers_explicit_selection(run_id):
+    """助理显式关闭普通基础工具时，只注册显式选择且去重。"""
     context = SimpleNamespace(
         run_id=run_id,
         tools=[],
@@ -222,6 +222,7 @@ async def test_skill_disclosure_does_not_grant_tools(monkeypatch):
     """Skill 内容披露不改变已注册工具授权，基础工具仍可用。"""
     context = SimpleNamespace(
         tools=[],
+        middleware_tool_names={"ask_user_question", "mark_for_improvement"},
         mcps=[],
         mcp_tool_sources={},
         mcp_tools={},

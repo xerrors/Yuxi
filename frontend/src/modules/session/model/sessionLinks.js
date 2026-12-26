@@ -8,7 +8,8 @@ export function sessionLinkLocation(target) {
 }
 
 /** 仅让当前页面最新的来源点击完成导航，失效请求不再改变页面或显示错误。 */
-export function createSessionLinkNavigator({ router, resolveTarget, isActive, openTarget, onError }) {
+export function createSessionLinkNavigator({ router, resolveTarget, isActive, openTarget, onError,
+  navigateRoute = target => router.push(sessionLinkLocation(target)) }) {
   let revision = 0
   let pendingClick = null
   return {
@@ -25,7 +26,7 @@ export function createSessionLinkNavigator({ router, resolveTarget, isActive, op
         const destination = typeof target === 'string' ? await resolveTarget(target) : target
         if (!current()) return
         openTarget(destination, { restore })
-        if (!restore) await router.push(sessionLinkLocation(destination))
+        if (!restore) await navigateRoute(destination)
       } catch (error) {
         if (!current()) return
         if (restore) throw error

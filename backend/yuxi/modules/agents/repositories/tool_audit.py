@@ -6,12 +6,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.messages import MODEL_AUDIT_MESSAGE_TYPE, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.repositories.messages import published_send_file_condition
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.workspace.models import Project
@@ -32,7 +33,9 @@ class ToolMessageAuditRepository:
                 Session.thread_id,
                 Session.title,
                 Project.workdir_path,
+                Message.extra_metadata["tool_name"].as_string().label("tool_name"),
                 Message.extra_metadata["input"]["filepaths"].label("paths"),
+                Message.extra_metadata["public_items"]["output"]["output"].label("delivery_output"),
                 Message.finished_at,
             )
             .select_from(Session)
@@ -44,7 +47,10 @@ class ToolMessageAuditRepository:
                 Session.status.in_(("active", "archived")),
                 Message.message_type == TOOL_AUDIT_MESSAGE_TYPE,
                 Message.execution_status == "completed",
-                Message.extra_metadata["tool_name"].as_string() == "present_artifacts",
+                or_(
+                    Message.extra_metadata["tool_name"].as_string() == "present_artifacts",
+                    published_send_file_condition(),
+                ),
                 Message.finished_at.is_not(None),
             )
             .order_by(Message.finished_at.desc(), Message.id.desc())

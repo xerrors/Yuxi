@@ -10,6 +10,8 @@ from pathlib import PurePosixPath
 
 from yuxi.infrastructure.file_preview import prepare_file_preview, preview_too_large
 from yuxi.infrastructure.filesystem import await_io
+from yuxi.modules.agents.deliveries import SEND_TOOL_NAMES, read_published_delivery
+from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.tool_audit import ToolMessageAuditRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.thread_access import require_thread
@@ -48,7 +50,14 @@ async def recent_presented_artifacts(*, uid: str, db) -> dict:
     files = RuntimeFiles(uid)
     async with ToolMessageAuditRepository(db).recent_presentations(uid) as calls:
         async for call in calls:
-            for raw_path in call.paths or []:
+            paths = call.paths or []
+            if call.tool_name in SEND_TOOL_NAMES:
+                delivery = read_published_delivery(call.delivery_output)
+                parts = delivery.get("parts") if delivery else None
+                if not isinstance(parts, list):
+                    continue
+                paths = [part["path"] for part in parts if part["type"] != "text" and "path" in part]
+            for raw_path in paths:
                 try:
                     path = normalize_artifact_path(runtime_workdir_path(call.workdir_path), raw_path)
                     if path in seen:
@@ -78,6 +87,26 @@ async def recent_presented_artifacts(*, uid: str, db) -> dict:
                 if len(items) == 5:
                     return {"items": items}
     return {"items": items}
+
+
+async def describe_run_artifact(*, run_id: str, thread_id: str, current_uid: str, db, path: str, max_bytes: int, kind: str) -> dict:
+    """从当前 Run 读取 APP 作用域，再经文件授权生成交付描述。"""
+    run = await AgentRunRepository(db).get_run(run_id)
+    if run is None or (run.uid, run.thread_id) != (current_uid, thread_id):
+        raise ResourceNotFoundError("文件交付的 Run 不属于当前用户和对话")
+    scope = ActorScope(uid=current_uid, app_id=run.app_id)
+    normalized = await _authorize_artifact_path(thread_id=thread_id, scope=scope, db=db, path=path)
+    await _require_skill_artifact_access(normalized_path=normalized, current_uid=current_uid, db=db)
+    try:
+        return await await_io(asyncio.to_thread(RuntimeFiles(current_uid).describe, normalized, max_bytes, kind=kind))
+    except PermissionError as exc:
+        raise PermissionDeniedError("artifact access denied") from exc
+    except IsADirectoryError as exc:
+        raise InvalidOperationError("artifact path is not a regular file") from exc
+    except FileTransferLimitError as exc:
+        raise ContentTooLargeError("artifact exceeds transfer limit") from exc
+    except FileNotFoundError as exc:
+        raise ResourceNotFoundError("artifact not found") from exc
 
 
 async def resolve_thread_artifact_view(

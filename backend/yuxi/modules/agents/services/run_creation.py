@@ -32,7 +32,9 @@ async def create_turn_run(
     payload = deepcopy(snapshot.input_payload or {})
     # 连续 steer 共用执行段；只合并本批输入的连接器，不读取较晚接收的会话配置。
     if input_batch:
-        selections = [item.input_payload["context_snapshot"].get("mcps", []) for item in input_batch]
+        selections = [
+            item.input_payload.get("submitted_mcps", item.input_payload["context_snapshot"].get("mcps", [])) for item in input_batch
+        ]
         if any(selections):
             context = payload["context_snapshot"]
             context["mcps"] = merge_mcp_selections(context.get("mcps", []), *selections)

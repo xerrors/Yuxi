@@ -10,14 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.input_sources import requires_separate_turn
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
+from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.attachments import readable_ready_prefix
 from yuxi.modules.agents.services.checkpoint_retention import purge_thread_checkpoint_history
@@ -80,7 +83,7 @@ async def lock_run_lifecycle(
     if turn is None or (require_current and turn.current_run_id != run_id):
         raise ValueError("AgentRun 不是当前 Turn 的执行段")
     if allow_steer:
-        steer_batch = await lock_ready_steer(db, agent_session=agent_session, turn=turn)
+        steer_batch = await lock_ready_steer(db, agent_session=agent_session, turn=turn, current_run=candidate)
     else:
         await AgentInputRepository(db).get_pending_steer(thread_id=candidate.thread_id, uid=candidate.uid, app_id=candidate.app_id)
         steer_batch = []
@@ -206,6 +209,8 @@ async def finish_run_lifecycle(run: AgentRun) -> None:
         await try_wake_turn_result_waiters(run.turn_id)
         if not run.runtime_cleanup_pending:
             await dispatch_next_input(uid=run.uid, agent_slug=run.agent_slug, thread_id=run.thread_id)
+    elif run.status == "interrupted":
+        await _notify_backend_run_interrupted(run)
     if run.status in TERMINAL_RUN_STATUSES:
         await finish_turn_observation_if_terminal(run.turn_id)
         # 终态后裁剪线程历史；失败只告警——checkpoint 不是业务事实，残留由每日清扫与脚本兜底。
@@ -218,12 +223,43 @@ async def try_wake_turn_result_waiters(turn_id: str) -> None:
 
     try:
         async with pg_manager.get_async_session_context() as db:
+            terminal_run = await db.scalar(
+                select(AgentRun).where(AgentRun.turn_id == turn_id).order_by(AgentRun.created_at.desc(), AgentRun.id.desc()).limit(1)
+            )
             waiting_turn_ids = await AgentTurnRepository(db).turn_result_waiters(turn_id)
     except Exception:
         logger.exception("Failed to find cooperation waiters: turn_id={}", turn_id)
         return
+    if terminal_run is not None:
+        await _notify_backend_turn_terminal(terminal_run, turn_id)
     for waiting_turn_id in waiting_turn_ids:
         await try_recover_cooperation_wait(waiting_turn_id)
+
+
+async def _notify_backend_run_interrupted(run: AgentRun) -> None:
+    """调用后端自己的中断后续钩子，普通 Agent 默认无操作。"""
+    async with pg_manager.get_async_session_context() as db:
+        agent = await AgentRepository(db).get_by_slug(run.agent_slug)
+    if agent is None:
+        return
+    try:
+        backend = get_agent_backend(agent.backend_id)
+    except AgentBackendNotFoundError:
+        return
+    await backend.on_run_interrupted(run=run)
+
+
+async def _notify_backend_turn_terminal(run: AgentRun, turn_id: str) -> None:
+    """调用终态 Turn 所属后端的后续钩子。"""
+    async with pg_manager.get_async_session_context() as db:
+        agent = await AgentRepository(db).get_by_slug(run.agent_slug)
+    if agent is None:
+        return
+    try:
+        backend = get_agent_backend(agent.backend_id)
+    except AgentBackendNotFoundError:
+        return
+    await backend.on_turn_terminal(turn_id=turn_id)
 
 
 async def complete_run_runtime_cleanup(run: AgentRun) -> AgentRun:
@@ -295,8 +331,8 @@ async def reconcile_cancelling_turns() -> None:
         raise RuntimeError(f"cancelling Turn recovery failed for {failures} records")
 
 
-async def lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: AgentTurn) -> list[AgentInput]:
-    """在 Thread/Turn 锁之后锁定 steer 队头并选择连续就绪批次，再取得 Run 锁。"""
+async def lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: AgentTurn, current_run: AgentRun) -> list[AgentInput]:
+    """在 Thread/Turn 锁后、Run 锁前选择就绪引导。安全让位和协作恢复都要保留独立轮次。"""
     if (turn.status != "running" and not turn.waiting_for_cooperation) or agent_session.queue_paused:
         return []
     input_repo = AgentInputRepository(db)
@@ -306,7 +342,7 @@ async def lock_ready_steer(db: AsyncSession, *, agent_session: Session, turn: Ag
         app_id=agent_session.app_id,
         turn_id=turn.id,
     )
-    if pending is None or not await session_workdir_is_available(agent_session=agent_session, db=db):
+    if pending is None or requires_separate_turn(current_run) or not await session_workdir_is_available(agent_session=agent_session, db=db):
         return []
     batch = await input_repo.ready_batch(
         thread_id=agent_session.thread_id, uid=agent_session.uid, app_id=agent_session.app_id, turn_id=turn.id

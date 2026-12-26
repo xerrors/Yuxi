@@ -26,4 +26,4 @@ Owner：frontend/src/modules/settings/model/confirmManagementBatchDeletion.js
 
 ## 验证
 
-在运行中的构建页面使用合成 HTTP 数据，核对两页选择合计、当前页全选和清空、读失败禁用、旧分页响应失效，以及跨页删除和单独删除发送的 ID。用例还覆盖默认聚焦取消、受保护的行、部分失败和更换凭据后停止发送请求。
+Chromium 验收核对确认弹窗默认聚焦取消、取消时不发送删除请求，以及更换凭据后停止发送批次中剩余的删除请求。

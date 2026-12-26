@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.repositories.public_items import PublicItemRepository
-from yuxi.modules.agents.services.public_items import serialize_public_items
+from yuxi.modules.agents.services.public_items import publish_public_item, serialize_public_items
 from yuxi.shared.hashing import hash_id
 
 
@@ -81,7 +81,8 @@ class OpenAIEventAdapter:
                     model["item"] = await self._save(model["operation_id"], "assistant", "message", item)
                 else:
                     # 取消快照随 Run 终态提交。事务仍可能回滚，保留内存中的未完成正文。
-                    await PublicItemRepository(cancel_transaction).save(
+                    await publish_public_item(
+                        cancel_transaction,
                         run_id=self.run_id,
                         worker_id=self.worker_id,
                         operation_id=model["operation_id"],
@@ -300,7 +301,8 @@ class OpenAIEventAdapter:
     async def _save(self, operation_id: str, role: str, key: str, item: dict, content_index: int | None = None) -> dict:
         """边界快照提交后才允许发送 added/done。"""
         async with pg_manager.get_async_session_context() as db:
-            return await PublicItemRepository(db).save(
+            return await publish_public_item(
+                db,
                 run_id=self.run_id,
                 worker_id=self.worker_id,
                 operation_id=operation_id,

@@ -130,6 +130,7 @@ class ScheduledAgentJob(Base):
         end_reason = self.end_reason(utc_now())
         enabled = bool(self.enabled and end_reason is None)
         next_run = None if end_reason else self.next_run_at
+        status = "ended" if end_reason else ("active" if enabled else "paused")
         return {
             "id": self.id,
             "uid": self.uid,
@@ -148,7 +149,7 @@ class ScheduledAgentJob(Base):
             "at": self._local_time(self.run_at) or format_utc_datetime(self.run_at),
             "timezone": self.timezone,
             "ends_at": self._local_time(self.ends_at) or format_utc_datetime(self.ends_at),
-            "status": "ended" if end_reason else ("active" if enabled else "paused"),
+            "status": status,
             "stop_reason": end_reason or (None if enabled else "paused"),
             "schedule_enabled": self.enabled,
             "enabled": enabled,

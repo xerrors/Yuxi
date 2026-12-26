@@ -72,6 +72,10 @@ def test_openapi_session_models_and_stream_media_type():
     assert {"401", "403", "404", "409", "422"} <= events["post"]["responses"].keys()
     items = paths["/api/v1/agents/sessions/{session_id}/items"]["get"]
     assert {param["name"] for param in items["parameters"]} >= {"session_id", "after", "limit", "order"}
+    assert "/api/v1/agents/sessions/{session_id}/conversation" not in paths
+    conversation = paths["/api/v1/agents/me/assistant/sessions/{session_id}/conversation"]["get"]
+    assert {param["name"] for param in conversation["parameters"]} >= {"session_id", "after", "limit", "order"}
+    assert conversation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("ConversationList")
     turn_items = paths["/api/v1/agents/sessions/{session_id}/turns/{turn_id}/items"]["get"]
     assert {param["name"] for param in turn_items["parameters"]} >= {"after", "limit", "order"}
     assert turn_items["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("ItemList")

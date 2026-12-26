@@ -17,9 +17,11 @@
             :to="item.path"
             class="tab-item"
             :class="{ active: activeKey === item.key }"
+            :title="item.title"
+            :aria-label="item.ariaLabel"
             @click="emitChange(item)"
           >
-            {{ item.label }}
+            <slot name="tab" :item="item">{{ item.label }}</slot>
           </RouterLink>
           <button
             v-else
@@ -27,9 +29,11 @@
             class="tab-item"
             :class="{ active: activeKey === item.key }"
             :aria-pressed="activeKey === item.key"
+            :title="item.title"
+            :aria-label="item.ariaLabel"
             @click="emitChange(item)"
           >
-            {{ item.label }}
+            <slot name="tab" :item="item">{{ item.label }}</slot>
           </button>
         </template>
       </nav>

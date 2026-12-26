@@ -43,7 +43,7 @@
                   </div>
                   <div v-if="value?.type === 'list' && !isReadOnlyConfig" class="resource-heading-actions">
                     <a-button
-                      v-if="isResourceConfigKind(value.kind) && value.kind !== 'plugins' && value.kind !== 'tools'"
+                      v-if="showResourceManagement && isResourceConfigKind(value.kind) && value.kind !== 'plugins' && value.kind !== 'tools'"
                       type="text"
                       size="small"
                       class="inline-action-btn lucide-icon-btn"
@@ -127,8 +127,7 @@
                       <span class="selection-count" role="status">
                         <template v-if="isAllSelected(key)">已选择全部（含新增）</template>
                         <template v-else>
-                          已选择 {{ getSelectedCount(key) }} 项｜共
-                          {{ getSelectionOptions(key, value).length }} 项
+                          已选 {{ getSelectedCount(key) }} / {{ getSelectionOptions(key, value).length }}
                         </template>
                       </span>
                       <a-tooltip v-if="!isReadOnlyConfig && canResetSelection(key)" title="清空全部">
@@ -179,7 +178,10 @@
                     class="multi-select-cards"
                   >
                     <div class="options-grid">
-                      <div
+                      <button
+                        type="button"
+                        :disabled="isReadOnlyConfig"
+                        :aria-pressed="isOptionSelected(key, getOptionValue(option))"
                         v-for="option in isReadOnlyConfig
                           ? getSelectionOptions(key, value).filter((opt) =>
                               isOptionSelected(key, getOptionValue(opt))
@@ -194,17 +196,17 @@
                         }"
                         @click="!isReadOnlyConfig && toggleOption(key, getOptionValue(option))"
                       >
-                        <div class="option-content">
+                        <span class="option-content">
                           <span class="option-text">{{ getOptionLabel(option) }}</span>
-                          <div class="option-indicator">
+                          <span class="option-indicator" aria-hidden="true">
                             <Check
                               v-if="isOptionSelected(key, getOptionValue(option))"
                               :size="16"
                             />
                             <Plus v-else :size="16" />
-                          </div>
-                        </div>
-                      </div>
+                          </span>
+                        </span>
+                      </button>
                     </div>
                   </div>
 
@@ -417,6 +419,7 @@ const props = defineProps({
   modelValue: { type: Object, required: true },
   configurableItems: { type: Object, required: true },
   readonly: { type: Boolean, default: false },
+  showResourceManagement: { type: Boolean, default: true },
   creatableResourceKinds: { type: Array, default: () => [] }
 })
 
@@ -928,7 +931,13 @@ defineExpose({ closeSelectionModal })
   }
 
   .option-card {
+    text-align: start;
+    font: inherit;
     min-width: 0;
+    &:focus-visible {
+      outline: 2px solid var(--main-color);
+      outline-offset: 2px;
+    }
     border: 1px solid var(--gray-300);
     border-radius: 8px;
     padding: 8px 12px;

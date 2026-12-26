@@ -1,5 +1,6 @@
 import { normalizeArtifacts } from './artifacts.js'
 import { getToolCallStatus } from './toolCallProjection.js'
+import { normalizeServerUtcForCompare } from './sessionTime.js'
 
 /** 解析工具返回的 JSON 内容。 */
 const parseToolResultContent = (content) => {
@@ -45,11 +46,12 @@ export class MessageProcessor {
       group.messages.push({ ...item })
     }
 
-    runGroups.sort((left, right) => {
-      const leftTime = left.run?.timing?.created_at || left.messages[0]?.created_at || ''
-      const rightTime = right.run?.timing?.created_at || right.messages[0]?.created_at || ''
-      return leftTime.localeCompare(rightTime)
-    })
+    const groupTime = (group) => {
+      const at = group.run?.timing?.created_at || group.messages[0]?.created_at || ''
+      // 服务端省略零微秒，浏览器草稿只带毫秒。统一精度后按原始时间排序。
+      return normalizeServerUtcForCompare(at)
+    }
+    runGroups.sort((left, right) => groupTime(left).localeCompare(groupTime(right)))
     for (const group of runGroups) {
       const lastAi = group.messages.findLast((message) => message.type === 'ai')
       if (lastAi) {

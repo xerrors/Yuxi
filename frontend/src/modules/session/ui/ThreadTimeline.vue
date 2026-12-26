@@ -8,9 +8,16 @@
     <div v-if="isLoadingMessages" class="session-loading" role="status" aria-label="正在加载对话">
       <a-spin aria-hidden="true" />
     </div>
-    <div class="chat-box">
+    <div
+      class="chat-box"
+    :class="{ 'assistant-conversation': conversationMode && historyLoaded, 'is-positioned': positioned }"
+    >
+      <slot
+        v-if="(!conversationMode || historyLoaded) && !isLoadingMessages && !replyLoading && !messageGroupRows.length"
+        name="empty"
+      />
       <button
-        v-if="historyPages[threadId]?.hasMore"
+        v-if="!traceTurnId && hasEarlierMessages"
         type="button"
         class="history-load-btn"
         :disabled="historyPages[threadId]?.loading || earlierMessagesLoading"
@@ -23,43 +30,75 @@
         <div v-if="row.timeLabel" class="message-group-time">
           {{ row.timeLabel }}
         </div>
-        <div
-          v-for="(displayItem, itemIndex) in row.displayItems"
-          :key="displayItem.key"
-          class="history-display-item"
-          :data-history-key="displayItem.key"
-        >
-          <AgentMessageComponent
-            v-if="displayItem.type === 'message'"
-            :message="displayItem.message"
-            :thread-id="threadId"
-            :is-processing="isDisplayMessageProcessing(row.group, displayItem)"
-            :show-refs="row.showMessageActions && displayItem.message.isLast && displayItem.message.status === 'finished' ? ['copy', 'sources'] : false"
-            :hide-tool-calls="true"
-            :mention="mentionConfig"
-            :widget-action="widgetAction"
-            :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
-            @open-refs="emit('open-refs', $event)"
-            @open-session="emit('open-session', $event)"
-          >
-          </AgentMessageComponent>
-          <ToolCallsGroupComponent
-            v-else-if="displayItem.type === 'tool-group'"
-            :tool-calls="displayItem.toolCalls"
-            :entries="displayItem.entries"
-            :cooperation-view="cooperationView"
-            :is-active="isToolGroupActive(row.group, itemIndex, row.displayItems)"
-          />
-          <RunProcessGroupComponent
-            v-else
-            :items="displayItem.items"
-            :cooperation-view="cooperationView"
-            :duration-ms="displayItem.durationMs"
-            :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
-            :mention="mentionConfig"
-            :widget-action="widgetAction"
-          />
-        </div>
+        <template v-for="(displayItem, itemIndex) in row.displayItems" :key="displayItem.key">
+          <time v-if="displayItem.timeLabel" class="message-group-time" :datetime="displayItem.message.created_at">
+            {{ displayItem.timeLabel }}
+          </time>
+          <div class="history-display-item" :data-history-key="displayItem.key">
+            <InboxMailCard
+              v-if="timelinePolicy.isInboxMessage(displayItem.message)"
+              :letter="displayItem.message.letter"
+            />
+            <button
+              v-else-if="timelinePolicy.isCreatedSessionMessage(displayItem.message)"
+              type="button"
+              class="created-session-bubble"
+              :data-session-id="displayItem.message.session.id"
+              :aria-label="`查看新建对话：${displayItem.message.session.name}`"
+              @click="emit('open-session', displayItem.message.session.id)"
+            >
+              <MessageSquarePlus :size="16" aria-hidden="true" />
+              <span class="created-session-label">新建对话</span>
+              <span class="created-session-name" :title="displayItem.message.session.name">{{ displayItem.message.session.name }}</span>
+              <ArrowUpRight :size="14" aria-hidden="true" />
+            </button>
+            <AgentMessageComponent
+              v-else-if="displayItem.type === 'message'"
+              :message="displayItem.message"
+              :thread-id="threadId"
+              :is-processing="isDisplayMessageProcessing(row.group, displayItem)"
+              :show-refs="row.showMessageActions && displayItem.message.isLast && displayItem.message.status === 'finished' ? ['copy', 'sources'] : false"
+              :hide-tool-calls="true"
+              :show-sending="!conversationMode"
+              :mention="mentionConfig"
+              :widget-action="widgetAction"
+              :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
+              @open-refs="emit('open-refs', $event)"
+              @open-session="emit('open-session', $event)"
+              @open-preview="emit('open-preview', $event)"
+            >
+            </AgentMessageComponent>
+            <ToolCallsGroupComponent
+              v-else-if="!conversationMode && displayItem.type === 'tool-group'"
+              :tool-calls="displayItem.toolCalls"
+              :entries="displayItem.entries"
+              :cooperation-view="cooperationView"
+              :is-active="isToolGroupActive(row.group, itemIndex, row.displayItems)"
+            />
+            <RunProcessGroupComponent
+              v-else-if="!conversationMode"
+              :items="displayItem.items"
+              :cooperation-view="cooperationView"
+              :duration-ms="displayItem.durationMs"
+              :widgets-disabled="row.group.status === 'streaming' || widgetActionsDisabled"
+              :mention="mentionConfig"
+              :widget-action="widgetAction"
+            />
+            <div
+              v-if="conversationMode && deliveryLabel(displayItem.message)"
+              class="delivery-status"
+              :class="{
+                'delivery-status-user': displayItem.message.type === 'human',
+                'delivery-status-failed': displayItem.message.delivery.status === 'failed'
+              }"
+            >
+              {{ deliveryLabel(displayItem.message) }}
+              <span v-if="displayItem.message.delivery.error && displayItem.message.delivery.status === 'failed'">
+                · {{ displayItem.message.delivery.error }}
+              </span>
+            </div>
+          </div>
+        </template>
         <RunFailureNotice
           v-if="row.group.run?.status === 'failed'"
           :error-message="row.group.run.error_message"
@@ -91,12 +130,13 @@
         />
       </div>
 
-      <div v-if="state?.readingError" class="thread-reading-error" role="alert">
-        <span>对话读取失败，请重试。</span>
-        <button type="button" :disabled="state.readingLoading" @click="retry">
-          {{ state.readingLoading ? '正在重试…' : '重新读取对话' }}
+      <div v-if="readingError" class="thread-reading-error" role="alert">
+        <span>{{ traceTurnId ? '此事件的处理轨迹读取失败，请重试。' : '对话读取失败，请重试。' }}</span>
+        <button type="button" :disabled="readingLoading" @click="retry">
+          {{ readingLoading ? '正在重试…' : traceTurnId ? '重新读取轨迹' : '重新读取对话' }}
         </button>
       </div>
+      <p v-if="traceTurnId && traceRead === 'ready' && !messageGroupRows.length" role="status">此事件尚无处理记录。</p>
       <slot name="status" />
     </div>
     <slot />
@@ -116,8 +156,9 @@ import {
   onActivated,
   onDeactivated
 } from 'vue'
-import { storeToRefs } from 'pinia'
+import { ArrowUpRight, MessageSquarePlus } from '@lucide/vue'
 import { useUserStore } from '@/modules/identity'
+import InboxMailCard from './InboxMailCard.vue'
 import AgentMessageComponent from './AgentMessageComponent.vue'
 import RunFailureNotice from './RunFailureNotice.vue'
 import RefsComponent from './RefsComponent.vue'
@@ -125,6 +166,7 @@ import ToolCallsGroupComponent from './ToolCallsGroupComponent.vue'
 import RunProcessGroupComponent from './RunProcessGroupComponent.vue'
 import AgentArtifactsCard from './AgentArtifactsCard.vue'
 import { useSessionRuntimeStore } from '../model/sessionRuntime'
+import { SESSION_KINDS } from '../model/sessionAdapter'
 import { useThreadMessageProjection } from '../model/threadMessageProjection'
 import { ScrollController } from '../model/scrollController'
 import { getMessageRunId } from '../model/messageDebug'
@@ -136,11 +178,15 @@ import {
 } from '../model/runProcessGrouping'
 import { getMessageGroupDisplayItems } from '../model/messageGrouping'
 import { normalizeToolCalls } from './tools/toolRegistry'
+import { withCurrentSessionNames } from '../model/cooperationToolView'
 import dayjs, { parseToShanghai } from '@/shared/lib/time'
+import { useRefreshPolling } from '@/shared/lib/useRefreshPolling'
 
 // 阅读消费共享事实；命令和输入业务由父层的事件与插槽承接。
 const props = defineProps({
   threadId: { type: String, default: null },
+  traceTurnId: { type: String, default: '' },
+  sessionMode: { type: String, default: '' },
   active: { type: Boolean, default: true },
   pageVisible: { type: Boolean, default: true },
   loading: { type: Boolean, default: false },
@@ -157,17 +203,39 @@ const emit = defineEmits(['loaded', 'terminal', 'open-refs', 'open-session', 'ar
 const user = useUserStore()
 const runtime = useSessionRuntimeStore()
 const currentChatId = computed(() => user.isLoggedIn ? props.threadId : null)
+const conversationMode = computed(() => props.sessionMode === 'conversation')
+// 只读轨迹和主对话可同时观察同一会话。轨迹只选择读取范围，沿用主对话的提交身份。
+const readingOptions = computed(() => props.traceTurnId || props.sessionMode === 'trace'
+  ? { fullTrace: true }
+  : { sessionKind: conversationMode.value ? SESSION_KINDS.ASSISTANT : SESSION_KINDS.AGENT })
+const timelinePolicy = computed(() => runtime.timelinePolicyFor(currentChatId.value, conversationMode.value))
+const deliveryLabel = (message) => timelinePolicy.value.deliveryLabel(message)
 const state = computed(() => runtime.getThreadState(currentChatId.value))
 const activated = ref(true)
 const documentVisible = ref(typeof document === 'undefined' || document.visibilityState === 'visible')
 const workspaceActive = computed(() => props.active && activated.value && user.isLoggedIn)
 const pageVisible = computed(() => props.pageVisible && documentVisible.value)
-const isLoadingMessages = computed(() => props.loading || Boolean(state.value?.readingLoading && !state.value?.historyLoaded))
+const traceRead = ref('loading')
+const readingLoading = computed(() => props.traceTurnId
+  ? traceRead.value === 'loading'
+  : state.value?.[conversationMode.value ? 'conversationReading' : 'readingLoading'])
+const readingError = computed(() => props.traceTurnId
+  ? traceRead.value === 'error'
+  : state.value?.[conversationMode.value ? 'conversationError' : 'readingError'])
+const historyLoaded = computed(() => props.traceTurnId
+  ? traceRead.value === 'ready'
+  : state.value?.[conversationMode.value ? 'conversationLoaded' : 'historyLoaded'])
+const isLoadingMessages = computed(() => props.loading || Boolean(readingLoading.value && !historyLoaded.value))
 const isProcessing = computed(() => props.processing || Boolean(state.value?.isStreaming))
 const availableKnowledgeBases = toRef(props, 'knowledgeBases')
 provide('getAgentThreadState', runtime.getThreadState)
-const { historyPages } = storeToRefs(runtime)
-const { runGroups, currentThreadRuns } = useThreadMessageProjection(currentChatId)
+const historyPages = computed(() => conversationMode.value ? runtime.conversationPages : runtime.historyPages)
+const hasEarlierMessages = computed(() => historyPages.value[currentChatId.value]?.hasMore)
+const { runGroups: allRunGroups, currentThreadRuns } = useThreadMessageProjection(currentChatId, () => conversationMode.value)
+const runGroups = computed(() => {
+  if (!props.traceTurnId) return allRunGroups.value
+  return traceRead.value === 'ready' ? allRunGroups.value.filter(group => group.run?.turn_id === props.traceTurnId) : []
+})
 const currentRunById = computed(() => new Map(currentThreadRuns.value.map((run) => [run.id, run])))
 const getMessageRun = (message) => currentRunById.value.get(getMessageRunId(message)) || null
 const shouldSuppressRefsForApproval = () => props.suppressRefs || Boolean(state.value?.pendingInterrupt)
@@ -188,18 +256,40 @@ const getMessageGroupTimeLabel = (group, previousGroup) => {
   if (!sentTime.isValid() || !finishedTime.isValid()) return ''
   if (sentTime.valueOf() - finishedTime.valueOf() <= 60 * 60 * 1000) return ''
 
-  const displayTime = parseToShanghai(sentTime.toISOString())
+  return formatTimelineTime(parseToShanghai(sentTime.valueOf()))
+}
+
+/** 以北京时间显示分隔，跨年也保留时分。 */
+function formatTimelineTime(displayTime) {
   const today = parseToShanghai(Date.now())
-  if (displayTime.isSame(today, 'day')) return displayTime.format('今天 HH:mm')
+  if (displayTime.isSame(today, 'day')) return displayTime.format(conversationMode.value ? 'HH:mm' : '今天 HH:mm')
   if (displayTime.isSame(today.subtract(1, 'day'), 'day')) {
     return displayTime.format('昨天 HH:mm')
   }
   return displayTime.format(displayTime.isSame(today, 'year') ? 'MM-DD HH:mm' : 'YYYY-MM-DD HH:mm')
 }
 
-const messageGroupRows = computed(() =>
-  runGroups.value.map((group, index) => {
+const messageGroupRows = computed(() => {
+  // 助理可主动发送消息，一次运行也能有多次交付。按可见顺序跨组比较。
+  let previousTime = null
+  return runGroups.value.map((group, index) => {
     const displayItems = getDisplayItems(group)
+    for (const item of displayItems) {
+      if (item.message) item.message = withCurrentSessionNames(item.message, props.cooperationView?.memberNames)
+    }
+    if (conversationMode.value) {
+      for (const item of displayItems) {
+        const createdAt = item.message?.created_at
+        if (!createdAt) continue
+        const time = parseToShanghai(dayjs.utc(createdAt).valueOf())
+        if (!time?.isValid()) continue
+        if (!timelinePolicy.value.isInboxMessage(item.message) &&
+          (!previousTime || time.diff(previousTime, 'minute') >= 10 || !time.isSame(previousTime, 'day'))) {
+          item.timeLabel = formatTimelineTime(time)
+        }
+        previousTime = time
+      }
+    }
     const { run } = group
     const turn = isCooperationWaitRun(run)
       ? state.value?.settledCooperationTurns.get(run.turn_id) ?? state.value?.detail?.yuxi.current_turn
@@ -214,16 +304,16 @@ const messageGroupRows = computed(() =>
         group.run?.id ||
         (group.status === 'streaming' ? 'ongoing-message-group' : `history-${index}`),
       group,
-      timeLabel: getMessageGroupTimeLabel(group, runGroups.value[index - 1]),
+      timeLabel: conversationMode.value ? '' : getMessageGroupTimeLabel(group, runGroups.value[index - 1]),
       displayItems,
       runNotice,
       lastMessage,
       settled,
-      showMessageActions: settled && hasAnswer && !runNotice?.stopped,
+      showMessageActions: !conversationMode.value && settled && hasAnswer && !runNotice?.stopped,
       artifacts: MessageProcessor.extractArtifactsFromMessageGroup(group)
     }
   })
-)
+})
 
 const getMessageToolCalls = (message) => normalizeToolCalls(message?.tool_calls)
 
@@ -283,10 +373,11 @@ const loadEarlierMessages = async () => {
   const paging = historyPages.value[threadId]
   if (
     !container ||
+    props.traceTurnId ||
     !workspaceActive.value ||
     !pageVisible.value ||
     isLoadingMessages.value ||
-    !paging?.hasMore ||
+    !hasEarlierMessages.value ||
     paging.loading ||
     earlierMessagesLoading.value
   ) {
@@ -305,7 +396,8 @@ const loadEarlierMessages = async () => {
   const previousHeight = container.scrollHeight
   const previousScrollTop = container.scrollTop
   try {
-    await runtime.loadOlderHistory(threadId)
+    if (conversationMode.value) await runtime.fetchAssistantConversation({ threadId, more: true })
+    else await runtime.loadOlderHistory(threadId)
     await nextTick()
     if (
       generation !== readingGeneration ||
@@ -353,7 +445,21 @@ let readyTimer = null
 let releaseView = () => {}
 let threadGeneration = 0
 let loadingPromise = null
-let positioned = false
+const positioned = ref(false)
+
+// 主聊天消息早于运行和队列状态返回。DOM 更新后立即贴底，避免先绘制旧消息或稍后打断阅读。
+watch(
+  [chatMainRef, currentChatId, () => user.token, conversationMode, historyLoaded, workspaceActive, pageVisible],
+  () => {
+    const container = chatMainRef.value
+    if (!conversationMode.value || positioned.value || !historyLoaded.value) return
+    if (!workspaceActive.value || !pageVisible.value || !container) return
+    scrollController.scrollContainerToBottom(container)
+    retainedScrollTop = container.scrollTop
+    positioned.value = true
+  },
+  { flush: 'post' }
+)
 
 /** 暂停布局工作；隐藏视口仍持有共享历史与订阅。 */
 function stopLayout() {
@@ -373,7 +479,8 @@ function observeLayout() {
   if (typeof ResizeObserver === 'undefined') return
   let ready = false
   resizeObserver = new ResizeObserver(() => {
-    if (!ready || earlierMessagesLoading.value) return
+    if (earlierMessagesLoading.value) return
+    if (conversationMode.value ? !positioned.value : !ready) return
     scrollController.handleResize()
     retainedScrollTop = chatMainRef.value?.scrollTop || 0
   })
@@ -391,11 +498,27 @@ const load = (fresh = false) => {
   if (!workspaceActive.value || !threadId) return Promise.resolve(false)
   if (loadingPromise) return loadingPromise
   const generation = threadGeneration
+  const token = user.token
+  const loadCurrentMode = () => currentChatId.value === threadId && user.token === token ? load(fresh) : false
   const promise = (async () => {
-    const loaded = await runtime.loadThread(threadId, { fresh })
-    if (!loaded || generation !== threadGeneration) return false
-    if (!positioned && workspaceActive.value) {
-      positioned = true
+    if (props.traceTurnId) {
+      traceRead.value = 'loading'
+      try {
+        const turn = await runtime.reconcileTurnHistory(threadId, props.traceTurnId, { fullTrace: true })
+        if (generation !== threadGeneration) return false
+        if (turn?.id !== props.traceTurnId) throw new Error('未找到此事件的处理轮次')
+        traceRead.value = 'ready'
+        return true
+      } catch (error) {
+        if (generation === threadGeneration) traceRead.value = 'error'
+        throw error
+      }
+    }
+    const loaded = await runtime.loadThread(threadId, { fresh, ...readingOptions.value })
+    if (generation !== threadGeneration) return loadCurrentMode()
+    if (!loaded) return false
+    if (!conversationMode.value && !positioned.value && workspaceActive.value) {
+      positioned.value = true
       await nextTick()
       if (generation === threadGeneration && workspaceActive.value) {
         await scrollController.scrollToBottomStaticForce()
@@ -414,26 +537,30 @@ const load = (fresh = false) => {
 const retry = () => { void load(true).catch(() => {}) }
 
 watch(
-  [currentChatId, () => user.token, workspaceActive, pageVisible],
-  ([threadId, token, active, visible], [previousId, previousToken, wasActive] = []) => {
+  [currentChatId, () => user.token, workspaceActive, pageVisible, conversationMode],
+  ([threadId, token, active, visible, mode], [previousId, previousToken, wasActive, , previousMode] = []) => {
     // 快速隐藏可先于 scroll 事件，停用前直接保存真实位置。
     if (wasActive && chatMainRef.value) retainedScrollTop = chatMainRef.value.scrollTop
     stopLayout()
-    const changed = threadId !== previousId || token !== previousToken
+    const threadChanged = threadId !== previousId || token !== previousToken
+    const changed = threadChanged || mode !== previousMode
     if (changed) {
       threadGeneration++
       loadingPromise = null
-      positioned = false
+      positioned.value = false
       earlierMessagesError.value = false
       retainedScrollTop = 0
       scrollController.enableAutoScroll()
+    }
+    if (threadChanged) {
       releaseView()
       releaseView = threadId ? runtime.observeThread(threadId, {
+        traceTurnId: props.traceTurnId,
         onTerminalDetected: (event) => emit('terminal', event),
         onScrollToBottom() {
           if (workspaceActive.value && pageVisible.value) scrollController.scrollToBottom()
         }
-      }) : () => {}
+      }, readingOptions.value) : () => {}
     }
     if (!active || !visible) return
     const generation = readingGeneration
@@ -452,6 +579,11 @@ watch(
     if (workspaceActive.value && pageVisible.value && isProcessing.value) scrollController.scrollToBottom()
   },
   { flush: 'post' }
+)
+useRefreshPolling(
+  () => conversationMode.value && workspaceActive.value && pageVisible.value && historyLoaded.value && currentChatId.value,
+  threadId => runtime.fetchAssistantConversation({ threadId, poll: true }),
+  4000
 )
 const updateVisibility = () => { documentVisible.value = document.visibilityState === 'visible' }
 onMounted(() => {
@@ -532,6 +664,44 @@ defineExpose({
 .history-display-item {
   display: flex;
   flex-direction: column;
+}
+
+.delivery-status {
+  display: block;
+  padding: 0 8px;
+  margin: 4px 0 10px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+
+  &.delivery-status-user {
+    align-self: flex-end;
+    text-align: right;
+  }
+
+  &.delivery-status-failed {
+    color: var(--color-error-700);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .assistant-conversation {
+    animation: conversation-in 180ms ease-out;
+  }
+
+  // 首屏定位后才为末尾新气泡淡入。回执和正式记录沿用原节点，不重播或改变位置。
+  .assistant-conversation.is-positioned > .group-box:nth-last-child(1 of .group-box) > .history-display-item:last-child {
+    transition: opacity 140ms ease-out;
+
+    @starting-style {
+      opacity: 0.65;
+    }
+  }
+}
+
+@keyframes conversation-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 // 悬浮整个 Run 分组时显示 refs 行中的时间
@@ -616,4 +786,16 @@ defineExpose({
   background: transparent;
   cursor: pointer;
 }
+.created-session-bubble {
+  display: inline-flex; align-items: center; gap: 8px;
+  align-self: flex-start; width: fit-content; max-width: min(100%, 360px); min-height: 32px;
+  margin: 4px 0; padding: 5px 8px;
+  border: 1px solid var(--border-surface); border-radius: 6px;
+  background: var(--gray-25); color: var(--color-text); font: inherit;
+  font-size: 13px; line-height: 1.5; text-align: left; cursor: pointer;
+  svg, .created-session-label { flex-shrink: 0; color: var(--color-text-secondary); }
+  &:hover { background: var(--gray-50); border-color: var(--border-surface-hover); }
+  &:focus-visible { outline: 2px solid var(--main-color); outline-offset: 2px; }
+}
+.created-session-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 </style>

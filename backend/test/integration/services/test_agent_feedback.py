@@ -11,8 +11,8 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.postgres.base import BusinessBase
+from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.feedback import AgentFeedbackRecord
 from yuxi.modules.agents.models.messages import Message
@@ -20,6 +20,7 @@ from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
+from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.feedback import (
     list_feedback,
     list_feedback_agent_options,
@@ -27,30 +28,12 @@ from yuxi.modules.agents.services.feedback import (
     remove_user_feedback,
     save_user_feedback,
 )
-from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.models import Project
 from yuxi.shared.datetime import utc_now
 from yuxi.shared.errors import DomainError, InvalidOperationError, PermissionDeniedError, ResourceNotFoundError, StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
-
-
-@pytest.fixture(scope="session", autouse=True)
-def ensure_live_api_schema():
-    """本文件仅操作自行创建的 PostgreSQL Schema。"""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def cleanup_test_knowledge_resources():
-    """隔离测试没有 HTTP 资源。"""
-    yield
-
-
-@pytest.fixture(scope="session", autouse=True)
-def cleanup_test_sandboxes():
-    """隔离测试没有沙盒资源。"""
-    yield
 
 
 @pytest_asyncio.fixture

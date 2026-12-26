@@ -1,3 +1,4 @@
+import { parseWorkReference } from './workReference.js'
 import { getDisplayFileName } from '@/shared/lib/file_utils'
 import { mentionTypePrefixMap } from './mention_token.js'
 
@@ -102,6 +103,7 @@ export const getMentionDisplayLabel = (type, value, displayLabels = {}) => {
   const mappedLabel = displayLabels[`${type}:${value}`]
   if (mappedLabel) return mappedLabel
 
+  if (type === 'work') return parseWorkReference(value)?.title || value
   if (type === 'session' || type === 'device') {
     const [id, ...name] = String(value ?? '').split(' ')
     return name.join(' ').trim() || (type === 'session' ? '未命名对话' : id)

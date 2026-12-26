@@ -42,6 +42,8 @@ async def set_default_agent_definition(db, *, agent: Agent, operator: User) -> A
 async def create_agent_definition(db, *, operator, skill_upload=None, **fields):
     """提交 Agent、Context 与可选专属包，共享资源通过独立入口创建。"""
     backend = get_agent_backend(fields["backend_id"])
+    if backend.system_managed:
+        raise ValueError("系统托管智能体只能通过专用入口创建")
     if fields.pop("set_default", False):
         raise ValueError("默认智能体已固定为内置智能助手")
     operator = await UserRepository(db).lock_active_human(operator.uid)
@@ -120,7 +122,7 @@ async def update_agent_definition(db, agent, **kwargs):
             )
         if share_config is not None:
             kwargs["share_config"] = await validate_shared_grants(db, share_config)
-        agent = await repo.update_record(agent, **kwargs)
+        agent = await backend.update_definition(db=db, repository=repo, agent=agent, changes=kwargs)
         await commit_agent_definition(db, agent, operator, refresh_binding=share_config is not None or kwargs.get("visibility") is not None)
         return agent
 
@@ -159,7 +161,12 @@ async def serialize_agent_definition(
     backend_info_cache: dict[tuple, dict] | None = None,
 ) -> dict[str, Any]:
     """装配治理权限、后端元数据与配置项。"""
+    backend = get_agent_backend(agent.backend_id)
     data = agent.to_dict()
+    data.update(backend.public_definition_fields())
+    if backend.system_managed:
+        include_configurable_items = False
+
     data["share_config_invalid"] = False
     try:
         data["share_config"] = normalize_permission_config(agent.share_config)
@@ -180,9 +187,6 @@ async def serialize_agent_definition(
     data["is_builtin"] = is_builtin
     data["permission_locked"] = is_builtin
 
-    from yuxi.modules.agents.runtime.agent_backends import get_agent_backend
-
-    backend = get_agent_backend(agent.backend_id)
     data["config_json"] = filter_declared_config(data.get("config_json") or {}, context_schema=backend.context_schema)
     cache_key = (agent.backend_id, include_configurable_items, str(user.uid), agent.id if include_configurable_items else None)
     backend_info = backend_info_cache.get(cache_key) if backend_info_cache is not None else None
@@ -202,10 +206,10 @@ async def serialize_agent_definition(
     return data
 
 
-async def list_visible_agent_definitions(db, *, user: User) -> list[Agent]:
-    """返回当前用户可见 Agent，并确保默认定义已就绪。"""
+async def list_directory_agent_definitions(db, *, user: User) -> list[Agent]:
+    """返回当前用户的普通 Agent 目录，并确保默认定义已就绪。"""
     await ensure_default_agent_definition(db)
-    return await AgentRepository(db).list_visible(user=user)
+    return await AgentRepository(db).list_directory_agents(user=user)
 
 
 async def get_visible_agent_definition(db, *, user: User, slug: str) -> Agent | None:

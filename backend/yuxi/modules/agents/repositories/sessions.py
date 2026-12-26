@@ -7,20 +7,34 @@ from datetime import datetime
 
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.agents.message_preview import build_message_search_snippet
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
+from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.messages import (
     Message,
 )
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun
 from yuxi.modules.agents.models.sessions import UNVIEWED_RUN_MARKER, Session
+from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.modules.agents.persistence_policies import hidden_session_condition
 from yuxi.modules.agents.repositories.messages import message_search_conditions
 from yuxi.modules.agents.repositories.pagination import order_page
 
 MAX_SESSION_TITLE_LENGTH = 255
 MESSAGE_SEARCH_SNIPPETS_PER_THREAD = 2
 ALL_APP_SCOPES = object()
+
+
+def ordinary_session_condition(uid: str, *, archived: bool = False):
+    """普通列表、搜索和历史目录都排除后端声明的托管会话。"""
+    return and_(
+        Session.uid == str(uid),
+        Session.status == ("archived" if archived else "active"),
+        ~hidden_session_condition(),
+    )
 
 
 class SessionRepository:
@@ -84,8 +98,8 @@ class SessionRepository:
         logger.info(f"Created agent_session: {agent_session.thread_id} for user {uid}")
         return agent_session
 
-    async def public_facts(self, sessions, *, uid, app_id) -> list[tuple]:
-        """批量读取资源事实，列表、搜索和详情共享同一查询集合。"""
+    async def work_facts(self, sessions, *, uid, app_id) -> list[tuple]:
+        """读取当前工作状态与未读标志，不查历史活动时间或助理身份。"""
         from yuxi.modules.agents.repositories.runs import AgentRunRepository
         from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 
@@ -93,25 +107,54 @@ class SessionRepository:
         if not ids:
             return []
         views = await AgentTurnRepository(self.db).list_current_views(thread_ids=ids, uid=uid, app_id=app_id)
-        latest = await AgentRunRepository(self.db).get_latest_top_level_runs_for_threads(uid, ids)
-        timestamps = await self.get_last_activity_for_threads(uid=uid, app_id=app_id, thread_ids=ids)
+        latest = await AgentRunRepository(self.db).get_latest_unread_candidate_runs_for_threads(uid, ids)
         result = []
         for session in sessions:
             turn, run, count = views[session.thread_id]
             run_id, run_status = latest.get(session.thread_id, (None, None))
             unread = bool(run_id and run_status in AGENT_RUN_TERMINAL_STATUSES and run_id != session.last_viewed_run_id)
-            result.append((session, turn, run, count, timestamps.get(session.thread_id, session.created_at), unread))
+            result.append((session, turn, run, count, unread))
+        return result
+
+    async def public_facts(self, sessions, *, uid, app_id) -> list[tuple]:
+        """批量读取资源事实，列表、搜索和详情共享同一查询集合。"""
+        # 后端注册会装配扩展插件，延迟导入避免 Repository 导入阶段形成环依赖。
+        from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
+
+        facts = await self.work_facts(sessions, uid=uid, app_id=app_id)
+        if not facts:
+            return []
+        ids = [session.thread_id for session, *_ in facts]
+        timestamps = await self.get_last_activity_for_threads(uid=uid, app_id=app_id, thread_ids=ids)
+        # 旧会话的持久快照可能仍是 default。按后端能力规范化一次，避免逐条查询后端身份。
+        agent_slugs = {session.agent_id for session, *_ in facts}
+        agent_rows = await self.db.execute(select(Agent.slug, Agent.backend_id).where(Agent.slug.in_(agent_slugs)))
+        backend_ids = dict(agent_rows.all())
+        result = []
+        for session, turn, run, count, unread in facts:
+            last_active_at = timestamps.get(session.thread_id, session.created_at)
+            mode = (session.config_snapshot or {}).get("tool_approval_mode")
+            backend_id = backend_ids.get(session.agent_id)
+            if backend_id is not None:
+                try:
+                    mode = get_agent_backend(backend_id).normalize_thread_tool_approval(mode)
+                except AgentBackendNotFoundError:
+                    pass
+            result.append((session, turn, run, count, last_active_at, unread, mode))
         return result
 
     async def get_session_by_thread_id(self, thread_id: str) -> Session | None:
         result = await self.db.execute(select(Session).where(Session.thread_id == thread_id))
         return result.scalar_one_or_none()
 
-    async def lock_session_by_thread_id(self, thread_id: str) -> Session | None:
+    async def lock_session_by_thread_id(self, thread_id: str, *, skip_locked: bool = False) -> Session | None:
         """锁定线程根记录，串行化同一对话的调度决策。"""
         # 身份键不变，允许引用本会话的外键检查并发执行。
         result = await self.db.execute(
-            select(Session).where(Session.thread_id == thread_id).with_for_update(key_share=True).execution_options(populate_existing=True)
+            select(Session)
+            .where(Session.thread_id == thread_id)
+            .with_for_update(key_share=True, skip_locked=skip_locked)
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -218,11 +261,7 @@ class SessionRepository:
         is_pinned: bool | None = None,
     ) -> tuple[list[Session], bool]:
         """按完整作用域和稳定创建顺序读取有界会话页。"""
-        conditions = [
-            Session.uid == uid,
-            Session.app_id == app_id,
-            Session.status == ("archived" if archived else "active"),
-        ]
+        conditions = [ordinary_session_condition(uid, archived=archived), Session.app_id == app_id]
         if agent_id:
             conditions.append(Session.agent_id == agent_id)
         if is_pinned is not None:
@@ -277,10 +316,7 @@ class SessionRepository:
         if not normalized_query and not title_only:
             return [], False
 
-        session_conditions = [
-            Session.uid == str(uid),
-            Session.status == "active",
-        ]
+        session_conditions = [ordinary_session_condition(uid)]
         if agent_id:
             session_conditions.append(Session.agent_id == agent_id)
         if app_id is not ALL_APP_SCOPES:
@@ -379,3 +415,16 @@ class SessionRepository:
             )
 
         return items, has_more
+
+
+def background_input_scan_condition(receiver, *, allow_cooperation_wait: bool):
+    """在分页前筛去暂停、停止和受控等待的接收方；投递时仍在锁内复核。"""
+    turn = aliased(AgentTurn)
+    waiting = turn.status == "waiting"
+    if allow_cooperation_wait:
+        waiting = and_(waiting, turn.waitpoint["kind"].as_string().is_distinct_from("cooperation"))
+    blocked_turn = select(turn.id).where(turn.thread_id == receiver.thread_id, or_(turn.status == "cancelling", waiting))
+    stopped_tree = select(CooperationRuntime.tree_root_thread_id).where(
+        CooperationRuntime.tree_root_thread_id == receiver.tree_root_thread_id, CooperationRuntime.stopped.is_(True)
+    )
+    return and_(receiver.queue_paused.is_(False), ~stopped_tree.exists(), ~blocked_turn.exists())

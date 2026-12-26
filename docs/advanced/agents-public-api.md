@@ -72,6 +72,10 @@ Thread 是长期对话，Turn 是一轮工作，Run 是其中一段有执行 own
 | `GET` | `/api/v1/agents/sessions/{session_id}/turns` | 分页发现本会话的轮次，包含零输出轮次 |
 | `GET` | `/api/v1/agents/sessions/{session_id}/turns/{turn_id}` | 查看整轮状态、等待点、Run 和明确结果 |
 | `GET` | `/api/v1/agents/sessions/{session_id}/items` | 分页读取会话公开内容 |
+| `GET` | `/api/v1/agents/me/assistant` | 发现本人的助理主会话 |
+| `PUT` | `/api/v1/agents/me/assistant` | 以默认资料初始化本人的助理主会话 |
+| `GET`、`POST` | `/api/v1/agents/me/assistant/sessions/{session_id}/events` | 订阅本人助理事件、提交消息或控制事件 |
+| `GET` | `/api/v1/agents/me/assistant/sessions/{session_id}/conversation` | 分页读取本人助理的用户可见消息 |
 | `GET` | `/api/v1/agents/sessions/{session_id}/turns/{turn_id}/items` | 分页读取指定轮次的公开内容 |
 | `GET` | `/api/v1/agents/sessions/{session_id}/runs/{run_id}` | 查看指定执行段 |
 
@@ -122,6 +126,8 @@ curl --fail -X POST "$BASE_URL/api/v1/agents/sessions/$SESSION_ID/events" \
 Input 查询返回原始有序 `messages`、原始 `attachment_file_ids`、现存 `attachments`、附件准备状态及消费归属。`items` 在 pending/cancelled 时为空，消费后为真实 Message。正式历史不包含排队内容。消费消息的 `received_at` 是接收时间，`created_at` 是执行投影时间；历史遵循服务端分页顺序，不能按接收时间重排。Run 详情、Turn 的 runs、历史运行元信息和生命周期 SSE 使用有序 `input_ids`；提交回执仍使用单个 `input_id`。
 
 `yuxi.session.input.promote` 控制事件携带 `input_id`，并复用 `Idempotency-Key`，将未消费 follow-up 转为引导。协作等待期间，转为引导会唤醒当前 Turn。输入已消费或取消、附件未就绪、Turn 等待回答或审批，以及取消清理期间，返回 `409`。暂停队列允许调整优先级但不恢复执行；任务结束后的 pending 输入可优先开启下一轮。相同命令重试返回原回执，新的命令转换仍 pending 的 steer 视为已满足，不重复调度。客户端在成功或 `409` 后回读队列。
+
+助理主会话中的已配对私聊、条件唤醒和定时任务各自独立执行。尝试将这类输入转为引导会返回 `409`，原输入继续排队。它们执行期间提交的普通引导也不会并入该轮。
 
 ## 图片与文件附件
 
@@ -201,6 +207,24 @@ Turn 等待用户回答或审批时普通消息被拒绝，协作等待时 steer
 Session、Turn 和 Items 列表均返回 `{object:"list", data, first_id, last_id, has_more}`，使用 `after/limit/order`。Session 默认每页 50 条，Turn 与 Items 默认 20 条，limit 为 1–100。默认 `order=desc`，传上一页 `last_id` 为 `after` 读取更早内容；`order=asc` 从最早内容开始。同一消息的多个公开 item 可分在不同页。Items 的游标必须属于当前 Session，指定 Turn 的 Items 游标还必须属于该 Turn；否则返回 `400`。排队和已取消的未消费 Input 从 `/queue` 或 `/inputs/{input_id}` 读取，只有消费后的正式 Message 才进入 Items；内部 prompt、checkpoint 和未登记的助手审计不进入 Items。
 
 Items 页面另含 `yuxi.runs`，仅返回当前页内容引用的轻量 Run，使用 `id` 标识执行段，提供状态、时间和错误。Turn 列表是摘要，包含核心状态和 `yuxi.current_run_id/result_run_id/waitpoint`；完整执行段、用量和输出通过指定 Turn 的详情读取。数据库先按作用域、游标和页大小选择公开内容，查询不会先装载全部历史再截页。
+
+网页使用产品登录凭据。外部客户端在 API Key 管理页选择「仅 Agents API」和「本人身份」，用 `Authorization: Bearer <api-key>` 调用 `GET /api/v1/agents/me/assistant`。从 `assistant.thread_id` 取得固定主会话，`model_available` 和 `model_error` 表明能否发起新工作。
+
+尚未初始化时 `assistant` 为 `null`。对同一地址发起无请求体的 `PUT` 只创建助理主会话，不会附带任何内置定时任务。网页中的日报和 Dreaming 是前端建议，确认后再通过普通定时任务接口创建。重复 `PUT` 返回原主会话并保持已有计划。
+
+助理会话地址为 `/api/v1/agents/me/assistant/sessions/{session_id}`。网页主对话和 Home 都向此地址下的 `/events` 提交消息和恢复等待点。客户端可通过 `/events` 订阅、通过 `/inputs/{input_id}`、`/turns` 和 `/turns/{turn_id}` 回查状态，并通过 `/conversation` 读取用户可见消息。App Key、仅知识库 Key 或终端用户标识返回 403，助理未启用或请求不指向本人主会话时返回 404。
+
+本地交付文件使用 `part.path`，逐段 URL 编码后向该助理会话的 `/artifacts/{path}?download=true` 发送带相同凭据的请求。外部媒体段使用自身的 URL。
+
+安排提醒或定时回访时，向主会话提交普通消息，例如“两分钟后在这里提醒我”。计划登记和到期执行是两个阶段。到期后，助理在主会话独立处理新 Input。客户端通过 `/turns` 核对执行，通过 `/conversation` 回读提醒。
+
+`GET /conversation` 返回本人正式消息、通过 `send` 发布的答复和成功创建的会话入口。用户确认创建的日报或其他计划答复也按普通答复读取。内部唤醒、收件、定时触发输入和未发布正文不在结果中。站内信原件和未消费私聊由[网页主对话](../mechanisms/assistant-inbox.md#网页主对话怎样分页)另按收件身份展示。非助理主会话返回 `404`。完整轨迹、普通会话和断线恢复使用 `/items`。
+
+主会话汇总各渠道的交付。涉及外发时查看消息的 `delivery.target` 和 `delivery.status`，排队、重试和失败都不能视为渠道已送达。本人 API Key 不能授权助理主动发往飞书。详见[消息去向和回执](../mechanisms/assistant-inbox.md#本次回复发到哪里)。
+
+- `limit` 按来源消息计数，同一条发送展开的气泡留在同一页。`after`、`first_id` 和 `last_id` 都是来源消息 ID。
+- `yuxi.runs` 包含本页消息引用的 Run，以及本页时间窗口内失败或取消的其他 Run（至多 100 条）。读到进度后，用该消息游标升序轮询，无新增气泡时也可获知后续失败或取消。
+- 并行工具按开始顺序分配来源消息 ID，交付按完成时间可见。Turn 结束时，从最新页回读到本轮开始，按来源消息合并，补齐先开始、后完成的交付。
 
 `GET /sessions/{session_id}` 返回 Session 资源，`yuxi` 包含 `current_turn`、`queue_paused` 和 `queued_input_count`。`/turns/{turn_id}` 返回 `object=agent.session.turn`，核心字段与 SSE 事件中的 `turn` 使用同一投影：`id`、`session_id`、Agent、状态、Unix 秒时间、错误和用量。`started_at` 表达本轮首次执行，恢复 Run 不重置它。核心状态为 `queued/in_progress/requires_action/completed/failed/cancelled`；取消清理期间保持 `in_progress`。waitpoint 提供等待内容，内部 Turn/Run 状态不用于修正公开工作状态。核心 `usage` 为 null，Yuxi 用量统计位于 `yuxi.usage`。
 

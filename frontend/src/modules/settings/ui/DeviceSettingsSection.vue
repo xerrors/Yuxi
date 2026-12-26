@@ -78,7 +78,7 @@
                   }"
                 >
                   <span class="device-status-dot" aria-hidden="true" />
-                  {{ device.paused ? '已暂停' : device.status === 'online' ? '在线' : '离线' }}
+                  {{ deviceStatusLabel(device) }}
                 </span>
               </li>
             </ul>
@@ -92,7 +92,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { ArrowUpRight, RefreshCw } from '@lucide/vue'
-import { deviceAppearance } from '@/shared/lib/deviceAppearance'
+import { deviceAppearance, deviceStatusLabel } from '@/shared/lib/deviceAppearance'
 import { devicesApi } from '@/apis/devices_api'
 
 const grantScope = '首次登录或重新授权时，默认授权本人全部设备与能力，可在 aBridge 中调整范围。'

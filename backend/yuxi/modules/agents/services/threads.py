@@ -13,14 +13,17 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES
+from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
+from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.input_config import (
     resolve_agent_run_model_spec,
@@ -110,9 +113,9 @@ async def search_threads(
 
 
 async def mark_thread_viewed(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> None:
-    """仅将当前作用域最新的终态顶层 Run 标为已查看。"""
+    """仅将当前作用域最新未读候选的终态 Run 标为已查看。"""
     await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-    run_map = await AgentRunRepository(db).get_latest_top_level_runs_for_threads(scope.uid, [thread_id])
+    run_map = await AgentRunRepository(db).get_latest_unread_candidate_runs_for_threads(scope.uid, [thread_id])
     run_id, run_status = run_map.get(thread_id, (None, None))
     if run_id and run_status in AGENT_RUN_TERMINAL_STATUSES:
         if await SessionRepository(db).mark_thread_viewed(thread_id, run_id):
@@ -148,7 +151,16 @@ async def update_thread(
             raise ValueError("Session 缺少配置快照")
         snapshot = deepcopy(agent_session.config_snapshot)
         if tool_approval_mode is not None:
-            snapshot["tool_approval_mode"] = resolve_agent_run_tool_approval_mode(tool_approval_mode)
+            requested = resolve_agent_run_tool_approval_mode(tool_approval_mode)
+            agent = await AgentRepository(db).get_by_slug(agent_session.agent_id)
+            if agent is not None:
+                try:
+                    backend = get_agent_backend(agent.backend_id)
+                except AgentBackendNotFoundError:
+                    backend = None
+                if backend is not None:
+                    requested = backend.normalize_thread_tool_approval(requested)
+            snapshot["tool_approval_mode"] = requested
         if model_spec is not None:
             snapshot["model"] = await resolve_agent_run_model_spec(model_spec, None, db)
         agent_session.config_snapshot = snapshot
@@ -159,6 +171,16 @@ async def update_thread(
 async def archive_thread(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> None:
     """归档前保留未结束工作的入口，根会话承担整棵协作树的可达性。"""
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id)
+    agent = await AgentRepository(db).get_by_slug(agent_session.agent_id)
+    if agent is not None:
+        try:
+            backend = get_agent_backend(agent.backend_id)
+        except AgentBackendNotFoundError:
+            backend = None
+    else:
+        backend = None
+    if backend is not None and not await backend.can_archive_thread(db=db, thread_id=thread_id):
+        raise InvalidOperationError("Assistant主对话需要持续保留，不能归档")
     if agent_session.status == "archived":
         return
     repo = SessionRepository(db)
@@ -210,6 +232,9 @@ async def get_queue_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: 
                 "turn_id": item.turn_id,
                 "run_id": item.consumed_run_id,
                 "received_seq": item.received_seq,
+                "source": item.source,
+                "channel": item.channel,
+                "external_id": item.external_id,
                 **preparation[item.id],
                 "content": "\n".join(part["text"] for message in item.messages for part in message["content"] if part["type"] == "text"),
             }
@@ -276,6 +301,33 @@ async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, i
     if existing is not None:
         require_receipt_replay(existing, event_type, intent_hash)
         return control_accepted(existing)
+    result, dispatcher = await cancel_input_locked(
+        db=db, scope=scope, agent_session=agent_session, input_id=input_id, idempotency_key=idempotency_key
+    )
+    await db.commit()
+    if dispatcher:
+        from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
+
+        agent = await AgentRepository(db).get_by_slug(agent_session.agent_id)
+        if agent is not None:
+            try:
+                backend = get_agent_backend(agent.backend_id)
+            except AgentBackendNotFoundError:
+                backend = None
+            if backend is not None:
+                await backend.on_input_cancelled(input_id=input_id)
+        await try_recover_cooperation_wait(dispatcher)
+    return result
+
+
+async def cancel_input_locked(
+    *, db: AsyncSession, scope: ActorScope, agent_session: Session, input_id: str, idempotency_key: str
+) -> tuple[dict, str | None]:
+    """由调用方持有 Thread 锁并提交，允许预约取消与 Input/Receipt 原子写入。"""
+    thread_id = agent_session.thread_id
+    event_type = "yuxi.session.input.cancel_input"
+    intent_hash = control_intent_hash(event_type, input_id)
+    receipt_repo = AgentInputReceiptRepository(db)
     input_repo = AgentInputRepository(db)
     input_item = await input_repo.get_for_scope(input_id=input_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id, for_update=True)
     if input_item is None:
@@ -296,12 +348,7 @@ async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, i
         intent_hash=intent_hash,
         input_id=input_id,
     )
-    await db.commit()
-    if dispatcher:
-        from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
-
-        await try_recover_cooperation_wait(dispatcher)
-    return control_accepted(receipt)
+    return control_accepted(receipt), dispatcher
 
 
 async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, input_id: str, idempotency_key: str) -> dict:
@@ -337,6 +384,8 @@ async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, 
         raise StateConflictError("当前任务正在等待或取消清理，不能转为引导")
     if await AttachmentRepository(db).has_unready(input_id):
         raise StateConflictError("附件尚未就绪")
+    if not item.allows_steer:
+        raise StateConflictError("此输入需要单独执行，不能转为引导，将继续排队")
     changed = item.kind != "steer"
     item.kind = "steer"
     receipt = await receipt_repo.create(

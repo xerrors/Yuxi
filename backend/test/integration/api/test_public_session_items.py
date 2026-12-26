@@ -298,7 +298,8 @@ async def test_nul_repair_isolates_unfixable_row_and_keeps_others(test_client, a
 async def test_items_page_bounds_database_rows_and_splits_one_message(test_client, admin_headers):
     """隐藏审计不计入页，同一消息的公开调用按索引跨页且数据库只返回有限行。"""
     from sqlalchemy import event
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
     from yuxi.modules.agents.repositories.public_items import PublicItemRepository
 
     created = await test_client.post(
@@ -384,6 +385,7 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
     sessions, headers = [], []
     conn = await asyncpg.connect(os.environ["POSTGRES_URL"].replace("+asyncpg", ""))
     original_key = f"retry/with spaces-{uuid.uuid4()}"
+    active_turn_id = str(uuid.uuid4())
     try:
         for _ in range(2):
             issued = await api_key_factory(
@@ -403,7 +405,13 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
             assert created.status_code == 201, created.text
             sessions.append(created.json()["id"])
         session_id = sessions[0]
-        await conn.execute("UPDATE sessions SET queue_paused=true WHERE thread_id=$1", session_id)
+        # 用户的新消息会恢复暂停队列。模拟已有活动轮次，让 follow_up 确实排队，再验证暂停时的重放和提升。
+        await conn.execute(
+            "INSERT INTO agent_turns (id, thread_id, uid, app_id, status, created_at) "
+            "SELECT $1, thread_id, uid, app_id, 'running', NOW() FROM sessions WHERE thread_id=$2",
+            active_turn_id,
+            session_id,
+        )
         url = f"/api/v1/agents/sessions/{session_id}"
         body = {
             "events": [
@@ -417,6 +425,7 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
         send_key = f"send-{original_key}"
         accepted = await test_client.post(f"{url}/events", headers={**headers[0], "Idempotency-Key": send_key}, json=body)
         assert accepted.status_code == 202, accepted.text
+        await conn.execute("UPDATE sessions SET queue_paused=true WHERE thread_id=$1", session_id)
         receipt = await test_client.get(f"{url}/receipt", headers=headers[0], params={"idempotency_key": send_key})
         assert receipt.status_code == 200 and receipt.json() == accepted.json()
         assert receipt.json()["turn_id"] is None and receipt.json()["run_id"] is None
@@ -482,5 +491,11 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
         assert conflict.status_code == 409
         assert (await test_client.get(f"{url}/items", headers=headers[0])).json()["data"] == []
     finally:
+        if sessions:
+            async with conn.transaction():
+                await conn.execute("UPDATE sessions SET queue_paused=true WHERE thread_id=$1", sessions[0])
+                await conn.execute(
+                    "DELETE FROM agent_turns WHERE id=$1 AND thread_id=$2 AND current_run_id IS NULL", active_turn_id, sessions[0]
+                )
         await conn.close()
         await delete_created_threads(*sessions)

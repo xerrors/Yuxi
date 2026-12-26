@@ -3,7 +3,7 @@ import { before, after, test } from 'node:test'
 import { createTestServer } from '../helpers/createTestServer.js'
 import { createItemState } from '../../src/modules/session/model/agentItems.js'
 
-let server, api, resumeSessionWaitpoint, createSessionInput
+let server, api, resumeSessionWaitpoint, createSessionInput, createSessionAdapters
 before(async () => {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   server = await createTestServer({ server: { middlewareMode: true, hmr: false } })
@@ -12,6 +12,7 @@ before(async () => {
     '/src/modules/session/model/sessionCommands.js'
   ))
   ;({ createSessionInput } = await server.ssrLoadModule('/src/modules/session/model/sessionInput.js'))
+  ;({ createSessionAdapters } = await server.ssrLoadModule('/src/modules/session/model/sessionAdapter.js'))
 })
 after(async () => {
   await server?.close()
@@ -99,12 +100,14 @@ test('恢复响应没有Run时不能开始观察相邻执行', async (t) => {
   await assert.rejects(resumeSessionWaitpoint(answerCommand()), /未创建 Run/)
 })
 
-function harness(t, active = false) {
+function harness(t, active = false, assistant = false) {
   const state = { activeRunId: active ? 'existing' : null, isStreaming: active,
     queuedInputs: [], optimisticInputs: {}, itemState: createItemState() }
+  const adapters = createSessionAdapters({ agentApi: api, assistantApi: api })
   const runtime = { pendingSends: {}, getThreadState: () => state, isCurrentThreadState: (_id, candidate) => candidate === state,
     resetThreadExecution: () => { state.optimisticInputs = {} },
-    startInputMonitor() {}, observeThread: () => () => {} }
+    startInputMonitor() {}, observeThread: () => () => {},
+    inputPolicyFor: () => adapters[assistant ? 'assistant' : 'agent'].input }
   const accepted = [], rejected = []
   const controller = createSessionInput({ runtime,
     onPrepared() {}, onAccepted: (_id, draft) => accepted.push(draft),
@@ -136,6 +139,30 @@ test('接收后消费冻结草稿并交给唯一输入观察者，保留已知�
   assert.equal(h.accepted[0].text, '原始消息')
 })
 
+for (const active of [false, true]) {
+  test(`助理${active ? '运行中追加' : '空闲时发送'}的文字、图片和附件在回执前后保持可见`, async (t) => {
+    const h = harness(t, active, true)
+    h.state.conversationLoaded = true
+    h.draft.images = [{ imageUrl: 'data:image/png;base64,cGljdHVyZQ==' }]
+    let release
+    t.mock.method(api, 'sendThreadMessage', () => new Promise((resolve) => { release = resolve }))
+
+    const sending = h.controller.send('thread', h.draft)
+    const [provisional] = Object.values(h.state.optimisticInputs).flat()
+    assert.equal(h.state.isStreaming, active, '提交本身不改变运行状态')
+    assert.equal(provisional.content, '原始消息')
+    assert.equal(provisional.delivery_status, 'sending')
+    assert.deepEqual(provisional.image_urls, ['data:image/png;base64,cGljdHVyZQ=='])
+    assert.equal(provisional.extra_metadata.attachments[0].id, 'file')
+
+    release({ input_id: 'accepted' })
+    assert.equal(await sending, true)
+    assert.equal(h.state.optimisticInputs.accepted[0].content, '原始消息')
+    assert.equal(h.state.optimisticInputs.accepted[0].delivery_status, 'queued')
+    assert.equal(h.state.optimisticInputs.accepted[0].extra_metadata.input_id, 'accepted')
+  })
+}
+
 for (const receiptExists of [true, false]) {
   test(`未知接收结果重试${receiptExists ? '恢复回执' : '同载荷重发'}，忽略后来编辑的草稿`, async (t) => {
     const h = harness(t)
@@ -166,6 +193,22 @@ for (const receiptExists of [true, false]) {
     assert.deepEqual(h.accepted[0].attachments, [{ id: 'file' }])
   })
 }
+
+test('助理重试时正式历史已包含原消息，核对前后都不重建气泡或待消费队列', async (t) => {
+  const h = harness(t, false, true)
+  h.state.conversationLoaded = true
+  t.mock.method(api, 'sendThreadMessage', async () => { throw Error('offline') })
+  assert.equal(await h.controller.send('thread', h.draft), false)
+  h.runtime.conversationMessages = { thread: [{ type: 'human', input_id: 'original' }] }
+  const receipt = Promise.withResolvers()
+  t.mock.method(api, 'getSessionReceipt', () => receipt.promise)
+  const retry = h.controller.send('thread', h.draft, { retry: true })
+  assert.deepEqual(h.state.optimisticInputs, {})
+  receipt.resolve({ input_id: 'original' })
+  assert.equal(await retry, true)
+  assert.deepEqual(h.state.optimisticInputs, {})
+  assert.deepEqual(h.state.queuedInputs, [])
+})
 
 test('协作等待追加输入只进入队列，不重置运行流', async (t) => {
   const h = harness(t, true)

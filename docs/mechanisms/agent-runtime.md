@@ -4,7 +4,7 @@
 
 ## 运行入口
 
-Public Thread 接入把普通消息保存为 Input 与 Receipt，调度器消费时建立 Turn/Run 和正式 Message；回答或审批恢复在同一 Turn 建立下一 Run。协作工具先创建成员的独立 Thread，再通过相同输入链路提交工作，以创建者关系关联父执行。worker 只执行已持久化的 Run：
+Public Thread 接入把普通消息保存为 Input 与 Receipt，调度器消费时建立 Turn/Run 和正式 Message；回答或审批恢复在同一 Turn 建立下一 Run。协作工具先创建成员的独立 Thread，再通过相同输入链路提交工作，以创建者关系关联父执行。worker 只执行已持久化的 Run。需要模型的请求经过下列步骤。
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ worker 在取得 lease 并校验输入后，从 Input 冻结的可配置 Context
 
 执行流要求明确的 Thread、Turn 和 Run 身份，并检查 Thread 及其 Project 属于当前用户、APP 和 Agent 作用域。缺失身份、归属不一致或资源已归档时显式失败。接入用例创建 Thread 并保存 Input，调度消费事务创建用户 Message。客户端通过 Input 与公开 Items 读取已保存的输入。
 
-运行入口读取用户工作区的 `agents/AGENTS.md` 和 `agents/USER.md`，把非空内容追加到系统提示词；文件不存在或不可读不会阻断运行，每个文件最多读取 64 KiB。`prepare_agent_runtime_context` 按当前用户权限解析工具、知识库、MCP、普通 Skills 和显式选择插件的配套内容。准备结果仅属于该 Context 对象，独立执行入口对新 Context 显式准备；`get_graph(context)` 创建模型、工具和中间件。LangGraph state 保存消息、待办、产物、插件激活、本轮已报告的协作结果标识和用量，checkpoint 只使用 PostgreSQL。
+运行入口按 Backend 声明选择基础文件：普通 Agent 读取用户工作区的 `agents/AGENTS.md` 和 `agents/USER.md`，Assistant 只读取其中的 USER.md（独立工作记忆见[助理工作区](./assistant-memory.md)），把非空内容追加到系统提示词；文件不存在或不可读不会阻断运行，每个文件最多读取 64 KiB。`prepare_agent_runtime_context` 按当前用户权限解析工具、知识库、MCP、普通 Skills 和显式选择插件的配套内容。准备结果仅属于该 Context 对象，独立执行入口对新 Context 显式准备；`get_graph(context)` 创建模型、工具和中间件。LangGraph state 保存消息、待办、产物、插件激活、协作消息消费位置和用量，checkpoint 只使用 PostgreSQL。
 
 API/worker 不信任浏览器内存中的完整配置。请求可以提供受限的单次覆盖值，例如模型或工具审批模式；配置快照也不能替代实时授权。
 
@@ -37,6 +37,14 @@ Input 接收、附件就绪、消费与 Run 投递分别拥有明确提交点；
 
 断线后调用方从 Public Session、Input、Turn、Run 与 Items 查询读取明确的接收、消费和结果归属。排队 Input 尚无 Turn/Run；最终输出只属于 Turn 的 `result_run_id` 所指顶层 Run。HTTP `202`、SSE 中断和 Run `yielded` 都不是整轮成功证明。
 
+### 助理怎样区分请求和后台工作
+
+网页和已配对的本人私聊共用一个主会话。[助理运行上下文](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/assistant/runtime/graph.py)从本批正式输入和持久 Run 读取来源、明确引用和计划任务身份。浏览器传来的显示标签、站内信正文或其他工具结果都不能授予本人权限。独立会话使用自己的执行和历史记录，不能借用主会话向外发信。
+
+Prompt 引导助理直接答复简单问题，必要时先查获准的资料或询问关键条件，耗时工作通常先说明安排。执行器按当前权限开放工具，允许在普通并发规则下同时回复和查询。首次回复和飞书送达都不控制工具执行、让位或恢复。模型通过 `send` 向本人答复。独立会话只在当前网页对话登记交付。仅有内部正文时，Run 可以正常结束，正文留在轨迹里，系统不会追加模型调用代发。渠道重试只针对已登记的消息，详见[回复与交付](./assistant-inbox.md#本次回复发到哪里)。
+
+助理不会在首次开通时创建内置定时任务。页面提供的日报和 Dreaming 只是[前端计划建议](./assistant-memory.md#日报与-dreaming-建议)，用户确认后才按普通定时任务接口创建。已经创建的计划和用户自己登记的其他计划共用调度、输入来源和模型执行。
+
 ## 会话标题
 
 未显式命名的新会话在首次聊天执行时，先保存首条用户文本的前 30 字作为临时标题，再由 worker 并行调用系统 `fast_model` 概括主题。输入最多 2000 字符，整个附属任务最多等待 8 秒。失败或进程退出保留临时标题，不重试，不影响聊天结果；纯图片输入保留默认标题。没有自动命名资格的已有会话与协作子会话不补生成标题。
@@ -51,7 +59,7 @@ completed Turn 的最终回答存在有效知识库或网页检索内容时，We
 
 最终回答 Message 的 `extra_metadata.references` 保存标注、回答内容 hash、来源工具记录、文档代次、模型、用量和生成时间。Web 通过内部 GET 读取同一份持久结果，Public Turn metadata 不包含引用；来源读取和重新展示按当前知识库权限过滤。前端在对应 Markdown 块尾显示域名或文件名胶囊，同段多个来源合并为 `+N`。悬浮或聚焦展开来源卡片，显示完整标题、证据、知识库原文行号，并可切换来源；正文仅在查看来源时轻量高亮。向下键进入卡片，Escape 关闭并返回胶囊。单来源点击直接打开，多个来源在卡片中选择。支持文档的知识库来源打开文件预览，Dify、Notion 等只读检索连接器显示证据片段；网页来源打开 HTTP(S) 地址。知识库行号属于完整解析文本；文档代次变化或原文窗口无法核验时，预览提示位置失效并禁用旧行号高亮。回答保留原始空行与 SVG/HTML 预览，引用按原始 Markdown 范围匹配。
 
-同一 Turn 的标注请求由 PostgreSQL 事务锁拒绝并发重复调用，成功结果直接复用，刷新页面后恢复。独立调用最多等待 90 秒，回答与来源 JSON 输入最多 60000 字符；超预算、模型调用失败和无效输出明确返回错误，失败结果不保存为成功标注，用户可以重试。源码由 [引用用例](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/references.py) 与 [来源查询](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/references.py) 拥有；验证入口是 [HTTP 与 PostgreSQL 集成测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_turn_references.py) 和 [真实页面检查](https://github.com/xerrors/Yuxi/blob/main/frontend/test/browser/turnReferences.js)。
+同一 Turn 的标注请求由 PostgreSQL 事务锁拒绝并发重复调用，成功结果直接复用，刷新页面后恢复。独立调用最多等待 90 秒，回答与来源 JSON 输入最多 60000 字符；超预算、模型调用失败和无效输出明确返回错误，失败结果不保存为成功标注，用户可以重试。源码由 [引用用例](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/services/references.py) 与 [来源查询](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/agents/repositories/references.py) 拥有；验证入口是 [HTTP 与 PostgreSQL 集成测试](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_turn_references.py) 和 [前端标注状态测试](https://github.com/xerrors/Yuxi/blob/main/frontend/test/unit/turnReferences.test.js)。
 
 ## 配置和运行态的区别
 
@@ -96,7 +104,7 @@ manifest v3 的配置摘要来自准备后的可配置字段，包含模型覆�
 
 当前 Project 的 `workdir_path` 决定 Agent 的默认工作目录。同树会话共享 Project Workdir，各自拥有消息历史、Thread checkpoint、Run lease 与 heartbeat。Sandbox Runner 独立持有已提交命令的清理责任。Container 在同一会话跨 Run 复用临时环境，Cube 则在同一用户的多个会话间复用持久 VM。两种环境按实际活动回收，详见[沙盒生命周期](./sandbox.md#生命周期与并发)。
 
-长期记忆默认关闭，用户已保存的开关选择继续生效。启用 `enable_memory` 后，Memory 中间件读取 `agents/MEMORY.md` 并提供 `remember_memory`。文件不存在或内容为空时仍可写入第一条记忆。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。Memory 读取和更新有独立的用户、Run、worker 和文件大小校验。
+长期记忆默认关闭，用户已保存的开关选择继续生效。启用 `enable_memory` 后，Memory 中间件读取 `agents/MEMORY.md`。普通智能体可使用 `remember_memory`，个人助理仅加载参考资料，另按需核对[助理工作区](./assistant-memory.md)的原文。文件不存在或内容为空时仍可写入第一条记忆。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。Memory 读取和更新有独立的用户、Run、worker 和文件大小校验。
 
 聊天输入框输入 `@` 后，“对话”分组按标题搜索当前用户的活跃 Web 对话，空查询显示最近对话。选择后显示标题，消息保存稳定的线程 ID 与标题快照；同名或改名不改变引用身份。Agent 可将该 ID 传给平台工具 `read_thread_messages` 读取消息。历史搜索和读取独立于长期记忆开关和协作插件。详见[会话历史工具](../agents/tools-system.md#会话历史工具)。
 
@@ -115,6 +123,8 @@ Token 趋势按 Run 创建时间归入上海时区的十四个小时、日或周
 “上报完整”只表示当前采集范围没有缺报，不代表完整费用：统计覆盖主 Agent 模型调用，内部摘要、标题、来源标注、知识处理等独立模型调用不计入；不可信供应商用量的排除规则由[中间件](../agents/middleware.md#token-用量)维护。供应商账单仍是费用对账依据。聚合和证据入口见 [Dashboard repository](https://github.com/xerrors/Yuxi/blob/main/backend/yuxi/modules/system/repositories/dashboard.py) 与[真实 HTTP 用量回归](https://github.com/xerrors/Yuxi/blob/main/backend/test/integration/api/test_dashboard_usage.py)。
 
 ## 用户定时 Agent
+
+`/api/scheduled-tasks` 的查询和管理操作只接受本人的登录凭据或未绑定 APP 的个人 full Key。绑定 APP 的 Key 和代用户请求无法访问个人计划。助理计划沿用助理的固定审批方式，其他智能体使用各自计划的审批设置。
 
 worker 在 PostgreSQL 事务中领取到期的任务，保存一次触发的指令、原因、计划时间、目标模式和 Thread ID。同一事务推进周期任务的下一次时间，或清空单次任务的下次时间，使其自然结束。一次性计划接受带偏移量的绝对时间，周期计划使用五段 cron 和 IANA 时区。页面手动试跑使用独立触发记录和请求 ID。停机错过多个周期时合并一次；已有未结束的同任务执行时沿用防重叠规则并记录跳过。
 

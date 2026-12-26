@@ -31,6 +31,6 @@ Owner：frontend/src/pages/SystemManageView.vue
 
 ## 验证
 
-在运行页面用 Playwright 执行 `frontend/test/browser/systemManagement.js`。检查旧书签、新入口、普通用户直达系统管理时被拒绝、部门管理员直达集成链接时不加载概览、普通用户在设置中创建和回读 Key、知识库 MCP 打开设置后保留详情页且关闭设置后键盘焦点回到触发按钮，以及超级管理员读取 APP 概览。浏览器覆盖 1440 和 1024 CSS 像素宽度，管理 API 使用合成响应。
+在运行页面用 Playwright 检查旧书签、新入口、普通用户直达系统管理时被拒绝、部门管理员直达集成链接时不加载概览、普通用户在设置中创建和回读 Key、知识库 MCP 打开设置后保留详情页且关闭设置后键盘焦点回到触发按钮，以及超级管理员读取 APP 概览。浏览器覆盖 1440 和 1024 CSS 像素宽度，管理 API 使用合成响应。
 
-`frontend/test/browser/apiIntegrationSurfaces.js` 核对统计错误恢复和实际服务的 OpenAPI 端点。`frontend/test/browser/sessionSidebar.js` 验证离开系统管理后回到原对话时仍保留草稿。
+API 集成验收核对统计错误恢复和实际服务的 OpenAPI 端点。`frontend/test/browser/sessionSidebar.js` 验证离开系统管理后回到原对话时仍保留草稿。

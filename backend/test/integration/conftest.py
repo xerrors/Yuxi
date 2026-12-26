@@ -37,14 +37,11 @@ _ADMIN_TOKEN_CACHE: str | None = None
 HTTP_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 
 
-def _has_shared_integration_tests(request: pytest.FixtureRequest) -> bool:
-    """存在非自管测试时才触碰共享服务。"""
-    integration_root = Path(__file__).parent.resolve()
-    return any(
-        item.path.resolve().is_relative_to(integration_root)
-        and item.get_closest_marker("self_managed_resources") is None
-        for item in request.session.items
-    )
+@pytest.fixture(autouse=True)
+def prepare_integration_resources(request: pytest.FixtureRequest):
+    """按用例决定是否依赖共享环境，混跑时只让共享用例承担其初始化失败。"""
+    if request.node.get_closest_marker("self_managed_resources") is None:
+        request.getfixturevalue("shared_api_resources")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -55,9 +52,20 @@ def load_orm_models():
     load_models()
 
 
-@pytest.fixture(scope="session", autouse=True)
-def ensure_live_api_schema(request: pytest.FixtureRequest):
-    if not _has_shared_integration_tests(request) or not ADMIN_LOGIN or not ADMIN_PASSWORD:
+@pytest.fixture
+def enabled_assistant(monkeypatch):
+    """在当前用例中启用助理并注册 Backend，结束后恢复进程原状态。"""
+    from yuxi.modules.agents.runtime import agent_backends
+    from yuxi.modules.assistant.runtime.graph import Assistant
+
+    monkeypatch.setenv("YUXI_ASSISTANT_ENABLED", "true")
+    monkeypatch.setitem(agent_backends.AGENT_BACKENDS, "Assistant", Assistant)
+
+
+@pytest.fixture(scope="session")
+def ensure_live_api_schema():
+    """共享 API 的测试必须在清理前确认数据库版本。"""
+    if not ADMIN_LOGIN or not ADMIN_PASSWORD:
         return
 
     async def verify_schema_version() -> None:
@@ -138,11 +146,9 @@ def admin_headers(admin_token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {admin_token}"}
 
 
-@pytest.fixture(scope="session", autouse=True)
-def cleanup_test_knowledge_resources(request: pytest.FixtureRequest):
-    if not _has_shared_integration_tests(request):
-        yield
-        return
+@pytest.fixture(scope="session")
+def shared_api_resources(ensure_live_api_schema):
+    """首个共享用例运行前和整批结束后各清理一次共享 API 测试资源。"""
 
     async def run_cleanup() -> None:
         global _ADMIN_TOKEN_CACHE
@@ -191,6 +197,7 @@ async def knowledge_base_resource(
     admin_headers: dict[str, str],
 ) -> AsyncGenerator[dict, None]:
     import time
+
     from test.support.knowledge import default_embedding_model_spec
 
     unique_id = uuid.uuid4().hex

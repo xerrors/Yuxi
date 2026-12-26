@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_db
+from yuxi.api.routers.public_v1.agents.assistant import assistant_session_router
 from yuxi.api.routers.public_v1.agents.auth import PublicAgentContext, require_public_context
 from yuxi.api.routers.public_v1.agents.responses import PUBLIC_ERRORS, SSE_RESPONSE
 from yuxi.api.routers.public_v1.agents.schemas import (
@@ -156,6 +157,7 @@ async def search_public_threads(
 
 
 @router.get("/sessions/{session_id}", summary="读取会话状态", response_model=SessionResponse)
+@assistant_session_router.get("/sessions/{session_id}", summary="读取会话状态", response_model=SessionResponse)
 async def retrieve_public_thread(
     session_id: str,
     context: PublicAgentContext = Depends(require_public_context),
@@ -170,6 +172,7 @@ async def retrieve_public_thread(
 
 
 @router.post("/sessions/{session_id}/viewed", response_model=SessionResponse)
+@assistant_session_router.post("/sessions/{session_id}/viewed", response_model=SessionResponse)
 async def mark_public_thread_viewed(
     session_id: str,
     context: PublicAgentContext = Depends(require_public_context),
@@ -212,6 +215,7 @@ async def archive_public_thread(
 
 
 @router.get("/sessions/{session_id}/queue")
+@assistant_session_router.get("/sessions/{session_id}/queue")
 async def retrieve_public_queue(
     session_id: str,
     context: PublicAgentContext = Depends(require_public_context),

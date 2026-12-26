@@ -50,8 +50,9 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 
 ### 业务模块
 
-- `modules/agents` 拥有 Input 接收、优先队列调度、Turn/Run、消息、事件、运行租约与 LangGraph Agent runtime。`services/run_lifecycle.py` 拥有终态的 Thread→Turn→Input→Run 锁序、steer 裁决、Run/Turn 投影及提交后清理；checkpoint、runner 与 lease 恢复用例继续拥有各自事务提交。`services` 编排用例，`repositories` 查询持久状态，`models` 定义 ORM；`runtime/agent_backends` 拥有执行图实现与显式注册，`runtime/middlewares` 拥有模型与工具策略，Context 装配留在 runtime，知识库可见范围解析由 knowledge service 拥有。
+- `modules/agents` 拥有 Input 接收、优先队列调度、Turn/Run、消息、收件事实、后续执行意图、运行租约与 LangGraph Agent runtime。`services/run_lifecycle.py` 拥有终态的 Thread→Turn→Input→Run 锁序、steer 裁决、Run/Turn 投影及提交后清理；checkpoint、runner 与 lease 恢复用例继续拥有各自事务提交。`services` 编排用例，`repositories` 查询持久状态，`models` 定义 ORM；`runtime/agent_backends` 拥有通用聊天执行图和各后端的显式注册，`runtime/middlewares` 拥有模型与工具策略，Context 装配留在 runtime，知识库可见范围解析由 knowledge service 拥有。
   `runtime/run_commands.py` 按可信 Run 上下文提交会话命令、读取结果和请求停止。会话侧与执行侧 Repository 共用 `repositories/session_commands.py`，由登记事务提交交接。
+- `modules/assistant` 拥有个人助理的身份绑定、配置、主对话、收发、委派策略和事项。`runtime` 在功能启用时注册助理后端，`workboard` 为服务端和离线脚本提供同一套事项解析。Input、Turn、Run、队列、公开投影和恢复由 `modules/agents` 统一负责，助理差异通过后端钩子接入。
 - `modules/schedules` 拥有计划任务的模型、仓储、调度和脚本检查。到期时调度服务先登记时间槽。条件计划使用后台作业检查，命中后与普通计划共享触发登记、计次和 Input 提交。计划域拥有脚本协议、授权和 Runner 内部 HTTP 适配，沙盒提供通用的隔离命令执行。暂停阻止新触发，已登记触发继续投递。HTTP 与 worker 直接调用计划服务。`modules/extensions/plugins/schedules` 提供 Agent 管理计划任务的工具和入口 Skill。
 - `modules/abridge` 的 `services` 处理个人设备查询、沙盒浏览器登记、宿主回调及执行身份复核。`client` 负责 MCP 出站认证和浏览器登记协议。`integrations/sandbox` 核对来宾绑定、交接票据并提供 Runner 使用的占用检查器。设备路由、配置和 Runner 独立于智能体插件注册。
 - `modules/sandbox` 提供统一客户端。客户端负责准备挂载并封装远程 Skill 获取。环境查询返回作用范围及各操作的可用性，重建确认令牌随可执行的重建操作返回。普通启动允许创建实例。外部控制会话只能恢复原实例，并在用户锁内开启休眠保护。只有 Runner 装配实现 `provider.py` 的执行后端，负责实例身份、环境锁、唤醒与空闲回收。执行结算与原 VM 活动时间在同一事务更新。设计取舍见[沙盒服务边界](docs/develop-guides/decisions/implemented/2026-12-14-cube-sandbox-09.md)。
@@ -62,9 +63,17 @@ Yuxi 默认交付完整知识能力。部署开关 `YUXI_KNOWLEDGE_ENABLED` 由�
 
 `modules/extensions/mcp` 拥有远程服务器、个人 OAuth/静态凭证连接和加密存储。超管固定授权服务器信任根，浏览器事务绑定用户、浏览器和配置修订；回调结果由当前 JWT 用户确认后发布。PostgreSQL 连接行锁串行化刷新与断开，世代阻止旧回调恢复授权。MCP service 根据可信 runtime uid 统一解析本人的 MCP 可用性；Agent 与插件只消费可用服务和工具，未连接时保持普通聊天可用；仅依靠该插件开放的能力在执行边界关闭，独立选择的合法能力保留。工具目录归本次 Run 的 Context，服务按需发现一次后在运行内复用，新 Run 重新发现；每次出站复查当前用户、配置、工具和连接。 配置、协议、授权事务与个人 HTTP 适配分属对应模块，具体链路和适配边界见 [MCP 授权与运行身份](docs/mechanisms/mcp.md)。
 
-`modules/extensions/web` 拥有网络搜索、网页抓取与供应商适配；工具和管理员测试复用同一服务，每次调用读取当前有效配置，未配置的能力不进入运行工具集合。凭据与默认供应商复用 system 的持久设置和脱敏边界。
+`modules/extensions/web` 解析网页供应商配置和修订，校验搜索与抓取能力。助理与普通智能体使用相同的供应商选择规则。单次请求失败会返回工具错误，后续请求仍按当前配置执行。凭据由 system 的配置边界管理。
+
+`modules/extensions/triggers/github_inbox.py` 为部署方轮询仓库、转换收件事件并推进游标。`github_watch.py` 负责本人明确托付的[公开条目跟进](docs/mechanisms/session-wakeups.md#跟进公开-github-条目)，解释状态和限流。两者与个人计划脚本分别维护授权和进度。
 
 `modules/extensions/plugins` 拥有显式部署注册和受限 `YuxiPlugin` 接口。每个代码插件在该目录的直接子目录中交付 `plugin.py` 与 `skills/`，`registry.py` 的显式元组拥有部署集合和顺序。插件用入口 Skill 包交付私有内容，声明专属工具和 MCP 连接，也可引用已有共享 Skill 和普通 MCP。MCP 目录从注册插件收集专属连接，Agent 仅通过所属插件激活这些连接；通用工具由智能体直接选择；一个启用插件对应一个普通业务对象及平台 `PluginMiddleware` 适配器。适配器只调用模型和工具包装钩子；平台拥有激活判定、图节点及 checkpoint 字段，构图固定顺序。只有说明的图像功能使用普通 Skill。历史 Skill 依赖通过排空执行后的离线升级迁移，运行进程不自动转换用户配置。
+
+个人助理由 `modules/assistant/services/profile.py` 登记本人、私有智能体、Project 和固定主会话。网页和配对私聊共用主会话，沿用 Input、Turn、Run、配置快照和串行调度。具体工作由普通智能体在独立根会话执行。[助理运行入口](docs/mechanisms/agent-runtime.md#助理怎样区分请求和后台工作)按可信来源准备本批输入。新 Turn 加载近期对话，工作文件按需读取，同一 Turn 恢复沿用 checkpoint。
+
+[事件收件箱](docs/mechanisms/assistant-inbox.md)保存原件。站内信直接展示，本人私聊和外部通知按来源进入队列。主对话由服务端合并收件和公开消息。助理通过 `send` 答复本人，`modules/assistant/services/delivery.py` 核对授权和去向，与正式工具消息在同一事务登记 Outbox。渠道协议和适配器归 `modules/channels`。设计取舍见[个人助理的执行与交付](docs/develop-guides/decisions/implemented/2026-12-25-assistant-simplification.md)，启用方式见[部署说明](docs/advanced/deployment.md#可选启用-assistant)。
+
+[事项和工作决定](docs/mechanisms/assistant-memory.md)以本人 Workspace 的 Markdown 原文为准。每日整理、晨报和指定时间的提醒都由[普通定时任务](docs/mechanisms/agent-runtime.md#用户定时-agent)执行。等待委派回报、输入终态或 GitHub 条件的跟进由[会话唤醒](docs/mechanisms/session-wakeups.md)处理。
 
 `modules/extensions/skills` 按共享索引、个人来源、草稿、文件编辑和投影组织用例。共享编辑通过文件修订值拒绝过期保存，读取、运行快照与投影复制持有共享行锁；授权变更按共享行锁、用户投影锁的顺序提交并刷新投影。个人 Skill 文件由 `personal.py` 在 UserWorkspace 边界访问。
 

@@ -295,9 +295,25 @@ async def _is_cancel_requested(run_id: str) -> bool:
 
 
 async def _confirmed_user_cancel(run_id: str) -> bool:
-    """只把 PostgreSQL 中的 cancel_requested 视为用户取消事实。"""
+    """整树停止先于逐成员取消提交。写入事务退出后补做本轮取消，仍以 Run 持久状态为准。"""
+    from yuxi.modules.agents.repositories.cooperation import CooperationRepository
+    from yuxi.modules.agents.scope import ActorScope
+    from yuxi.modules.agents.services.turns import cancel_turn
 
     try:
+        async with pg_manager.get_async_session_context() as db:
+            run = await AgentRunRepository(db).get_run(run_id)
+            if run is None or run.status != "running":
+                return bool(run and run.status == "cancel_requested")
+            if not await CooperationRepository(db).is_tree_stopped(run.runtime_scope_id):
+                return False
+            await cancel_turn(
+                db=db,
+                scope=ActorScope(uid=run.uid, app_id=run.app_id),
+                thread_id=run.thread_id,
+                turn_id=run.turn_id,
+                idempotency_key=f"tree-stop:{run.turn_id}",
+            )
         return await _is_cancel_requested(run_id)
     except Exception:
         logger.opt(exception=True).error(f"Failed to confirm durable AgentRun cancellation: run={run_id}")
@@ -368,13 +384,14 @@ async def _settle_uncommitted_run(
         await flush_writer_best_effort(writer)
     run = await _get_run(run_id)
     token_usage = {"available": False}
-    if thread_id and current_user is not None:
+    # 尚未进入图的准备阶段没有本轮用量。读取旧 checkpoint 会拖慢取消，还可能归错轮次。
+    if current_user is not None and run is not None and (run.prepared_at or run.first_model_request_at or run.first_output_at):
         token_usage = (
             await _read_run_token_usage_from_state(
                 run_id=run_id,
                 thread_id=thread_id,
                 current_user=current_user,
-                app_id=run.app_id if run else None,
+                app_id=run.app_id,
             )
             or token_usage
         )
@@ -596,6 +613,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         first_output_observed = bool(getattr(run, "first_output_at", None))
         async with pg_manager.get_async_session_context() as db:
             stream = stream_agent_execution(
+                run=run,
                 thread_id=thread_id,
                 meta=meta,
                 current_user=user,
@@ -632,8 +650,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
                             )
                         continue
                     await writer.flush()
-                    if event.status != "failed" and event.checkpoint is None:
-                        raise RuntimeError("执行结果缺少最终 checkpoint")
                     if not event.committed:
                         if event.status != "failed":
                             raise RuntimeError(f"执行结果缺少 PostgreSQL {event.status} 终态")

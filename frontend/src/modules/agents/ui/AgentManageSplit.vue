@@ -72,9 +72,12 @@ defineProps({
     background-color 120ms ease,
     border-color 120ms ease;
 
-  &:hover:not(:disabled),
+  &:hover:not(:disabled) {
+    background: var(--gray-50);
+  }
+
   &[aria-current='true'] {
-    border-color: var(--gray-150);
+    border-color: var(--gray-300);
     background: var(--gray-0);
   }
 

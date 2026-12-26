@@ -245,7 +245,7 @@ export function buildMessageDebugEntries(messages) {
       return {
         ...common,
         role: 'human',
-        roleLabel: 'User',
+        roleLabel: { wakeup: '内部唤醒', inbox: '收件事件' }[message.input_origin?.kind] || 'User',
         summary: summarizeContent(message.content, 200) || '[用户输入/附件]'
       }
     }

@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import uuid
+from contextlib import AsyncExitStack
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -42,6 +43,7 @@ async def register_replay_provider(
     *,
     base_url: str | None = None,
     provider_id: str = "ci-replay",
+    cleanup: AsyncExitStack | None = None,
 ) -> bool:
     """注册确定性模型重放服务并返回当前测试是否创建了供应商。"""
     response = await client.post(
@@ -63,9 +65,17 @@ async def register_replay_provider(
     ), response.text
 
     if response.status_code == 200:
+        if cleanup is not None:
+            cleanup.push_async_callback(delete_test_resource, client, headers, f"/api/system/model-providers/{provider_id}")
         await wait_model_provider_cache()
         return True
     return False
+
+
+async def delete_test_resource(client: httpx.AsyncClient, headers: dict, path: str) -> None:
+    """删除当前用例创建的资源，已删除也视为清理完成。"""
+    response = await client.delete(path, headers=headers)
+    assert response.status_code in {200, 404}, response.text
 
 
 async def create_lifecycle_agent(
@@ -134,13 +144,21 @@ async def create_lifecycle_agent(
     return slug
 
 
-async def wait_for_terminal_turn(client: httpx.AsyncClient, headers: dict, thread_id: str, turn_id: str, *, timeout: float = 30) -> dict:
+async def wait_for_terminal_turn(
+    client: httpx.AsyncClient,
+    headers: dict,
+    thread_id: str,
+    turn_id: str,
+    *,
+    timeout: float = 30,
+    session_prefix: str = "/api/v1/agents/sessions",
+) -> dict:
     """以 Public 持久 Turn 快照等待终态。"""
     last = None
     try:
         async with asyncio.timeout(timeout):
             while True:
-                response = await client.get(f"/api/v1/agents/sessions/{thread_id}/turns/{turn_id}", headers=headers)
+                response = await client.get(f"{session_prefix}/{thread_id}/turns/{turn_id}", headers=headers)
                 assert response.status_code == 200, f"Turn 查询失败: thread={thread_id}, turn={turn_id}, HTTP={response.status_code}"
                 turn = response.json()
                 assert (turn["session_id"], turn["id"]) == (thread_id, turn_id), "Turn 查询返回了其他执行的归属"
@@ -264,7 +282,14 @@ async def cleanup_uploaded_chat_attachment(uid: str, file_id: str) -> None:
         pass
 
 
-async def wait_for_consumed_input(client: httpx.AsyncClient, headers: dict, receipt: dict, *, timeout: float = 60) -> dict:
+async def wait_for_consumed_input(
+    client: httpx.AsyncClient,
+    headers: dict,
+    receipt: dict,
+    *,
+    timeout: float = 60,
+    session_prefix: str = "/api/v1/agents/sessions",
+) -> dict:
     """校验接收回执不带执行归属，再从真实 Input 查询领取结果。"""
     assert receipt["input_id"] and receipt["turn_id"] is None and receipt["run_id"] is None, receipt
     session_id = receipt["session_id"]
@@ -272,7 +297,7 @@ async def wait_for_consumed_input(client: httpx.AsyncClient, headers: dict, rece
     try:
         async with asyncio.timeout(timeout):
             while True:
-                response = await client.get(f"/api/v1/agents/sessions/{session_id}/inputs/{receipt['input_id']}", headers=headers)
+                response = await client.get(f"{session_prefix}/{session_id}/inputs/{receipt['input_id']}", headers=headers)
                 assert response.status_code == 200, (
                     f"Input 查询失败: thread={session_id}, input={receipt['input_id']}, HTTP={response.status_code}"
                 )

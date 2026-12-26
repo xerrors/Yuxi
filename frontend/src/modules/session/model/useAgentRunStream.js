@@ -83,6 +83,8 @@ export const isCooperationCancellationEvent = (event) =>
 
 export function useAgentRunStream({
   getThreadState,
+  sessionApiFor = () => agentApi,
+  inputPolicyFor = () => ({}),
   isThreadActive = () => true,
   handlePublicEvent,
   readThreadDetail = (threadId) => agentApi.getPublicThread(threadId),
@@ -144,7 +146,10 @@ export function useAgentRunStream({
     )
       return false
     if (status !== 'requires_action' && refreshed)
-      resetThreadExecution(threadId, { preserveInputMonitors: true })
+      resetThreadExecution(threadId, {
+        preserveInputMonitors: true,
+        preserveOptimisticInputs: Boolean(inputPolicyFor(threadId).retainOptimisticUntilConversation)
+      })
     if (status === 'requires_action') onInterruptDetected?.({ threadId, turn: latestTurn || turn })
     else onTerminalDetected?.({ threadId, runId, touchedThreadIds: [...touchedThreadIds] })
     if (status === 'completed') onScrollToBottom?.(threadId)
@@ -154,7 +159,7 @@ export function useAgentRunStream({
   const reconcileTurn = async (threadId, turnId, fallbackRunId) => {
     const ts = getThreadState(threadId)
     const version = ts?.runStateVersion
-    const turn = await agentApi.getThreadTurn(threadId, turnId)
+    const turn = await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
     if (!isThreadActive(threadId)) return true
     if (!ts || getThreadState(threadId) !== ts || ts.currentTurnId !== turnId) return true
     if (ts.runStateVersion !== version) return false
@@ -217,7 +222,7 @@ export function useAgentRunStream({
         if (sawTurnEnd) return
       }
       if (controller.signal.aborted || ts.runStreamAbortController !== controller) return
-      const response = await agentApi.streamThreadEvents(threadId, afterCursor || ts.threadCursor, {
+      const response = await sessionApiFor(threadId).streamThreadEvents(threadId, afterCursor || ts.threadCursor, {
         signal: controller.signal
       })
       if (!response.ok) throw new Error(`SSE response not ok: ${response.status}`)
@@ -263,7 +268,7 @@ export function useAgentRunStream({
           const eventVersion = ts.runStateVersion
           // 已确认归属的持久取消不可再接续，当前快照不可用也能消费。
           if (data.yuxi?.run_id !== ts.activeRunId && !isCooperationCancellationEvent(data)) {
-            const turn = await agentApi.getThreadTurn(threadId, turnId)
+            const turn = await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
             if (controller.signal.aborted || ts.runStateVersion !== eventVersion) return
             ts.activeRunId = turn.yuxi.current_run_id
             if (data.yuxi?.run_id !== turn.yuxi.current_run_id) return
@@ -351,7 +356,7 @@ export function useAgentRunStream({
       onRestored?.(null)
       return true
     }
-    const turn = await agentApi.getThreadTurn(threadId, turnId)
+    const turn = await sessionApiFor(threadId).getThreadTurn(threadId, turnId)
     if (
       !isThreadActive(threadId) ||
       getThreadState(threadId) !== ts ||
@@ -398,7 +403,7 @@ export function useAgentRunStream({
     cancellationRequests.add(turnId)
     let accepted = false
     try {
-      await agentApi.cancelThreadTurn(threadId, turnId, `cancel-${turnId}`, runId)
+      await sessionApiFor(threadId).cancelThreadTurn(threadId, turnId, `cancel-${turnId}`, runId)
       accepted = true
     } catch (error) {
       handleChatError(error, 'stop')

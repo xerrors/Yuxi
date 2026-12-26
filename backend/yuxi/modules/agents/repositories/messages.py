@@ -3,15 +3,59 @@
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from yuxi.infrastructure.observability.logging import logger
+from yuxi.modules.agents.deliveries import SEND_TOOL_NAMES
 from yuxi.modules.agents.models.messages import AUDIT_MESSAGE_TYPES, MODEL_AUDIT_MESSAGE_TYPE, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.channels.models import ChannelDelivery
 from yuxi.shared.datetime import utc_now
+
+
+def published_tool_output_condition(*tool_names: str):
+    """匹配指定工具已完成且调用身份与公开输出一致的审计消息。"""
+    published = Message.extra_metadata["public_items"]["output"]
+    return and_(
+        Message.role == "tool",
+        Message.message_type == TOOL_AUDIT_MESSAGE_TYPE,
+        Message.execution_status == "completed",
+        Message.extra_metadata["tool_name"].as_string().in_(tool_names),
+        published["type"].as_string() == "function_call_output",
+        published["status"].as_string() == "completed",
+        published["call_id"].as_string() == Message.operation_id,
+    )
+
+
+def published_tool_result_json():
+    """在分页前读取公开工具结果，历史非 JSON 正文不参与结构化查询。"""
+    raw = Message.extra_metadata["public_items"]["output"]["output"].as_string()
+    return case((func.pg_input_is_valid(raw, "jsonb"), cast(raw, JSONB)), else_=None)
+
+
+def has_channel_delivery():
+    """匹配已登记渠道交付的同一条消息。"""
+    return select(ChannelDelivery.message_id).where(ChannelDelivery.message_id == Message.id).correlate(Message).exists()
+
+
+def published_send_condition():
+    """匹配 send 工具产生的已公开交付。"""
+    return and_(
+        published_tool_output_condition(*SEND_TOOL_NAMES),
+        or_(Message.extra_metadata["tool_name"].as_string() == "send_to_user", has_channel_delivery()),
+    )
+
+
+def published_send_file_condition():
+    """匹配包含本地工作区文件的已公开 send 结果。"""
+    return and_(
+        published_send_condition(),
+        func.jsonb_path_exists(published_tool_result_json(), cast("$.parts[*].path", JSONPATH)),
+    )
 
 
 def state_proven_model_tool_call_condition():
@@ -33,13 +77,17 @@ ACTIVITY_MESSAGE_ROLES = ("user", "assistant", "tool")
 
 def message_search_conditions(query: str):
     """按用户/助手角色和可见消息类型构造转义搜索条件。"""
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    pattern = f"%{escaped}%"
     return [
         Message.role.in_(MESSAGE_SEARCH_ROLES),
         or_(Message.message_type.is_(None), Message.message_type.notin_(MESSAGE_SEARCH_EXCLUDED_TYPES)),
-        Message.content.ilike(pattern, escape="\\"),
+        message_content_search_condition(query),
     ]
+
+
+def message_content_search_condition(query: str, content=Message.content):
+    """普通消息与历史投影共用转义规则，关键词不能扩大为通配查询。"""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return content.ilike(f"%{escaped}%", escape="\\")
 
 
 class MessageRepository:

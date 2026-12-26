@@ -10,12 +10,14 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import CroniterBadDateError, CroniterError, croniter
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import build_chat_input_message
+from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
@@ -32,7 +34,12 @@ from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.background_jobs.dispatch import BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS, dispatch_job, register_job_in_session
 from yuxi.modules.identity.models import User
 from yuxi.modules.sandbox.timeouts import SCHEDULE_CHECK
-from yuxi.modules.schedules.models import SCHEDULE_TARGETS, ScheduledAgentJob, ScheduledAgentRun, scheduled_execution_status
+from yuxi.modules.schedules.models import (
+    SCHEDULE_TARGETS,
+    ScheduledAgentJob,
+    ScheduledAgentRun,
+    scheduled_execution_status,
+)
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
 from yuxi.modules.schedules.script_checks import read_check_script
 from yuxi.modules.workspace.paths import normalize_workdir_path
@@ -200,11 +207,40 @@ async def _create_run_record(
     return await repo.add_run(record)
 
 
+def _job_details(job: ScheduledAgentJob, extra: dict) -> dict:
+    """生成通用计划摘要，再合并执行后端的可选展示字段。"""
+    data = job.to_dict()
+    data.setdefault("is_assistant", False)
+    data.setdefault("agent_name", None)
+    if extra:
+        data.update(extra)
+    return data
+
+
+async def _backend_job_details(db: AsyncSession, user: User, job: ScheduledAgentJob, agent=None) -> dict:
+    """让任务所属后端提供专属摘要，调度域不识别具体后端名称。"""
+    agent = agent or await db.scalar(select(Agent).where(Agent.slug == job.agent_slug))
+    if agent is None:
+        return {}
+    try:
+        backend = get_agent_backend(agent.backend_id)
+    except AgentBackendNotFoundError:
+        return {}
+    return await backend.schedule_job_details(db=db, user=user, agent_item=agent, job=job)
+
+
+async def _job_details_for_user(db: AsyncSession, user: User, job: ScheduledAgentJob) -> dict:
+    """装配用户可见的计划摘要。"""
+    return _job_details(job, await _backend_job_details(db, user, job))
+
+
 async def list_scheduled_jobs(*, user: User, db: AsyncSession) -> dict:
     """列出当前用户自己的定时任务。"""
     repo = ScheduledAgentRepository(db)
     jobs = await repo.list_jobs_with_check_state(str(user.uid))
-    return {"jobs": [{**job.to_dict(), "pending_automatic_check": pending} for job, pending in jobs]}
+    agents = {agent.slug: agent for agent in await db.scalars(select(Agent).where(Agent.slug.in_({job.agent_slug for job, _ in jobs})))}
+    details = {job.id: _job_details(job, await _backend_job_details(db, user, job, agents.get(job.agent_slug))) for job, _ in jobs}
+    return {"jobs": [{**details[job.id], "pending_automatic_check": pending} for job, pending in jobs]}
 
 
 async def list_scheduled_job_history(
@@ -246,7 +282,13 @@ def _execution_to_dict(scheduled_run, input_item, turn, run) -> dict:
     return data
 
 
-async def create_scheduled_job(*, user: User, db: AsyncSession, data: dict, agent_session: Session | None = None) -> dict:
+async def create_scheduled_job(
+    *,
+    user: User,
+    db: AsyncSession,
+    data: dict,
+    agent_session: Session | None = None,
+) -> dict:
     """按稳定请求 ID 幂等创建用户定时任务。"""
     repo = ScheduledAgentRepository(db)
     uid = str(user.uid)
@@ -306,7 +348,7 @@ async def create_scheduled_job(*, user: User, db: AsyncSession, data: dict, agen
     if existing is not None:
         if existing.creation_intent_hash != intent_hash:
             raise StateConflictError("request_id 已用于其他定时任务创建意图")
-        return existing.to_dict()
+        return await _job_details_for_user(db, user, existing)
 
     now = utc_now()
     if ends_at is not None and ends_at <= max(now, run_at or now):
@@ -356,7 +398,7 @@ async def create_scheduled_job(*, user: User, db: AsyncSession, data: dict, agen
         if replay.creation_intent_hash != intent_hash:
             raise StateConflictError("request_id 已用于其他定时任务创建意图")
         job = replay
-    return job.to_dict()
+    return await _job_details_for_user(db, user, job)
 
 
 async def update_scheduled_job(
@@ -451,7 +493,7 @@ async def update_scheduled_job(
     job.enabled = enabled
     job.updated_at = now
     await db.flush()
-    return job.to_dict()
+    return await _job_details_for_user(db, user, job)
 
 
 async def delete_scheduled_job(*, job_id: str, user: User, db: AsyncSession, agent_session: Session | None = None) -> bool:
@@ -521,7 +563,7 @@ async def run_scheduled_job_now(
 
 
 async def dispatch_scheduled_run(*, scheduled_run_id: str) -> dict | None:
-    """在同一事务接收 Input 并关联触发记录，提交后通知调度器。"""
+    """在同一事务接收 Input 并关联触发记录。"""
     async with pg_manager.get_async_session_context() as db:
         repo = ScheduledAgentRepository(db)
         locked = await repo.lock_occurrence(scheduled_run_id)
@@ -715,7 +757,7 @@ async def recover_scheduled_dispatches(*, limit: int = 100) -> int:
 
 
 async def _claim_due_run(*, db: AsyncSession, now: datetime) -> ScheduledAgentRun | None:
-    """在一个事务中领取到期任务、推进计划并创建触发意图。"""
+    """在计划行锁内推进排期并登记触发，提交后再派发脚本检查。"""
     repo = ScheduledAgentRepository(db)
     while job := await repo.claim_due_job(now=now):
         scheduled_for = job.next_run_at
@@ -744,7 +786,7 @@ async def _claim_due_run(*, db: AsyncSession, now: datetime) -> ScheduledAgentRu
 
 
 async def claim_and_dispatch_due_jobs(*, limit: int = 20) -> int:
-    """批量领取到期任务并提交对应 AgentRun。"""
+    """逐个领取到期计划，提交触发记录后再分发输入。"""
     count = 0
     for _ in range(max(0, limit)):
         async with pg_manager.get_async_session_context() as db:

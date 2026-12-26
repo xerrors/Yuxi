@@ -200,7 +200,9 @@ async def scenario(monkeypatch):
         elif method == "tools/call":
             assert payload["params"]["name"] in current.get("tool_names", ["my_attendance"])
             current["tool_call_count"] = current.get("tool_call_count", 0) + 1
-            result = {"content": [{"type": "text", "text": identities[authorization]}], "isError": False}
+            if current.get("tool_rpc_error"):
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32001, "message": "fixture error"}}
+            result = {"content": [{"type": "text", "text": identities[authorization]}], "isError": bool(current.get("tool_error"))}
         else:
             raise AssertionError(method)
         return {"jsonrpc": "2.0", "id": payload["id"], "result": result}
@@ -404,6 +406,20 @@ async def test_discovery_rejects_untrusted_issuer_and_missing_pkce(scenario, fie
     assert response.status_code == 502
     async with scenario["db"]() as db:
         assert await db.scalar(select(MCPOAuthAttempt)) is None
+
+
+async def test_personal_mcp_preserves_protocol_and_tool_errors(scenario):
+    """HTTP 200 的协议错误应抛出异常，工具自身的错误应原样交给调用方。"""
+    assert (await finish(scenario, await begin(scenario))).status_code == 200
+    tool = (await resolve_runtime_mcp_tools(["fixture"], uid="alice"))["fixture"][0]
+    call = {"type": "tool_call", "id": "personal-tool", "name": tool.name, "args": {}}
+    state = scenario["current"]
+    state["tool_rpc_error"] = True
+    with pytest.raises(Exception, match="fixture error"):
+        await tool.ainvoke(call)
+    state["tool_rpc_error"] = False
+    state["tool_error"] = True
+    assert (await tool.ainvoke(call)).status == "error"
 
 
 async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenario):

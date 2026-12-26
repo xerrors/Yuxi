@@ -26,6 +26,7 @@ from yuxi.modules.agents.repositories.session_commands import (
     SessionCommandRepository,
 )
 from yuxi.modules.agents.runtime import run_commands
+from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.services import run_lifecycle, runner, turns
 from yuxi.modules.agents.services.cooperation import control_tree
 from yuxi.modules.sandbox.command_result import CommandReceipt, OutputSnapshot
@@ -407,7 +408,7 @@ async def test_connection_failure_settles_run_without_replaying(sessions, connec
         yield
 
     prepared = SimpleNamespace(
-        context=SimpleNamespace(
+        context=BaseContext(
             model="test:chat",
             tool_approval_mode="default",
             runtime_scope_id=run.thread_id,

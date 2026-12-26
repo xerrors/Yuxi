@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from yuxi.api.routers.agents.assistant import router as assistant_router
 from yuxi.api.routers.agents.feedback import router as feedback_router
 from yuxi.api.routers.agents.files import router as agent_files_router
 from yuxi.api.routers.agents.management import agent_router
@@ -44,6 +45,7 @@ router.include_router(identity_provider_router)
 router.include_router(auth)  # /api/auth/* 登录、用户信息与 CLI 浏览器登录授权
 router.include_router(web_threads_router)
 router.include_router(agent_files_router)  # /api/agent/files* 与 /api/agent/images 产品预处理
+router.include_router(assistant_router)
 router.include_router(agent_router)  # /api/agent/* 智能体管理与运行态
 router.include_router(session_links_router)
 router.include_router(feedback_router)  # /api/agent/threads/* Web 用户反馈

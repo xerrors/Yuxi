@@ -7,6 +7,8 @@
     :loading="isSessionLoading"
     :processing="isProcessing"
     :reply-loading="isReplyLoading"
+    :session-mode="readOnly ? 'trace' : effectiveAssistantMode ? 'conversation' : 'agent'"
+    :class="{ 'assistant-chat-main': effectiveAssistantMode }"
     :suppress-refs="shouldSuppressRefsForApproval()"
     :mention-config="mentionConfig"
     :cooperation-view="cooperationToolView"
@@ -20,13 +22,31 @@
     @artifact-saved="handleArtifactSaved"
     @open-preview="emit('open-preview', $event, currentChatId)"
   >
+    <template v-if="effectiveAssistantMode" #empty>
+      <div class="assistant-chat-empty">
+        <slot name="assistant-empty">和助理聊聊你的想法，或告诉它你需要什么帮助。</slot>
+      </div>
+    </template>
     <template #status>
       <div class="generating-status" v-if="isReplyLoading && !isSessionLoading" role="status">
-        <div class="generating-indicator">
+        <button
+          v-if="effectiveAssistantMode"
+          type="button"
+          class="assistant-trace-trigger"
+          aria-controls="agent-file-panel"
+          :aria-label="`${replyLoadingText} 查看完整轨迹`"
+          title="查看完整轨迹"
+          @click="emit('open-main-trace')"
+        >
+          <AgentNavIcon class="assistant-busy-icon" :size="20" />
+          <span>{{ replyLoadingText }}</span>
+          <ChevronRight :size="15" aria-hidden="true" />
+        </button>
+        <div v-else class="generating-indicator">
           <span class="loading-spark" aria-hidden="true"></span>
           <span class="generating-text">{{ replyLoadingText }}</span>
           <button
-            v-if="primaryQueuedInput && !currentThreadState?.activeRunId"
+            v-if="!readOnly && primaryQueuedInput && !currentThreadState?.activeRunId"
             type="button"
             class="generating-cancel lucide-icon-btn"
             aria-label="取消这条待处理输入"
@@ -65,7 +85,7 @@
         </div>
 
         <section
-          v-if="visibleQueuedInputs.length"
+          v-if="!readOnly && !effectiveAssistantMode && visibleQueuedInputs.length"
           class="queued-request-panel"
           aria-label="排队请求"
         >
@@ -135,6 +155,9 @@
           </div>
         </section>
 
+        <p v-if="effectiveAssistantMode && currentQueueSnapshot.status === 'paused'" class="queued-request-notice" role="status">
+          后续工作已暂停。发送新消息可以继续。
+        </p>
         <slot name="before-input" />
 
         <div
@@ -182,12 +205,15 @@
               该对话已归档，只能查看历史记录，不能继续发送消息。
             </p>
             <AgentInputArea
+              v-if="!readOnly"
               ref="agentInputAreaRef"
               v-model="userInput"
               :is-loading="shouldShowStopButton"
-              :disabled="creatingDraft || !agentExecutionAvailable || currentToolApprovalVisible"
+              :disabled="draftDisabled"
               :send-button-disabled="isSendButtonDisabled"
               :send-label="cooperationWaiting ? '发送给当前任务' : ''"
+              :compact="effectiveAssistantMode"
+              :placeholder="effectiveAssistantMode ? '向助理发送消息，@ 引用资源' : undefined"
               :mention="mentionConfig"
               :thread-id="currentChatId"
               :show-extra="showStartScreen"
@@ -212,6 +238,7 @@
                   :is-creating-thread="threadCreationInFlight"
                 ></slot>
                 <ToolApprovalModeSelector
+                  v-if="!effectiveAssistantMode"
                   upward
                   :model-value="currentToolApprovalMode"
                   :saving="currentThreadState?.approvalModeSaving"
@@ -220,7 +247,7 @@
               </template>
               <template #actions-right-extra>
                 <button
-                  v-if="canSubmitAlternative"
+                  v-if="!effectiveAssistantMode && canSubmitAlternative"
                   type="button"
                   class="direct-steer-button"
                   :title="cooperationWaiting ? '当前任务结束后处理这条消息' : '当前步骤结束后优先执行这条消息'"
@@ -230,7 +257,7 @@
                   {{ cooperationWaiting ? '排队' : '引导' }}
                 </button>
                 <slot name="context-usage" />
-                <div class="input-model-selector">
+                <div v-if="!effectiveAssistantMode" class="input-model-selector">
                   <ModelSelectorComponent
                     upward
                     :model_spec="currentModelSpec"
@@ -253,7 +280,7 @@
           @added="handleTmpAttachmentsAdded"
         />
 
-        <div class="bottom-actions" v-if="!showStartScreen">
+        <div class="bottom-actions" v-if="!showStartScreen && !effectiveAssistantMode">
           <p class="note">当前智能体：{{ currentThreadAgentName }}；请注意辨别内容的可靠性</p>
         </div>
       </div>
@@ -264,7 +291,7 @@
 <script setup>
 import { computed, nextTick, onDeactivated, onUnmounted, provide, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import { ArrowUpFromLine, CornerDownRight, Play, Trash2, X } from '@lucide/vue'
+import { ArrowUpFromLine, ChevronRight, CornerDownRight, Play, Trash2, X } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import { agentApi, threadApi } from '@/apis'
 import { resolveApiErrorMessage } from '@/apis/base'
@@ -277,6 +304,7 @@ import ProjectSelectionSection from '@/modules/projects/ui/ProjectSelectionSecti
 import { useConfigStore } from '@/modules/settings'
 import { handleChatError, handleValidationError } from '@/shared/lib/errorHandler'
 import { createSingleFlight } from '@/shared/lib/singleFlight'
+import AgentNavIcon from '@/shared/ui/AgentNavIcon.vue'
 import { useSessionAgentAvailability } from '../model/sessionAgentAvailability'
 import {
   DRAFT_THREAD_ID,
@@ -292,6 +320,7 @@ import { useThreadTurnAction } from '../model/useThreadTurnAction'
 import { useAgentMentionConfig } from '../model/useAgentMentionConfig'
 import { useSessionMentionResources } from '../model/useSessionMentionResources'
 import { collectCooperationContext } from '../model/cooperationToolView'
+import { visibleQueueInputs } from '../model/assistantMessages'
 import { createThreadForContext } from '../model/threadCreation'
 import {
   isRunInterruptedConflict,
@@ -315,16 +344,20 @@ const props = defineProps({
   agentId: { type: String, default: '' },
   initialProjectId: { type: String, default: '' },
   isNewSession: { type: Boolean, default: false },
-  sendDisabled: { type: Boolean, default: false }
+  sendDisabled: { type: Boolean, default: false },
+  assistantMode: { type: Boolean, default: false },
+  readOnly: { type: Boolean, default: false }
 })
 const emit = defineEmits([
   'thread-change',
   'open-session',
+  'open-main-trace',
   'open-refs',
   'open-preview',
   'open-tree',
   'terminal',
-  'artifact-saved'
+  'artifact-saved',
+  'status-change'
 ])
 const agentStore = useAgentStore()
 const chatThreadsStore = useChatThreadsStore()
@@ -339,7 +372,9 @@ const showStartScreen = computed(
   () => props.isNewSession && !currentChatId.value && !creatingDraft.value
 )
 const workspaceActive = computed(() => props.active && userStore.isLoggedIn)
-const isLoadingMessages = computed(() => Boolean(currentThreadState.value?.readingLoading))
+const isLoadingMessages = computed(() => Boolean(
+  effectiveAssistantMode.value ? currentThreadState.value?.conversationReading : currentThreadState.value?.readingLoading
+))
 const sessionRuntime = useSessionRuntimeStore()
 const {
   getThreadState,
@@ -422,6 +457,9 @@ const currentAgentId = computed(() => {
   return props.agentId || selectedAgentId.value
 })
 
+// 主会话显式打开的只读轨迹沿用普通阅读器。
+const effectiveAssistantMode = computed(() => !props.readOnly && props.assistantMode)
+
 const workdirUnavailableMessage = '该对话的工作目录已不存在或不可访问，只能查看历史记录。'
 const {
   status: sessionAgentStatus,
@@ -430,7 +468,7 @@ const {
 } = useSessionAgentAvailability(
   currentChatId,
   authToken,
-  (agentId) => agentStore.fetchAgentDetail(agentId, true, { notify: false }),
+  agentId => agentStore.fetchAgentDetail(agentId, true, { notify: false }),
   agentApi.checkThreadWorkdir
 )
 const threadWorkdirUnavailable = computed(() => sessionAgentStatus.value === 'workdir-unavailable')
@@ -445,7 +483,7 @@ const agentExecutionAvailable = computed(
       : Boolean(props.isNewSession && currentAgent.value?.can_run !== false && currentAgent.value))
 )
 const isSessionLoading = computed(
-  () => creatingDraft.value || (!currentThreadState.value?.historyLoaded && isLoadingMessages.value)
+  () => creatingDraft.value || (!(effectiveAssistantMode.value ? currentThreadState.value?.conversationLoaded : currentThreadState.value?.historyLoaded) && isLoadingMessages.value)
 )
 
 const currentAgentName = computed(() => {
@@ -612,7 +650,7 @@ const isStreaming = computed(() => {
   const threadState = currentThreadState.value
   return threadState ? threadState.isStreaming : false
 })
-const currentQueuedInputs = computed(() => currentThreadState.value?.queuedInputs || [])
+const currentQueuedInputs = computed(() => visibleQueueInputs(currentThreadState.value, effectiveAssistantMode.value))
 const currentQueueSnapshot = computed(
   () => currentThreadState.value?.queueSnapshot || IDLE_QUEUE_SNAPSHOT
 )
@@ -643,12 +681,13 @@ const hasDraftContent = computed(() =>
 )
 const cooperationWaiting = computed(() => currentThreadState.value?.cooperationWaiting === true)
 const shouldStopInsteadOfSend = (hasDraft) =>
-  (isStreaming.value || cooperationWaiting.value) &&
+  !props.readOnly && !effectiveAssistantMode.value &&
+  (isStreaming.value || currentThreadState.value?.cooperationWaiting) &&
   (!agentExecutionAvailable.value || !hasDraft)
 const shouldShowStopButton = computed(() => shouldStopInsteadOfSend(hasDraftContent.value))
+const draftDisabled = computed(() => creatingDraft.value || !agentExecutionAvailable.value || currentToolApprovalVisible.value)
 const inputActionBlocked = computed(
   () =>
-    props.sendDisabled ||
     sendCooldownActive.value ||
     isLoadingMessages.value ||
     isWaitingForUserAction.value ||
@@ -664,12 +703,18 @@ const stopBlocked = computed(
     !currentThreadState.value?.currentTurnId ||
     Boolean(currentThreadState.value?.cancellationPending)
 )
-const canSubmitAlternative = computed(
+const canSteerActiveRun = computed(
   () =>
+    (!props.sendDisabled || effectiveAssistantMode.value) &&
     !inputSubmissionBlocked.value &&
     Boolean(currentThreadState.value?.activeRunId) &&
-    hasDraftContent.value &&
-    (cooperationWaiting.value || (isStreaming.value && currentThreadState.value?.activeRunSteerable === true))
+    !currentThreadState.value?.cooperationWaiting &&
+    currentThreadState.value?.activeRunSteerable === true
+)
+const canSubmitSteer = computed(() => canSteerActiveRun.value && hasDraftContent.value)
+const canSubmitAlternative = computed(() =>
+  !inputSubmissionBlocked.value && Boolean(currentThreadState.value?.activeRunId) &&
+  hasDraftContent.value && (cooperationWaiting.value || (isStreaming.value && canSteerActiveRun.value))
 )
 const canCancelQueuedInput = (input) => input?.status !== 'sending'
 const canPromoteQueuedInput = (input) =>
@@ -680,32 +725,45 @@ const canPromoteQueuedInput = (input) =>
   !isWaitingForUserAction.value &&
   !currentThreadState.value?.cancellationPending &&
   (cooperationWaiting.value || !currentThreadState.value?.activeRunId || currentThreadState.value?.activeRunSteerable === true)
+const assistantInputPending = computed(() => {
+  const state = currentThreadState.value
+  return effectiveAssistantMode.value && state?.inputQueueMonitor?.inputIds.has(state.pendingInputId) &&
+    currentQueueSnapshot.value.status !== 'paused'
+})
 const isProcessing = computed(
   () =>
     isStreaming.value ||
+    assistantInputPending.value ||
     currentThreadState.value?.cooperationWaiting ||
     currentThreadState.value?.cancellationPending ||
     (hasQueuedInputs.value && currentQueueSnapshot.value.status !== 'paused')
 )
+// 提交和消费后的运行恢复共用轨迹入口，交接期间保持一处等高的进度提示。
+const assistantSubmitting = computed(() =>
+  effectiveAssistantMode.value && pendingSends.value[currentChatId.value]?.submitting
+)
 const isReplyLoading = computed(() => {
   return (
     currentThreadState.value?.cancellationPending ||
+    assistantSubmitting.value ||
     (isProcessing.value && !isWaitingForUserAction.value)
   )
 })
 const replyLoadingText = computed(() => {
   const threadState = currentThreadState.value
   if (threadState?.cancellationPending) return '正在停止，等待任务清理完成...'
+  if (assistantSubmitting.value) return '发送中…'
   if (threadState?.cooperationWaiting) return '等待协作结果...'
   if (threadState?.contextCompressing) return '正在压缩上下文...'
   if (!isStreaming.value && hasQueuedInputs.value && !primaryQueuedInput.value)
     return `排队中（${queuedInputCount.value} 条）...`
-  return '正在生成回复...'
+  return effectiveAssistantMode.value ? '正在处理...' : '正在生成回复...'
 })
+const assistantInputBlocked = computed(() => effectiveAssistantMode.value && isProcessing.value && !canSubmitSteer.value)
 const isSendButtonDisabled = computed(
   () => shouldShowStopButton.value
     ? stopBlocked.value
-    : inputSubmissionBlocked.value || (!hasDraftContent.value && !isProcessing.value)
+    : inputSubmissionBlocked.value || (props.sendDisabled && !(effectiveAssistantMode.value && canSubmitSteer.value)) || assistantInputBlocked.value || (!hasDraftContent.value && (effectiveAssistantMode.value || !isProcessing.value))
 )
 
 const startSendCooldown = () => {
@@ -721,6 +779,23 @@ const startSendCooldown = () => {
 
 // 布局只读取视口几何；阅读锚点、滚动与分页由 ThreadTimeline 拥有。
 const timelineRef = ref(null)
+// 身份栏只展示当前会话已有的可观察状态。
+watch(
+  () => {
+    if (!currentChatId.value || isSessionLoading.value || sessionAgentStatus.value === 'loading') return '正在加载对话'
+    if (sessionAgentStatus.value === 'error' || sessionAgentStatus.value === 'unavailable') return '助理暂不可用'
+    if (currentThreadState.value?.cancellationPending) return '正在停止'
+    if (isWaitingForUserAction.value) return '等待你的回应'
+    if (assistantSubmitting.value) return '发送中'
+    if (currentThreadState.value?.cooperationWaiting) return '等待协作结果'
+    if (isStreaming.value || assistantInputPending.value) return '正在处理'
+    if (currentQueueSnapshot.value.status === 'paused') return '后续工作已暂停'
+    return '对话已就绪'
+  },
+  (status) => emit('status-change', status),
+  { immediate: true }
+)
+
 const messageInputDockRef = ref(null)
 
 onDeactivated(() => {
@@ -742,7 +817,8 @@ const fetchThreadAttachments = async (threadId) => {
   const state = peekThreadState(threadId)
   if (!state) return
   try {
-    const response = await threadApi.getThreadAttachments(threadId)
+    const resourceApi = sessionRuntime.sessionApiFor(threadId)
+    const response = await resourceApi.getThreadAttachments(threadId)
     if (!sessionRuntime.isCurrentThreadState(threadId, state)) return
     threadAttachmentsMap.value[threadId] = Array.isArray(response?.attachments)
       ? response.attachments
@@ -873,7 +949,10 @@ provide('sessionAgentConfigurableItems', configurableItems)
 async function markViewed(threadId) {
   const state = peekThreadState(threadId)
   if (!workspaceActive.value || !props.pageVisible || !state?.detail) return
-  const detail = await chatThreadsStore.markThreadViewed(threadId)
+  const detail = await chatThreadsStore.markThreadViewed(
+    threadId,
+    sessionRuntime.sessionApiFor(threadId)
+  )
   applyThreadViewed(threadId, detail, state)
 }
 
@@ -1011,6 +1090,7 @@ const sessionInput = createSessionInput({
 
 const widgetActionsDisabled = computed(
   () =>
+    props.readOnly ||
     !agentExecutionAvailable.value ||
     props.sendDisabled ||
     isLoadingMessages.value ||
@@ -1029,6 +1109,8 @@ const handleSendMessage = async ({
   fromWidget = false,
   onWidgetAccepted
 } = {}) => {
+  if (props.readOnly) return false
+  if (effectiveAssistantMode.value) mode = 'steer'
   const original = pendingSends.value[currentChatId.value]
   if ((original && !retry) || (retry && !original)) return false
   const text = original?.text ?? submittedText ?? userInput.value.trim()
@@ -1036,7 +1118,8 @@ const handleSendMessage = async ({
     (!text && !images.length && !original?.images.length) ||
     !agentExecutionAvailable.value ||
     sendCooldownActive.value ||
-    props.sendDisabled ||
+    (props.sendDisabled && (!effectiveAssistantMode.value || (!retry && !canSubmitSteer.value))) ||
+    (!retry && assistantInputBlocked.value) ||
     currentThreadState.value?.approvalModeSaving ||
     isLoadingMessages.value ||
     isWaitingForUserAction.value
@@ -1055,8 +1138,8 @@ const handleSendMessage = async ({
       ? []
       : currentPendingThreadAttachments.value.map((file) => ({ ...file })),
     // 只发送用户选择的覆盖值，默认模型由会话快照决定。
-    modelSpec: selectedModelByThread[threadId || DRAFT_MODEL_KEY],
-    toolApprovalMode: currentToolApprovalMode.value,
+    modelSpec: effectiveAssistantMode.value ? null : selectedModelByThread[threadId || DRAFT_MODEL_KEY],
+    toolApprovalMode: effectiveAssistantMode.value ? null : currentToolApprovalMode.value,
     mode
   }
   if (!threadId) {
@@ -1135,8 +1218,18 @@ const handleSendOrStop = async (payload) => {
 
 defineExpose({
   threadId: currentChatId,
+  assistantMode: effectiveAssistantMode,
   timelineElement: computed(() => timelineRef.value?.element || null),
   inputDock: messageInputDockRef,
+  draftLoading: computed(() => sessionAgentStatus.value === 'loading'),
+  appendDraftText(text) {
+    if (draftDisabled.value || (props.sendDisabled && !canSteerActiveRun.value) || !agentInputAreaRef.value) return false
+    userInput.value = [userInput.value, text].filter(Boolean).join('\n')
+    void nextTick(() => agentInputAreaRef.value?.focus())
+    return true
+  },
+  referenceTask: computed(() => effectiveAssistantMode.value && !draftDisabled.value && (!props.sendDisabled || canSteerActiveRun.value)
+    ? agentInputAreaRef.value?.appendSessionReference : null),
   attachments: currentThreadAttachments,
   compressionDisabled: computed(
     () =>
@@ -1202,6 +1295,95 @@ watch(currentChatId, (threadId, oldThreadId) => {
 </script>
 
 <style lang="less" scoped>
+.assistant-chat-empty {
+  margin: auto;
+  padding: 40px 24px;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+.assistant-chat-main > .bottom { padding: 8px 24px 16px; background: var(--bg-page); }
+.assistant-chat-main > .bottom > .message-input-wrapper { max-width: 720px; }
+.assistant-chat-main > :deep(.chat-box) {
+  max-width: 768px;
+  padding: 16px 24px 20px;
+
+  > .group-box {
+    gap: 12px;
+  }
+
+  > .group-box + .group-box {
+    margin-top: 20px;
+  }
+
+  .message-group-time {
+    margin: 0;
+    color: var(--gray-600);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    line-height: 18px;
+
+    &:not(:first-child) { margin-top: 8px; }
+  }
+
+  .message-box.human,
+  .message-box.ai {
+    width: fit-content;
+    margin: 0;
+    padding: 10px 16px;
+    border-radius: 14px;
+  }
+
+  .message-box.human {
+    max-width: 80%;
+    border-top-right-radius: 4px;
+    line-height: 1.65;
+  }
+
+  .message-box.ai {
+    align-self: flex-start;
+    max-width: 88%;
+    border-top-left-radius: 4px;
+    background: var(--gray-50);
+    color: var(--color-text);
+  }
+
+  .message-md,
+  .answer-text-fallback {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.75;
+  }
+
+  .message-md > div {
+    > :is(p, ul, ol) { margin-block: 0 8px; }
+
+    > table {
+      display: block;
+      overflow-x: auto;
+      margin-block: 12px;
+      font-size: 13px;
+      line-height: 1.6;
+      word-break: normal;
+
+      th, td {
+        padding: 8px 12px;
+        vertical-align: top;
+
+        &:first-child { padding-left: 0; }
+        &:last-child { padding-right: 0; }
+      }
+
+      th,
+      &:has(th:nth-child(4)) td {
+        white-space: nowrap;
+      }
+    }
+
+    > :last-child { margin-bottom: 0; }
+    > :first-child { margin-top: 0; }
+  }
+}
+
 .agent-availability-notice {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -1596,6 +1778,54 @@ watch(currentChatId, (threadId, oldThreadId) => {
   display: flex;
   justify-content: flex-start;
   padding: 1rem 0;
+}
+
+.assistant-trace-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: -5px 0;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  line-height: 22px;
+  cursor: pointer;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transition: background-color 140ms ease, color 140ms ease, opacity 120ms ease-out 180ms;
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  &:hover,
+  &:focus-visible {
+    background: var(--main-30);
+    color: var(--main-color);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--main-color);
+    outline-offset: 2px;
+  }
+}
+
+.assistant-busy-icon {
+  color: var(--main-color);
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: assistant-look-up 2.8s ease-in-out 350ms infinite;
+  }
+}
+
+@keyframes assistant-look-up {
+  0%, 55%, 100% { transform: rotate(0); }
+  22% { transform: rotate(-6deg); }
+  38% { transform: rotate(3deg); }
 }
 
 .generating-indicator {

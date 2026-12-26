@@ -21,6 +21,7 @@ from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
+from yuxi.modules.agents.runtime.context import BaseContext
 from yuxi.modules.agents.services import inputs, runner, runs, scheduler, threads, turns
 from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.shared.errors import ResourceNotFoundError
@@ -480,7 +481,7 @@ async def test_arq_interruption_persists_failed_turn(sessions, isolated_queue, m
             closed.set()
 
     prepared = SimpleNamespace(
-        context=SimpleNamespace(
+        context=BaseContext(
             model="test:chat",
             tool_approval_mode="default",
             runtime_scope_id="input-thread",

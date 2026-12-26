@@ -15,6 +15,7 @@ from sqlalchemy.pool import NullPool
 
 import yuxi.modules.schedules.service as service
 from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
+from test.integration.services.agent_input_fixtures import sessions as sessions
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.definitions import Agent
@@ -29,6 +30,7 @@ from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.services import scheduler
 from yuxi.modules.agents.services.inputs import accept_message, create_thread
+from yuxi.modules.assistant.services.profile import create_assistant, update_assistant
 from yuxi.modules.identity.models import Department, User
 from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.schedules.repository import ScheduledAgentRepository
@@ -38,7 +40,74 @@ from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.integration, pytest.mark.self_managed_resources]
-pytest_plugins = ["test.integration.services.agent_input_fixtures"]
+
+
+@pytest.mark.asyncio
+async def test_assistant_schedule_uses_main_thread_and_current_model(sessions, enabled_assistant):
+    """普通计划按需绑定助理主会话，改选模型后实际运行使用新配置。"""
+    async with sessions() as db:
+        owner = await db.scalar(select(User).where(User.uid == SCOPE.uid))
+        department = Department(name="计划测试部门")
+        db.add(department)
+        await db.flush()
+        owner.department_id = department.id
+        profile = (await create_assistant(db, user=owner, name="助手", avatar=None))["assistant"]
+        await update_assistant(db, user=owner, updates={"config_json": {"context": {"model": "test:previous"}}})
+        await service.create_scheduled_job(
+            db=db,
+            user=owner,
+            agent_session=await db.scalar(select(Session).where(Session.thread_id == profile["thread_id"])),
+            data={
+                "request_id": "assistant-schedule",
+                "target": "this_session",
+                "project_id": profile["project_id"],
+                "agent_slug": profile["agent_id"],
+                "name": "按需日报",
+                "prompt": "整理日报",
+                "cron_expression": "0 8 * * *",
+                "timezone": "Asia/Shanghai",
+            },
+        )
+        jobs = (await service.list_scheduled_jobs(user=owner, db=db))["jobs"]
+        assert all(job["is_assistant"] and job["agent_name"] == "助手" and job["tool_approval_mode"] == "always_trust" for job in jobs)
+        due = await db.scalar(select(func.min(ScheduledAgentJob.next_run_at)))
+        occurrence = await _claim_due_run(db=db, now=due)
+        assert occurrence.model_spec is None
+        await update_assistant(db, user=owner, updates={"config_json": {"context": {"model": "test:current"}}})
+
+    summary = await service.dispatch_scheduled_run(scheduled_run_id=occurrence.id)
+    async with sessions() as db:
+        item = await db.get(AgentInput, summary["input_id"])
+        run = await db.get(AgentRun, item.consumed_run_id)
+        assert summary["run_id"] == run.id
+        for entry in (item, run):
+            assert (entry.uid, entry.thread_id, entry.source) == (owner.uid, profile["thread_id"], "scheduled_agent")
+            assert entry.origin_metadata["scheduled_run_id"] == occurrence.id
+            assert entry.input_payload["context_snapshot"]["model"] == "test:current"
+            assert entry.input_payload["context_snapshot"]["tool_approval_mode"] == "always_trust"
+
+        # 助理的固定审批不会随计划转给普通智能体。
+        data = dict(
+            request_id="approval-binding",
+            name="检查",
+            prompt="复核",
+            cron_expression="0 9 * * *",
+            timezone="UTC",
+            agent_slug=profile["agent_id"],
+        )
+        created = await service.create_scheduled_job(db=db, user=owner, data=data)
+        assert created["is_assistant"] and created["tool_approval_mode"] == "always_trust"
+        edited = await service.update_scheduled_job(job_id=created["id"], user=owner, db=db, data={"tool_approval_mode": "default"})
+        assert edited["tool_approval_mode"] == "always_trust"
+        rebound = await service.update_scheduled_job(job_id=created["id"], user=owner, db=db, data={"agent_slug": "main"})
+        assert not rebound["is_assistant"] and rebound["agent_name"] is None and rebound["tool_approval_mode"] == "default"
+
+        agent = await db.scalar(select(Agent).where(Agent.slug == profile["agent_id"]))
+        agent.created_by, agent.name = "other", "已撤权的私有定义"
+        await db.commit()
+        listed = (await service.list_scheduled_jobs(user=owner, db=db))["jobs"]
+        assert {job["id"] for job in listed if job["is_assistant"]} == {job["id"] for job in jobs}
+        assert all(job["agent_name"] is None for job in listed)
 
 
 @pytest.mark.asyncio

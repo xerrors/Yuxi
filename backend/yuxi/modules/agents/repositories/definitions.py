@@ -110,14 +110,22 @@ class AgentRepository:
         self.db.add(agent)
         return agent, True
 
-    async def list_visible(self, *, user: User) -> list[Agent]:
-        """列出当前用户可见的智能体配置。"""
+    async def list_directory_agents(self, *, user: User) -> list[Agent]:
+        """按后端可见性和权限列出 Agent 目录。"""
         visibility_user = await self._visibility_user(user)
         if visibility_user is None:
             return []
-        stmt = select(Agent)
-        result = await self.db.execute(stmt.order_by(Agent.is_default.desc(), Agent.id.asc()))
-        agents = list(result.scalars().all())
+        from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
+
+        result = await self.db.execute(select(Agent).order_by(Agent.is_default.desc(), Agent.id.asc()))
+        agents = []
+        for agent in result.scalars():
+            try:
+                backend = get_agent_backend(agent.backend_id)
+            except AgentBackendNotFoundError:
+                continue
+            if backend.visible_in_directory:
+                agents.append(agent)
         if visibility_user.role == "superadmin":
             return agents
         return [
@@ -311,6 +319,14 @@ class AgentRepository:
 
         if is_builtin_agent(current):
             raise ValueError("内置智能体不能删除")
+        from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
+
+        try:
+            backend = get_agent_backend(current.backend_id)
+        except AgentBackendNotFoundError:
+            backend = None
+        if backend is not None and backend.system_managed:
+            raise ValueError("系统托管智能体不能通过通用接口删除")
 
         # Thread 是接收与调度的先行锁；按共同顺序锁定，随后读取持久工作事实。
         result = await self.db.execute(

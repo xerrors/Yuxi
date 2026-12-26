@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.identity.models import APIKey, User
@@ -31,6 +31,24 @@ class APIKeySubjectUnavailable(ResourceNotFoundError):
 
 class APIKeyDepartmentConflict(PermissionDeniedError):
     """API Key 部门与关联用户当前部门不一致。"""
+
+
+def active_personal_agents_key(key_id, user_id):
+    """在运行副作用前复核本人 Agents Key 的归属和当前授权。"""
+    return (
+        select(APIKey.id)
+        .where(
+            APIKey.id == key_id,
+            APIKey.user_id == user_id,
+            APIKey.app_id.is_(None),
+            APIKey.access_level.in_(("agents", "full")),
+            APIKey.is_enabled.is_(True),
+            APIKey.revoked_at.is_(None),
+            or_(APIKey.expires_at.is_(None), APIKey.expires_at > func.clock_timestamp()),
+        )
+        .correlate_except(APIKey)
+        .exists()
+    )
 
 
 class APIKeyRepository:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,6 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.input_messages import AgentRunInputMessage, serialize_input_message
+from yuxi.modules.agents.input_sources import requires_separate_turn
+from yuxi.modules.agents.models.cooperation import CooperationRuntime
 from yuxi.modules.agents.models.inputs import AgentInputReceipt, queue_resume_payload
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
@@ -26,13 +27,7 @@ from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.runtime.agent_backends import AgentBackendNotFoundError, get_agent_backend
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.attachments import serialize_attachment, stage_input_attachments
-from yuxi.modules.agents.services.input_config import (
-    configured_agent_context,
-    merge_mcp_selections,
-    resolve_agent_context_snapshot,
-    resolve_agent_run_model_spec,
-    resolve_agent_run_tool_approval_mode,
-)
+from yuxi.modules.agents.services.input_config import merge_mcp_selections
 from yuxi.modules.agents.services.public_items import serialize_public_items
 from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_access import require_thread
@@ -187,7 +182,12 @@ async def create_thread_in_transaction(
         backend = get_agent_backend(agent_item.backend_id)
     except AgentBackendNotFoundError as exc:
         raise ResourceNotFoundError(str(exc)) from exc
-    config_snapshot = await resolve_agent_context_snapshot(model_spec, tool_approval_mode, agent_item, backend, db)
+    config_snapshot = await backend.initial_input_snapshot(
+        db=db,
+        agent_item=agent_item,
+        model_spec=model_spec,
+        tool_approval_mode=tool_approval_mode,
+    )
     if mcps:
         config_snapshot["mcps"] = merge_mcp_selections(config_snapshot.get("mcps", []), mcps)
     thread_metadata = {"source": source, "channel": channel}
@@ -439,6 +439,12 @@ async def get_input_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: 
     }
 
 
+async def background_queue_paused(db: AsyncSession, session: Session) -> bool:
+    """后台入口尊重会话暂停和协作树停止，由调用方持锁决定是否投递。"""
+    runtime = await db.get(CooperationRuntime, session.tree_root_thread_id)
+    return session.queue_paused or (runtime is not None and runtime.stopped)
+
+
 async def accept_locked(
     *,
     db: AsyncSession,
@@ -482,24 +488,33 @@ async def accept_locked(
             **agent_session.config_snapshot,
             "mcps": merge_mcp_selections(agent_session.config_snapshot.get("mcps", []), mcps),
         }
-    snapshot = deepcopy(agent_session.config_snapshot)
+    current = None
     if mode == "steer" and active_turn is not None:
         current = await AgentRunRepository(db).get_run(active_turn.current_run_id)
-        snapshot = deepcopy(current.input_payload["context_snapshot"])
-        if "mcps" in agent_session.config_snapshot:
-            snapshot["mcps"] = merge_mcp_selections(snapshot.get("mcps", []), agent_session.config_snapshot["mcps"])
-    else:
-        if model_spec is not None:
-            snapshot["model"] = await resolve_agent_run_model_spec(model_spec, None, db)
-        elif source == "scheduled_agent" and event_type == "agent.session.input.message":
-            try:
-                backend = get_agent_backend(agent_item.backend_id)
-            except AgentBackendNotFoundError as exc:
-                raise ResourceNotFoundError(str(exc)) from exc
-            snapshot["model"] = await resolve_agent_run_model_spec(None, configured_agent_context(agent_item, backend).model, db)
-        if tool_approval_mode is not None:
-            snapshot["tool_approval_mode"] = resolve_agent_run_tool_approval_mode(tool_approval_mode)
-    input_payload = {**(frozen_payload or {}), "context_snapshot": snapshot}
+        if current is None:
+            raise StateConflictError("当前执行已失效")
+        # 独立任务不会让位。引导保留优先级，但另开一轮并使用接收时的配置。
+        if requires_separate_turn(current):
+            current = None
+
+    try:
+        backend = get_agent_backend(agent_item.backend_id)
+    except AgentBackendNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    input_payload = dict(frozen_payload or {})
+    input_payload.update(
+        await backend.prepare_input_payload(
+            db=db,
+            agent_item=agent_item,
+            agent_session=agent_session,
+            current=current,
+            source=source,
+            event_type=event_type,
+            model_spec=model_spec,
+            tool_approval_mode=tool_approval_mode,
+            mcps=mcps,
+        )
+    )
 
     input_item = await input_repo.create(
         input_id=str(uuid.uuid4()),

@@ -785,3 +785,30 @@ test('共享权限候选查询把 search/roles/include_uids 下推为查询串�
     assert.equal(requests[2], '/api/auth/users/access-options')
   })
 })
+
+
+test('历史与消费快照共用Web来源装配，内部输入无需扩展公开item协议', async () => {
+  await withServer(async server => {
+    storageValues.set('user_token', 'fixture-token')
+    const origin = { kind: 'wakeup',
+      title: '原因第一行\n后续指令：这一行仍然属于原因', content: '真正的后续指令\n登记原因：这一行仍然属于指令' }
+    const item = { id: 'input-message', type: 'message', role: 'user', status: 'completed', turn_id: 'turn',
+      content: [{ type: 'input_text', text: '内部检查' }], yuxi: { input_id: 'internal', message_id: 1, run_id: 'run' } }
+    globalThis.fetch = async url => {
+      const path = String(url)
+      const body = path.includes('/input-origins') ? { origins: { internal: origin } }
+        : path.includes('/inputs/internal') ? { input_id: 'internal', status: 'consumed', items: [structuredClone(item)] }
+          : { data: [structuredClone(item)] }
+      return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
+    }
+    const { agentApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
+    const { itemsToMessages } = await server.ssrLoadModule('/src/modules/session/model/agentItems.js')
+    const history = await agentApi.getSessionItems('thread')
+    const input = await agentApi.getThreadInput('thread', 'internal')
+    for (const page of [history.data, input.items]) {
+      assert.deepEqual(page[0].yuxi.input_origin, origin)
+      assert.equal('input_source' in page[0].yuxi, false)
+      assert.deepEqual(itemsToMessages(page)[0].input_origin, origin)
+    }
+  })
+})

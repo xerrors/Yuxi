@@ -119,10 +119,12 @@ const oneTimeError = computed(() => {
 const nameInput = ref(null)
 const agentDropdownOpen = ref(false)
 const agentSearch = ref('')
-const selectedAgentLabel = computed(() => {
-  const agent = props.agents.find((item) => item.agent_id === form.agent_slug)
-  return agent?.name || form.agent_slug || '选择智能体'
-})
+const selectedAgent = computed(() => props.agents.find((item) => item.agent_id === form.agent_slug))
+// 助理不在普通智能体目录中，已绑定的计划以服务端返回的身份为准。
+const assistantPlan = computed(() => props.job?.agent_slug === form.agent_slug && props.job.is_assistant === true)
+const selectedAgentLabel = computed(() => assistantPlan.value
+  ? props.job?.agent_name || selectedAgent.value?.name || '助理'
+  : selectedAgent.value?.name || form.agent_slug || '选择智能体')
 const filteredAgents = computed(() => {
   const query = agentSearch.value.trim().toLocaleLowerCase()
   return props.agents.filter((agent) =>
@@ -136,6 +138,8 @@ const filteredAgents = computed(() => {
 
 /** 选择任务智能体，不改变全局对话的智能体。 */
 function selectAgent(agent) {
+  // 改用普通智能体时，不沿用助理固定的完全授权。
+  if (assistantPlan.value && form.agent_slug !== agent.agent_id) form.tool_approval_mode = 'default'
   form.agent_slug = agent.agent_id
   agentDropdownOpen.value = false
 }
@@ -410,7 +414,8 @@ function changeFrequency(frequency) {
         </div>
         <div class="setting-row">
           <span>工具审批</span>
-          <div class="setting-control">
+          <span v-if="assistantPlan" class="setting-control">完全信任（助理固定）</span>
+          <div v-else class="setting-control">
             <ToolApprovalModeSelector v-model="form.tool_approval_mode" dropdown-align="end" />
           </div>
         </div>
@@ -631,7 +636,7 @@ function changeFrequency(frequency) {
   margin-bottom: 6px;
   color: var(--gray-800);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
 
   small {
     margin-inline-start: 4px;
@@ -722,7 +727,7 @@ function changeFrequency(frequency) {
   grid-template-columns: 110px minmax(0, 1fr);
   align-items: center;
 
-  > span,
+  > span:not(.setting-control),
   > label {
     color: var(--gray-600);
     font-size: 13px;
@@ -806,6 +811,8 @@ function changeFrequency(frequency) {
 
 span.setting-control {
   padding-inline-end: var(--control-value-inset);
+  color: var(--gray-1000);
+  font-size: 13px;
 }
 
 .weekday-options {

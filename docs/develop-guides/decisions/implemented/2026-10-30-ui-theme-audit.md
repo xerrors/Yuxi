@@ -55,26 +55,25 @@ git diff --check
 ```bash
 playwright-cli -s=<session> --raw run-code --filename=frontend/test/browser/pageHeaderLayout.js
 playwright-cli -s=<session> --raw run-code --filename=frontend/test/browser/antDesignAppearance.js
-playwright-cli -s=<session> --raw run-code --filename=frontend/test/browser/settingsStyles.js
 playwright-cli -s=<session> --raw run-code --filename=frontend/test/browser/sessionSidebar.js
 ```
 
 [页头回归](https://github.com/xerrors/Yuxi/blob/main/frontend/test/browser/pageHeaderLayout.js)检查每个标签的实际边界、命中位置及末尾入口；注入旧固定布局后，同一断言拒绝重叠。[外观回归](https://github.com/xerrors/Yuxi/blob/main/frontend/test/browser/antDesignAppearance.js)检查主按钮状态对比度、输入焦点、浮层边界和静态反馈主题；恢复旧阴影或移除浮层轮廓时，同一断言拒绝不合格样式。
 
-[设置回归](https://github.com/xerrors/Yuxi/blob/main/frontend/test/browser/settingsStyles.js)覆盖 8 个分区、两种主题、三个宽度，共 48 组布局，另检查长列表、加载、空态和错误态；恢复无界弹窗后，同一边界断言拒绝视口溢出。会话侧栏回归覆盖历史、返回会话、草稿保留、菜单和主题布局。
+设置验收覆盖 8 个分区、两种主题、三个宽度，共 48 组布局，另检查长列表、加载、空态和错误态；恢复无界弹窗后，同一边界断言拒绝视口溢出。会话侧栏回归覆盖历史、返回会话、草稿保留、菜单和主题布局。
 
-逐页核对补充覆盖主入口、知识库及扩展详情、公开认证与错误页、评估详情：主入口 90 组、已有资源详情 36 组、公开页面 18 组、合成评估详情 6 组均未发现页面横向溢出。真实环境缺少评估基准数据，因此评估详情及空结果界面由合成数据验证，不代表真实评估任务链路通过。截图关闭动画以避免过渡帧误判；本地截图是辅助证据，回归断言由上述源码维护。
+逐页核对补充覆盖主入口、知识库及扩展详情、公开认证与错误页、评估详情：主入口 90 组、已有资源详情 36 组、公开页面 18 组、合成评估详情 6 组均未发现页面横向溢出。真实环境缺少评估基准数据，因此评估详情及空结果界面由合成数据验证，不代表真实评估任务链路通过。截图关闭动画以避免过渡帧误判。设置布局由页面验收核对。
 
 ### 页面内状态验证
 
 主入口数量包含 query 标签视图，不等于独立页面组件数量；跨主题、宽度重复运行不能计为新增页面。主入口截图及溢出检查不构成页面内部全部交互的覆盖证明。
 
-`composerSurfaces.js` 在占位提示修复前以“空输入框占位文字对比不足”失败，修复后明暗主题、普通及聚焦状态的同一对比度断言通过。`benchmarkModalLayout.js` 验证两种主题和三个宽度下的表单内部滚动、标题及底部边界；恢复无界正文后，同一几何断言拒绝旧布局。
+聊天输入验收在占位提示修复前以“空输入框占位文字对比不足”失败，修复后明暗主题、普通及聚焦状态的同一对比度断言通过。评估表单验收验证两种主题和三个宽度下的表单内部滚动、标题及底部边界；恢复无界正文后，同一几何断言拒绝旧布局。
 
-以下浏览器回归执行通过：模型供应商卡片与两类弹窗、API 集成、检索阅读、上传队列、Markdown 预览和编辑、定时任务历史与统计空态、审批失败恢复。对应现有脚本为 `modelProviderCards.js`、`apiIntegrationSurfaces.js`、`knowledgeQueryReading.js`、`knowledgeUploadQueue.js`、`markdownPreviewLayout.js`、`knowledgeMarkdownEditing.js`、`observabilityViews.js`、`sessionApprovalFailure.js`。固定预览端口的脚本使用本地副本指向独立 Vite；编辑测试的原生刷新确认使 CLI 提前返回后，从页面的 `window.markdownUi.verification` 回读最终结果。检索阅读脚本等待动画完成时忽略动画被正常取消产生的拒绝，后续颜色、布局和下载断言仍必须通过。
+以下浏览器回归执行通过：模型供应商卡片与两类弹窗、API 集成、检索阅读、上传队列、Markdown 预览和编辑、定时任务历史与统计空态、审批失败恢复。其余脚本包括 `modelProviderCards.js`、`knowledgeQueryReading.js`、`knowledgeUploadQueue.js`、`markdownPreviewLayout.js`、`knowledgeMarkdownEditing.js`、`observabilityViews.js`、`sessionApprovalFailure.js`。固定预览端口的脚本使用本地副本指向独立 Vite；编辑测试的原生刷新确认使 CLI 提前返回后，从页面的 `window.markdownUi.verification` 回读最终结果。检索阅读脚本等待动画完成时忽略动画被正常取消产生的拒绝，后续颜色、布局和下载断言仍必须通过。
 
 合成场景另检查知识库创建的类型、配置、权限步骤，评估基准上传与生成、新建评估、MCP 接入说明、新建及编辑 MCP、OAuth 高级配置、附件、反馈、Skill 安装长列表和后台失败作业，共 14 种弹窗或步骤状态，各覆盖两种主题及三个宽度。没有提交真实创建、上传、授权、安装或执行操作。正常界面的截图与 DOM 检查不能代表这些操作的后端成功路径，权限角色组合及所有数据组合也未穷举。
 
 ### 表格与分隔边界
 
-设置回归的 48 组布局同时检查业务表格表头与行分隔，真实用户菜单组件检查两条分隔线。注入透明分隔线后，同一断言拒绝缺陷。`markdownPreviewLayout.js` 在两种主题与四种宽度检查 Markdown 表格、行及单元格背景透明，注入实色行背景后同一断言拒绝缺陷。`composerSurfaces.js` 检查普通卡片保留深灰边框且没有装饰阴影。共享控件回归验证关闭状态开关的标签对比度为 7.25:1。
+设置回归的 48 组布局同时检查业务表格表头与行分隔，真实用户菜单组件检查两条分隔线。注入透明分隔线后，同一断言拒绝缺陷。`markdownPreviewLayout.js` 在两种主题与四种宽度检查 Markdown 表格、行及单元格背景透明，注入实色行背景后同一断言拒绝缺陷。聊天输入验收检查普通卡片保留深灰边框且没有装饰阴影。共享控件回归验证关闭状态开关的标签对比度为 7.25:1。

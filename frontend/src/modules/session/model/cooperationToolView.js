@@ -47,7 +47,23 @@ export const collectCooperationContext = (messages, members) => {
       }
     }
   }
-  return { sessions: sessions.concat(created), tasks }
+  // 仅当前授权目录可刷新消息上的名称，历史工具回执只用于解析工具自身。
+  const memberNames = new Map(members.map(member => [member.session_id, member.name || member.title]))
+  return { sessions: sessions.concat(created), tasks, memberNames }
+}
+
+/** 按精确会话 ID 刷新已加载的双向链接，保留消息原件及跳转的运行身份。 */
+export function withCurrentSessionNames(message, memberNames) {
+  if (!memberNames || !message) return message
+  if (message.type === 'created-session') {
+    const name = memberNames.get(message.session.id)
+    return name && name !== message.session.name ? { ...message, session: { ...message.session, name } } : message
+  }
+  const origin = message.input_origin
+  if (origin?.kind !== 'session' || !origin.target) return message
+  const name = memberNames.get(origin.target.session_id)
+  if (!name || name === origin.label) return message
+  return { ...message, input_origin: { ...origin, label: name, target: { ...origin.target, name } } }
 }
 
 /** 历史 target 可能是路径。只有明确的会话 ID 才能打开会话。 */

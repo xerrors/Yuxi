@@ -15,6 +15,7 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import AgentRunInputMessage
 from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
@@ -229,7 +230,6 @@ async def _resolve_agent_runtime(
 class RunExecutionResult:
     """交付执行结果，业务状态不通过公开事件反推。"""
 
-    checkpoint: Any
     status: str
     committed: bool = False
     error_type: str | None = None
@@ -238,6 +238,7 @@ class RunExecutionResult:
 
 async def stream_agent_execution(
     *,
+    run: AgentRun,
     thread_id: str,
     meta: dict,
     current_user,
@@ -251,12 +252,16 @@ async def stream_agent_execution(
     resume_input: Any = None,
     is_resume: bool = False,
 ) -> AsyncIterator[dict[str, Any] | RunExecutionResult]:
-    """用同一图事件循环执行 chat 和 resume，最终结果携带 checkpoint。"""
+    """在可取消事件流中准备输入、执行图并发布正式结果。"""
     meta = dict(meta or {})
     if not thread_id or not meta.get("run_id") or not meta.get("turn_id"):
         raise ValueError("执行需要已持久化的 Thread、Turn 和 Run")
     if not is_resume and not input_messages:
         raise ValueError("Run 缺少已消费的输入消息")
+
+    if (run.id, run.thread_id, run.turn_id) != (meta["run_id"], thread_id, meta["turn_id"]):
+        raise ValueError("输入准备与执行归属不一致")
+    prepared_execution.context.prepare_input(input_messages or [])
 
     langfuse_run = None
     accumulated_content = []
@@ -398,7 +403,7 @@ async def stream_agent_execution(
         langfuse_run.terminal_status = terminal_status
         for event in await adapter.finish():
             yield event
-        yield RunExecutionResult(checkpoint=final_state, status=terminal_status, committed=True)
+        yield RunExecutionResult(status=terminal_status, committed=True)
     except Exception as exc:
         async with pg_manager.get_async_session_context() as db:
             current = await AgentRunRepository(db).get_run(meta["run_id"])
@@ -427,7 +432,6 @@ async def stream_agent_execution(
             for event in await adapter.finish():
                 yield event
         yield RunExecutionResult(
-            checkpoint=None,
             status="failed",
             committed=output is not None,
             error_type="execution_error",
