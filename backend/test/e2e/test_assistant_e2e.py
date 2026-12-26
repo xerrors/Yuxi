@@ -852,6 +852,9 @@ async def test_assistant_keeps_cooperation_input_internal_and_replies_to_next_us
 
 async def test_github_pr_discussion_comment_keeps_reference_without_new_work(assistant_runtime, tmp_path):
     """参考评论保留原件，助理核实原委派后静默结束，无新任务输入。"""
+    # 独立运行本文件时也要加载部署入口，注册真实的 GitHub 收件接收端。
+    from yuxi.modules.assistant.services import github_inbox  # noqa: F401
+
     r = assistant_runtime
     thread = r["assistant"]["thread_id"]
     accepted = await submit(
