@@ -247,8 +247,11 @@ def normalize_tool_call_chunks(message: AIMessageChunk) -> None:
 
 
 class GeneralResponse:
-    def __init__(self, content):
+    """文本任务的返回值。非流式调用保留 LangChain 归一化的结束原因。"""
+
+    def __init__(self, content, *, finish_reason: str | None = None):
         self.content = content
+        self.finish_reason = finish_reason
 
 
 class LangChainChatAdapter:
@@ -265,7 +268,7 @@ class LangChainChatAdapter:
             if stream:
                 return self._stream_response(messages)
             response = await self.model.ainvoke(messages)
-            return GeneralResponse(response.text)
+            return GeneralResponse(response.text, finish_reason=response.response_metadata.get("normalized_finish_reason"))
         except Exception as e:
             err = f"Error calling model: {e}, URL: {self.base_url}, Model: {self.model_name}"
             logger.error(err)
@@ -284,7 +287,7 @@ class LangChainChatAdapter:
 
 
 def select_model(model_spec: str, **kwargs) -> LangChainChatAdapter:
-    """为图抽取、评估等文本任务装配只消费 content 的轻量适配器。"""
+    """为图谱抽取、评估等文本任务装配轻量适配器，非流式调用同时返回结束原因。"""
     if not model_spec:
         raise ValueError("model_spec 不能为空")
 

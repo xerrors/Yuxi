@@ -20,7 +20,7 @@
 
 执行分三步：从 chunk 抽取实体和关系，写入 Neo4j 和 PostgreSQL 的图谱记录，再把实体和三元组嵌入后写入 Milvus 的图向量集合。chunk 的完成状态分两阶段：结构写入后标记 `graph_structure_indexed`，向量索引完成后标记 `graph_indexed`。
 
-单个 chunk 的抽取最多尝试 3 次，间隔 2 秒和 10 秒，仍失败时记录尝试次数和错误。
+模型报告达到输出上限时，即使能从返回的正文解析出部分关系，Yuxi 也会将这次抽取判为失败，不保存残缺结果。单个 chunk 的抽取最多尝试 3 次，间隔 2 秒和 10 秒，仍失败时记录尝试次数和错误。
 
 ## 判断构建是否完成
 
@@ -36,7 +36,7 @@
 
 作业接口返回的错误是脱敏提示，原始错误在 `background_jobs` 表的 `error` 列和服务日志里；该表只保留最近 200 条终态记录。部署关闭 Knowledge 时图谱作业不会投递，一直停在 `pending`。
 
-修复手段按影响从小到大。重新提交构建只补未完成的部分，抽取和结构写入不重跑。修复向量索引（`reconcile`）的 `mode=failed` 只重排失败和租约过期的在途记录，`mode=all_vectors` 丢弃图向量集合并重排全部，同时撤回 chunk 的 `graph_indexed`；两种模式都不重跑抽取，也不重写 Neo4j，只接受全库范围。重置（`reset`）删除该知识库在 Neo4j、PostgreSQL 和 Milvus 的图谱数据，chunk 回到待构建，chunk 本身和普通检索索引不动；范围是整库，不按文件或代次筛选，不可逆，有活动图谱作业或文档撤销时返回 409。`clear_extraction_result` 默认 `true`，为 `true` 时另外清空 `extraction_result`、`ent_ids`、`tags` 并把 `graph_extraction_details` 复位为 `pending`；`clear_config` 默认 `false`；界面上的“清空并重建图谱”两者都传 `true`，并解除抽取器类型锁定。保留抽取结果时，重建只重新写入，不再调用模型。
+修复手段按影响从小到大。重新提交构建时，抽取失败的 chunk 会重新尝试，已有的抽取结果会复用，已完成的结构写入不会重跑。修复向量索引（`reconcile`）的 `mode=failed` 只重排失败和租约过期的在途记录，`mode=all_vectors` 丢弃图向量集合并重排全部，同时撤回 chunk 的 `graph_indexed`；两种模式都不重跑抽取，也不重写 Neo4j，只接受全库范围。重置（`reset`）删除该知识库在 Neo4j、PostgreSQL 和 Milvus 的图谱数据，chunk 回到待构建，chunk 本身和普通检索索引不动；范围是整库，不按文件或代次筛选，不可逆，有活动图谱作业或文档撤销时返回 409。`clear_extraction_result` 默认 `true`，为 `true` 时另外清空 `extraction_result`、`ent_ids`、`tags` 并把 `graph_extraction_details` 复位为 `pending`；`clear_config` 默认 `false`；界面上的“清空并重建图谱”两者都传 `true`，并解除抽取器类型锁定。保留抽取结果时，重建只重新写入，不再调用模型。
 
 ## 清除单个文件的图谱
 
