@@ -7,7 +7,7 @@ from PIL import ExifTags, Image
 
 from yuxi.infrastructure.observability.logging import logger
 
-SUPPORTED_FORMATS = {"JPEG", "PNG", "WebP", "GIF", "BMP"}
+SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP"}
 MAX_FILE_SIZE = 5 * 1024 * 1024
 
 _DEFAULT_IMAGE_QUALITY = 85
