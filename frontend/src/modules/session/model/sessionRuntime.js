@@ -31,15 +31,23 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   const chatThreads = useChatThreadsStore()
   const feedback = useSessionFeedbackStore()
   const chatState = reactive({ threadStates: {} })
-  const threadMessages = computed(() =>
-    Object.fromEntries(
-      Object.entries(chatState.threadStates)
-        .filter(([, state]) => state.historyLoaded || Object.keys(state.itemState.items).length)
-        .map(([id, state]) => [id, itemsToMessages(
-          Object.values(state.itemState.items), getStreamingReasoning(state)
-        )])
-    )
-  )
+  // 每个会话单独投影。关闭后重开同一 ID 会获得新状态，不复用旧身份的消息。
+  const messageViews = new WeakMap()
+  const threadMessages = computed(() => {
+    const result = {}
+    for (const [id, state] of Object.entries(chatState.threadStates)) {
+      if (!messageViews.has(state)) {
+        messageViews.set(state, computed(() => {
+          const items = Object.values(state.itemState.items)
+          if (!state.historyLoaded && !items.length) return null
+          return itemsToMessages(items, getStreamingReasoning(state))
+        }))
+      }
+      const messages = messageViews.get(state).value
+      if (messages) result[id] = messages
+    }
+    return result
+  })
   const threadRuns = ref({})
   const historyPages = reactive({})
   const pendingSends = reactive({})
@@ -53,8 +61,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   })
   const { getThreadState, cleanupThreadState, resetThreadExecution } = useAgentThreadState({
     chatState,
-    onBeforeResetThread: streamSmoother.resetThread,
-    onBeforeCleanupThread: streamSmoother.resetThread
+    flushThread: streamSmoother.flushThread
   })
 
   /** 同一类在途读取共用 Promise，释放视图后旧结果不能写回新状态。 */

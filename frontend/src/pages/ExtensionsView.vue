@@ -5,7 +5,7 @@
       v-model:active-key="activeTab"
       title="扩展"
       :tabs="extensionTabs"
-      :loading="activeChildLoading"
+      :loading="activeChild?.loading || false"
       :show-border="true"
       aria-label="扩展视图切换"
     >
@@ -15,18 +15,12 @@
     </PageHeader>
 
     <div v-if="!isDetailPage" class="extensions-content">
-      <div v-if="canManageKnowledge && activeTab === 'knowledge'" class="tab-panel">
-        <KnowledgeBaseView ref="knowledgeRef" embedded />
-      </div>
-      <div v-if="activeTab === 'skills'" class="tab-panel">
-        <SkillCardList ref="skillsRef" />
-      </div>
-      <div v-if="activeTab === 'mcp'" class="tab-panel">
-        <McpCardList ref="mcpRef" />
+      <div :key="panelKey" class="tab-panel">
+        <component :is="panels[activeTab]" ref="activeChild" />
       </div>
     </div>
 
-    <router-view v-else :key="route.path" />
+    <router-view v-else :key="panelKey" />
   </div>
 </template>
 
@@ -34,20 +28,21 @@
 import { computed, inject, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { useRoute, useRouter } from 'vue-router'
-import McpCardList from '@/modules/extensions/ui/McpCardList.vue'
-import SkillCardList from '@/modules/extensions/ui/SkillCardList.vue'
+import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import PageHeader from '@/shared/ui/PageHeader.vue'
-import KnowledgeBaseView from '@/modules/knowledge/ui/KnowledgeCatalog.vue'
-import { useUserStore } from '@/modules/identity/model/user'
+import { useUserStore } from '@/modules/identity'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 const knowledgeEnabled = inject('knowledgeEnabled')
 const canManageKnowledge = computed(() => userStore.isAdmin && knowledgeEnabled.value === true)
-const knowledgeRef = ref(null)
-const skillsRef = ref(null)
-const mcpRef = ref(null)
+const activeChild = ref(null)
+const panels = {
+  knowledge: createAsyncPanel(() => import('@/modules/knowledge/ui/KnowledgeCatalog.vue')),
+  skills: createAsyncPanel(() => import('@/modules/extensions/ui/SkillCardList.vue')),
+  mcp: createAsyncPanel(() => import('@/modules/extensions/ui/McpCardList.vue'))
+}
 
 const extensionTabs = computed(() => {
   const tabs = []
@@ -79,15 +74,13 @@ function replaceTabQuery(tab) {
   router.replace({ path: '/extensions', query, hash: isKnowledgeDetail.value ? '' : route.hash })
 }
 
-const activeChildLoading = computed(() => {
-  const refMap = {
-    knowledge: knowledgeRef,
-    skills: skillsRef,
-    mcp: mcpRef
-  }
-  const child = refMap[activeTab.value]
-  return child?.value?.loading || false
-})
+// 列表也持有预览正文和管理操作。登录、角色或部门变化时一起重载，键中不放令牌。
+const panelKey = computed(() => [
+  isDetailPage.value ? route.path : activeTab.value,
+  userStore.sessionRevision,
+  userStore.userRole,
+  userStore.departmentId
+].join(':'))
 
 watch(
   [() => route.fullPath, () => userStore.isAdmin, knowledgeEnabled],

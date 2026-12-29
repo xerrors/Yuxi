@@ -14,6 +14,7 @@ import yaml
 from pypinyin import Style, lazy_pinyin
 
 from yuxi.infrastructure.filesystem import open_directory_fd, open_regular_file_fd
+from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 
 MAX_SKILL_BYTES = 50 * 1024 * 1024
 MAX_SKILL_ENTRIES = 2000
@@ -178,6 +179,13 @@ def validated_skill_file_parts(relative_path: str, *, error_message: str = "非�
     return parts
 
 
+def read_skill_file_bytes(root: Path | int, parts: tuple[str, ...]) -> bytes:
+    """沿已校验的路径读取普通文件原文，保留修订校验需要的换行与编码。"""
+    with open_regular_file_fd(root, parts) as (fd, _):
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+
+
 def validated_shared_skill_parts(slug: str, dir_path: str) -> tuple[str, ...]:
     """确认索引只指向自身 Skill 的内置目录或不可变内容。"""
     if not is_valid_skill_slug(slug):
@@ -188,6 +196,11 @@ def validated_shared_skill_parts(slug: str, dir_path: str) -> tuple[str, ...]:
     if len(parts) == 3 and parts[:2] == ["packages", slug] and re.fullmatch(r"[0-9a-f]{32}", parts[2]):
         return tuple(parts)
     raise ValueError("Skill 来源目录非法")
+
+
+def shared_skill_path(slug: str, dir_path: str) -> Path:
+    """将当前或历史内容引用限定在对应 Skill 的持久目录下。"""
+    return get_skill_data_dir().joinpath(*validated_shared_skill_parts(slug, dir_path))
 
 
 def split_skill_frontmatter(content: str) -> tuple[str, str]:

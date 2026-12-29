@@ -1,3 +1,7 @@
+import { parseTimestamp, projectTimelineSpan } from './runTiming.js'
+
+const isTextBlock = (block) => ['text', 'input_text', 'output_text'].includes(block?.type)
+
 /** 将消息内容压缩为单行摘要。 */
 function summarizeContent(content, limit) {
   if (typeof content !== 'string') return ''
@@ -15,14 +19,10 @@ export function formatMessageDebugContent(content) {
       return content
     }
   }
-  if (
-    Array.isArray(content) &&
-    content.some((block) => ['text', 'input_text', 'output_text'].includes(block?.type))
-  ) {
+  if (Array.isArray(content) && content.some(isTextBlock)) {
     return content
       .map((block) =>
-        ['text', 'input_text', 'output_text'].includes(block?.type) &&
-        typeof block.text === 'string'
+        isTextBlock(block) && typeof block.text === 'string'
           ? formatMessageDebugContent(block.text)
           : JSON.stringify(block, null, 2)
       )
@@ -57,7 +57,7 @@ function messageBodyText(content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content
-    .filter((block) => ['text', 'input_text', 'output_text'].includes(block?.type))
+    .filter(isTextBlock)
     .map((block) => (typeof block.text === 'string' ? block.text : ''))
     .join('')
 }
@@ -164,26 +164,18 @@ export function extractMessageToolNames(message) {
   ]
 }
 
+function trimmedId(value) {
+  return typeof value === 'string' ? value.trim() || null : null
+}
+
+/** 历史记录的元数据优先于顶层标识。 */
 export function getMessageInputId(message) {
-  const metadataId = message?.extra_metadata?.input_id
-  if (typeof metadataId === 'string' && metadataId.trim()) return metadataId.trim()
-  if (typeof message?.input_id === 'string' && message.input_id.trim()) {
-    return message.input_id.trim()
-  }
-  return null
+  return trimmedId(message?.extra_metadata?.input_id) ?? trimmedId(message?.input_id)
 }
 
+/** 调试记录按原始 Run 归组，兼容顶层标识。 */
 export function getMessageRunId(message) {
-  const metadataId = message?.extra_metadata?.run_id
-  if (typeof metadataId === 'string' && metadataId.trim()) return metadataId.trim()
-  if (typeof message?.run_id === 'string' && message.run_id.trim()) return message.run_id.trim()
-  return null
-}
-
-function auditRole(message) {
-  const type = message?.type || message?.role
-  if (type === 'ai') return 'assistant'
-  return type
+  return trimmedId(message?.extra_metadata?.run_id) ?? trimmedId(message?.run_id)
 }
 
 function aiRoleLabel({ isError, operationId, hasTools }) {
@@ -211,17 +203,14 @@ export function buildMessageDebugEntries(messages) {
     const type = message?.type || message?.role || 'unknown'
     const runId = getMessageRunId(message)
     const inputId = getMessageInputId(message)
-    const operationId =
-      typeof message?.operation_id === 'string' && message.operation_id.trim()
-        ? message.operation_id.trim()
-        : null
+    const operationId = trimmedId(message?.operation_id)
     const common = {
       inputId,
       id:
         ['human', 'user'].includes(type) && inputId
           ? `input:${inputId}:human`
           : operationId
-            ? `${runId || 'unassigned'}:${auditRole(message) || 'unknown'}:${operationId}`
+            ? `${runId || 'unassigned'}:${type === 'ai' ? 'assistant' : type}:${operationId}`
             : String(message?.id ?? `message-${index}`),
       runId,
       turnId: message?.turn_id || null,
@@ -325,7 +314,7 @@ export function groupMessageDebugEntries(entries) {
   const inputOccurrences = new Map()
 
   source.forEach((item) => {
-    const runId = typeof item?.runId === 'string' && item.runId.trim() ? item.runId.trim() : null
+    const runId = trimmedId(item?.runId)
     let group = groups.at(-1)
     const inputId = item?.inputId || null
     if (!group || group.runId !== runId || (!runId && group.inputId !== inputId)) {
@@ -353,11 +342,9 @@ export function mergeMessageDebugRunGroups(entries, runTraces) {
   const entryRunIds = new Set(entryGroups.map((group) => group.runId).filter(Boolean))
   const traceOrder = new Map()
   const missingGroups = []
-  const seenRunIds = new Set()
   for (const runTrace of Array.isArray(runTraces) ? runTraces : []) {
-    const runId = typeof runTrace?.run_id === 'string' ? runTrace.run_id.trim() : ''
-    if (!runId || seenRunIds.has(runId)) continue
-    seenRunIds.add(runId)
+    const runId = trimmedId(runTrace?.run_id)
+    if (!runId || traceOrder.has(runId)) continue
     const index = traceOrder.size
     traceOrder.set(runId, index)
     if (!entryRunIds.has(runId)) {
@@ -406,16 +393,10 @@ export function groupMessageDebugTurns(runGroups) {
   return groups
 }
 
-const parseEntryTimestamp = (value) => {
-  if (typeof value !== 'string' || !value.trim()) return null
-  const timestamp = Date.parse(value)
-  return Number.isFinite(timestamp) ? timestamp : null
-}
-
 /** 读取消息或审计记录自身持久化的绝对时间范围。 */
 export function getMessageDebugEntryTimeRange(entry) {
-  const startedAt = parseEntryTimestamp(entry?.startedAt || entry?.createdAt)
-  const finishedAt = parseEntryTimestamp(entry?.finishedAt)
+  const startedAt = parseTimestamp(entry?.startedAt || entry?.createdAt)
+  const finishedAt = parseTimestamp(entry?.finishedAt)
   if (startedAt === null && finishedAt === null) return null
 
   const startMs = startedAt ?? finishedAt
@@ -434,32 +415,15 @@ export function buildMessageDebugTraceSpans(entries, timelineWindow) {
     return []
   const source = Array.isArray(entries) ? entries : []
 
-  return source.flatMap((entry) => {
+  return source.map((entry) => {
     const range = getMessageDebugEntryTimeRange(entry)
-    const startOffsetMs = range
-      ? Math.max(0, Math.min(timelineWindow.durationMs, range.startMs - timelineWindow.startMs))
-      : 0
-    const endOffsetMs = range
-      ? Math.max(
-          startOffsetMs,
-          Math.min(timelineWindow.durationMs, range.endMs - timelineWindow.startMs)
-        )
-      : timelineWindow.durationMs
-    return [
-      {
-        key: entry.id,
-        role: entry.role,
-        executionStatus: entry.executionStatus,
-        timingFallback: !range,
-        startOffsetMs,
-        endOffsetMs,
-        leftPercent: (startOffsetMs / timelineWindow.durationMs) * 100,
-        widthPercent: Math.max(
-          ((endOffsetMs - startOffsetMs) / timelineWindow.durationMs) * 100,
-          0.35
-        )
-      }
-    ]
+    return {
+      key: entry.id,
+      role: entry.role,
+      executionStatus: entry.executionStatus,
+      timingFallback: !range,
+      ...projectTimelineSpan(timelineWindow, range)
+    }
   })
 }
 
@@ -473,12 +437,8 @@ export function isMessageDebugEntryInTimeRange(
   rangeEnd
 ) {
   if (!runWindow || !Number.isFinite(timelineDurationMs) || timelineDurationMs <= 0) return true
-  const range = getMessageDebugEntryTimeRange(entry)
-  const projectTimestamp = (timestamp) =>
-    Math.max(0, Math.min(runWindow.durationMs, timestamp - runWindow.startMs))
-  const entryStart = runOffsetMs + (range ? projectTimestamp(range.startMs) : 0)
-  const entryEnd = runOffsetMs + (range ? projectTimestamp(range.endMs) : runWindow.durationMs)
+  const { startOffsetMs, endOffsetMs } = projectTimelineSpan(runWindow, getMessageDebugEntryTimeRange(entry))
   const selectedStart = timelineDurationMs * rangeStart
   const selectedEnd = timelineDurationMs * rangeEnd
-  return entryEnd >= selectedStart && entryStart <= selectedEnd
+  return runOffsetMs + endOffsetMs >= selectedStart && runOffsetMs + startOffsetMs <= selectedEnd
 }

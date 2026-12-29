@@ -15,7 +15,6 @@
     <MarkdownPreview
       v-else
       :content="content"
-      :resource-base-url="resourceBaseUrl"
       :start-line="startLine"
       :end-line="endLine"
       :source-lines="startLine > 0"
@@ -31,8 +30,7 @@ const props = defineProps({
   content: { type: String, default: '' },
   source: { type: Boolean, default: false },
   startLine: { type: Number, default: null },
-  endLine: { type: Number, default: null },
-  resourceBaseUrl: { type: String, default: '' }
+  endLine: { type: Number, default: null }
 })
 
 const container = ref(null)

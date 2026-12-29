@@ -13,7 +13,7 @@ from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
+from yuxi.modules.agents.receipts import ReceiptIntent, input_intent_hash, require_idempotency_key, require_receipt_replay
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
@@ -77,10 +77,9 @@ async def resume_turn(
     require_idempotency_key(idempotency_key)
     event_type = "yuxi.session.input.resume"
     intent_hash = input_intent_hash(event_type, turn_id, waitpoint_id, response)
-    receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    intent = ReceiptIntent(idempotency_key, event_type, intent_hash)
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
         return _accepted(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id)
@@ -107,9 +106,8 @@ async def resume_turn(
     turn = await turn_repo.get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id, for_update=True)
     if turn is None:
         raise ResourceNotFoundError("Turn 不存在")
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
         return _accepted(existing)
     waitpoint = turn.waitpoint
     if turn.status != "waiting" or not waitpoint or waitpoint.get("id") != waitpoint_id:
@@ -138,17 +136,7 @@ async def resume_turn(
         },
     )
     run_id = run.id
-    receipt = await receipt_repo.create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        event_type=event_type,
-        intent_hash=intent_hash,
-        turn_id=turn.id,
-        run_id=run_id,
-    )
+    receipt = await intent.record(db, scope, thread_id, turn_id=turn.id, run_id=run_id)
 
     await db.commit()
     await deliver(run_id)

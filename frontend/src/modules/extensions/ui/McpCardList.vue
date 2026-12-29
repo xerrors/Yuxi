@@ -47,7 +47,7 @@
     <template v-else>
       <template v-for="group in visibleServerGroups" :key="group.key">
         <div class="extension-section-header">{{ group.title }}</div>
-        <ExtensionCardGrid :min-width="280">
+        <ExtensionCardGrid>
           <InfoCard
             v-for="server in group.servers"
             :key="server.slug"
@@ -275,7 +275,7 @@ onMounted(async () => {
   await fetchServers()
 })
 
-defineExpose({ fetchServers, loading })
+defineExpose({ loading })
 </script>
 
 <style lang="less" scoped>

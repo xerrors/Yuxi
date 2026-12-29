@@ -20,6 +20,15 @@ from yuxi.modules.identity.models import User
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
+async def _acquire_projection_lock(db, lock_scope):
+    """持有指定用户的投影锁，返回供独立连接观察的锁标识。"""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_scope))"), {"lock_scope": lock_scope})
+    query = text(
+        "SELECT classid::bigint, objid::bigint, objsubid FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted"
+    )
+    return (await db.execute(query)).one()
+
+
 async def _wait_for_advisory_waiter(session_factory, lock_identity) -> bool:
     """等待真实 PostgreSQL 观察到同一 advisory lock 的阻塞者。"""
     deadline = asyncio.get_running_loop().time() + 5
@@ -65,7 +74,7 @@ async def test_projection_refresh_waits_for_lock_then_reloads_revoked_authorizat
                 raise
 
     monkeypatch.setattr(pg_manager, "get_async_session_context", local_session_context)
-    monkeypatch.setattr(projection_service, "get_skill_data_dir", lambda: tmp_path / "skill-sources")
+    monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(tmp_path / "skill-sources"))
     monkeypatch.setenv("YUXI_SKILL_PROJECTION_DIR", str(tmp_path / "skill-projections"))
 
     suffix = uuid.uuid4().hex
@@ -133,17 +142,7 @@ async def test_projection_refresh_waits_for_lock_then_reloads_revoked_authorizat
         assert not (projection / slug).exists()
 
         async with session_factory() as lock_db:
-            await lock_db.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:lock_scope))"),
-                {"lock_scope": lock_scope},
-            )
-            lock_identity = (
-                await lock_db.execute(
-                    text(
-                        "SELECT classid::bigint, objid::bigint, objsubid FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted"
-                    )
-                )
-            ).one()
+            lock_identity = await _acquire_projection_lock(lock_db, lock_scope)
             try:
                 refresh_task = asyncio.create_task(projection_service.refresh_user_skill_projection_async(uid))
                 assert await _wait_for_advisory_waiter(session_factory, lock_identity)
@@ -209,17 +208,7 @@ async def test_projection_refresh_waits_for_lock_then_reloads_revoked_authorizat
         assert (projection / slug / "SKILL.md").is_file()
 
         async with session_factory() as lock_db:
-            await lock_db.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:lock_scope))"),
-                {"lock_scope": lock_scope},
-            )
-            lock_identity = (
-                await lock_db.execute(
-                    text(
-                        "SELECT classid::bigint, objid::bigint, objsubid FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted"
-                    )
-                )
-            ).one()
+            lock_identity = await _acquire_projection_lock(lock_db, lock_scope)
             async with session_factory() as policy_db:
                 await policy_db.execute(
                     update(Skill)

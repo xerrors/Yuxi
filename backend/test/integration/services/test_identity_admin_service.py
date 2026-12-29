@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.modules.identity.services.administration import (
     DepartmentAdminCreation,
     IdentityConflictError,
@@ -85,23 +86,11 @@ async def test_concurrent_initialization_has_exactly_one_atomic_winner() -> None
     """干净 schema 的并发首次初始化必须只产生一套完整身份事实。"""
 
     load_models()
-    schema = f"pytest_init_{uuid.uuid4().hex[:16]}"
     admin_uids = (f"init_a_{uuid.uuid4().hex[:8]}", f"init_b_{uuid.uuid4().hex[:8]}")
-    admin_engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
-    scoped_engine = None
-
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-
-        scoped_engine = create_async_engine(
-            os.environ["POSTGRES_URL"],
-            pool_pre_ping=True,
-            connect_args={"server_settings": {"search_path": schema}},
-        )
+    async with isolated_schema("pytest_init") as (schema, scoped_engine, manager):
         async with scoped_engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
-        factory = async_sessionmaker(scoped_engine, expire_on_commit=False)
+        factory = manager.AsyncSession
 
         async def initialize(uid: str):
             async with factory() as db:
@@ -127,9 +116,3 @@ async def test_concurrent_initialization_has_exactly_one_atomic_winner() -> None
         assert department_count == 1
         assert user_count == 1
         assert operation_log_table is None
-    finally:
-        if scoped_engine is not None:
-            await scoped_engine.dispose()
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await admin_engine.dispose()

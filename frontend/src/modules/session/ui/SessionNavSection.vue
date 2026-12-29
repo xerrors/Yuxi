@@ -1,6 +1,6 @@
 <template>
-  <section class="session-nav-section" :class="{ collapsed }">
-    <div v-if="showHistory && !collapsed" class="history-panel">
+  <section class="session-nav-section">
+    <div class="history-panel">
       <div ref="listElement" class="session-list" @scroll="saveScrollPosition">
         <section
           v-if="projectsLoading || projectsError || projectGroups.length"
@@ -270,6 +270,7 @@ import { buildProjectSessionGroups } from '@/modules/projects'
 
 const props = defineProps({
   visible: { type: Boolean, default: true },
+  panel: { type: Boolean, default: false },
   currentChatId: { type: String, default: null },
   chatsList: { type: Array, default: () => [] },
   chatsLoading: { type: Boolean, default: false },
@@ -281,9 +282,7 @@ const props = defineProps({
   projectsError: { type: String, default: '' },
   projectPendingId: { type: String, default: null },
   hasMoreChats: { type: Boolean, default: false },
-  isLoadingMore: { type: Boolean, default: false },
-  collapsed: { type: Boolean, default: false },
-  showHistory: { type: Boolean, default: true }
+  isLoadingMore: { type: Boolean, default: false }
 })
 
 const emit = defineEmits([
@@ -301,11 +300,12 @@ const emit = defineEmits([
 const { projectsExpanded, recentExpanded, expandedProjects, projectVisibleCounts, navigationScrollTop } =
   storeToRefs(useChatUIStore())
 const listElement = ref(null)
-/** 只记录当前展示的列表，避免隐藏实例覆盖滚动位置。 */
+/** 列表隐藏时浏览器会清空滚动位置，只保存可见时的滚动。 */
 function saveScrollPosition() {
   if (props.visible) navigationScrollTop.value = listElement.value?.scrollTop || 0
 }
-watch(() => props.visible, async (visible) => {
+// 主栏与面板切换时 Teleport 会移动列表节点，即使列表一直可见，也要恢复滚动。
+watch([() => props.visible, () => props.panel], async ([visible]) => {
   if (!visible) return
   await nextTick()
   if (props.visible && listElement.value) listElement.value.scrollTop = navigationScrollTop.value
@@ -341,11 +341,9 @@ const currentChatLocation = computed(() =>
 
 // 等待路由和异步列表就绪后定位；手动折叠项目不触发重新展开。
 watch(
-  [() => props.currentChatId, currentChatLocation, () => props.visible,
-    () => props.showHistory, () => props.collapsed, recentLoading],
+  [() => props.currentChatId, currentChatLocation, () => props.visible, () => props.panel, recentLoading],
   async () => {
-    if (!props.visible || !props.showHistory || props.collapsed || recentLoading.value ||
-      !currentChatLocation.value) return
+    if (!props.visible || recentLoading.value || !currentChatLocation.value) return
     const group = currentChatGroup.value
     if (group) {
       projectsExpanded.value = true

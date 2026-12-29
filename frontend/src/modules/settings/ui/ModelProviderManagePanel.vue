@@ -2,7 +2,6 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import {
-  Globe,
   Plus,
   RefreshCw,
   Search,
@@ -36,6 +35,8 @@ const configStore = useConfigStore()
 const loading = ref(false)
 const saving = ref(false)
 const providers = ref([])
+// 图标服务不可用时复用卡片内置图标，手动刷新再重试。
+const failedIcons = reactive(new Set())
 const searchQuery = ref('')
 const modelTestLoadingBySpec = ref({})
 const modelTestResultBySpec = ref({})
@@ -125,40 +126,32 @@ const modelCatalogProviders = ref({})
 const remoteModelSearch = ref({})
 const remoteModelTypeFilter = ref({})
 const priceCurrency = ref('USD')
-const filteredProviders = computed(() => {
+const providerGroups = computed(() => {
   const keyword = searchQuery.value.trim().toLowerCase()
-  const filtered = keyword
-    ? providers.value.filter(
-        (p) =>
-          p.provider_id.toLowerCase().includes(keyword) ||
-          p.display_name.toLowerCase().includes(keyword)
-      )
-    : providers.value
-  return [...filtered].sort((a, b) => {
-    if (a.is_enabled && b.is_enabled && a.credential_status !== b.credential_status) {
-      return a.credential_status === 'warning' ? 1 : -1
+  const enabled = { title: '已启用', enabled: true, cards: [] }
+  const disabled = { title: '未启用', enabled: false, cards: [] }
+  for (const provider of providers.value) {
+    const id = provider.provider_id.toLowerCase()
+    if (keyword && !id.includes(keyword) && !provider.display_name.toLowerCase().includes(keyword)) {
+      continue
     }
-    return a.provider_id.localeCompare(b.provider_id)
-  })
+    const group = provider.is_enabled ? enabled : disabled
+    group.cards.push({
+      provider,
+      avatar: modelAvatars[id] || modelAvatars[provider.provider_type?.toLowerCase()] || modelAvatars.default,
+      warning: provider.credential_status === 'warning'
+    })
+  }
+  for (const group of [enabled, disabled]) {
+    group.cards.sort((a, b) => {
+      if (group.enabled && a.warning !== b.warning) return a.warning ? 1 : -1
+      return a.provider.provider_id.localeCompare(b.provider.provider_id)
+    })
+  }
+  return [enabled, disabled].filter((group) => group.cards.length)
 })
 
-const enabledProviders = computed(() => filteredProviders.value.filter((p) => p.is_enabled))
-const disabledProviders = computed(() => filteredProviders.value.filter((p) => !p.is_enabled))
-
-// ============ Helpers ============
-const getProviderAvatar = (provider) => {
-  const providerId = provider?.provider_id?.toLowerCase()
-  const providerType = provider?.provider_type?.toLowerCase()
-  return modelAvatars[providerId] || modelAvatars[providerType] || modelAvatars.default
-}
-
-const getModelDisplayName = (model) => {
-  return model.name || model.display_name || model.id
-}
-
-const getModelId = (model) => {
-  return model.id
-}
+const getModelDisplayName = (model) => model.name || model.display_name || model.id
 
 const buildModelSpec = (providerId, modelId) => `${providerId}:${modelId}`
 
@@ -309,11 +302,6 @@ function getProviderInfo(provider) {
     { label: 'Base URL', value: provider.base_url || '-' },
     { label: '模型', value: `已启用 ${provider.enabled_models?.length || 0} 个` }
   ]
-}
-
-function getProviderStatus(provider) {
-  if (provider.credential_status === 'warning') return { label: '凭证缺失', level: 'warning' }
-  return { label: '', level: 'success' }
 }
 
 const openCreateProviderModal = () => {
@@ -744,10 +732,7 @@ const removeModel = async (providerId, modelId) => {
 
 onMounted(loadProviders)
 
-defineExpose({
-  loading,
-  refresh: loadProviders
-})
+defineExpose({ loading })
 </script>
 
 <template>
@@ -757,7 +742,7 @@ defineExpose({
         <template #actions>
           <a-button
             class="yuxi-refresh-button lucide-icon-btn"
-            @click="loadProviders"
+            @click="failedIcons.clear(); loadProviders()"
             :disabled="loading"
             aria-label="刷新供应商"
           >
@@ -776,7 +761,7 @@ defineExpose({
     </Teleport>
 
     <div
-      v-if="!loading && enabledProviders.length === 0 && disabledProviders.length === 0"
+      v-if="!loading && !providerGroups.length"
       class="provider-empty-state"
     >
       <a-empty
@@ -786,102 +771,52 @@ defineExpose({
     </div>
 
     <template v-else>
-      <div v-if="enabledProviders.length" class="provider-section-header">
-        已启用（{{ enabledProviders.length }}）
-      </div>
-      <ExtensionCardGrid v-if="enabledProviders.length" :min-width="320">
-        <InfoCard
-          v-for="provider in enabledProviders"
-          :key="provider.provider_id"
-          :title="provider.display_name"
-          :subtitle="provider.provider_id"
-          :default-icon="Globe"
-          :info="getProviderInfo(provider)"
-          class="provider-card"
-          @click="openModelsModal(provider)"
-        >
-          <template #icon>
-            <span
-              class="provider-avatar"
-              role="img"
-              :aria-label="`${provider.display_name} 图标`"
-              :style="{
-                background: getProviderAvatar(provider).background,
-                '--provider-avatar-scale': getProviderAvatar(provider).scale,
-                '--provider-avatar-filter': getProviderAvatar(provider).filter
-              }"
-            >
-              <img :src="getProviderAvatar(provider).icon" alt="" />
-            </span>
-          </template>
-          <template #actions>
-            <a-badge
-              :status="getProviderStatus(provider).level"
-              :text="getProviderStatus(provider).label"
-            />
-            <button
-              class="provider-card-trigger"
-              type="button"
-              :aria-label="`选择 ${provider.display_name} 模型`"
-            ></button>
-            <button
-              class="provider-settings-btn lucide-icon-btn"
-              type="button"
-              :aria-label="`配置 ${provider.display_name} 供应商`"
-              title="供应商设置"
-              @click.stop="openEditProviderModal(provider)"
-            >
-              <Settings2 :size="16" aria-hidden="true" />
-            </button>
-          </template>
-        </InfoCard>
-      </ExtensionCardGrid>
-
-      <div v-if="disabledProviders.length" class="provider-section-header">
-        未启用（{{ disabledProviders.length }}）
-      </div>
-      <ExtensionCardGrid v-if="disabledProviders.length" :min-width="320">
-        <InfoCard
-          v-for="provider in disabledProviders"
-          :key="provider.provider_id"
-          variant="mini"
-          class="provider-card"
-          :title="provider.display_name"
-          :description="provider.provider_id"
-          @click="openEditProviderModal(provider)"
-        >
-          <template #icon>
-            <span
-              class="provider-avatar"
-              role="img"
-              :aria-label="`${provider.display_name} 图标`"
-              :style="{
-                background: getProviderAvatar(provider).background,
-                '--provider-avatar-scale': getProviderAvatar(provider).scale,
-                '--provider-avatar-filter': getProviderAvatar(provider).filter
-              }"
-            >
-              <img :src="getProviderAvatar(provider).icon" alt="" />
-            </span>
-          </template>
-          <template #action>
-            <button
-              class="provider-card-trigger"
-              type="button"
-              :aria-label="`配置 ${provider.display_name}`"
-            ></button>
-            <button
-              class="provider-settings-btn lucide-icon-btn"
-              type="button"
-              :aria-label="`配置 ${provider.display_name} 供应商`"
-              title="供应商设置"
-              @click.stop="openEditProviderModal(provider)"
-            >
-              <Settings2 :size="16" aria-hidden="true" />
-            </button>
-          </template>
-        </InfoCard>
-      </ExtensionCardGrid>
+      <template v-for="{ title, enabled, cards } in providerGroups" :key="title">
+        <div class="provider-section-header">{{ title }}（{{ cards.length }}）</div>
+        <ExtensionCardGrid :min-width="320">
+          <InfoCard
+            v-for="{ provider, avatar, warning } in cards"
+            :key="provider.provider_id"
+            :title="provider.display_name"
+            :subtitle="provider.provider_id"
+            :variant="enabled ? 'default' : 'mini'"
+            :info="enabled ? getProviderInfo(provider) : undefined"
+            :open-label="enabled ? `选择 ${provider.display_name} 模型` : `配置 ${provider.display_name}`"
+            @click="enabled ? openModelsModal(provider) : openEditProviderModal(provider)"
+          >
+            <template v-if="!failedIcons.has(avatar.icon)" #icon>
+              <span
+                class="provider-avatar"
+                role="img"
+                :aria-label="`${provider.display_name} 图标`"
+                :style="{
+                  background: avatar.background,
+                  '--provider-avatar-scale': avatar.scale,
+                  '--provider-avatar-filter': avatar.filter
+                }"
+              >
+                <img :key="avatar.icon" :src="avatar.icon" loading="lazy" alt="" @error="failedIcons.add(avatar.icon)" />
+              </span>
+            </template>
+            <template #actions>
+              <a-badge
+                v-if="enabled"
+                :status="warning ? 'warning' : 'success'"
+                :text="warning ? '凭证缺失' : ''"
+              />
+              <button
+                class="provider-settings-btn lucide-icon-btn"
+                type="button"
+                :aria-label="`配置 ${provider.display_name} 供应商`"
+                title="供应商设置"
+                @click.stop="openEditProviderModal(provider)"
+              >
+                <Settings2 :size="16" aria-hidden="true" />
+              </button>
+            </template>
+          </InfoCard>
+        </ExtensionCardGrid>
+      </template>
     </template>
 
     <!-- Provider Edit Modal -->
@@ -1135,7 +1070,7 @@ defineExpose({
             >
               <div class="model-info">
                 <span class="model-name">{{ getModelDisplayName(model) }}</span>
-                <span class="model-id">{{ getModelId(model) }}</span>
+                <span class="model-id">{{ model.id }}</span>
               </div>
               <span class="col-type">
                 <span class="type-tag" :class="model.type">{{ model.type }}</span>
@@ -1466,36 +1401,7 @@ defineExpose({
   }
 }
 
-.provider-card {
-  position: relative;
-
-  // 全局 relative 重置下，正文按钮仍以整张卡片作为定位边界。
-  :deep(.info-card-header),
-  :deep(.info-card-status),
-  :deep(.info-card-mini-row),
-  :deep(.info-card-mini-action) {
-    position: static;
-  }
-}
-
-.provider-card-trigger {
-  position: absolute;
-  inset: 0;
-  padding: 0;
-  border: none;
-  border-radius: inherit;
-  background: transparent;
-  cursor: pointer;
-
-  &:focus-visible {
-    outline: 2px solid var(--main-color);
-    outline-offset: -2px;
-  }
-}
-
 .provider-settings-btn {
-  position: relative;
-  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;

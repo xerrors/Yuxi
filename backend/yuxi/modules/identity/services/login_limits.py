@@ -36,16 +36,6 @@ def _ip_account_key(ip: str, identifier: str) -> str:
     return f"{_IP_ACCOUNT_KEY_PREFIX}{digest}"
 
 
-def extract_client_ip(request) -> str:
-    """提取客户端 IP，与访问日志一致优先信任 X-Forwarded-For 首段。"""
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return "unknown"
-
-
 async def check_login_rate_limit(ip: str, identifier: str) -> tuple[bool, int]:
     """检查登录是否被限速。
 

@@ -16,7 +16,6 @@ from yuxi.modules.knowledge.read_models import KnowledgeBaseConfig
 from yuxi.modules.knowledge.schemas import SearchOutputSchema, SearchResultSchema
 from yuxi.modules.knowledge.services import documents
 from yuxi.modules.knowledge.utils.kb_utils import build_kb_image_proxy_url
-from yuxi.shared.datetime import utc_isoformat
 
 
 class KnowledgeBaseException(Exception):
@@ -185,7 +184,7 @@ class KnowledgeExecutor(ABC):
             )
 
         file_meta = documents.file_record_to_meta(claimed_record)
-        file_path = file_meta.get("path")
+        file_path = documents.original_file_path(file_meta)
         if not file_path:
             message = f"File {file_id} has no valid path in metadata"
             await mark_parse_failed(message)
@@ -209,12 +208,6 @@ class KnowledgeExecutor(ABC):
             markdown_file_path = await self.save_markdown_artifact(kb_id, file_id, attempt_id, markdown_content)
 
             # 发布解析结果仍走 PARSING 条件更新；失败说明执行权被接管，按取消让位。
-            file_meta["status"] = FileStatus.PARSED
-            file_meta["markdown_file"] = markdown_file_path
-            file_meta["error"] = None
-            file_meta["updated_at"] = utc_isoformat()
-            if operator_id:
-                file_meta["updated_by"] = operator_id
             update_data = {
                 "status": FileStatus.PARSED,
                 "markdown_file": markdown_file_path,
@@ -255,7 +248,7 @@ class KnowledgeExecutor(ABC):
             _, previous_object = parse_minio_url(previous_markdown)
             previous_attempt = Path(previous_object).parent.name
             await self._cleanup_parse_attempt(kb_id, file_id, previous_attempt)
-        return file_meta
+        return documents.file_record_to_meta(updated_record)
 
     @abstractmethod
     async def index_file(

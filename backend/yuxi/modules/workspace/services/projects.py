@@ -25,7 +25,7 @@ async def create_project_view(*, uid: str, request_id: str, name: str, directory
         raise InvalidInputError("request_id 不能为空")
     if directory_mode != "linked" or not (workdir_path or "").strip():
         raise InvalidInputError("手动创建项目必须选择目录")
-    normalized_name = _normalize_project_name(name, required=True)
+    normalized_name = _normalize_project_name(name)
     try:
         normalized_path = normalize_workdir_path(workdir_path)
     except ValueError as exc:
@@ -38,15 +38,25 @@ async def create_project_view(*, uid: str, request_id: str, name: str, directory
         return existing.to_dict()
 
     try:
-        project = await create_project_record(
+        project_id = str(uuid.uuid4())
+        try:
+            await _lock_project_workdir_changes(db=db, uid=uid)
+            Workdir.open_existing(uid, normalized_path)
+        except FileNotFoundError as exc:
+            raise ResourceNotFoundError("目录不存在") from exc
+        except (OSError, ValueError) as exc:
+            raise InvalidOperationError(str(exc)) from exc
+
+        project = Project(
+            id=project_id,
             uid=uid,
             name=normalized_name,
-            directory_mode=directory_mode,
+            directory_mode="linked",
             selection_status="selectable",
             workdir_path=normalized_path,
-            db=db,
             idempotency_key=normalized_request_id,
         )
+        await repository.add(project)
         await db.commit()
     except IntegrityError:
         # 并发提交同一 request_id 时由唯一约束兜底：回滚后重放已提交记录，仍按原创建意图校验。
@@ -59,17 +69,17 @@ async def create_project_view(*, uid: str, request_id: str, name: str, directory
     return project.to_dict()
 
 
-async def create_implicit_project(*, uid: str, db, idempotency_key: str | None = None, naming_text: str | None = None) -> Project:
-    """为新 Session 创建 implicit managed Project。"""
-    return await create_project_record(
-        uid=uid,
-        name=None,
-        directory_mode="managed",
-        selection_status="implicit",
-        db=db,
-        idempotency_key=idempotency_key,
-        naming_text=naming_text,
-    )
+async def create_implicit_project(*, uid: str, db, naming_text: str | None = None) -> Project:
+    """在会话事务中预留独占目录，建目录和提交由会话创建方负责。"""
+    project_id = str(uuid.uuid4())
+    await _lock_project_workdir_changes(db=db, uid=uid)
+    repository = ProjectRepository(db)
+    reserved_paths = await repository.list_bound_workdir_paths_for_user(uid)
+    try:
+        path = allocate_default_user_workdir_path(uid, project_id, reserved_paths=reserved_paths, naming_text=naming_text)
+    except ValueError as exc:
+        raise StateConflictError("工作目录的父路径已被占用") from exc
+    return await repository.add(Project(id=project_id, uid=uid, directory_mode="managed", selection_status="implicit", workdir_path=path))
 
 
 def materialize_implicit_project(project: Project) -> None:
@@ -80,58 +90,6 @@ def materialize_implicit_project(project: Project) -> None:
         raise StateConflictError("工作目录路径已被占用，请重试创建对话") from exc
 
 
-async def create_project_record(
-    *,
-    uid: str,
-    name: str | None,
-    directory_mode: str,
-    selection_status: str,
-    db,
-    workdir_path: str | None = None,
-    idempotency_key: str | None = None,
-    naming_text: str | None = None,
-) -> Project:
-    """在当前事务内创建 Project，但不提交或物化 managed 目录。"""
-    normalized_name = _normalize_project_name(name, required=selection_status == "selectable")
-    if directory_mode not in {"managed", "linked"}:
-        raise InvalidInputError("directory_mode 必须是 managed 或 linked")
-    if selection_status not in {"implicit", "selectable"}:
-        raise InvalidInputError("selection_status 非法")
-
-    project_id = str(uuid.uuid4())
-    if directory_mode == "managed":
-        if workdir_path is not None:
-            raise InvalidInputError("managed Project 不接受 workdir_path")
-        await _lock_project_workdir_changes(db=db, uid=uid)
-        reserved_paths = await ProjectRepository(db).list_bound_workdir_paths_for_user(uid)
-        try:
-            normalized_path = allocate_default_user_workdir_path(uid, project_id, reserved_paths=reserved_paths, naming_text=naming_text)
-        except ValueError as exc:
-            raise StateConflictError("工作目录的父路径已被占用") from exc
-    else:
-        if workdir_path is None:
-            raise InvalidInputError("linked Project 必须指定 workdir_path")
-        try:
-            normalized_path = normalize_workdir_path(workdir_path)
-            await _lock_project_workdir_changes(db=db, uid=uid)
-            Workdir.open_existing(uid, normalized_path)
-        except FileNotFoundError as exc:
-            raise ResourceNotFoundError("目录不存在") from exc
-        except (NotADirectoryError, PermissionError, OSError, ValueError) as exc:
-            raise InvalidOperationError(str(exc)) from exc
-
-    project = Project(
-        id=project_id,
-        uid=uid,
-        name=normalized_name,
-        selection_status=selection_status,
-        workdir_path=normalized_path,
-        directory_mode=directory_mode,
-        idempotency_key=idempotency_key.strip() if idempotency_key else None,
-    )
-    return await ProjectRepository(db).add(project)
-
-
 async def list_projects_view(*, uid: str, db) -> list[dict]:
     """列出当前用户可选择的 Project。"""
     projects = await ProjectRepository(db).list_selectable_for_user(uid)
@@ -140,7 +98,7 @@ async def list_projects_view(*, uid: str, db) -> list[dict]:
 
 async def rename_project_view(*, uid: str, project_id: str, name: str, db) -> dict:
     """重命名当前用户的 selectable Project。"""
-    normalized_name = _normalize_project_name(name, required=True)
+    normalized_name = _normalize_project_name(name)
     repository = ProjectRepository(db)
     project = await repository.lock_active_selectable_for_user(project_id, uid)
     if project is None:
@@ -215,14 +173,14 @@ async def _lock_project_workdir_changes(*, db, uid: str) -> None:
     )
 
 
-def _normalize_project_name(name: str | None, *, required: bool) -> str | None:
+def _normalize_project_name(name: str) -> str:
     """规范化并校验 Project 名称。"""
     normalized_name = (name or "").strip()
-    if required and not normalized_name:
+    if not normalized_name:
         raise InvalidInputError("项目名称不能为空")
     if len(normalized_name) > MAX_PROJECT_NAME_LENGTH:
         raise InvalidInputError("项目名称过长")
-    return normalized_name or None
+    return normalized_name
 
 
 def _require_matching_creation_intent(project: Project, *, name: str, workdir_path: str) -> None:

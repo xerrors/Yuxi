@@ -27,8 +27,6 @@ from test.support.openai_replay_server import send_openai_sse_response, serve_re
 from yuxi.bootstrap.capabilities import knowledge_enabled
 from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.minio.client import MinIOClient
-from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.knowledge.models import KnowledgeFile
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.self_managed_resources, pytest.mark.timeout(300)]
@@ -36,7 +34,7 @@ CONTENT = b"MCP transport proof.\nThe persistent needle belongs to this document
 
 
 @pytest.mark.parametrize("skill_source", ["builtin", "shared", "agent_bound"])
-async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, e2e_headers, skill_source):
+async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, e2e_headers, skill_source, service_postgres):
     """固定模型只发调用；索引、消息、正文和引用由真实系统独立证明。"""
     suffix = uuid.uuid4().hex[:12]
     provider = f"mcp-e2e-{suffix}"
@@ -118,8 +116,6 @@ async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, 
         def log_message(self, *_args):
             """不记录用户上下文和出站凭据。"""
 
-    load_models()
-    pg_manager.initialize()
     with serve_replay_handler(Handler) as replay_url:
         try:
             await register_replay_provider(e2e_client, e2e_headers, base_url=replay_url, provider_id=provider)
@@ -155,7 +151,7 @@ async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, 
                 (MinIOClient.KB_BUCKETS["documents"], f"{kb_id}/{file_id}.md"),
             ]
             parsed, original = [await minio.aupload_file(bucket, key, CONTENT, content_type="text/markdown") for bucket, key in buckets]
-            async with pg_manager.get_async_session_context() as db:
+            async with service_postgres.get_async_session_context() as db:
                 db.add(
                     KnowledgeFile(
                         file_id=file_id,
@@ -184,7 +180,7 @@ async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, 
                         assert job.json()["job"]["status"] == "success", job.json()
                         break
                     await asyncio.sleep(0.2)
-            async with pg_manager.get_async_session_context() as db:
+            async with service_postgres.get_async_session_context() as db:
                 record = await db.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == file_id))
                 assert record.status == "indexed" and record.chunk_count > 0
             calls.extend(
@@ -304,7 +300,6 @@ async def test_worker_uses_mcp_for_five_tools_and_preserves_sources(e2e_client, 
                 await minio.adelete_file(bucket, key)
             removed = await e2e_client.delete(f"/api/system/model-providers/{provider}", headers=e2e_headers)
             assert removed.status_code in {200, 404}, removed.text
-            await pg_manager.close()
 
 
 async def test_worker_preserves_selection_and_completes_after_knowledge_error(e2e_client, e2e_headers):

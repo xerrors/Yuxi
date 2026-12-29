@@ -1,6 +1,5 @@
 """业务 PostgreSQL 映射。"""
 
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
@@ -36,29 +35,21 @@ AGENT_RUN_SHAPE_CONSTRAINT_SQL = """
 """
 
 
-def build_agent_run_timing(
-    *,
-    created_at: datetime | None,
-    started_at: datetime | None,
-    prepared_at: datetime | None,
-    first_output_at: datetime | None,
-    finished_at: datetime | None,
-    first_model_request_at: datetime | None = None,
-) -> dict[str, Any]:
-    """从 AgentRun 权威时间点生成统一的阶段时延投影。"""
+def build_agent_run_timing(run: "AgentRun") -> dict[str, Any]:
+    """公开快照和调试面板共用 Run 记录的时间和各阶段耗时。"""
     return {
-        "created_at": format_utc_datetime(created_at),
-        "started_at": format_utc_datetime(started_at),
-        "prepared_at": format_utc_datetime(prepared_at),
-        "first_model_request_at": format_utc_datetime(first_model_request_at),
-        "first_output_at": format_utc_datetime(first_output_at),
-        "finished_at": format_utc_datetime(finished_at),
-        "dispatch_latency_ms": duration_ms(created_at, started_at),
-        "preparation_latency_ms": duration_ms(started_at, prepared_at),
-        "first_model_request_latency_ms": duration_ms(created_at, first_model_request_at),
-        "model_first_output_latency_ms": duration_ms(prepared_at, first_output_at),
-        "first_output_latency_ms": duration_ms(created_at, first_output_at),
-        "total_latency_ms": duration_ms(created_at, finished_at),
+        "created_at": format_utc_datetime(run.created_at),
+        "started_at": format_utc_datetime(run.started_at),
+        "prepared_at": format_utc_datetime(run.prepared_at),
+        "first_model_request_at": format_utc_datetime(run.first_model_request_at),
+        "first_output_at": format_utc_datetime(run.first_output_at),
+        "finished_at": format_utc_datetime(run.finished_at),
+        "dispatch_latency_ms": duration_ms(run.created_at, run.started_at),
+        "preparation_latency_ms": duration_ms(run.started_at, run.prepared_at),
+        "first_model_request_latency_ms": duration_ms(run.created_at, run.first_model_request_at),
+        "model_first_output_latency_ms": duration_ms(run.prepared_at, run.first_output_at),
+        "first_output_latency_ms": duration_ms(run.created_at, run.first_output_at),
+        "total_latency_ms": duration_ms(run.created_at, run.finished_at),
     }
 
 
@@ -198,54 +189,6 @@ class AgentRun(Base):
             and self.lease_expires_at is not None
             and self.lease_expires_at > utc_now()
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "execution_seq": self.execution_seq,
-            "thread_id": self.thread_id,
-            "runtime_scope_id": self.runtime_scope_id,
-            "runtime_cleanup_pending": bool(self.runtime_cleanup_pending),
-            "agent_slug": self.agent_slug,
-            "uid": self.uid,
-            "status": self.status,
-            "turn_id": self.turn_id,
-            "app_id": self.app_id,
-            "api_key_id": self.api_key_id,
-            "source": self.source,
-            "channel": self.channel,
-            "external_id": self.external_id,
-            "origin_metadata": self.origin_metadata or {},
-            "session_record_id": self.session_record_id,
-            "created_by_run_id": self.created_by_run_id,
-            "resume_from_run_id": self.resume_from_run_id,
-            "run_type": self.run_type,
-            "input_message_id": self.input_message_id,
-            "output_message_id": self.output_message_id,
-            "input_payload": self.input_payload or {},
-            "token_usage": self.token_usage or {},
-            "langfuse_trace_id": self.langfuse_trace_id,
-            "langfuse_observation_id": self.langfuse_observation_id,
-            "error_type": self.error_type,
-            "error_message": self.error_message,
-            "manifest": self.manifest,
-            "manifest_fingerprint": self.manifest_fingerprint,
-            "started_at": format_utc_datetime(self.started_at),
-            "prepared_at": format_utc_datetime(self.prepared_at),
-            "first_model_request_at": format_utc_datetime(self.first_model_request_at),
-            "first_output_at": format_utc_datetime(self.first_output_at),
-            "finished_at": format_utc_datetime(self.finished_at),
-            "created_at": format_utc_datetime(self.created_at),
-            "updated_at": format_utc_datetime(self.updated_at),
-            "timing": build_agent_run_timing(
-                created_at=self.created_at,
-                started_at=self.started_at,
-                prepared_at=self.prepared_at,
-                first_output_at=self.first_output_at,
-                finished_at=self.finished_at,
-                first_model_request_at=self.first_model_request_at,
-            ),
-        }
 
 
 class AgentRunAttempt(Base):

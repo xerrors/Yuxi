@@ -10,7 +10,6 @@
     :suppress-refs="shouldSuppressRefsForApproval()"
     :mention-config="mentionConfig"
     :cooperation-view="cooperationToolView"
-    :knowledge-bases="availableKnowledgeBases"
     :widget-action="handleWidgetAction"
     :widget-actions-disabled="widgetActionsDisabled"
     @terminal="handleTerminal"
@@ -190,16 +189,14 @@
               :send-label="cooperationWaiting ? '发送给当前任务' : ''"
               :mention="mentionConfig"
               :thread-id="currentChatId"
-              :show-extra="showStartScreen"
               :attachments="currentPendingThreadAttachments"
               @send="handleSendOrStop"
               @upload-attachment="handleAttachmentUpload"
               @remove-attachment="handleAttachmentRemove"
             >
-              <template #extra>
+              <template v-if="showStartScreen" #extra>
                 <ProjectSelectionSection
                   upward
-                  v-if="showStartScreen"
                   v-model="selectedProjectId"
                   :disabled="threadCreationInFlight"
                 />
@@ -240,7 +237,6 @@
                     @select-model="handleModelSelect"
                   />
                 </div>
-                <slot name="input-actions-right" :has-active-thread="!!currentChatId"></slot>
               </template>
             </AgentInputArea>
           </div>
@@ -268,7 +264,6 @@ import { ArrowUpFromLine, CornerDownRight, Play, Trash2, X } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import { agentApi, threadApi } from '@/apis'
 import { resolveApiErrorMessage } from '@/apis/base'
-import { mcpApi } from '@/apis/mcp_api'
 import { AgentValidator, normalizeAgentConfigurableItems, resolveAgentContextConfig, useAgentStore } from '@/modules/agents'
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
 import { useUserStore } from '@/modules/identity'
@@ -330,8 +325,8 @@ const agentStore = useAgentStore()
 const chatThreadsStore = useChatThreadsStore()
 const configStore = useConfigStore()
 const userStore = useUserStore()
-const authToken = () => userStore.token
-const { agents, selectedAgentId, agentDetails, availableKnowledgeBases } = storeToRefs(agentStore)
+const { accessIdentity } = storeToRefs(userStore)
+const { agents, selectedAgentId, agentDetails } = storeToRefs(agentStore)
 const { threadCreationInFlight } = storeToRefs(chatThreadsStore)
 const currentChatId = ref(props.initialThreadId || null)
 const creatingDraft = computed(() => props.isNewSession && threadCreationInFlight.value)
@@ -429,8 +424,8 @@ const {
   handleExecutionError
 } = useSessionAgentAvailability(
   currentChatId,
-  authToken,
-  (agentId) => agentStore.fetchAgentDetail(agentId, true, { notify: false }),
+  accessIdentity,
+  (agentId, forceRefresh) => agentStore.fetchAgentDetail(agentId, forceRefresh, { notify: false, joinPending: true }),
   agentApi.checkThreadWorkdir
 )
 const threadWorkdirUnavailable = computed(() => sessionAgentStatus.value === 'workdir-unavailable')
@@ -558,30 +553,12 @@ const currentThreadAttachments = computed(() => {
 const currentPendingThreadAttachments = computed(
   () => draftFilesByThread.value[currentChatId.value || DRAFT_MODEL_KEY] || []
 )
-const mentionMcpServers = ref([])
-watch(
-  workspaceActive,
-  async (active) => {
-    if (!active) return
-    try {
-      const result = await mcpApi.getMcpServers({ directOnly: true })
-      mentionMcpServers.value = result.data || []
-    } catch {
-      mentionMcpServers.value = []
-      message.error('连接器列表加载失败，请重新打开对话重试')
-    }
-  },
-  { immediate: true }
-)
-
-const sessionMentionResources = useSessionMentionResources(currentChatId, workspaceActive, authToken)
 const { mentionConfig } = useAgentMentionConfig({
   agents,
   currentThreadAttachments,
   configurableItems,
   agentConfig,
-  sessionResources: sessionMentionResources,
-  mcpServers: mentionMcpServers
+  ...useSessionMentionResources(currentChatId, workspaceActive, accessIdentity)
 })
 
 const currentThreadMessages = computed(() => threadMessages.value[currentChatId.value] || [])
@@ -884,13 +861,15 @@ function handleTerminal({ threadId, runId }) {
   emit('terminal', threadId)
 }
 
-const preparingInputs = new WeakSet()
+const inputContext = computed(() => [currentChatId.value, accessIdentity.value])
+let preparingInput
 /** 从已授权详情准备输入，配置或附件失败只影响当前编辑区。 */
 async function initializeThreadInput({ threadId }) {
-  if (threadId !== currentChatId.value) return
+  if (!workspaceActive.value || !props.pageVisible || threadId !== currentChatId.value) return
   const state = peekThreadState(threadId)
-  if (!state?.detail || preparingInputs.has(state)) return
-  preparingInputs.add(state)
+  const context = inputContext.value
+  if (!state?.detail || preparingInput === context) return
+  preparingInput = context
   try {
     void markViewed(threadId)
     await Promise.all([
@@ -898,7 +877,7 @@ async function initializeThreadInput({ threadId }) {
       refreshSessionAgent(threadId, state.detail.agent.id)
     ])
   } finally {
-    preparingInputs.delete(state)
+    if (preparingInput === context) preparingInput = null
   }
 }
 
@@ -937,10 +916,23 @@ const handleContinueQueue = async () => {
   }
 }
 
-watch(workspaceActive, (active) => {
-  if (!active) agentInputAreaRef.value?.closeOptions()
-  else if (currentThread.value) void markViewed(currentChatId.value)
-})
+watch(
+  [workspaceActive, accessIdentity],
+  async ([active, account], [wasActive, previous], onCleanup) => {
+    if (!active) return agentInputAreaRef.value?.closeOptions()
+    if (!currentThread.value) return
+    if (!wasActive) return markViewed(currentChatId.value)
+    if (!props.pageVisible || account.token !== previous.token) return
+
+    // 新目录可能已加载当前智能体，发送权限仍需与工作目录一起复核。
+    const context = inputContext.value
+    let stale = false
+    onCleanup(() => { stale = true })
+    await agentStore.initialize()
+    if (stale || !props.pageVisible || context !== inputContext.value) return
+    await refreshSessionAgent(currentChatId.value, currentAgentId.value, { forceRefresh: false })
+  }
+)
 
 /** 选择已有 Thread；读取失败由时间线显示和重试。 */
 async function selectThreadFromRoute(threadId) {
@@ -1216,7 +1208,6 @@ watch(currentChatId, (threadId, oldThreadId) => {
   font-size: 14px;
 }
 
-@import '@/assets/css/animations.less';
 @import '@/modules/session/ui/composerStyles.less';
 
 .chat-greeting-input {
@@ -1364,22 +1355,6 @@ watch(currentChatId, (threadId, oldThreadId) => {
       white-space: nowrap;
     }
 
-    .queued-request-position {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      color: var(--gray-500);
-      font-size: 12px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-
-      &::before {
-        content: '↪';
-        color: var(--gray-400);
-        font-size: 14px;
-      }
-    }
-
     .queued-request-actions {
       display: inline-flex;
       align-items: center;
@@ -1394,7 +1369,6 @@ watch(currentChatId, (threadId, oldThreadId) => {
       white-space: nowrap;
     }
 
-    .queued-request-steer,
     .direct-steer-button {
       height: 28px;
       display: inline-flex;

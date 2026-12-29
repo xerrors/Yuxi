@@ -9,9 +9,11 @@ from typing import Any, Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from yuxi.infrastructure.postgres.base import normalize_json_nul
 from yuxi.modules.agents.models.messages import MODEL_AUDIT_MESSAGE_TYPE, TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
+from yuxi.modules.agents.repositories.messages import insert_running_audit
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.workspace.models import Project
@@ -106,24 +108,16 @@ class ToolMessageAuditRepository:
             "source_model_operation_id": source_message.operation_id,
             "source_model_message_id": source_message.id,
         }
-        message = Message(
-            session_record_id=run.session_record_id,
+        message = await insert_running_audit(
+            self.db,
+            run,
             role="tool",
-            content="",
             message_type=TOOL_AUDIT_MESSAGE_TYPE,
             extra_metadata=audit_metadata,
-            run_id=run.id,
-            turn_id=run.turn_id,
-            delivery_status="complete",
             operation_id=operation_id,
             started_at=started_at,
             sequence=sequence,
-            execution_status="running",
         )
-        self.db.add(message)
-        await self.db.flush()
-        await self.db.refresh(message)
-
         return message, True
 
     async def complete(
@@ -261,7 +255,7 @@ class ToolMessageAuditRepository:
         self._require_same_owner(message, session_record_id=run.session_record_id, turn_id=run.turn_id)
         if message.execution_status != "running":
             metadata = message.extra_metadata if isinstance(message.extra_metadata, dict) else {}
-            if metadata.get("error_message") != error_message:
+            if not _same_replay_value(metadata.get("error_message"), error_message):
                 raise ValueError("已关闭 Tool 审计事实不能被不同错误覆盖")
             return message
 
@@ -372,8 +366,8 @@ class ToolMessageAuditRepository:
 
         metadata = dict(message.extra_metadata or {})
         if message.execution_status == execution_status:
-            if metadata.get("error_message") != error_message or _canonical_tool_output(metadata.get("output")) != _canonical_tool_output(
-                output
+            if not _same_replay_value(metadata.get("error_message"), error_message) or not _same_replay_value(
+                _canonical_tool_output(metadata.get("output")), _canonical_tool_output(output)
             ):
                 raise ValueError("已关闭 Tool 审计事实不能被不同结果覆盖")
             return message
@@ -398,14 +392,7 @@ class ToolMessageAuditRepository:
         agent_session = await SessionRepository(self.db).lock_session_by_thread_id(thread_id)
         if agent_session is None:
             raise ValueError(f"AgentRun agent_session 不存在: {thread_id}")
-        run = await self.run_repo.lock_output_persistence(
-            run_id,
-            worker_id=worker_id,
-            thread_id=thread_id,
-        )
-        if run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
-        return run
+        return await self.run_repo.lock_output_persistence(run_id, worker_id=worker_id, thread_id=thread_id)
 
     async def _get(self, run_id: str, operation_id: str) -> Message | None:
         result = await self.db.execute(
@@ -479,8 +466,17 @@ class ToolMessageAuditRepository:
         sequence: int,
     ) -> None:
         metadata = message.extra_metadata if isinstance(message.extra_metadata, dict) else {}
-        if metadata.get("tool_name") != tool_name or metadata.get("input") != tool_input or message.sequence != sequence:
+        if (
+            message.sequence != sequence
+            or not _same_replay_value(metadata.get("tool_name"), tool_name)
+            or not _same_replay_value(metadata.get("input"), tool_input)
+        ):
             raise ValueError("重复 Tool start 与已持久化事实不一致")
+
+
+def _same_replay_value(stored: Any, replayed: Any) -> bool:
+    """同一事务内的对象可能仍含原始空字符。重放时按数据库保存的 JSON 比较。"""
+    return stored == replayed or normalize_json_nul(stored) == normalize_json_nul(replayed)
 
 
 def _canonical_tool_output(output: Any) -> Any:

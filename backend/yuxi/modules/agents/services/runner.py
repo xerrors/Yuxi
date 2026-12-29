@@ -101,8 +101,6 @@ async def _validate_run_workdir_binding(run: AgentRun) -> AuthorizedWorkdir:
         persisted_scope = str(run.runtime_scope_id or "").strip()
         if not persisted_scope:
             raise ValueError("AgentRun 缺少 runtime scope")
-        from sqlalchemy import select
-
         from yuxi.modules.agents.models.sessions import Session
 
         member = await db.get(Session, run.session_record_id)
@@ -470,7 +468,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         return
 
     run_type = run.run_type
-    agent_slug = run.agent_slug
     uid = run.uid
     turn_id = run.turn_id
     thread_id = run.thread_id
@@ -498,9 +495,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             if any(not isinstance(message.extra_metadata, dict) for message in input_messages):
                 raise RunAdmissionRejected("invalid_input_metadata", "输入消息 metadata 必须是对象")
 
-            input_metadata = input_messages[0].extra_metadata
-            image_content = any(message.image_content for message in input_messages)
-
             if run_type not in SUPPORTED_RUN_TYPES:
                 raise RunAdmissionRejected("invalid_run_type", f"不支持的 run_type: {run_type}")
 
@@ -516,7 +510,7 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
             resume_input = None
             chat_messages = input_messages
             if run_type == "resume":
-                resume_input = input_metadata.get("resume")
+                resume_input = input_messages[0].extra_metadata.get("resume")
                 if resume_input is None:
                     raise RunAdmissionRejected("resume_input_not_found", "resume run 缺少 resume 输入")
                 chat_messages = [message for message in input_messages if message.source_input_id]
@@ -563,27 +557,6 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         if await _is_cancel_requested(run_id):
             raise asyncio.CancelledError(f"run {run_id} cancelled after manifest recorded")
 
-        context = prepared_execution.context
-        meta = {
-            "run_id": run_id,
-            "turn_id": turn_id,
-            "input_ids": list(dict.fromkeys(message.source_input_id for message in input_messages if message.source_input_id)),
-            "agent_slug": agent_slug,
-            "thread_id": thread_id,
-            "uid": user.uid,
-            "has_image": bool(image_content),
-            "model_spec": context.model,
-            "tool_approval_mode": context.tool_approval_mode,
-            "run_type": run_type,
-            "created_by_run_id": run.created_by_run_id,
-            "worker_id": worker_id,
-            "runtime_scope_id": context.runtime_scope_id,
-            "workdir_relative_path": context.workdir_relative_path,
-            "workdir_path": context.workdir_path,
-        }
-        if input_metadata.get("source"):
-            meta["source"] = input_metadata.get("source")
-
         async def record_prepared() -> None:
             await _record_run_timing_best_effort(
                 run_id,
@@ -596,18 +569,16 @@ async def _process_agent_run(ctx, run_id: str, execution_timeout: asyncio.Timeou
         first_output_observed = bool(getattr(run, "first_output_at", None))
         async with pg_manager.get_async_session_context() as db:
             stream = stream_agent_execution(
-                thread_id=thread_id,
-                meta=meta,
+                run=run,
+                worker_id=worker_id,
                 current_user=user,
                 db=db,
                 prepared_execution=prepared_execution,
                 adapter=adapter,
                 on_prepared=record_prepared,
                 model_request_recorder=model_request_recorder,
-                agent_slug=agent_slug,
                 input_messages=normalized_input_messages,
                 resume_input=resume_input,
-                is_resume=run_type == "resume",
             )
 
             async with aclosing(_consume_stream_with_cancel(stream, run_ctx)) as events:

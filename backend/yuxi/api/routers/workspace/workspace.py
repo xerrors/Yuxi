@@ -110,7 +110,6 @@ async def get_workspace_knowledge_tree(
     from yuxi.modules.knowledge.services import documents as knowledge_documents
 
     await _ensure_knowledge_read_access(current_user, kb_id)
-    await _ensure_knowledge_supports_documents(kb_id)
     try:
         data = await knowledge_documents.list_document_files(
             kb_id=kb_id,
@@ -141,7 +140,6 @@ async def get_workspace_knowledge_file(
     current_user: User = Depends(get_required_user),
 ):
     await _ensure_knowledge_read_access(current_user, kb_id)
-    await _ensure_knowledge_supports_documents(kb_id)
     try:
         from yuxi.modules.knowledge.preview import read_knowledge_file_preview
 
@@ -159,9 +157,8 @@ async def download_workspace_knowledge_file(
 ):
     from yuxi.modules.knowledge.services import documents as knowledge_documents
 
-    await _ensure_knowledge_read_access(current_user, kb_id)
+    await _ensure_knowledge_read_access(current_user, kb_id, download=True)
     try:
-        await knowledge_documents.require_document_support(kb_id, "download")
         data = await knowledge_documents.get_file_download(kb_id=kb_id, file_id=file_id, variant=variant)
     except ValueError as error:
         _raise_knowledge_read_error(error)
@@ -239,29 +236,17 @@ async def download_workspace(
     return render_file_result(await download_workspace_file(path=path, current_user=current_user))
 
 
-async def _ensure_knowledge_read_access(current_user: User, kb_id: str) -> None:
-    from yuxi.modules.knowledge.services import access as knowledge_access
+async def _ensure_knowledge_read_access(current_user: User, kb_id: str, *, download: bool = False) -> None:
+    """工作区浏览和下载共享权限检查，保留两种入口的类型错误响应。"""
+    from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
+    from yuxi.modules.knowledge.services.access import require_readable_knowledge_base
 
-    allowed = await knowledge_access.check_accessible(
-        {
-            "uid": current_user.uid,
-            "role": current_user.role,
-            "department_id": current_user.department_id,
-        },
-        kb_id,
-    )
-    if not allowed:
-        raise HTTPException(status_code=403, detail="Access denied")
-
-
-async def _ensure_knowledge_supports_documents(kb_id: str) -> None:
-    from yuxi.modules.knowledge.services import documents as knowledge_documents
-
-    kb_info, supports_documents = await knowledge_documents.get_knowledge_base_document_support(kb_id)
-    if not kb_info:
-        raise HTTPException(status_code=404, detail=f"知识库 {kb_id} 不存在")
-    if not supports_documents:
-        raise HTTPException(status_code=501, detail=f"{kb_info.name or kb_info.kb_type} 不支持文件浏览")
+    kb = await require_readable_knowledge_base(current_user.uid, kb_id)
+    if KnowledgeBaseFactory.supports_documents(kb.kb_type):
+        return
+    if download:
+        raise HTTPException(status_code=400, detail=f"{kb.name or kb.kb_type.lower()} 只支持检索，不支持文件下载")
+    raise HTTPException(status_code=501, detail=f"{kb.name or kb.kb_type} 不支持文件浏览")
 
 
 def _raise_knowledge_read_error(error: ValueError) -> None:

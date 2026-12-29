@@ -65,5 +65,5 @@ export function useFilePreviewSession(threadId) {
   }
   watch([threadId, () => user.token], reset, { flush: 'sync' })
   onScopeDispose(reset)
-  return { tabs, cache, open, close, closePath, reset }
+  return { tabs, cache, open, close, closePath }
 }

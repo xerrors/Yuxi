@@ -143,6 +143,7 @@ export default defineConfig({
             collapsed: false,
             items: [
               { text: '工程决策记录', link: '/develop-guides/decisions/README' },
+              { text: '架构沿革与历史代码清理', link: '/develop-guides/audits/2026-12-29-git-history-and-retirement' },
               { text: '工程事故复盘', link: '/develop-guides/postmortems/README' }
             ]
           },

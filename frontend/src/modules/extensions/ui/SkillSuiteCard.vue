@@ -3,10 +3,7 @@
     <div class="suite-card-head">
       <div
         class="suite-card-icon"
-        :class="{
-          'suite-card-icon-colored': iconColor,
-          'suite-card-icon-bordered': iconBorder
-        }"
+        :class="{ 'suite-card-icon-colored': iconColor }"
         :style="iconColor ? { '--suite-icon-color': iconColor } : undefined"
       >
         <component :is="getSkillIcon(suite.id, Boxes)" :size="18" />
@@ -37,18 +34,14 @@ import { getSkillIcon } from '@/shared/lib/skill_icon_utils'
 const props = defineProps({
   suite: { type: Object, required: true },
   iconColor: { type: String, default: '' },
-  iconBorder: { type: Boolean, default: false },
-  installedSlugs: { type: Array, default: () => [] }
+  installedSlugs: { type: Set, required: true }
 })
 
 defineEmits(['open'])
 
-const installedSet = computed(
-  () => new Set(props.installedSlugs.map((slug) => String(slug).toLowerCase()))
-)
 const installedCount = computed(
   () =>
-    props.suite.skills.filter((skill) => installedSet.value.has(skill.slug.toLowerCase())).length
+    props.suite.skills.filter((skill) => props.installedSlugs.has(skill.slug.toLowerCase())).length
 )
 const statusText = computed(() => {
   if (installedCount.value === props.suite.skills.length) return '已全部安装'
@@ -108,11 +101,6 @@ const statusText = computed(() => {
   &-colored {
     background: color-mix(in srgb, var(--suite-icon-color) 7%, var(--gray-0));
     color: var(--suite-icon-color);
-  }
-
-  &-bordered {
-    border: 1px solid
-      color-mix(in srgb, var(--suite-icon-color, var(--gray-700)) 24%, var(--gray-150));
   }
 }
 

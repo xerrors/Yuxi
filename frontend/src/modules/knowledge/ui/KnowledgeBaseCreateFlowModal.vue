@@ -80,10 +80,10 @@
           <div v-if="selectedTypeInfo?.requires_embedding_model" class="form-grid">
             <div class="form-section">
               <label>嵌入模型 <b>*</b></label>
-              <EmbeddingModelSelector
+              <FormModelSelector
                 v-model:value="form.embedding_model_spec"
+                model-type="embedding"
                 class="full-width"
-                placeholder="请选择嵌入模型"
               />
             </div>
             <div class="form-section">
@@ -217,8 +217,9 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { DatabaseZap, X } from '@lucide/vue'
+import { createGlobalReadShareConfig } from '@/modules/agents'
 import AiTextarea from '@/modules/agents/ui/AiTextarea.vue'
-import EmbeddingModelSelector from '@/modules/settings/ui/EmbeddingModelSelector.vue'
+import FormModelSelector from '@/modules/settings/ui/FormModelSelector.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
 import { useChunkPresetOptions } from '@/modules/knowledge/model/useChunkPresetOptions'
 import { useConfigStore } from '@/modules/settings'
@@ -226,7 +227,6 @@ import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { getKbTypeIcon, getKbTypeLabel } from '@/modules/knowledge/model/kb_utils'
 import {
   buildKnowledgeBaseRequest,
-  createDefaultShareConfig,
   createEmptyKnowledgeBaseForm,
   selectKnowledgeBaseType,
   validateKnowledgeBaseConfig
@@ -236,7 +236,7 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   supportedKbTypes: { type: Object, default: () => ({}) }
 })
-const emit = defineEmits(['update:open', 'completed'])
+const emit = defineEmits(['update:open'])
 const configStore = useConfigStore()
 const knowledgeBaseStore = useKnowledgeBaseStore()
 const {
@@ -255,7 +255,7 @@ const discardConfirmOpen = ref(false)
 /** 保存初始内容用于区分未修改表单与用户草稿。 */
 const snapshotDraft = () => JSON.stringify({ form, share: shareConfig.value })
 const form = reactive(createEmptyKnowledgeBaseForm(configStore.config?.embed_model))
-const shareConfig = ref(createDefaultShareConfig())
+const shareConfig = ref(createGlobalReadShareConfig())
 const shareConfigFormRef = ref(null)
 const creating = computed(() => knowledgeBaseStore.state.creating)
 const selectedTypeInfo = computed(() => props.supportedKbTypes[form.kb_type] || null)
@@ -282,7 +282,6 @@ const footerSummary = computed(() => {
       : '请选择知识库类型'
     return form.name.trim() ? `${form.name.trim()} · ${typeText}` : typeText
   }
-  if (currentStep.value === 1) return `${selectedTypeLabel.value} · ${form.name.trim()}`
   return `${selectedTypeLabel.value} · ${form.name.trim()}`
 })
 
@@ -290,7 +289,7 @@ const reset = () => {
   Object.assign(form, createEmptyKnowledgeBaseForm(configStore.config?.embed_model))
   const firstType = Object.keys(props.supportedKbTypes)[0] || ''
   Object.assign(form, selectKnowledgeBaseType(form, firstType, props.supportedKbTypes[firstType]))
-  shareConfig.value = createDefaultShareConfig()
+  shareConfig.value = createGlobalReadShareConfig()
   currentStep.value = 0
   initialDraft.value = snapshotDraft()
 }
@@ -361,7 +360,6 @@ const handleCreate = async () => {
   try {
     const result = await knowledgeBaseStore.createKnowledgeBase(request)
     if (!result) return
-    emit('completed', result)
     emit('update:open', false)
   } catch {
     // Store 已展示错误，保留当前步骤和输入供用户修正。

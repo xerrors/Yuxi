@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
-from test.integration.services.agent_input_fixtures import SCOPE, queue_inputs, start_input_run
+from test.integration.services.agent_input_fixtures import SCOPE, queue_inputs, settle_run, start_input_run
 from test.integration.services.test_arq_worker_dispatch import isolated_queue as isolated_queue
 from test.support.agent_stream_fixtures import native
 from yuxi.modules.agents.input_messages import build_chat_input_message
@@ -22,7 +22,6 @@ from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.services import inputs, runner, runs, scheduler, threads, turns
-from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.shared.errors import ResourceNotFoundError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -46,7 +45,7 @@ async def test_running_cancel_without_commands_finishes_in_one_transaction(sessi
         await turns.cancel_turn(db=db, scope=SCOPE, thread_id="input-thread", turn_id=run.turn_id, idempotency_key="stop-running")
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
-        await settle_run(db=db, run=current, worker_id="owner", status="cancelled", token_usage=None)
+        await settle_run(db=db, run=current, worker_id="owner", status="cancelled")
         await db.commit()
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
@@ -87,7 +86,7 @@ async def test_user_message_resumes_paused_queue_before_old_steer(sessions):
         db.add(output)
         await db.flush()
         current.output_message_id = output.id
-        result = await settle_run(db=db, run=current, worker_id="resume-owner", status="completed", token_usage=None)
+        result = await settle_run(db=db, run=current, worker_id="resume-owner", status="completed")
         assert result.status == "completed", "旧引导不能把恢复消息完成改写成 yielded"
         current.runtime_cleanup_pending = False
         await db.commit()
@@ -122,7 +121,6 @@ async def test_waiting_cancel_with_empty_queue_finishes_without_pause(sessions, 
             run=current,
             worker_id="owner",
             status="interrupted",
-            token_usage=None,
             waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
         )
         current.runtime_cleanup_pending = pending_cleanup
@@ -156,7 +154,6 @@ async def test_waiting_cancel_checks_scope_before_checkpoint_cleanup(sessions, m
             run=current,
             worker_id="owner",
             status="interrupted",
-            token_usage=None,
             waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
         )
         await db.commit()
@@ -213,7 +210,6 @@ async def test_waiting_cancellation_http_snapshot_keeps_stopping_fact(sessions, 
             run=current,
             worker_id="owner",
             status="interrupted",
-            token_usage=None,
             waitpoint={"id": "wait", "kind": kind, "run_id": run.id},
         )
         current.runtime_cleanup_pending = False
@@ -261,7 +257,6 @@ async def test_waiting_checkpoint_cleanup_excludes_other_thread_writers(sessions
             run=current,
             worker_id="owner",
             status="interrupted",
-            token_usage=None,
             waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
         )
         current.runtime_cleanup_pending = False
@@ -313,7 +308,7 @@ async def test_legacy_run_cleanup_blocks_next_turn_even_when_queue_is_resumed(se
     run = await start_input_run(sessions)
     async with sessions() as db:
         current = await db.get(AgentRun, run.id)
-        await settle_run(db=db, run=current, worker_id="owner", status="failed", token_usage=None)
+        await settle_run(db=db, run=current, worker_id="owner", status="failed")
         current.runtime_cleanup_pending = True
         await db.commit()
     async with sessions() as db:
@@ -479,20 +474,11 @@ async def test_arq_interruption_persists_failed_turn(sessions, isolated_queue, m
         finally:
             closed.set()
 
-    prepared = SimpleNamespace(
-        context=SimpleNamespace(
-            model="test:chat",
-            tool_approval_mode="default",
-            runtime_scope_id="input-thread",
-            workdir_relative_path="projects/input-project",
-            workdir_path="/home/user/workspace/projects/input-project",
-        )
-    )
     monkeypatch.setattr(runner, "RUN_TIMEOUT_SECONDS", 1 if error_type == "execution_timeout" else 30)
     monkeypatch.setattr(
         runner, "_validate_run_workdir_binding", AsyncMock(return_value=SimpleNamespace(workdir_path="projects/input-project"))
     )
-    monkeypatch.setattr(runner, "prepare_and_record_run_execution", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(runner, "prepare_and_record_run_execution", AsyncMock())
     monkeypatch.setattr(runner, "stream_agent_execution", blocked_stream)
     monkeypatch.setattr(runner, "start_session_title", lambda **_: None)
     monkeypatch.setattr(runner, "get_agent_state_view", AsyncMock(return_value={"agent_state": None}))

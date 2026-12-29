@@ -1,52 +1,58 @@
-import { ref } from 'vue'
+import { defineStore } from 'pinia'
+import { computed, ref, toValue, watch } from 'vue'
 import { modelProviderApi } from '@/apis/system_api'
-import { createSingleFlight } from '@/shared/lib/singleFlight'
+import { useUserStore } from '@/modules/identity'
 
-// 模型目录是跨组件共享的只读投影：按 modelType 缓存，别名变更时显式失效。
-const directories = ref({})
-const loaders = new Map()
-// 失效纪元：epoch 守卫让失效前发起的在途响应不回写共享缓存。
-const epochs = new Map()
+const useDirectories = defineStore('modelDirectories', () => {
+  const user = useUserStore()
+  const directories = ref(new Map())
+  watch(() => user.accessIdentity, () => { directories.value = new Map() }, { flush: 'sync' })
 
-const loaderFor = (modelType) => {
-  if (!loaders.has(modelType)) {
-    loaders.set(
-      modelType,
-      createSingleFlight(async () => {
-        const response = await modelProviderApi.getV2Models(modelType)
-        if (!response?.success) throw new Error('模型目录请求失败')
-        return response.data || {}
-      })
-    )
+  const load = async (type, refresh) => {
+    const scope = directories.value
+    const current = scope.get(type)
+    if (current?.pending) return current.pending
+    if (!refresh && current) return current.data
+
+    // 迟到的成功和失败都不能替换新目录，也不能让旧身份读取新身份的结果。
+    const settle = (response, error) => {
+      if (scope !== directories.value) return {}
+      const latest = scope.get(type)
+      if (latest?.pending !== pending) return latest?.pending ?? latest?.data ?? {}
+      if (!response?.success) {
+        scope.delete(type)
+        throw error ?? new Error('模型目录请求失败')
+      }
+      const data = response.data || {}
+      scope.set(type, { data })
+      return data
+    }
+    const pending = modelProviderApi.getV2Models(type).then(settle, (error) => settle(null, error))
+    scope.set(type, { pending, data: current?.data })
+    return pending
   }
-  return loaders.get(modelType)
-}
+  const read = (type) => directories.value.get(type)
+  const invalidate = (type) => directories.value.delete(type)
+  return { load, read, invalidate }
+})
 
 /** 使指定类型的模型目录缓存失效，下一次加载重新请求后端。 */
 export const invalidateModelDirectory = (modelType = 'chat') => {
-  epochs.set(modelType, (epochs.get(modelType) || 0) + 1)
-  const next = { ...directories.value }
-  delete next[modelType]
-  directories.value = next
-  loaders.get(modelType)?.reset()
+  useDirectories().invalidate(modelType)
 }
 
-/** 共享模型目录 composable，供模型选择器与消息引用栏按别名展示模型名称。 */
+/** 展开菜单时读取最新配置，选中模型和消息栏解析别名时复用同一份目录。 */
 export function useModelDirectory(modelType = 'chat') {
-  const load = async () => {
-    if (directories.value[modelType]) return directories.value[modelType]
-    const epoch = epochs.get(modelType) || 0
-    const data = await loaderFor(modelType)()
-    if ((epochs.get(modelType) || 0) !== epoch) return load()
-    directories.value = { ...directories.value, [modelType]: data }
-    return data
-  }
+  const directories = useDirectories()
+  const load = ({ refresh = false } = {}) => directories.load(toValue(modelType), refresh)
+  const entry = computed(() => directories.read(toValue(modelType)))
+  const data = computed(() => entry.value?.data || {})
+  const loading = computed(() => Boolean(entry.value?.pending))
 
   // 先按 spec 精确匹配；退而匹配唯一 model_id，避免跨供应商误用别名。
   const resolveDisplayName = ({ spec, modelId } = {}) => {
-    const directory = directories.value[modelType]
-    if (!directory) return ''
-    const models = Object.values(directory).flatMap((provider) => provider.models || [])
+    if (!spec && !modelId) return ''
+    const models = Object.values(data.value).flatMap((provider) => provider.models || [])
     if (spec) {
       const hit = models.find((model) => model.spec === spec)
       if (hit?.display_name) return hit.display_name
@@ -58,5 +64,5 @@ export function useModelDirectory(modelType = 'chat') {
     return ''
   }
 
-  return { load, resolveDisplayName }
+  return { load, data, loading, resolveDisplayName }
 }

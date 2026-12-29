@@ -91,10 +91,13 @@ export function itemsToMessages(items, reasoning = null) {
   const sorted = [...items].sort((left, right) =>
     (left.yuxi?.message_id || 0) - (right.yuxi?.message_id || 0) ||
     (left.yuxi?.output_index || 0) - (right.yuxi?.output_index || 0))
-  const outputs = new Map(sorted.filter((item) => item.type === 'function_call_output')
-    .map((item) => [`${item.yuxi.run_id}:${item.call_id}`, item]))
-  const linkedOutputs = new Map(sorted.filter((item) => item.type === 'function_call_output' && item.yuxi.call_item_id)
-    .map((item) => [item.yuxi.call_item_id, item]))
+  const outputs = new Map()
+  const linkedOutputs = new Map()
+  for (const item of sorted) {
+    if (item.type !== 'function_call_output') continue
+    outputs.set(`${item.yuxi.run_id}:${item.call_id}`, item)
+    if (item.yuxi.call_item_id) linkedOutputs.set(item.yuxi.call_item_id, item)
+  }
   const messages = new Map()
   for (const item of sorted) {
     if (item.type === 'function_call_output') continue

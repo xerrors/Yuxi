@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from test.support.postgres import postgres_dsn
+from yuxi.modules.extensions.skills.install_draft import load_skill_draft
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.modules.sandbox.client import SandboxClient
 from yuxi.modules.workspace.paths import get_user_skills_root_dir, user_workspace_dir
@@ -41,16 +42,18 @@ def remote_skill_user():
 
 
 @pytest.mark.parametrize(
-    ("source", "names"),
+    ("source", "names", "unavailable_files"),
     [
         (
             "https://modelscope.cn/collections/MiniMax/MiniMax-Office-skills",
             {"minimax-docx", "minimax-pdf", "minimax-xlsx", "pptx-generator"},
+            # 这两个包的文件曾返回 403。仍请求四个包，文件恢复后必须一起安装。
+            {"minimax-docx", "minimax-pdf"},
         ),
-        ("mattpocock/skills", {"grill-me"}),
+        ("mattpocock/skills", {"grill-me"}, set()),
     ],
 )
-async def test_remote_skill_install_without_chat_run(e2e_client: httpx.AsyncClient, remote_skill_user, source, names):
+async def test_remote_skill_install_without_chat_run(e2e_client: httpx.AsyncClient, remote_skill_user, source, names, unavailable_files):
     """真实来源经 HTTP 安装后，列表、预览和个人文件字节一致。"""
     sandbox = SandboxClient()
     uid, password = remote_skill_user
@@ -68,24 +71,39 @@ async def test_remote_skill_install_without_chat_run(e2e_client: httpx.AsyncClie
     assert prepared.status_code == 200, prepared.text
     draft = prepared.json()["data"]
     try:
-        assert draft["failures"] == [], draft
-        assert names == {item["slug"] for item in draft["items"]}, draft
-        confirmed = await e2e_client.post(
-            f"/api/skills/personal/install-drafts/{draft['draft_id']}/confirm",
-            headers=headers,
-            json={"slugs": sorted(names)},
-        )
+        failed = [item["slug"] for item in draft["failures"]]
+        ready = sorted(item["slug"] for item in draft["items"])
+        assert sorted(ready + failed) == sorted(names)
+        assert set(failed) <= unavailable_files
+        assert all(item["error"] == "远端 Skill 文件不可用" for item in draft["failures"])
+        confirm = f"/api/skills/personal/install-drafts/{draft['draft_id']}/confirm"
+        personal = user_workspace_dir(uid) / "agents" / "skills"
+        if failed:
+            rejected = await e2e_client.post(confirm, headers=headers, json={"slugs": sorted(names)})
+            assert rejected.status_code == 400
+            assert not any((personal / name).exists() for name in names)
+
+        draft_dir, stored = load_skill_draft(draft["draft_id"])
+        staged = {item["slug"]: (draft_dir / item["source_dir"] / "SKILL.md").read_bytes() for item in stored["items"]}
+        assert sorted(staged) == ready
+        confirmed = await e2e_client.post(confirm, headers=headers, json={"slugs": ready})
         assert confirmed.status_code == 200, confirmed.text
-        assert all(item["success"] for item in confirmed.json()["data"]), confirmed.text
+        result = confirmed.json()
+        assert sorted(item["slug"] for item in result["data"]) == ready
+        assert all(item["success"] for item in result["data"])
+        assert result["summary"] == {"total": len(ready), "success": len(ready), "failed": 0}
 
         cards = await e2e_client.get("/api/skills", headers=headers)
         assert cards.status_code == 200, cards.text
-        assert names <= {item["slug"] for item in cards.json()["data"] if item["source_scope"] == "personal"}
-        for name in names:
+        published = {item["slug"] for item in cards.json()["data"] if item["source_scope"] == "personal"}
+        assert published & names == set(ready)
+        assert not any((personal / name).exists() for name in failed)
+        for name in ready:
             preview = await e2e_client.get(f"/api/skills/personal/{name}/file", headers=headers, params={"path": "SKILL.md"})
             assert preview.status_code == 200, preview.text
             content = preview.json()["data"]["content"]
-            installed = user_workspace_dir(uid) / "agents" / "skills" / name / "SKILL.md"
+            installed = personal / name / "SKILL.md"
+            assert installed.read_bytes() == staged[name]
             assert installed.read_text(encoding="utf-8") == content
             assert f"name: {name}" in content
         assert list((user_workspace_dir(uid) / ".remote-skills").iterdir()) == []

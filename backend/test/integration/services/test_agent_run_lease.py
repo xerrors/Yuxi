@@ -12,6 +12,7 @@ import pytest
 from agent_run_test_helpers import cleanup_agent_run_threads, create_agent_run
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
+from sqlalchemy import event as sql_event
 from sqlalchemy import text
 
 import yuxi.modules.agents.services.leases as lease_worker
@@ -66,6 +67,8 @@ async def test_owner_heartbeat_and_terminal_are_lease_fenced(postgres_sessions):
             _, acquired = await repo.mark_running(run_id, worker_id="owner-a", lease_seconds=60, now=now)
             assert acquired is True
             assert await repo.renew_lease(run_id, worker_id="owner-b", lease_seconds=60, now=now) is False
+            with pytest.raises(ValueError, match="AgentRun 不存在"):
+                await repo.lock_output_persistence("missing-run", worker_id="owner-a", thread_id=thread_id, now=now)
             with pytest.raises(ValueError, match="lease owner"):
                 await repo.lock_output_persistence(run_id, worker_id="owner-b", thread_id=thread_id, now=now)
             _, changed = await repo.set_terminal_status(run_id, status="failed", worker_id="owner-b", now=now)
@@ -265,16 +268,26 @@ async def test_tool_execution_is_one_message_bound_to_model_declaration(postgres
             repo = AgentRunRepository(db)
             _, acquired = await repo.mark_running(run_id, worker_id="tool-owner", lease_seconds=60, now=now)
             assert acquired is True
+            message_reads = []
+
+            @sql_event.listens_for(db.sync_session, "do_orm_execute")
+            def record_message_reads(state):
+                """只计模型与工具审计的查询，排除 Run 和会话加锁。"""
+                if state.is_select and state.bind_mapper is not None and state.bind_mapper.class_ is Message:
+                    message_reads.append(state.statement)
+
             model = ModelMessageAuditRepository(db)
-            await model.start(
+            source, created = await model.start(
                 run_id=run_id,
                 thread_id=thread_id,
                 worker_id="tool-owner",
                 operation_id="model-op",
                 sequence=1,
                 started_at=now,
-                metadata={"tool_calls": [{"id": "call-1", "name": "test_tool", "args": {"x": 1}}]},
+                metadata={"tool_calls": [{"id": "call-1", "name": "test_tool", "args": {"x": 1}}], "note": "a\x00b"},
             )
+            assert created and source.created_at and source.extra_metadata["note"] == "a\ufffdb"
+            assert len(message_reads) == 1  # 仅查询操作是否已存在。
             tool = ToolMessageAuditRepository(db)
             with pytest.raises(ValueError, match="无法关联"):
                 await tool.start(
@@ -287,6 +300,7 @@ async def test_tool_execution_is_one_message_bound_to_model_declaration(postgres
                     sequence=2,
                     started_at=now,
                 )
+            message_reads.clear()
             first, created = await tool.start(
                 run_id=run_id,
                 thread_id=thread_id,
@@ -296,7 +310,11 @@ async def test_tool_execution_is_one_message_bound_to_model_declaration(postgres
                 tool_input={"x": 1},
                 sequence=2,
                 started_at=now,
+                metadata={"note": "c\x00d"},
             )
+            assert first.created_at and first.extra_metadata["note"] == "c\ufffdd"
+            assert first.extra_metadata["source_model_message_id"] == source.id
+            assert len(message_reads) == 2  # 只查幂等键和模型声明。
             duplicate, duplicate_created = await tool.start(
                 run_id=run_id,
                 thread_id=thread_id,
@@ -308,6 +326,7 @@ async def test_tool_execution_is_one_message_bound_to_model_declaration(postgres
                 started_at=now,
             )
             assert created is True and duplicate_created is False and first.id == duplicate.id
+            assert len(message_reads) == 3  # 重放只查幂等键。
             completed = await tool.complete(
                 run_id=run_id,
                 thread_id=thread_id,
@@ -338,12 +357,56 @@ async def test_tool_execution_is_one_message_bound_to_model_declaration(postgres
             assert audit.execution_status == "completed" and audit.content == ""
             assert audit.extra_metadata["input"] == {"x": 1}
             assert audit.extra_metadata["output"] == {"ok": True}
+            assert audit.extra_metadata["note"] == first.extra_metadata["note"]
             from sqlalchemy.exc import IntegrityError
 
             with pytest.raises(IntegrityError, match="ck_messages_tool_result_single_representation"):
                 async with db.begin_nested():
                     audit.content = "第二份结果不得保存"
                     await db.flush()
+    finally:
+        await cleanup_agent_run_threads(sessions, [thread_id])
+
+
+async def test_tool_replay_compares_persisted_nul_values(postgres_sessions):
+    """含空字符的工具事件可跨事务重放，补全顶层 id/name 不得掩盖正文差异。"""
+    sessions = postgres_sessions
+    now = utc_now()
+    run_id, thread_id, _ = await _create_run(sessions, status="running", worker_id="owner", lease_expires_at=now + timedelta(minutes=1))
+    owner = dict(run_id=run_id, thread_id=thread_id, worker_id="owner")
+    call = {"id": "call", "name": "to\x00ol", "args": {"q": ["a\x00b"]}}
+    start = dict(**owner, tool_call_id=call["id"], tool_name=call["name"], tool_input=call["args"], sequence=2, started_at=now)
+    finish = dict(**owner, tool_call_id=call["id"], finished_at=now, duration_ms=1, finished_sequence=3)
+    output, error = {"content": {"id": "p\x00q"}}, "e\x00r"
+    try:
+        async with sessions.begin() as db:
+            await ModelMessageAuditRepository(db).start(
+                **owner, operation_id="model", sequence=1, started_at=now, metadata={"tool_calls": [call]}
+            )
+            tool = ToolMessageAuditRepository(db)
+            original, _ = await tool.start(**start)
+            await tool.fail(**finish, error_message=error, output=output)
+        async with sessions() as db:
+            tool = ToolMessageAuditRepository(db)
+            duplicate, created = await tool.start(**start)
+            assert not created and duplicate.id == original.id
+            assert await tool.observe_error(**finish, error_message=error) is duplicate
+            assert await tool.fail(**finish, error_message=error, output={**output, "id": "new", "name": "tool"}) is duplicate
+            for changed in ({"tool_name": "changed"}, {"tool_input": {"q": ["changed"]}}):
+                with pytest.raises(ValueError, match="重复 Tool start"):
+                    await tool.start(**{**start, **changed})
+            with pytest.raises(ValueError, match="不同错误"):
+                await tool.observe_error(**finish, error_message="changed")
+            with pytest.raises(ValueError, match="不同结果"):
+                await tool.fail(**finish, error_message="changed", output=output)
+            with pytest.raises(ValueError, match="不同结果"):
+                await tool.fail(**finish, error_message=error, output={"content": {"id": "changed"}})
+            await db.rollback()
+        async with sessions() as db:
+            [saved] = await ToolMessageAuditRepository(db).list_for_run(run_id)
+            assert saved.id == original.id and saved.execution_status == "failed"
+            assert saved.extra_metadata["output"] == {"content": {"id": "p\ufffdq"}}
+            assert saved.extra_metadata["error_message"] == "e\ufffdr"
     finally:
         await cleanup_agent_run_threads(sessions, [thread_id])
 

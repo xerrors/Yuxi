@@ -424,6 +424,7 @@ import { message } from 'ant-design-vue'
 import { agentApi } from '@/apis/agent_api'
 import JsonTreeViewer from '@/shared/ui/JsonTreeViewer.vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import {
   buildMessageDebugEntries,
   buildMessageDebugTurnData,
@@ -1124,14 +1125,8 @@ const exportSelectedTurn = async ({ key }) => {
       await copyTextToClipboard(json)
       message.success('已复制 Turn')
     } else {
-      const url = URL.createObjectURL(new Blob([json], { type: 'application/json;charset=utf-8' }))
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `turn-${group.index + 1}-${detail}.json`
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      URL.revokeObjectURL(url)
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' })
+      downloadBlob(blob, `turn-${group.index + 1}-${detail}.json`)
       message.success('已下载 Turn')
     }
   } catch {

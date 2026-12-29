@@ -1,14 +1,13 @@
 <script setup>
 defineProps({
   expanded: { type: Boolean, default: false },
-  hideList: { type: Boolean, default: false },
   listLabel: { type: String, required: true }
 })
 </script>
 
 <template>
   <section class="manage-split" :class="{ 'has-detail': expanded }">
-    <aside v-show="!hideList" class="manage-split-list" :aria-label="listLabel">
+    <aside class="manage-split-list" :aria-label="listLabel">
       <slot />
     </aside>
     <slot name="detail" />

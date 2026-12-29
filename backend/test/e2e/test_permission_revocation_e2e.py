@@ -550,13 +550,12 @@ async def test_failed_model_response_cannot_start_retry_or_summary_after_revocat
         assert response.status_code in {200, 404}, response.text
 
 
+@pytest.mark.usefixtures("service_postgres")
 async def test_runless_forced_summary_uses_current_thread_agent_permission(actors, replay):
     """主动摘要没有 Run 时仍按真实 Thread 撤权，并且不发送模型请求。"""
     from langchain_core.messages import HumanMessage
     from langchain_openai import ChatOpenAI
 
-    from yuxi.infrastructure.postgres.manager import pg_manager
-    from yuxi.infrastructure.postgres.models import load_models
     from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
     from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
     from yuxi.modules.agents.runtime.middlewares.summary import create_summary_middleware_from_context
@@ -580,13 +579,8 @@ async def test_runless_forced_summary_uses_current_thread_agent_permission(actor
         await revoke_agent(actors, agent)
         replay["action"]["plain"] = True
         replay["release"].set()
-        load_models()
-        pg_manager.initialize()
-        try:
-            with pytest.raises(AgentExecutionRevoked, match="权限已撤销"):
-                await compressor._acreate_summary([HumanMessage(content="Private history")])
-            assert replay["requests"] == []
-        finally:
-            await pg_manager.close()
+        with pytest.raises(AgentExecutionRevoked, match="权限已撤销"):
+            await compressor._acreate_summary([HumanMessage(content="Private history")])
+        assert replay["requests"] == []
     finally:
         await actors["client"].delete(f"/api/system/model-providers/{provider}", headers=actors["root"])

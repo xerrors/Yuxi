@@ -2,7 +2,7 @@
   <BaseToolCall :tool-call="toolCall" :hide-params="true">
     <template #header>
       <div class="sep-header">
-        <span class="note">{{ operationLabel }}</span>
+        <span class="note">搜索知识库</span>
         <span class="separator" v-if="resourceLabel">|</span>
         <span class="description" v-if="resourceLabel">知识库: {{ resourceLabel }}</span>
         <span class="separator" v-if="queryText">|</span>
@@ -11,25 +11,22 @@
         <span class="description" v-if="resultSummary">{{ resultSummary }}</span>
       </div>
     </template>
-    <template #result="{ resultContent }">
+    <template v-if="result" #result>
       <div class="query-kb-result">
-        <KbResultGroupedList
-          v-if="parsedResult(resultContent).chunks.length > 0"
-          :chunks="parsedResult(resultContent).chunks"
-        />
+        <KbResultGroupedList v-if="result.chunks.length" :chunks="result.chunks" />
 
-        <div v-if="hasGraphData(parsedResult(resultContent))" class="graph-result-card">
+        <div v-if="hasGraphData" class="graph-result-card">
           <div class="graph-summary">
-            图谱检索: 实体 {{ parsedResult(resultContent).entities.length }} 个, 关系
-            {{ parsedResult(resultContent).relationships.length }} 条, 引用
-            {{ parsedResult(resultContent).references.length }} 条
+            图谱检索: 实体 {{ result.entities.length }} 个, 关系
+            {{ result.relationships.length }} 条, 引用
+            {{ result.references.length }} 条
           </div>
 
-          <div v-if="parsedResult(resultContent).entities.length > 0" class="graph-section">
+          <div v-if="result.entities.length > 0" class="graph-section">
             <div class="section-title">实体</div>
             <div class="entity-list">
               <div
-                v-for="(entity, index) in parsedResult(resultContent).entities"
+                v-for="(entity, index) in result.entities"
                 :key="`entity-${index}-${getEntityName(entity)}`"
                 class="entity-item"
               >
@@ -44,11 +41,11 @@
             </div>
           </div>
 
-          <div v-if="parsedResult(resultContent).relationships.length > 0" class="graph-section">
+          <div v-if="result.relationships.length > 0" class="graph-section">
             <div class="section-title">关系</div>
             <div class="relation-list">
               <div
-                v-for="(relation, index) in parsedResult(resultContent).relationships"
+                v-for="(relation, index) in result.relationships"
                 :key="`relation-${index}`"
                 class="relation-item"
               >
@@ -60,11 +57,11 @@
             </div>
           </div>
 
-          <div v-if="parsedResult(resultContent).references.length > 0" class="graph-section">
+          <div v-if="result.references.length > 0" class="graph-section">
             <div class="section-title">引用</div>
             <div class="reference-list">
               <a
-                v-for="(reference, index) in parsedResult(resultContent).references"
+                v-for="(reference, index) in result.references"
                 :key="`reference-${index}`"
                 class="reference-item"
                 :href="getReferenceUrl(reference)"
@@ -77,13 +74,7 @@
           </div>
         </div>
 
-        <div
-          v-if="
-            parsedResult(resultContent).chunks.length === 0 &&
-            !hasGraphData(parsedResult(resultContent))
-          "
-          class="no-results"
-        >
+        <div v-if="!result.chunks.length && !hasGraphData" class="no-results">
           未找到相关知识库内容
         </div>
       </div>
@@ -94,11 +85,10 @@
 <script setup>
 import { computed } from 'vue'
 import BaseToolCall from '../BaseToolCall.vue'
-import { getToolCallStatus } from '../toolRegistry'
+import { getToolCallStatus, parseToolCallArgs } from '../toolRegistry'
 import KbResultGroupedList from '@/modules/knowledge/ui/KbResultGroupedList.vue'
 import { useKnowledgeBaseStore } from '@/modules/knowledge'
-import { parseToolCallArgs } from '../toolRegistry'
-import { unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
+import { getToolCallResultContent, unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
 
 const props = defineProps({
   toolCall: {
@@ -111,21 +101,36 @@ const knowledgeBaseStore = useKnowledgeBaseStore()
 
 const args = computed(() => parseToolCallArgs(props.toolCall))
 
-const operationLabel = computed(() => '搜索知识库')
-
 const resourceLabel = computed(
   () => args.value.kb_name || knowledgeBaseStore.getKnowledgeBaseNameById(args.value.kb_id)
 )
 const queryText = computed(() => args.value.query_text || '')
 
+// 历史工具可能返回数组、results 或 data.chunks。标题与正文共用同一次解包。
+const result = computed(() => {
+  const payload = unwrapToolResultContent(getToolCallResultContent(props.toolCall))
+  const chunks = [payload, payload?.results, payload?.chunks, payload?.data?.chunks].find(Array.isArray)
+  // 多段文本和残缺结果交给通用卡片，避免把错误提示当成检索命中。
+  if (chunks?.some((chunk) => typeof chunk?.content !== 'string')) return null
+  if (!chunks && ![payload?.entities, payload?.relationships, payload?.references].some(Array.isArray)) return null
+  return {
+    chunks: chunks ?? [],
+    entities: Array.isArray(payload?.entities) ? payload.entities : [],
+    relationships: Array.isArray(payload?.relationships) ? payload.relationships : [],
+    references: Array.isArray(payload?.references) ? payload.references : []
+  }
+})
+
+const hasGraphData = computed(() => {
+  const { entities, relationships, references } = result.value
+  return entities.length > 0 || relationships.length > 0 || references.length > 0
+})
+
 const resultSummary = computed(() => {
-  if (getToolCallStatus(props.toolCall) === 'error') return ''
-  const content = props.toolCall.tool_call_result?.content
-  if (!content && props.toolCall.status !== 'success') return ''
-  const result = parseResult(content)
-  const chunkCount = result.chunks?.length || 0
-  const entityCount = result.entities?.length || 0
-  const relCount = result.relationships?.length || 0
+  if (!result.value || getToolCallStatus(props.toolCall) === 'error') return ''
+  const chunkCount = result.value.chunks.length
+  const entityCount = result.value.entities.length
+  const relCount = result.value.relationships.length
 
   if (chunkCount > 0 && (entityCount > 0 || relCount > 0)) {
     return `${chunkCount} 条片段，${entityCount} 个实体`
@@ -141,55 +146,6 @@ const resultSummary = computed(() => {
   }
   return ''
 })
-
-const EMPTY_RESULT = Object.freeze({
-  chunks: [],
-  entities: [],
-  relationships: [],
-  references: []
-})
-
-let lastResultContent = null
-let lastParsedResult = EMPTY_RESULT
-
-const normalizeChunks = (payload) => {
-  if (Array.isArray(payload)) return payload
-  if (!payload || typeof payload !== 'object') return []
-
-  if (Array.isArray(payload.results)) return payload.results
-  if (Array.isArray(payload.chunks)) return payload.chunks
-
-  return []
-}
-
-const parseResult = (content) => {
-  if (content === lastResultContent) return lastParsedResult
-
-  // MCP 信封（[{type:'text', text: '<json>'}]）先解包再解析，避免把信封误判为空结果。
-  const payload = unwrapToolResultContent(content)
-
-  if (!payload || typeof payload !== 'object') {
-    lastResultContent = content
-    lastParsedResult = EMPTY_RESULT
-    return lastParsedResult
-  }
-
-  const nextResult = {
-    chunks: normalizeChunks(payload),
-    entities: Array.isArray(payload.entities) ? payload.entities : [],
-    relationships: Array.isArray(payload.relationships) ? payload.relationships : [],
-    references: Array.isArray(payload.references) ? payload.references : []
-  }
-
-  lastResultContent = content
-  lastParsedResult = nextResult
-  return nextResult
-}
-
-const parsedResult = (content) => parseResult(content)
-
-const hasGraphData = (result) =>
-  result.entities.length > 0 || result.relationships.length > 0 || result.references.length > 0
 
 const getEntityName = (entity) => entity?.entity_name || entity?.name || '未命名实体'
 const getEntityType = (entity) => entity?.entity_type || entity?.type || '未分类'

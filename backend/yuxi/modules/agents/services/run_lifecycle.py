@@ -90,31 +90,6 @@ async def lock_run_lifecycle(
     return LockedRunLifecycle(agent_session=agent_session, turn=turn, run=run, steer_batch=steer_batch)
 
 
-async def settle_run(
-    *,
-    db: AsyncSession,
-    run: AgentRun,
-    worker_id: str | None,
-    status: str,
-    token_usage: dict | None,
-    waitpoint: dict | None = None,
-    error_type: str | None = None,
-    error_message: str | None = None,
-) -> RunSettlement:
-    """为不写 checkpoint 输出的用例取得生命周期边界并结算，保留调用方事务。"""
-    locked = await lock_run_lifecycle(db, run_id=run.id, allow_steer=status == "completed")
-    return await settle_checkpoint(
-        db=db,
-        locked=locked,
-        worker_id=worker_id,
-        status=status,
-        token_usage=token_usage,
-        waitpoint=waitpoint,
-        error_type=error_type,
-        error_message=error_message,
-    )
-
-
 async def settle_checkpoint(
     *,
     db: AsyncSession,

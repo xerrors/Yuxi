@@ -10,8 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.api.dependencies.auth import get_admin_user, get_db, get_required_user
-
-# OIDC 认证相关导入
+from yuxi.api.middleware.access_log import extract_client_ip
 from yuxi.api.routers.identity.oidc import (
     get_oidc_config_handler,
     oidc_callback_handler,
@@ -39,7 +38,6 @@ from yuxi.modules.identity.services.cli_auth import (
     get_cli_auth_session_for_user,
 )
 from yuxi.modules.identity.services.login import login_result
-from yuxi.modules.identity.services.login_limits import extract_client_ip
 from yuxi.modules.identity.services.password_login import PasswordLoginRejected, login_with_password
 from yuxi.modules.identity.services.usernames import is_valid_phone_number, validate_username
 
@@ -276,9 +274,9 @@ async def exchange_cli_session_token(data: CLIAuthTokenRequest, db: AsyncSession
 
 
 @auth.get("/check-first-run")
-async def check_first_run():
+async def check_first_run(db: AsyncSession = Depends(get_db)):
     """报告系统是否尚未初始化管理员。"""
-    return {"first_run": await user_service.is_first_run()}
+    return {"first_run": await user_service.is_first_run(db)}
 
 
 @auth.post("/initialize", response_model=Token)

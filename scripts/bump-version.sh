@@ -168,38 +168,52 @@ if [ "$DEV_MODE" = false ]; then
     perl -pi -e "s/^export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:.*/export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:${NEW_VERSION}/" \
         "${PROJECT_ROOT}/docs/advanced/deployment.md"
     if [[ "$NEW_VERSION" != *.*.*.* ]]; then
+        release_pattern='[0-9]+\.[0-9]+\.[0-9]+(\.[a-zA-Z0-9]+)?'
+        update_clone="s/(git clone --branch v)${release_pattern}/\${1}${NEW_VERSION}/g"
+
         echo "→ 更新 README.md"
-        perl -pi -e "s/(git clone --branch v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g; s/(当前仓库默认配置对应 \`v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g" \
+        perl -pi -e "${update_clone}; s/(当前仓库默认配置对应 \`v)${release_pattern}/\${1}${NEW_VERSION}/g" \
             "${PROJECT_ROOT}/README.md"
 
         echo "→ 更新 README.en.md"
-        perl -pi -e "s/(git clone --branch v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g" \
+        perl -pi -e "${update_clone}" \
             "${PROJECT_ROOT}/README.en.md"
 
         echo "→ 更新 docs/intro/quick-start.md"
-        perl -pi -e "s/(git clone --branch v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g; s/(仓库当前默认配置对应 \`v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g" \
+        perl -pi -e "${update_clone}; s/(仓库当前默认配置对应 \`v)${release_pattern}/\${1}${NEW_VERSION}/g" \
             "${PROJECT_ROOT}/docs/intro/quick-start.md"
 
         echo "→ 更新 docs/advanced/deployment.md"
-        perl -pi -e "s/(升级到当前 \`v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g" \
+        perl -pi -e "s/(升级到当前 \`v)${release_pattern}/\${1}${NEW_VERSION}/g" \
             "${PROJECT_ROOT}/docs/advanced/deployment.md"
 
         echo "→ 更新 docs/.vitepress/theme/components/YuxiHome.vue"
-        perl -pi -e "s/(git clone --branch v)[0-9]+\\.[0-9]+\\.[0-9]+(\\.[a-zA-Z0-9]+)?/\${1}${NEW_VERSION}/g" \
+        perl -pi -e "${update_clone}" \
             "${PROJECT_ROOT}/docs/.vitepress/theme/components/YuxiHome.vue"
     elif [[ "$CURRENT_VERSION" == *.*.*.* ]]; then
-        # 精确更新当前候选引用，保留其他发布版本和历史章节。
-        current_version_pattern="(?<![0-9.])\\Q${CURRENT_VERSION}\\E(?![0-9A-Za-z])"
-        for current_doc in README.md README.en.md docs/intro/quick-start.md docs/advanced/deployment.md \
-            docs/.vitepress/theme/components/YuxiHome.vue; do
-            perl -pi -e "s/${current_version_pattern}/${NEW_VERSION}/g" "${PROJECT_ROOT}/${current_doc}"
-        done
+        # 只更新源码声明和构建命令。试用链接指向已发布的候选，发版后再调整。
+        current_version_pattern="\\Q${CURRENT_VERSION}\\E"
+        candidate_docs=(
+            "${PROJECT_ROOT}/README.md"
+            "${PROJECT_ROOT}/README.en.md"
+            "${PROJECT_ROOT}/docs/intro/quick-start.md"
+            "${PROJECT_ROOT}/docs/advanced/deployment.md"
+            "${PROJECT_ROOT}/docs/.vitepress/theme/components/YuxiHome.vue"
+        )
+        perl -pi -e "
+            s/(git (?:clone --branch|checkout) v)${current_version_pattern}(?=[[:space:]]|\`|\\z)/\${1}${NEW_VERSION}/g;
+            s/((?:当前仓库默认配置对应|仓库当前默认配置对应|升级到当前|The candidate source version is) \`v)${current_version_pattern}(?=\`)/\${1}${NEW_VERSION}/g;
+            s/(获取 )${current_version_pattern}(?= 候选源码)/\${1}${NEW_VERSION}/g;
+        " "${candidate_docs[@]}"
+
         release_notes="${PROJECT_ROOT}/docs/develop-guides/releases/$(printf '%s' "$NEW_VERSION" | cut -d. -f1-3).md"
+        candidate_docs+=("${PROJECT_ROOT}/docs/develop-guides/changelog.md")
         if [ -f "$release_notes" ]; then
-            perl -pi -e "s/${current_version_pattern}/${NEW_VERSION}/g" "$release_notes"
+            candidate_docs+=("$release_notes")
         fi
-        perl -pi -e "s/${current_version_pattern}/${NEW_VERSION}/g if /当前候选/" \
-            "${PROJECT_ROOT}/docs/develop-guides/changelog.md"
+        # 已发布标签可能与当前候选写在同一行，只更新声明中的版本号。
+        perl -pi -e "s/(当前候选(?:源码)?(?:版本)?为[[:blank:]]*\`v?)${current_version_pattern}(?=\`)/\${1}${NEW_VERSION}/g" \
+            "${candidate_docs[@]}"
     fi
 else
     echo "→ dev 模式，跳过 README、快速开始、部署指南和文档首页的发布版本更新"

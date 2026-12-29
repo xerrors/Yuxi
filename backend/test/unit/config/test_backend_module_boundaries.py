@@ -17,6 +17,14 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[3] / "yuxi"
         ("migrations/main.py", ("yuxi.bootstrap",)),
         ("migrations/schema.py", ("yuxi.bootstrap",)),
         ("modules/system/options.py", ("yuxi.modules.extensions",)),
+        (
+            "shared/files.py",
+            ("yuxi.infrastructure", "yuxi.modules", "yuxi.storage", "fastapi", "starlette", "subprocess", "tempfile"),
+        ),
+        (
+            "infrastructure/file_preview.py",
+            ("yuxi.modules", "yuxi.storage", "fastapi", "starlette", "subprocess", "tempfile"),
+        ),
     ],
 )
 def test_layering_edges_do_not_regress(relative_path: str, forbidden: tuple[str, ...]) -> None:
@@ -35,6 +43,7 @@ def test_orm_registry_is_owned_by_persistence_layer() -> None:
 
 
 def _imports(relative_path: str) -> set[str]:
+    """读取模块的静态导入依赖。"""
     tree = ast.parse((PACKAGE_ROOT / relative_path).read_text(encoding="utf-8"))
     modules: set[str] = set()
     for node in ast.walk(tree):
@@ -46,5 +55,6 @@ def _imports(relative_path: str) -> set[str]:
 
 
 def _assert_no_forbidden_imports(imports: set[str], forbidden: tuple[str, ...]) -> None:
+    """拒绝当前职责边界禁止的依赖。"""
     for module in imports:
         assert not module.startswith(forbidden), f"forbidden import: {module}"

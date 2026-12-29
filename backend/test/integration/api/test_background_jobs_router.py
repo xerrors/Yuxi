@@ -19,6 +19,7 @@ async def test_missing_embedding_failure_through_http_worker_and_postgres(test_c
     """模拟历史缺失配置，经真实 HTTP 和 worker 后独立回读任务与文件事实。"""
     from sqlalchemy import delete, select, update
 
+    from yuxi.infrastructure.minio import get_minio_client
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
     from yuxi.modules.knowledge.cache import delete_cached_kb_config
     from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeChunk, KnowledgeFile
@@ -38,9 +39,18 @@ async def test_missing_embedding_failure_through_http_worker_and_postgres(test_c
     file_id = f"file_{uuid.uuid4().hex}"
     job_id = None
     try:
+        # 缺少解析正文会先触发补解析，无法验证入库时的模型配置错误。
+        minio = get_minio_client()
+        parsed = await minio.aupload_file(
+            minio.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}.md", b"embedding check", content_type="text/markdown"
+        )
         async with postgres_sessions() as session:
             await session.execute(update(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id).values(embedding_model_spec=None))
-            session.add(KnowledgeFile(file_id=file_id, kb_id=kb_id, filename="embedding-check.txt", status="parsed", is_folder=False))
+            session.add(
+                KnowledgeFile(
+                    file_id=file_id, kb_id=kb_id, filename="embedding-check.txt", markdown_file=parsed.url, status="parsed", is_folder=False
+                )
+            )
             await session.commit()
         await delete_cached_kb_config(kb_id)
 
@@ -72,12 +82,15 @@ async def test_missing_embedding_failure_through_http_worker_and_postgres(test_c
             assert file.status == "parsed" and file.chunk_count == 0
             assert await observer.scalar(select(KnowledgeChunk.id).where(KnowledgeChunk.file_id == file_id)) is None
     finally:
-        response = await test_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}", headers=admin_headers)
-        assert response.status_code == 200, response.text
-        if job_id:
-            async with postgres_sessions() as session:
-                await session.execute(delete(BackgroundJobRecord).where(BackgroundJobRecord.id == job_id))
-                await session.commit()
+        try:
+            # 删库流程按库前缀回收解析正文。
+            response = await test_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}", headers=admin_headers)
+            assert response.status_code == 200, response.text
+        finally:
+            if job_id:
+                async with postgres_sessions() as session:
+                    await session.execute(delete(BackgroundJobRecord).where(BackgroundJobRecord.id == job_id))
+                    await session.commit()
 
 
 async def test_job_routes_require_admin(test_client, standard_user):

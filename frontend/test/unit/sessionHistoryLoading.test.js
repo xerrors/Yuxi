@@ -1,8 +1,30 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { nextTick, toRef } from 'vue'
+import { nextTick, reactive, toRef } from 'vue'
 import { mountThreadTimeline } from '../helpers/threadTimeline.js'
+
+test('来源提取复用当前目录，消息更新和撤权立即生效', async (t) => {
+  let reads = 0
+  const knowledgeBases = reactive([{ get name() { reads++; return '资料库' } }])
+  const { state } = await mountThreadTimeline(t)
+  state.agentStore.availableKnowledgeBases = knowledgeBases
+  const hit = { content: '初稿' }
+  const calls = [
+    { name: '资料库', tool_call_result: { content: [hit] } },
+    { name: 'web_search', tool_call_result: { content: { results: [{ title: '网页', url: 'https://example.org' }] } } }
+  ]
+  const group = { messages: [{ type: 'ai', tool_calls: calls }] }
+  const sources = state.getMessageGroupSources
+  assert.equal(sources(group).knowledgeChunks[0].content, '初稿')
+  hit.content = '定稿'
+  assert.equal(sources(group).knowledgeChunks[0].content, '定稿')
+  assert.equal(sources({ messages: [{ type: 'ai', turn_id: 'turn', tool_calls: calls }] }).webSources.length, 1)
+  assert.equal(reads, 1)
+  knowledgeBases.pop()
+  assert.deepEqual(sources(group).knowledgeChunks, [])
+  assert.equal(sources(group).webSources.length, 1)
+})
 
 /** 用真实页面状态与可观察消息位置验证历史追加。 */
 async function setup(t, fetch) {

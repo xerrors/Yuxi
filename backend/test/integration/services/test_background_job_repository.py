@@ -1,21 +1,20 @@
-"""后台作业 的真实 PostgreSQL claim、lease、去重与失联收敛测试。"""
+"""通过 PostgreSQL 验证后台作业的领取、租约、去重和失联处理。"""
 
 from __future__ import annotations
 
 import asyncio
-import os
 import uuid
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import yuxi.modules.background_jobs.repository as job_repository_module
 import yuxi.modules.knowledge.repositories.evaluation as evaluation_repository_module
 import yuxi.modules.knowledge.repositories.files as knowledge_file_repository_module
-from yuxi.infrastructure.postgres.manager import PostgresManager
+from test.integration.support.postgres_schema import isolated_schema
+from yuxi.modules.background_jobs.dispatch import register_job_in_session
 from yuxi.modules.background_jobs.models import BackgroundJobRecord
 from yuxi.modules.background_jobs.registry import JOB_DEFINITIONS, get_job_definition
 from yuxi.modules.background_jobs.repository import BackgroundJobRepository
@@ -35,42 +34,22 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 @pytest.fixture
 async def background_job_schema(monkeypatch):
     """在独立 PostgreSQL Schema 中验证 BackgroundJob lease，不修改运行实例业务表。"""
-    schema = f"pytest_background_job_{uuid.uuid4().hex[:16]}"
-    admin_engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    async with isolated_schema("pytest_background_job") as (_, scoped_engine, manager):
+        async with scoped_engine.begin() as connection:
+            await connection.run_sync(BackgroundJobRecord.__table__.create)
+            await connection.run_sync(KnowledgeBase.__table__.create)
+            await connection.run_sync(KnowledgeFile.__table__.create)
+            await connection.run_sync(EvaluationDataset.__table__.create)
+            await connection.run_sync(EvaluationRun.__table__.create)
 
-    scoped_engine = create_async_engine(
-        os.environ["POSTGRES_URL"],
-        pool_pre_ping=True,
-        connect_args={"server_settings": {"search_path": schema}},
-    )
-    async with scoped_engine.begin() as connection:
-        await connection.run_sync(BackgroundJobRecord.__table__.create)
-        await connection.run_sync(KnowledgeBase.__table__.create)
-        await connection.run_sync(KnowledgeFile.__table__.create)
-        await connection.run_sync(EvaluationDataset.__table__.create)
-        await connection.run_sync(EvaluationRun.__table__.create)
+        monkeypatch.setattr(job_repository_module, "pg_manager", manager)
+        monkeypatch.setattr(evaluation_repository_module, "pg_manager", manager)
+        monkeypatch.setattr(knowledge_file_repository_module, "pg_manager", manager)
 
-    manager = object.__new__(PostgresManager)
-    PostgresManager.__init__(manager)
-    manager.async_engine = scoped_engine
-    manager.AsyncSession = async_sessionmaker(scoped_engine, class_=AsyncSession, expire_on_commit=False)
-    manager._initialized = True
-    monkeypatch.setattr(job_repository_module, "pg_manager", manager)
-    monkeypatch.setattr(evaluation_repository_module, "pg_manager", manager)
-    monkeypatch.setattr(knowledge_file_repository_module, "pg_manager", manager)
-
-    try:
         yield manager
-    finally:
-        await scoped_engine.dispose()
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await admin_engine.dispose()
 
 
-def _job_data(*, dedupe_key: str | None = None) -> dict:
+def _job_data() -> dict:
     now = utc_now()
     return {
         "name": "pytest durable job",
@@ -83,7 +62,7 @@ def _job_data(*, dedupe_key: str | None = None) -> dict:
         "error": None,
         "cancel_requested": 0,
         "handler_version": 1,
-        "dedupe_key": dedupe_key,
+        "dedupe_key": None,
         "attempt_count": 0,
         "timeout_seconds": 60.0,
         "created_at": now,
@@ -91,21 +70,32 @@ def _job_data(*, dedupe_key: str | None = None) -> dict:
     }
 
 
-async def test_knowledge_job_stays_pending_when_its_handler_moves(background_job_schema, monkeypatch):
-    """部署开关依赖登记的能力，Handler 移出知识包也不能被领取或补发。"""
-    repo = BackgroundJobRepository()
-    job_id = uuid.uuid4().hex
-    await repo.create(job_id, _job_data())
-    definition = get_job_definition("knowledge_parse")
-    monkeypatch.setitem(JOB_DEFINITIONS, definition.job_type, replace(definition, module="yuxi.modules.background_jobs.registry"))
+async def _create_job(job_id: str, **fields):
+    """每次登记使用独立事务，便于测试并发领取和去重。"""
+    async with job_repository_module.pg_manager.get_async_session_context() as db:
+        return await BackgroundJobRepository.create_or_get_in_session(db, job_id, {**_job_data(), **fields})
 
+
+@pytest.fixture
+def publications(monkeypatch):
+    """记录队列收到的作业，领取和补发判断使用真实数据库。"""
     publications = []
 
     async def publish(published_id: str) -> None:
-        """在队列边界记录发布对象，保留真实数据库判定与领取。"""
         publications.append(published_id)
 
     monkeypatch.setattr(job_worker, "publish_job", publish)
+    return publications
+
+
+async def test_knowledge_job_stays_pending_when_its_handler_moves(background_job_schema, monkeypatch, publications):
+    """部署开关依赖登记的能力，Handler 移出知识包也不能被领取或补发。"""
+    repo = BackgroundJobRepository()
+    job_id = uuid.uuid4().hex
+    await _create_job(job_id)
+    definition = get_job_definition("knowledge_parse")
+    monkeypatch.setitem(JOB_DEFINITIONS, definition.job_type, replace(definition, module="yuxi.modules.background_jobs.registry"))
+
     monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "false")
     await job_worker.process_background_job({}, job_id)
     assert await job_worker.publish_pending_jobs() == []
@@ -118,6 +108,27 @@ async def test_knowledge_job_stays_pending_when_its_handler_moves(background_job
     assert publications == [job_id]
 
 
+async def test_paused_knowledge_jobs_do_not_block_script_checks(background_job_schema, monkeypatch, publications):
+    """暂停的知识作业不占补发名额，取消和失效版本仍须处理。"""
+    monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "false")
+    repo = BackgroundJobRepository()
+    paused_ids = {f"paused-{index}" for index in range(4)}
+    async with background_job_schema.get_async_session_context() as db:
+        db.add_all(BackgroundJobRecord(id=job_id, **_job_data()) for job_id in paused_ids)
+    await _create_job("script", type="scheduled_script_check")
+    await _create_job("cancelled", type="knowledge_graph_index", cancel_requested=1)
+    await _create_job("outdated", type="knowledge_ingest", handler_version=1)
+    await _create_job("unknown", type="removed_job")
+
+    await publish_pending_jobs(limit=len(paused_ids))
+
+    assert publications == ["script"]
+    assert {job.id for job in await repo.list_pending(limit=len(paused_ids) + 1)} == paused_ids | {"script"}
+    assert (await repo.get_by_id("cancelled")).status == "cancelled"
+    assert (await repo.get_by_id("outdated")).status == "failed"
+    assert (await repo.get_by_id("unknown")).status == "failed"
+
+
 async def _seed_knowledge_base(session, kb_id: str) -> None:
     """建立后台知识作业共享的 KB 前置事实。"""
     session.add(KnowledgeBase(kb_id=kb_id, name="pytest", kb_type="milvus"))
@@ -127,7 +138,7 @@ async def _seed_knowledge_base(session, kb_id: str) -> None:
 async def test_concurrent_claim_has_single_owner_and_rejects_late_writer(background_job_schema) -> None:
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()
-    await repo.create(job_id, _job_data())
+    await _create_job(job_id)
     now = utc_now()
 
     claims = await asyncio.gather(
@@ -164,8 +175,8 @@ async def test_unknown_expired_job_does_not_rollback_other_reconciliation(backgr
     now = utc_now()
     unknown_id = uuid.uuid4().hex
     known_id = uuid.uuid4().hex
-    await repo.create(unknown_id, {**_job_data(), "type": "removed_job_type"})
-    await repo.create(known_id, {**_job_data(), "type": "knowledge_graph_index"})
+    await _create_job(unknown_id, type="removed_job_type")
+    await _create_job(known_id, type="knowledge_graph_index")
     await repo.claim(unknown_id, worker_id="owner-a", lease_seconds=5, now=now)
     await repo.claim(known_id, worker_id="owner-b", lease_seconds=5, now=now)
 
@@ -185,7 +196,7 @@ async def test_unknown_expired_job_does_not_rollback_other_reconciliation(backgr
 async def test_lock_wait_cannot_reuse_time_from_before_lease_expiry(background_job_schema) -> None:
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()
-    await repo.create(job_id, _job_data())
+    await _create_job(job_id)
     _, claimed = await repo.claim(job_id, worker_id="owner-a", lease_seconds=0.1)
     assert claimed is True
 
@@ -219,7 +230,7 @@ async def test_callback_lock_wait_rolls_back_after_lease_expiry(background_job_s
         session.add(EvaluationDataset(dataset_id=dataset_id, kb_id=kb_id, name="pytest", item_count=0))
 
     repo = BackgroundJobRepository()
-    await repo.create(job_id, _job_data())
+    await _create_job(job_id)
     _record, claimed = await repo.claim(job_id, worker_id="owner-a", lease_seconds=0.1)
     assert claimed is True
 
@@ -253,7 +264,7 @@ async def test_durable_capacity_reserves_worker_slots_for_agent_runs(background_
     repo = BackgroundJobRepository()
     job_ids = [uuid.uuid4().hex for _ in range(5)]
     for job_id in job_ids:
-        await repo.create(job_id, _job_data())
+        await _create_job(job_id)
 
     for index, job_id in enumerate(job_ids[:4]):
         _record, claimed = await repo.claim(
@@ -292,14 +303,7 @@ async def test_knowledge_job_failure_fences_file_intermediate_state(background_j
         )
 
     repo = BackgroundJobRepository()
-    await repo.create(
-        job_id,
-        {
-            **_job_data(),
-            "type": "knowledge_parse",
-            "payload": {"kb_id": kb_id, "scope": "files", "file_ids": [file_id]},
-        },
-    )
+    await _create_job(job_id, type="knowledge_parse", payload={"kb_id": kb_id, "scope": "files", "file_ids": [file_id]})
     _record, claimed = await repo.claim(job_id, worker_id=owner, lease_seconds=0.5)
     assert claimed is True
     claimed_file = await KnowledgeFileRepository().update_fields_if_status(
@@ -361,10 +365,7 @@ async def test_pending_dataset_cancel_commits_domain_and_job_terminal_together(b
             )
         )
 
-    await BackgroundJobRepository().create(
-        job_id,
-        {**_job_data(), "type": "dataset_generation", "payload": {"dataset_id": dataset_id}},
-    )
+    await _create_job(job_id, type="dataset_generation", payload={"dataset_id": dataset_id})
 
     cancelled = await JobTracker().cancel_job(job_id)
 
@@ -398,9 +399,7 @@ async def test_unknown_dataset_job_version_fails_only_its_own_build(background_j
                 build_metadata={"source": "generated", "status": "pending", "job_id": current_job},
             )
         )
-    await BackgroundJobRepository().create(
-        job_id, {**_job_data(), "type": "dataset_generation", "handler_version": 999, "payload": {"dataset_id": dataset_id}}
-    )
+    await _create_job(job_id, type="dataset_generation", handler_version=999, payload={"dataset_id": dataset_id})
 
     repo = BackgroundJobRepository()
     if outcome == "cancelled":
@@ -421,7 +420,7 @@ async def test_unknown_dataset_job_version_fails_only_its_own_build(background_j
 async def test_cancel_request_wins_race_with_successful_handler(background_job_schema) -> None:
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()
-    await repo.create(job_id, _job_data())
+    await _create_job(job_id)
     _, claimed = await repo.claim(job_id, worker_id="owner-a", lease_seconds=30)
     assert claimed is True
     assert await repo.request_cancel(job_id) is not None
@@ -443,7 +442,7 @@ async def test_cancel_request_wins_race_with_successful_handler(background_job_s
     assert persisted.result is None
 
     failed_job_id = uuid.uuid4().hex
-    await repo.create(failed_job_id, _job_data())
+    await _create_job(failed_job_id)
     _, claimed = await repo.claim(failed_job_id, worker_id="owner-b", lease_seconds=30)
     assert claimed is True
     assert await repo.request_cancel(failed_job_id) is not None
@@ -479,10 +478,7 @@ async def test_dataset_completion_requires_an_active_job_owner(background_job_sc
             )
         )
 
-    await BackgroundJobRepository().create(
-        job_id,
-        {**_job_data(), "type": "dataset_generation", "payload": {"dataset_id": dataset_id}},
-    )
+    await _create_job(job_id, type="dataset_generation", payload={"dataset_id": dataset_id})
     await BackgroundJobRepository().claim(job_id, worker_id="owner-a", lease_seconds=5, now=now)
     result = {
         "dataset_id": dataset_id,
@@ -528,18 +524,12 @@ async def test_old_dataset_attempt_cannot_write_after_resume_claim(background_jo
             )
         )
 
-    await BackgroundJobRepository().create(
-        old_job_id,
-        {**_job_data(), "type": "dataset_generation", "payload": {"dataset_id": dataset_id}},
-    )
+    await _create_job(old_job_id, type="dataset_generation", payload={"dataset_id": dataset_id})
     await BackgroundJobRepository().claim(old_job_id, worker_id="old-owner", lease_seconds=0.1)
     await asyncio.sleep(0.2)
     await BackgroundJobRepository().reconcile_expired_leases(before_fail=finalize_job_failure)
 
-    await BackgroundJobRepository().create(
-        new_job_id,
-        {**_job_data(), "type": "dataset_generation", "payload": {"dataset_id": dataset_id}},
-    )
+    await _create_job(new_job_id, type="dataset_generation", payload={"dataset_id": dataset_id})
     async with evaluation_repository_module.pg_manager.get_async_session_context() as session:
         await EvaluationRepository.attach_dataset_generation_job_in_session(session, dataset_id, new_job_id)
     await BackgroundJobRepository().claim(new_job_id, worker_id="new-owner", lease_seconds=30)
@@ -619,14 +609,7 @@ async def test_evaluation_run_failure_is_persisted_with_job(background_job_schem
         )
 
     job_id = uuid.uuid4().hex
-    await BackgroundJobRepository().create(
-        job_id,
-        {
-            **_job_data(),
-            "type": "rag_evaluation",
-            "payload": {"run_id": run_id},
-        },
-    )
+    await _create_job(job_id, type="rag_evaluation", payload={"run_id": run_id})
     await BackgroundJobRepository().claim(
         job_id,
         worker_id="owner-a",
@@ -707,11 +690,10 @@ async def test_payload_lookup_finds_active_job_beyond_recent_history_window(back
 async def test_concurrent_dedupe_creates_one_active_job(background_job_schema) -> None:
     job_ids = [uuid.uuid4().hex, uuid.uuid4().hex]
     dedupe_key = uuid.uuid4().hex
-    repo = BackgroundJobRepository()
 
     results = await asyncio.gather(
-        repo.create(job_ids[0], _job_data(dedupe_key=dedupe_key)),
-        repo.create(job_ids[1], _job_data(dedupe_key=dedupe_key)),
+        _create_job(job_ids[0], dedupe_key=dedupe_key),
+        _create_job(job_ids[1], dedupe_key=dedupe_key),
     )
 
     created = [(record.id, is_created) for record, is_created in results if is_created]
@@ -722,8 +704,6 @@ async def test_concurrent_dedupe_creates_one_active_job(background_job_schema) -
 
 async def test_registered_transaction_rollback_leaves_no_executable_job(background_job_schema):
     """登记与投递分离，回滚的登记对另一个数据库连接不可见。"""
-    from yuxi.modules.background_jobs.dispatch import register_job_in_session
-
     observer = JobTracker()
     async with background_job_schema.get_async_session_context() as session:
         job, created = await register_job_in_session(
@@ -740,7 +720,8 @@ async def test_registered_transaction_rollback_leaves_no_executable_job(backgrou
 async def test_observer_preserves_executor_outcome_and_rejects_late_progress(background_job_schema, status):
     """相同失败计数不决定终态，进度达到 100 也不决定成功。"""
     observer = JobTracker()
-    job, _ = await observer.register(name="pytest outcome", job_type="knowledge_parse")
+    async with background_job_schema.get_async_session_context() as db:
+        job, _ = await register_job_in_session(db, name="pytest outcome", job_type="knowledge_parse", payload={})
     repo = BackgroundJobRepository()
     _, claimed = await repo.claim(job.id, worker_id="owner", lease_seconds=30)
     assert claimed
@@ -772,19 +753,16 @@ async def test_document_partial_failure_persists_failed_job_and_details(backgrou
     monkeypatch.setattr(knowledge_jobs.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()
-    await repo.create(
+    await _create_job(
         job_id,
-        {
-            **_job_data(),
-            "type": f"knowledge_{action}",
-            "payload": {
-                "kb_id": "pytest-kb",
-                "operator_id": "pytest",
-                "scope": scope,
-                "file_ids": ["ok", "bad"],
-                "statuses": ["uploaded"],
-                "count": 2,
-            },
+        type=f"knowledge_{action}",
+        payload={
+            "kb_id": "pytest-kb",
+            "operator_id": "pytest",
+            "scope": scope,
+            "file_ids": ["ok", "bad"],
+            "statuses": ["uploaded"],
+            "count": 2,
         },
     )
 

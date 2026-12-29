@@ -8,7 +8,8 @@ from pydantic import ValidationError
 
 from yuxi.api.routers.public_v1.agents.schemas import InputMessage, SessionEventCreate, input_messages_to_domain
 from yuxi.api.routers.public_v1.agents.auth import require_public_context
-from yuxi.modules.agents.services.inputs import _accepted, thread_id_for_creation
+from yuxi.modules.agents.receipts import accepted_input
+from yuxi.modules.agents.services.inputs import thread_id_for_creation
 from yuxi.modules.agents.scope import ActorScope
 
 
@@ -76,7 +77,7 @@ def test_message_priority_has_no_target_turn(mode):
 def test_receipt_returns_identity_and_consumption_without_effective_mode():
     """回执只返回持久接收及消费归属，不需要有效模式字段。"""
     receipt = SimpleNamespace(id="receipt", input_id="batch", thread_id="thread", turn_id=None, run_id=None)
-    assert _accepted(receipt) == {
+    assert accepted_input(receipt) == {
         "event_id": "receipt",
         "input_id": "batch",
         "thread_id": "thread",

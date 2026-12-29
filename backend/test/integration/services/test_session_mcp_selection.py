@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select
 
-from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
+from test.integration.services.agent_input_fixtures import SCOPE, settle_run, start_input_run
 from yuxi.api.dependencies.auth import get_db, get_required_user
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.extensions.mcp import mcp
@@ -19,7 +19,6 @@ from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.modules.extensions.mcp.models import MCPServer
 from yuxi.modules.identity.models import User
 from yuxi.shared.errors import DomainError
@@ -76,6 +75,7 @@ async def test_connector_directory_projects_runtime_availability_with_knowledge_
             db.add(
                 MCPServer(
                     slug=slug,
+                    code_owned=slug == "knowledge",
                     name=slug,
                     transport="streamable_http",
                     url="https://example.com/mcp",
@@ -168,7 +168,7 @@ async def test_steer_batch_merges_only_consumed_selections_and_keeps_run_config(
     async with sessions() as db:
         await SessionRepository(db).lock_session_by_thread_id("input-thread")
         run = await db.get(AgentRun, current.id)
-        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed")
         assert settled.status == "yielded"
         await db.commit()
     async with sessions() as db:

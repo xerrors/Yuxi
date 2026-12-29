@@ -113,6 +113,8 @@ Fork 的 PR 默认读不到主仓库 Secrets，不要改工作流、打印环境
 
 版本号由 `scripts/bump-version.sh` 同步，以 `backend/pyproject.toml` 为准，`--dev` 跳过公开文档同步；运行后检查 diff，只提交版本文件。
 
+从一个候选版本升到下一个时，脚本更新当前源码版本声明、构建命令和镜像标签。已发布候选的试用链接、标签文档和历史记录保留原值。新候选发布后，维护者再调整试用入口。
+
 正式发布时脚本只改它匹配的固定写法：版本文件、Compose 和沙盒镜像默认标签、README、README.en、快速开始和文档首页的 `git clone --branch v…`，以及部署指南的 `SANDBOX_CONTAINER_IMAGE` 示例行；维护者还要核对脚本未覆盖的公开版本引用，并保留旧版迁移起点。
 
 1. 在已审查的提交上创建并显式推送候选 tag，需要对外试用时创建 Pre-release。

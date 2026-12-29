@@ -113,11 +113,11 @@
             </div>
             <div>
               <dt>创建时间</dt>
-              <dd>{{ formatTime(server.created_at) }}</dd>
+              <dd>{{ formatFullDateTime(server.created_at) }}</dd>
             </div>
             <div>
               <dt>更新时间</dt>
-              <dd>{{ formatTime(server.updated_at) }}</dd>
+              <dd>{{ formatFullDateTime(server.updated_at) }}</dd>
             </div>
           </dl>
         </section>
@@ -237,6 +237,7 @@ import McpConnectionControls from './McpConnectionControls.vue'
 import ExtensionDetailLayout from '@/shared/ui/ExtensionDetailLayout.vue'
 import { mcpApi } from '@/apis/mcp_api'
 import { mcpAuthLabel } from '@/modules/extensions/model/mcpOAuth'
+import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import { formatFullDateTime } from '@/shared/lib/time'
 
 const route = useRoute()
@@ -277,8 +278,6 @@ const filteredTools = computed(() => {
 const goBack = () => {
   router.push({ path: '/extensions', query: { tab: 'mcp' } })
 }
-
-const formatTime = (timeStr) => formatFullDateTime(timeStr)
 
 const startEdit = () => {
   if (server.value) isEditing.value = true
@@ -341,7 +340,7 @@ const handleToggleTool = async (tool) => {
 
 const copyToolName = async (toolName) => {
   try {
-    await navigator.clipboard.writeText(toolName)
+    await copyTextToClipboard(toolName)
     message.success('已复制到剪贴板')
   } catch {
     message.error('复制失败')

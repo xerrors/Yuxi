@@ -13,9 +13,8 @@ import pytest
 import pytest_asyncio
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.bootstrap import app as app_init
 from yuxi.infrastructure.postgres import manager as manager_module
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
@@ -30,28 +29,26 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 @pytest_asyncio.fixture
 async def isolated_app(monkeypatch, tmp_path):
     """所有写入限定在独立数据库 Schema 与临时 Skill 目录。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_app_init")
-    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
-    pool = AsyncConnectionPool(
-        conninfo=postgres_conninfo(os.environ["POSTGRES_URL"]),
-        kwargs={"autocommit": True, "options": f"-c search_path={schema}"},
-        open=False,
-    )
-    manager.langgraph_pool = pool
-    monkeypatch.setattr(manager, "initialize", lambda: None)
-    monkeypatch.setattr(manager, "close", AsyncMock())
-    monkeypatch.setattr(app_init, "pg_manager", manager)
-    monkeypatch.setattr(manager_module, "pg_manager", manager)
-    # app-init 的 Runner 授权使用 libpq，必须与 ORM 和 checkpoint 同用隔离 Schema。
-    monkeypatch.setenv("PGOPTIONS", f"-csearch_path={schema}")
-    monkeypatch.setenv("SANDBOX_POSTGRES_PASSWORD", "")
-    monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(tmp_path))
-    try:
-        await pool.open()
-        yield manager, engine, tmp_path
-    finally:
-        await pool.close()
-        await drop_isolated_schema(schema, admin, engine)
+    async with isolated_schema("pytest_app_init") as (schema, engine, manager):
+        pool = AsyncConnectionPool(
+            conninfo=postgres_conninfo(os.environ["POSTGRES_URL"]),
+            kwargs={"autocommit": True, "options": f"-c search_path={schema}"},
+            open=False,
+        )
+        manager.langgraph_pool = pool
+        monkeypatch.setattr(manager, "initialize", lambda: None)
+        monkeypatch.setattr(manager, "close", AsyncMock())
+        monkeypatch.setattr(app_init, "pg_manager", manager)
+        monkeypatch.setattr(manager_module, "pg_manager", manager)
+        # app-init 的 Runner 授权使用 libpq，必须与 ORM 和 checkpoint 同用隔离 Schema。
+        monkeypatch.setenv("PGOPTIONS", f"-csearch_path={schema}")
+        monkeypatch.setenv("SANDBOX_POSTGRES_PASSWORD", "")
+        monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(tmp_path))
+        try:
+            await pool.open()
+            yield manager, engine, tmp_path
+        finally:
+            await pool.close()
 
 
 async def persisted_facts(engine, root):

@@ -1,6 +1,6 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { onClickOutside } from '@vueuse/core'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { onClickOutside, useEventListener } from '@vueuse/core'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { message } from 'ant-design-vue'
@@ -51,9 +51,6 @@ const activeSessionThreadId = computed(() =>
   isAgentView.value ? route.params.thread_id || null : null
 )
 const productName = computed(() => infoStore.branding.name || 'Yuxi')
-const visible = computed(() =>
-  props.panel ? props.active && (props.docked || sessionPeekOpen.value) : props.visible
-)
 const panelActionLabel = computed(() => {
   if (!props.canPin) return '关闭对话列表'
   return props.docked ? '收起对话侧栏' : '固定对话侧栏'
@@ -71,7 +68,7 @@ let sessionCloseTimer
 /** 浮层打开或入口消失时，把焦点移到对话列表。 */
 function focusSessionPanel() {
   void nextTick(() => {
-    if (visible.value) sessionSearchButton.value?.focus()
+    if (props.visible) sessionSearchButton.value?.focus()
   })
 }
 
@@ -202,13 +199,8 @@ watch(
     if (!shown) sessionSearchOpen.value = false
   }
 )
-onMounted(() => {
-  if (props.panel) window.addEventListener('keydown', handleKeydown)
-})
-onUnmounted(() => {
-  cancelSessionPeekClose()
-  if (props.panel) window.removeEventListener('keydown', handleKeydown)
-})
+useEventListener('keydown', handleKeydown)
+onUnmounted(closeSessionPeek)
 defineExpose({ openSessionSearch, sessionSearchOpen })
 
 /** 已有列表时刷新失败才提示；首次失败仍只用行内错误。 */
@@ -251,8 +243,6 @@ const handleCreateProjectChat = (projectId) => {
   if (!projectId || projectPendingId.value || threadCreationInFlight.value) return
   return router.push({ name: 'AgentComp', query: { project_id: projectId } })
 }
-
-const searchWorkspace = (query) => searchWorkspaceFiles(query)
 
 // 侧边栏搜索到工作区文件后跳转到工作区并打开对应文件
 const handleSearchSelectFile = (entry) => {
@@ -409,6 +399,7 @@ const handleDeleteProject = async (projectId) => {
         </div>
         <SessionNavSection
           :visible="visible"
+          :panel="panel"
           class="sidebar-sessions"
           :current-chat-id="activeSessionThreadId"
           :chats-list="visibleThreads"
@@ -440,7 +431,7 @@ const handleDeleteProject = async (projectId) => {
       :modes="['session', 'file']"
       default-mode="session"
       :recent-threads="visibleThreads"
-      :file-search="searchWorkspace"
+      :file-search="searchWorkspaceFiles"
       file-placeholder="搜索个人空间文件..."
       file-scope-hint="仅搜索个人空间，不包含知识库文件。"
       @select-thread="handleSearchSelectThread"

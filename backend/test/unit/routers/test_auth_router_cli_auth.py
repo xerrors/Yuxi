@@ -16,13 +16,8 @@ from yuxi.modules.identity.models import Department, User
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 
 
-@pytest.fixture(autouse=True)
-def cli_auth_security_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("API_KEY_DERIVATION_SECRET", "test-api-key-derivation-secret-32-chars")
-
-
 @pytest_asyncio.fixture()
-async def app_client():
+async def app_client(api_key_derivation_secret):
     engine = create_utc_sqlite_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

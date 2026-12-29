@@ -10,9 +10,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import insert, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.infrastructure.neo4j import safe_neo4j_label
 from yuxi.migrations.schema import create_knowledge_tables
 from yuxi.modules.background_jobs import repository as job_repository
@@ -32,66 +31,64 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 @pytest.fixture
 async def graph_data(monkeypatch):
     """为共享提及和结构半成品创建独立数据库与真实图投影。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_file_graph_clear")
-    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
-    kb_id = f"pytest_clear_{uuid4().hex}"
-    label = safe_neo4j_label(kb_id)
-    for module in (bases, chunks, document_resets, graphs, projections):
-        monkeypatch.setattr(module, "pg_manager", manager)
-    vector_store = SimpleNamespace(delete_graph_records=AsyncMock())
-    service = KnowledgeGraphService(kb_id=kb_id, graph_vector_store=vector_store)
-    try:
-        await create_knowledge_tables(manager)
-        async with engine.begin() as conn:
-            await conn.run_sync(lambda connection: BackgroundJobRecord.__table__.create(connection, checkfirst=True))
-            await conn.execute(text("INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES (:kb,:kb,'milvus')"), {"kb": kb_id})
-            await conn.execute(
-                text(
-                    "INSERT INTO knowledge_files (file_id,kb_id,filename,status,active_generation,is_folder,chunk_count) "
-                    "VALUES ('a',:kb,'a','indexed',1,false,1),('b',:kb,'b','indexed',1,false,1)"
-                ),
-                {"kb": kb_id},
-            )
-        for file_id in ("a", "b"):
-            payload = normalize_extraction_result(
-                {
-                    "entities": [
-                        {"text": "Alpha", "attributes": [{"text": f"from-{file_id}"}]},
-                        {"text": "Beta"},
-                        {"text": f"Only {file_id}"},
-                    ],
-                    "relations": [{"source": "Alpha", "target": "Beta", "text": f"relation-{file_id}"}],
-                },
-                "llm",
-            )
+    async with isolated_schema("pytest_file_graph_clear") as (_, engine, manager):
+        kb_id = f"pytest_clear_{uuid4().hex}"
+        label = safe_neo4j_label(kb_id)
+        for module in (bases, chunks, document_resets, graphs, projections):
+            monkeypatch.setattr(module, "pg_manager", manager)
+        vector_store = SimpleNamespace(delete_graph_records=AsyncMock())
+        service = KnowledgeGraphService(kb_id=kb_id, graph_vector_store=vector_store)
+        try:
+            await create_knowledge_tables(manager)
             async with engine.begin() as conn:
+                await conn.run_sync(lambda connection: BackgroundJobRecord.__table__.create(connection, checkfirst=True))
+                await conn.execute(text("INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES (:kb,:kb,'milvus')"), {"kb": kb_id})
                 await conn.execute(
-                    insert(KnowledgeChunk),
-                    {
-                        "chunk_id": f"c{file_id}",
-                        "kb_id": kb_id,
-                        "file_id": file_id,
-                        "generation": 1,
-                        "chunk_index": 0,
-                        "content": f"body-{file_id}",
-                        "extraction_result": payload,
-                        "graph_structure_indexed": True,
-                        "graph_indexed": False,
-                        "graph_extraction_details": {"status": "succeeded", "attempt_count": 1},
-                    },
+                    text(
+                        "INSERT INTO knowledge_files (file_id,kb_id,filename,status,active_generation,is_folder,chunk_count) "
+                        "VALUES ('a',:kb,'a','indexed',1,false,1),('b',:kb,'b','indexed',1,false,1)"
+                    ),
+                    {"kb": kb_id},
                 )
-            chunk = SimpleNamespace(
-                chunk_id=f"c{file_id}", file_id=file_id, chunk_index=0, content=f"body-{file_id}", start_char_pos=0, end_char_pos=6
-            )
-            entities, triples = await asyncio.to_thread(service.write_chunk_graph, kb_id, chunk, payload)
-            await service.graph_repo.upsert_chunk_graph(
-                kb_id=kb_id, file_id=file_id, chunk_id=chunk.chunk_id, entities=entities, triples=triples
-            )
-        yield SimpleNamespace(service=service, engine=engine, kb_id=kb_id, label=label, vectors=vector_store)
-    finally:
-        with service.driver.session() as session:
-            session.run(f"MATCH (n:MilvusKB:`{label}`) DETACH DELETE n").consume()
-        await drop_isolated_schema(schema, admin, engine)
+            for file_id in ("a", "b"):
+                payload = normalize_extraction_result(
+                    {
+                        "entities": [
+                            {"text": "Alpha", "attributes": [{"text": f"from-{file_id}"}]},
+                            {"text": "Beta"},
+                            {"text": f"Only {file_id}"},
+                        ],
+                        "relations": [{"source": "Alpha", "target": "Beta", "text": f"relation-{file_id}"}],
+                    },
+                    "llm",
+                )
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        insert(KnowledgeChunk),
+                        {
+                            "chunk_id": f"c{file_id}",
+                            "kb_id": kb_id,
+                            "file_id": file_id,
+                            "generation": 1,
+                            "chunk_index": 0,
+                            "content": f"body-{file_id}",
+                            "extraction_result": payload,
+                            "graph_structure_indexed": True,
+                            "graph_indexed": False,
+                            "graph_extraction_details": {"status": "succeeded", "attempt_count": 1},
+                        },
+                    )
+                chunk = SimpleNamespace(
+                    chunk_id=f"c{file_id}", file_id=file_id, chunk_index=0, content=f"body-{file_id}", start_char_pos=0, end_char_pos=6
+                )
+                entities, triples = await asyncio.to_thread(service.write_chunk_graph, kb_id, chunk, payload)
+                await service.graph_repo.upsert_chunk_graph(
+                    kb_id=kb_id, file_id=file_id, chunk_id=chunk.chunk_id, entities=entities, triples=triples
+                )
+            yield SimpleNamespace(service=service, engine=engine, kb_id=kb_id, label=label, vectors=vector_store)
+        finally:
+            with service.driver.session() as session:
+                session.run(f"MATCH (n:MilvusKB:`{label}`) DETACH DELETE n").consume()
 
 
 async def test_clear_preserves_shared_graph_and_restores_surviving_attributes(graph_data, monkeypatch):

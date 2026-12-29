@@ -16,7 +16,6 @@
         :class="{ 'has-active-thread': !!currentChatId }"
       >
         <div class="header__left">
-          <slot name="header-left"></slot>
           <div
             v-if="currentThread?.yuxi.title && currentThread.yuxi.title !== '新的对话'"
             class="session-title"
@@ -48,18 +47,10 @@
             aria-label="打开侧边栏"
             :aria-expanded="isFilePanelOpen"
             aria-controls="agent-file-panel"
-            @click.stop="toggleAgentPanel"
+            @click.stop="showFilePanel"
           >
             <PanelRight size="16" class="nav-btn-icon" />
           </button>
-          <slot
-            name="header-right"
-            :side-active="sideActive"
-            :is-file-panel-open="isFilePanelOpen"
-            :is-state-panel-open="statePanelOpen"
-            :has-active-thread="!!currentChatId"
-            :toggle-agent-panel="toggleAgentPanel"
-          ></slot>
         </div>
       </div>
 
@@ -115,9 +106,6 @@
             </template>
             <template #input-actions-left="scope">
               <slot name="input-actions-left" v-bind="scope" />
-            </template>
-            <template #input-actions-right="scope">
-              <slot name="input-actions-right" v-bind="scope" />
             </template>
           </SessionThreadView>
         </Teleport>
@@ -576,11 +564,6 @@ const updateStatePanelPlacement = () => {
   )
 }
 
-const sideActive = computed(() => {
-  if (isFilePanelOpen.value) return 'file'
-  if (statePanelOpen.value) return 'state'
-  return ''
-})
 const stateTriggerRef = computed(() =>
   isAgentPanelMaximized.value ? panelStateTriggerRef.value : mainStateTriggerRef.value
 )
@@ -1052,17 +1035,6 @@ function closeFilePanel(restoreFocus = false) {
   if (restoreFocus) void nextTick(() => filePanelTriggerRef.value?.focus())
 }
 
-const toggleAgentPanel = () => {
-  const nextOpen = !isFilePanelOpen.value
-
-  if (!nextOpen) {
-    closeFilePanel()
-    return
-  }
-
-  showFilePanel()
-}
-
 watch([statePanelOpen, isAgentPanelMaximized], () => {
   void nextTick(updateStatePanelPlacement)
 })
@@ -1140,15 +1112,6 @@ watch(
       display: flex;
       align-items: center;
       gap: 8px;
-    }
-
-    .switch-icon {
-      color: var(--gray-500);
-      transition: all 0.2s ease;
-    }
-
-    .agent-nav-btn:hover .switch-icon {
-      color: var(--main-500);
     }
 
     .session-title {
@@ -1320,117 +1283,6 @@ watch(
   box-sizing: border-box;
 }
 
-.agent-segment-wrapper {
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 auto 18px;
-  overflow-x: auto;
-  scrollbar-width: none;
-
-  &::-webkit-scrollbar {
-    display: none;
-  }
-
-  :deep(.ant-segmented) {
-    width: auto;
-    max-width: 100%;
-    white-space: nowrap;
-    background: var(--gray-50);
-    border: 1px solid var(--gray-150);
-    border-radius: 10px;
-  }
-
-  :deep(.ant-segmented-group) {
-    width: auto;
-    display: inline-flex;
-  }
-
-  :deep(.ant-segmented-item) {
-    flex: 0 0 auto;
-    min-width: 0;
-  }
-
-  :deep(.ant-segmented-item-label) {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-.agent-switcher-wrapper {
-  display: flex;
-  justify-content: center;
-  margin: 0 auto 18px;
-}
-
-.agent-switcher-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 4px 12px;
-  border: 1px solid var(--gray-150);
-  border-radius: 8px;
-  background: var(--gray-0);
-  color: var(--gray-900);
-  cursor: pointer;
-  transition:
-    background-color 0.2s ease,
-    border-color 0.2s ease,
-    color 0.2s ease;
-
-  &:hover {
-    background: var(--gray-0);
-    border-color: var(--gray-200);
-  }
-}
-
-.agent-switcher-icon,
-.agent-switcher-chevron {
-  flex-shrink: 0;
-  color: var(--gray-600);
-}
-
-.agent-switcher-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-:deep(.agent-switcher-menu) {
-  min-width: 220px;
-}
-
-:deep(.agent-switcher-menu-item) {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-:deep(.agent-switcher-menu-icon) {
-  flex-shrink: 0;
-  color: var(--gray-600);
-}
-
-:deep(.agent-switcher-menu-text) {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-:deep(.agent-switcher-menu-badge) {
-  flex-shrink: 0;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: var(--main-30);
-  color: var(--main-700);
-  font-size: 12px;
-}
-
 @media (max-width: 1024px) {
   .chat-content-container.has-file-panel .chat-main {
     min-width: 350px;
@@ -1474,51 +1326,6 @@ watch(
     width: 100%;
     min-width: 0;
   }
-
-  .agent-segment-wrapper {
-    margin-bottom: 8px;
-
-    :deep(.ant-segmented-item-label) {
-      font-size: 12px;
-    }
-  }
-
-  .agent-switcher-wrapper {
-    margin-bottom: 8px;
-  }
-
-  .agent-switcher-btn {
-    width: 100%;
-    justify-content: center;
-  }
-
-  .chat-header {
-    .header__left {
-      .text {
-        display: none;
-      }
-    }
-  }
-}
-
-// 智能体选择器的图标对齐
-.agent-segment-wrapper {
-  :deep(.ant-segmented-item-label) {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  :deep(.agent-option-label) {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  :deep(.agent-option-icon) {
-    flex-shrink: 0;
-    color: var(--gray-600);
-  }
 }
 </style>
 
@@ -1544,19 +1351,9 @@ watch(
     background-color: var(--gray-100);
   }
 
-  &.is-disabled {
-    cursor: not-allowed;
-    opacity: 0.7;
-    pointer-events: none;
-  }
-
   .nav-btn-icon {
     width: 16px;
     height: 16px;
-  }
-
-  .loading-icon {
-    animation: spin 1s linear infinite;
   }
 }
 
@@ -1802,14 +1599,9 @@ watch(
   cursor: pointer;
 }
 
-.state-list-item--button:hover,
-.state-list-item.is-clickable:hover {
+.state-list-item--button:hover {
   border-color: var(--main-200);
   background: var(--gray-0);
-}
-
-.state-list-item.is-clickable {
-  cursor: pointer;
 }
 
 .state-list-item--file,
@@ -1839,16 +1631,6 @@ watch(
   white-space: nowrap;
 }
 
-.state-list-item-meta {
-  margin-top: 1px;
-  font-size: 12px;
-  line-height: 1.25;
-  color: var(--gray-500);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .hide-text {
   display: none;
 }
@@ -1857,12 +1639,6 @@ watch(
   .hide-text {
     display: inline;
   }
-}
-
-/* AgentState 按钮有内容时的样式 */
-.agent-nav-btn.agent-state-btn.has-content:hover:not(.is-disabled) {
-  color: var(--gray-900);
-  background-color: var(--gray-100);
 }
 
 .agent-nav-btn.agent-state-btn.active {
@@ -1884,10 +1660,5 @@ watch(
 
 .panel-session-chat .bottom {
   background: linear-gradient(to bottom, transparent, var(--gray-0) 10%);
-}
-
-.chat > .side-panel--state.is-floating {
-  position: absolute;
-  z-index: 40;
 }
 </style>

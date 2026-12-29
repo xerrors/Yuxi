@@ -4,42 +4,44 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from yuxi.infrastructure.postgres.manager import PostgresManager
 
 
 def scoped_manager(engine) -> PostgresManager:
-    """创建绑定到传入 engine 的独立 PostgresManager。"""
+    """让独立 manager 和每次新建的会话共用测试引擎。"""
     manager = object.__new__(PostgresManager)
     PostgresManager.__init__(manager)
     manager.async_engine = engine
+    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
     manager._initialized = True
     return manager
 
 
-async def create_isolated_manager(prefix: str):
-    """创建 PostgreSQL 隔离 Schema 及其 manager。"""
+@asynccontextmanager
+async def isolated_schema(prefix: str):
+    """每个用例使用独立 Schema。建表或断言失败也先释放业务连接，再删 Schema 并关闭管理连接。"""
     schema = f"{prefix}_{uuid.uuid4().hex[:16]}"
-    admin_engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    scoped_engine = create_async_engine(
-        os.environ["POSTGRES_URL"],
-        pool_pre_ping=True,
-        connect_args={"server_settings": {"search_path": schema}},
-    )
-    return schema, admin_engine, scoped_engine, scoped_manager(scoped_engine)
+    url = os.environ["POSTGRES_URL"]
+    async with AsyncExitStack() as cleanup:
+        admin = create_async_engine(url, pool_pre_ping=True)
+        cleanup.push_async_callback(admin.dispose)
 
+        async def drop_schema():
+            async with admin.begin() as connection:
+                await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
 
-async def drop_isolated_schema(schema: str, admin_engine, scoped_engine) -> None:
-    """释放隔离 Schema 与对应连接池。"""
-    await scoped_engine.dispose()
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-    await admin_engine.dispose()
+        async with admin.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            # 创建成功才登记回收，提交结果丢失也会尝试删除，命名冲突不触碰已有 Schema。
+            cleanup.push_async_callback(drop_schema)
+        engine = create_async_engine(url, pool_pre_ping=True, connect_args={"server_settings": {"search_path": schema}})
+        cleanup.push_async_callback(engine.dispose)
+        yield schema, engine, scoped_manager(engine)
 
 
 async def create_legacy_sandbox_commands(conn):

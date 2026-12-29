@@ -69,6 +69,7 @@ import {
 } from 'vue'
 import { useThemeStore } from '@/shared/model/theme'
 import { apiGet } from '@/apis/base'
+import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import { renderMarkdownBlocks } from '@/shared/lib/markdown_preview'
 import { resolveMarkdownImageUrl } from '@/shared/lib/file_preview'
 import { decorateMarkdownReferences } from '@/shared/lib/markdownReferences'
@@ -286,6 +287,24 @@ watch([() => props.startLine, () => props.endLine], highlightSourceLines)
 const copiedTimers = new WeakMap()
 const imageBlobUrls = new Map()
 
+/** 表格内容和侧栏宽度都可能变化。只有能横向滚动的表格才需要键盘焦点。 */
+function observeTableOverflow(root) {
+  const tables = root.querySelectorAll('.markdown-table-scroll > table')
+  if (!tables.length) return
+  const observer = new ResizeObserver((entries) => {
+    for (const { target } of entries) {
+      const wrapper = target.closest('.markdown-table-scroll')
+      if (wrapper.scrollWidth > wrapper.clientWidth) wrapper.tabIndex = 0
+      else wrapper.removeAttribute('tabindex')
+    }
+  })
+  for (const table of tables) {
+    observer.observe(table)
+    observer.observe(table.parentElement)
+  }
+  return observer
+}
+
 const enhanceCodeBlocks = () => {
   const root = previewRef.value
   if (!root) return
@@ -371,8 +390,10 @@ watch(
   async ([content, widgets, theme, codeCopy], _, onCleanup) => {
     closeReferencePreview()
     let expired = false
+    let tableObserver
     onCleanup(() => {
       expired = true
+      tableObserver?.disconnect()
     })
 
     const result = await renderMarkdownBlocks(content, {
@@ -389,6 +410,7 @@ watch(
     enhanceDocumentImages()
     if (codeCopy) enhanceCodeBlocks()
     decorateMarkdownReferences(previewRef.value, props.references)
+    tableObserver = observeTableOverflow(previewRef.value)
     await highlightSourceLines()
   },
   { immediate: true }
@@ -427,25 +449,6 @@ const handleMarkdownAction = async (e) => {
   }
 }
 
-const writeTextToClipboard = async (text) => {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    await navigator.clipboard.writeText(text)
-    return
-  }
-
-  const textArea = document.createElement('textarea')
-  textArea.value = text
-  textArea.style.position = 'fixed'
-  textArea.style.left = '-999999px'
-  textArea.style.top = '-999999px'
-  document.body.appendChild(textArea)
-  textArea.focus()
-  textArea.select()
-  const successful = document.execCommand('copy')
-  document.body.removeChild(textArea)
-  if (!successful) throw new Error('execCommand failed')
-}
-
 const copyCodeBlock = async (btn) => {
   const block = btn.closest('.markdown-code-block')
   const codeEl = block?.querySelector('pre code') || block?.querySelector('pre')
@@ -453,7 +456,7 @@ const copyCodeBlock = async (btn) => {
   if (!codeText) return
 
   try {
-    await writeTextToClipboard(codeText)
+    await copyTextToClipboard(codeText)
     showCopiedFeedback(btn)
   } catch (err) {
     console.error('复制代码失败:', err)
@@ -463,7 +466,7 @@ const copyCodeBlock = async (btn) => {
 // 复制 SVG 源代码
 const copySvgText = async (svgEl, btn) => {
   try {
-    await writeTextToClipboard(svgEl.outerHTML)
+    await copyTextToClipboard(svgEl.outerHTML)
     showCopiedFeedback(btn)
   } catch (err) {
     console.error('复制 SVG 失败:', err)
@@ -521,7 +524,7 @@ const copySvgAsPng = async (svgEl, btn) => {
   } catch (err) {
     console.error('复制为 PNG 失败:', err)
     try {
-      await writeTextToClipboard(svgContent)
+      await copyTextToClipboard(svgContent)
       showCopiedFeedback(btn, '已复制 SVG 源码')
     } catch (fallbackErr) {
       console.error('复制 SVG 源码失败:', fallbackErr)
@@ -860,6 +863,52 @@ const showCopiedFeedback = (btn, label = '已复制') => {
     margin: 1rem 0;
     font-size: 0.8rem;
     display: table;
+  }
+
+  .markdown-table-scroll {
+    container-type: inline-size;
+    max-width: 100%;
+    margin: 1rem 0;
+    overflow-x: auto;
+
+    &:focus-visible {
+      outline: 2px solid var(--main-500);
+      outline-offset: 2px;
+    }
+
+    > table {
+      margin: 0;
+      font-variant-numeric: tabular-nums;
+      word-break: normal;
+    }
+
+    th,
+    td {
+      vertical-align: top;
+      white-space: nowrap;
+
+      &:not(:first-child) {
+        padding-inline-start: clamp(12px, 3cqi, 20px);
+      }
+    }
+
+    .markdown-cell-wrap {
+      // 普通说明尽量排进四行，预留列间距和标点换行的空间。
+      min-width: clamp(9em, calc(var(--markdown-text-width) / 4 + 3em), min(27em, 55cqi));
+      white-space: normal;
+      overflow-wrap: anywhere;
+      text-wrap: pretty;
+    }
+
+    .markdown-cell-wrap:has(> a:only-child) {
+      min-width: 9em;
+      text-wrap: balance;
+    }
+
+    .markdown-cell-wrap > a:only-child {
+      word-break: break-all;
+      text-underline-offset: 2px;
+    }
   }
 
   th,

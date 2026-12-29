@@ -216,7 +216,10 @@ for (const action of ['reset', 'cleanup']) {
     })
     const state = getThreadState('thread-1')
     const controller = new AbortController()
+    const streamController = new AbortController()
     let retried = false
+    state.runStreamAbortController = streamController
+    state.runReconnectTimer = setTimeout(() => { retried = true }, 20)
     state.inputQueueMonitor = {
       inputIds: new Set(['input-1']),
       controller,
@@ -227,9 +230,11 @@ for (const action of ['reset', 'cleanup']) {
     else cleanupThreadState('thread-1')
 
     t.mock.timers.tick(40)
+    assert.equal(streamController.signal.aborted, true)
     assert.equal(controller.signal.aborted, true)
     assert.equal(retried, false)
     assert.equal(state.inputQueueMonitor, null)
+    assert.equal(chatState.threadStates['thread-1'], action === 'reset' ? state : undefined)
   })
 }
 

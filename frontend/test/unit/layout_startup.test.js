@@ -6,8 +6,10 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import { setImmediate } from 'node:timers/promises'
 import { createTestServer } from '../helpers/createTestServer.js'
 
+const APPS_PATH = '/api/user/apikey/apps'
+
 /** 在公开请求边界控制能力发现，导航与知识库仍由真实布局装配。 */
-async function mountLayout(t, discovery = async () => ({ capabilities: { features: { knowledge: true } } }), { withExtensions = false } = {}) {
+async function mountLayout(t, discovery = async () => ({ capabilities: { features: { knowledge: true } } }), view) {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   globalThis.window = { addEventListener() {}, removeEventListener() {} }
   const visibility = new EventTarget()
@@ -30,6 +32,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
   const calls = [], requests = []
   t.mock.method(globalThis, 'fetch', async url => {
     requests.push(url)
+    if (view === 'integration' && url === APPS_PATH) return Response.json({ apps: [{ app_id: 'demo' }] })
     assert.equal(url, '/api/system/discovery')
     return Response.json(await discovery())
   })
@@ -37,6 +40,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     ['settings/model/info', 'useInfoStore', 'loadInfoConfig', true],
     ['settings/model/config', 'useConfigStore', 'refreshConfig', false],
     ['session/model/chatThreads', 'useChatThreadsStore', 'loadThreads', false],
+    ['session/model/chatThreads', 'useChatThreadsStore', 'syncThreadStatuses', false],
     ['projects/model/projects', 'useProjectsStore', 'loadProjects', false]
   ]) {
     const exports = await server.ssrLoadModule(`/src/modules/${module}.js`)
@@ -46,8 +50,6 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
       return pending ? new Promise(() => {}) : Promise.resolve()
     })
   }
-  const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
-  useAgentStore().isInitialized = true
   const { default: Layout } = await server.ssrLoadModule('/src/app/layouts/AppLayout.vue')
   const renderer = createRenderer({
     createElement: () => ({}),
@@ -62,26 +64,34 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     nextSibling: () => null
   })
   const router = createRouter({ history: createMemoryHistory(), routes: [] })
-  let layout, extensions
+  let layout, panel
   const renderPlaceholder = () => h('div')
   let root = { ...Layout, render: renderPlaceholder }
-  if (withExtensions) {
+  if (view) {
+    const integration = view === 'integration'
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-    useUserStore(pinia).userRole = 'admin'
+    const user = useUserStore(pinia)
+    user.userRole = integration ? 'superadmin' : 'admin'
+    if (integration) user.token = 'test-session'
     const { useBackgroundJobsStore } = await server.ssrLoadModule('/src/modules/background-jobs/model/jobs.js')
     t.mock.method(useBackgroundJobsStore(pinia), 'loadJobs', async () => {})
-    const { default: Extensions } = await server.ssrLoadModule('/src/pages/ExtensionsView.vue')
+    const { default: Page } = await server.ssrLoadModule(
+      integration ? '/src/modules/settings/ui/ApiIntegrationPanel.vue' : '/src/pages/ExtensionsView.vue'
+    )
     const page = { setup(props, context) {
-      extensions = Extensions.setup(props, context)
+      panel = Page.setup(props, context)
       return renderPlaceholder
     } }
-    router.addRoute({ path: '/extensions', name: 'ExtensionsComp', component: page })
-    await router.push('/extensions?tab=knowledge')
+    const path = integration ? '/system-manage' : '/extensions'
+    router.addRoute({ path, name: integration ? 'SystemManage' : 'ExtensionsComp', component: page })
+    await router.push({ path, query: { tab: integration ? 'integration' : 'knowledge' } })
     root = { setup(props, context) {
       layout = Layout.setup(props, context)
       return () => h(page)
     } }
   }
+  const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
+  useAgentStore(pinia).isInitialized = true
   app = renderer.createApp(root)
   app.provide(ssrContextKey, { modules: new Set() })
   app.use(pinia)
@@ -99,7 +109,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
   await Promise.resolve()
   await setImmediate()
   return {
-    calls, requests, interval, clear, visibility, layout, extensions, router,
+    calls, requests, interval, clear, visibility, layout, panel, router,
     unmount() { app.unmount(); app = null }
   }
 }
@@ -127,29 +137,51 @@ test('知识库关闭或能力未明确开启时跳过布局管理列表，普�
   }
 })
 
-test('能力发现暂时失败后，可见页面重试并加载知识库一次', async (t) => {
+test('能力发现失败不阻塞应用列表，集成页跟随布局重试并展示知识库端点', async (t) => {
   let attempts = 0
   const retry = Promise.withResolvers()
   const h = await mountLayout(t, async () => {
     if (++attempts === 1) throw new Error('discovery unavailable')
     return retry.promise
-  })
+  }, 'integration')
+  const knowledgePaths = () => h.panel.endpoints.value
+    .map(item => item.path)
+    .filter(path => path.includes('/knowledge/'))
+  assert.deepEqual(h.panel.appRows.value, [{ app_id: 'demo' }])
+  assert.equal(h.panel.knowledgeEnabled.value, null)
+  assert.deepEqual(knowledgePaths(), [])
   assert.equal(h.calls.includes('loadKnowledgeBases'), false)
   for (const method of ['loadThreads', 'loadProjects', 'refreshConfig']) assert.ok(h.calls.includes(method))
   const tick = h.interval.mock.calls[0].arguments[0]
   h.visibility.visibilityState = 'hidden'
-  tick()
+  await tick()
   assert.equal(attempts, 1)
+  assert.equal(h.calls.includes('syncThreadStatuses'), false)
   h.visibility.visibilityState = 'visible'
   h.visibility.dispatchEvent(new Event('visibilitychange'))
   assert.equal(attempts, 2, '返回页面时立即重试')
-  tick()
+  await tick()
+  assert.equal(h.calls.filter(method => method === 'syncThreadStatuses').length, 1, '主栏默认展开，恢复可见后同步会话状态')
   assert.equal(attempts, 2, '页面恢复与定时刷新共用在途请求')
+  assert.deepEqual(knowledgePaths(), [])
   retry.resolve({ capabilities: { features: { knowledge: true } } })
   await setImmediate()
+  assert.ok(knowledgePaths().includes('/api/v1/knowledge/tools/query_kb'))
+  assert.equal(h.requests.filter(url => url === APPS_PATH).length, 1)
   assert.equal(h.calls.filter(method => method === 'loadKnowledgeBases').length, 1)
-  tick()
+  await tick()
   assert.equal(attempts, 2, '发现成功后停止重试')
+})
+
+test('知识库关闭时集成页只列智能体端点，不重复请求能力发现', async (t) => {
+  const { panel, requests } = await mountLayout(
+    t,
+    async () => ({ capabilities: { features: { knowledge: false } } }),
+    'integration'
+  )
+  assert.equal(panel.knowledgeEnabled.value, false)
+  assert.equal(panel.endpoints.value.some(item => item.path.includes('/knowledge/')), false)
+  assert.deepEqual(requests.toSorted(), ['/api/system/discovery', APPS_PATH])
 })
 
 test('留在可见页面时，导航刷新也能恢复能力发现', async (t) => {
@@ -174,10 +206,10 @@ test('能力发现仍在等待时，导航不被阻塞且尚不读取布局管�
 })
 
 test('知识库关闭时，管理员的扩展入口显示技能并接住旧知识库标签链接', async (t) => {
-  const { layout, extensions, router } = await mountLayout(
+  const { layout, panel: extensions, router } = await mountLayout(
     t,
     async () => ({ capabilities: { features: { knowledge: false } } }),
-    { withExtensions: true }
+    'extensions'
   )
 
   const entry = layout.secondaryNavItems.value.find((item) =>

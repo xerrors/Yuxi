@@ -26,6 +26,7 @@ async def list_session_items(
     turn_id: str | None = None,
 ) -> dict:
     """按授权会话的稳定公开 item 身份读取分页，不暴露内部消息审计。"""
+    from yuxi.modules.agents.repositories.input import AgentInputRepository
     from yuxi.modules.agents.repositories.public_items import PublicItemRepository
     from yuxi.modules.agents.services.thread_access import require_thread
 
@@ -48,7 +49,9 @@ async def list_session_items(
         )
     except ValueError as exc:
         raise InvalidOperationError(str(exc)) from exc
-    attachments = await AttachmentRepository(db).for_messages([row.id for row in rows[:limit] if row.role == "user"])
+    visible = rows[:limit]
+    user_message_ids = [row.id for row in visible if row.role == "user"]
+    attachments = await AttachmentRepository(db).for_messages(user_message_ids) if user_message_ids else {}
     page = [
         serialize_public_items(
             row,
@@ -57,19 +60,17 @@ async def list_session_items(
             item=row.public_item,
             attachments=[serialize_attachment(attachment, thread_id=thread_id) for attachment in attachments.get(row.id, [])],
         )[0]
-        for row in rows[:limit]
+        for row in visible
     ]
-    from yuxi.modules.agents.repositories.input import AgentInputRepository
-
-    input_ids = await AgentInputRepository(db).input_ids_for_runs([row.AgentRun.id for row in rows[:limit] if row.AgentRun])
-    runs = {row.AgentRun.id: serialize_public_run(row.AgentRun, input_ids[row.AgentRun.id]) for row in rows[:limit] if row.AgentRun}
+    runs = {row.AgentRun.id: row.AgentRun for row in visible if row.AgentRun is not None}
+    input_ids = await AgentInputRepository(db).input_ids_for_runs(list(runs)) if runs else {}
     return {
         "object": "list",
         "data": page,
         "first_id": page[0]["id"] if page else None,
         "last_id": page[-1]["id"] if page else None,
         "has_more": len(rows) > limit,
-        "yuxi": {"runs": list(runs.values())},
+        "yuxi": {"runs": [serialize_public_run(run, input_ids[run.id]) for run in runs.values()]},
     }
 
 
@@ -154,23 +155,10 @@ def serialize_public_run(run: AgentRun, input_ids: list[str]) -> dict:
         )
     }
     result["error_message"] = public_run_error_message(result["error_message"])
-    timestamps = (
-        "started_at",
-        "prepared_at",
-        "first_model_request_at",
-        "first_output_at",
-        "finished_at",
-        "created_at",
-        "updated_at",
-    )
-    result.update({key: format_utc_datetime(getattr(run, key)) for key in timestamps})
+    timing = build_agent_run_timing(run)
+    for key in ("started_at", "prepared_at", "first_model_request_at", "first_output_at", "finished_at", "created_at"):
+        result[key] = timing[key]
+    result["updated_at"] = format_utc_datetime(run.updated_at)
     result["input_ids"] = input_ids
-    result["timing"] = build_agent_run_timing(
-        created_at=run.created_at,
-        started_at=run.started_at,
-        prepared_at=run.prepared_at,
-        first_output_at=run.first_output_at,
-        finished_at=run.finished_at,
-        first_model_request_at=run.first_model_request_at,
-    )
+    result["timing"] = timing
     return result

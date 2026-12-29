@@ -39,7 +39,7 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def activity(monkeypatch):
+def activity(manager, monkeypatch):
     """Docker 专项固定持久活动，真实 PostgreSQL 接线另行验证。"""
     states = {}
     monkeypatch.setattr(
@@ -50,9 +50,9 @@ def activity(monkeypatch):
     return states
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def manager(tmp_path_factory):
-    """建立隔离的宿主数据根、镜像配置与清理责任。"""
+    """每个用例独占宿主目录和容器，失败时也回收本例的全部容器。"""
     root = tmp_path_factory.mktemp("container-sandbox")
     workdir = root / "shared" / "one" / "workspace" / "projects" / "demo"
     workdir.mkdir(parents=True)
@@ -104,6 +104,10 @@ def run(manager, run_id, command, *, timeout=30, budget=65536, workdir="projects
     manager.execute_managed(request, resource, output.append, lambda: True)
     output.append(b"", final=True)
     result = manager.probe_managed(request.identity, resource, "inspect")
+    # 输出流可能先于 Docker 的退出记录结束。与 Runner 一样，只对仍运行的命令复查。
+    if result.status == "running":
+        time.sleep(0.25)
+        result = manager.probe_managed(request.identity, resource, "inspect")
     return {"output": output.snapshot.tail, "exit_code": result.exit_code, "truncated": output.snapshot.truncated}
 
 
@@ -204,7 +208,6 @@ ps -eo pid,user,args
 
     skills = run(value, run_id, "cat /home/user/skills/demo/SKILL.md")
     assert skills["output"] == "shared-skill\n"
-    remove_environment(value, run_id)
 
 
 def test_workspace_usage_marker_follows_real_container_lifecycle(manager, monkeypatch):
@@ -278,7 +281,6 @@ def test_inspect_proves_user_network_caps_and_resource_limits(manager):
     assert "64" in result["output"]
     assert "50000 100000" in result["output"]
     assert "Read-only file system" in result["output"]
-    remove_environment(value, run_id)
 
 
 def test_timeout_output_budget_and_cleanup(manager):
@@ -428,7 +430,6 @@ def test_timeout_stops_continuous_output(manager):
     assert time.monotonic() - started < 15
     assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("timed_out")
     assert output.snapshot.truncated
-    remove_environment(value, run_id)
 
 
 def test_environment_reuse_and_expiry_preserve_only_workspace(manager, activity):
@@ -556,17 +557,14 @@ def test_reconciliation_snapshot_cannot_remove_replacement_container(manager, mo
         replacement.update(managed(value, run_id, "true")[1])
         return snapshot
 
-    try:
-        old_request, old, output = managed(value, run_id, "printf stale")
-        monkeypatch.setattr(value.engine, "list_containers", replace_after_listing)
-        assert value.sweep_containers() == 0
-        assert replacement["container_id"] != old["container_id"]
-        assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
-        value.execute_managed(old_request, old, output.append, lambda: pytest.fail("原 Docker ID 已移除，不得领取"))
-        assert value.isolate_managed(old_request.identity, old) == ProcessProbeResult("unknown")
-        assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
-    finally:
-        remove_environment(value, run_id)
+    old_request, old, output = managed(value, run_id, "printf stale")
+    monkeypatch.setattr(value.engine, "list_containers", replace_after_listing)
+    assert value.sweep_containers() == 0
+    assert replacement["container_id"] != old["container_id"]
+    assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
+    value.execute_managed(old_request, old, output.append, lambda: pytest.fail("原 Docker ID 已移除，不得领取"))
+    assert value.isolate_managed(old_request.identity, old) == ProcessProbeResult("unknown")
+    assert value.engine.inspect_container(replacement["container_id"])["State"]["Running"] is True
 
 
 def test_pids_limit_is_enforced(manager):
@@ -589,7 +587,6 @@ print('children='+str(n))
     fork = run(value, run_id, "python3 -c " + shlex.quote(fork_script), timeout=20)
     assert "children=" in fork["output"]
     assert int(fork["output"].split("children=")[1].split()[0]) < 200
-    remove_environment(value, run_id)
 
 
 def test_memory_limit_is_enforced(manager):
@@ -599,7 +596,6 @@ def test_memory_limit_is_enforced(manager):
     oom = run(value, run_id, "python3 -c 'bytearray(2*1024**3)'", timeout=20)
     assert oom["exit_code"] == 137
     assert run(value, run_id, "echo recovered")["output"] == "recovered\n"
-    remove_environment(value, run_id)
 
 
 def test_runner_http_queries_respect_auth_and_workspace_mounts(manager, monkeypatch):
@@ -647,7 +643,6 @@ def test_runner_http_queries_respect_auth_and_workspace_mounts(manager, monkeypa
             assert set(client.post("/v1/workspace-mount-owners", headers=headers, json={"uids": ["one", "two"]}).json()["uids"]) == expected
         finally:
             runner.engine.remove_container(isolated["Id"])
-    remove_environment(runner, run_id)
 
 
 def test_matches_plain_docker_exit_code_and_output(manager):
@@ -676,7 +671,6 @@ def test_matches_plain_docker_exit_code_and_output(manager):
     assert result["exit_code"] == plain.returncode == 7
     # 合并流保留两路内容；stdout/stderr 在 Docker 多路复用帧中的到达顺序不承诺一致。
     assert sorted(result["output"].splitlines()) == sorted(plain.stdout.splitlines())
-    remove_environment(value, run_id)
 
 
 def test_sweep_protects_environment_between_prepare_and_claim(manager, activity):
@@ -685,14 +679,11 @@ def test_sweep_protects_environment_between_prepare_and_claim(manager, activity)
     key = uuid.uuid4().hex
     request, resource, output = managed(value, key, "printf claimed")
     activity[key] = (True, None)
-    try:
-        with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
-            assert value.sweep_containers() == 0
-        value.execute_managed(request, resource, output.append, lambda: True)
-        assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("exited", 0)
-        assert output.snapshot.tail == "claimed"
-    finally:
-        remove_environment(value, key)
+    with patch("yuxi.modules.sandbox.container.provider.time.time", return_value=time.time() + value.settings.idle_seconds + 1):
+        assert value.sweep_containers() == 0
+    value.execute_managed(request, resource, output.append, lambda: True)
+    assert value.probe_managed(request.identity, resource, "inspect") == ProcessProbeResult("exited", 0)
+    assert output.snapshot.tail == "claimed"
 
 
 @pytest.mark.parametrize("workdir", ["projects/demo", "agents/skills"])
@@ -701,24 +692,20 @@ def test_global_skill_directory_persists_between_run_containers(manager, workdir
     value, root, _ = manager
     first, second = str(uuid.uuid4()), str(uuid.uuid4())
     skill = root / "shared/one/workspace/agents/skills/directory-probe/SKILL.md"
-    try:
-        written = run(
-            value,
-            first,
-            "mkdir -p ~/.agents/skills/directory-probe && printf persistent-skill > ~/.agents/skills/directory-probe/SKILL.md",
-            workdir=workdir,
-        )
-        assert written["exit_code"] == 0, written
-        assert skill.read_text() == "persistent-skill"
-        remove_environment(value, first)
-        reread = run(value, second, "cat ~/.agents/skills/directory-probe/SKILL.md", workdir=workdir)
-        assert reread["exit_code"] == 0, reread
-        assert reread["output"].strip() == "persistent-skill"
-        assert not (root / "shared/two/workspace/agents/skills/directory-probe").exists()
-        assert (root / "shared/two/workspace/secret.txt").read_text() == "other-user-secret\n"
-    finally:
-        remove_environment(value, first)
-        remove_environment(value, second)
+    written = run(
+        value,
+        first,
+        "mkdir -p ~/.agents/skills/directory-probe && printf persistent-skill > ~/.agents/skills/directory-probe/SKILL.md",
+        workdir=workdir,
+    )
+    assert written["exit_code"] == 0, written
+    assert skill.read_text() == "persistent-skill"
+    remove_environment(value, first)
+    reread = run(value, second, "cat ~/.agents/skills/directory-probe/SKILL.md", workdir=workdir)
+    assert reread["exit_code"] == 0, reread
+    assert reread["output"].strip() == "persistent-skill"
+    assert not (root / "shared/two/workspace/agents/skills/directory-probe").exists()
+    assert (root / "shared/two/workspace/secret.txt").read_text() == "other-user-secret\n"
 
 
 def test_skills_cli_global_install_writes_real_personal_files(manager):
@@ -732,17 +719,14 @@ def test_skills_cli_global_install_writes_real_personal_files(manager):
         replace(value.settings, network="bridge", home_bytes=256 * 1024 * 1024, memory_bytes=512 * 1024 * 1024),
     )
     run_id = str(uuid.uuid4())
-    try:
-        installed = run(cli, run_id, "npx -y skills add ./cli-source -g -y", timeout=300)
-        assert installed["exit_code"] == 0, installed
-        directory = root / "shared/one/workspace/agents/skills/cli-probe"
-        assert directory.is_dir() and not directory.is_symlink()
-        assert (directory / "SKILL.md").read_text() == content
-        removed = run(cli, run_id, "npx -y skills remove cli-probe -g -y", timeout=120)
-        assert removed["exit_code"] == 0, removed
-        assert not directory.exists()
-    finally:
-        remove_environment(cli, run_id)
+    installed = run(cli, run_id, "npx -y skills add ./cli-source -g -y", timeout=300)
+    assert installed["exit_code"] == 0, installed
+    directory = root / "shared/one/workspace/agents/skills/cli-probe"
+    assert directory.is_dir() and not directory.is_symlink()
+    assert (directory / "SKILL.md").read_text() == content
+    removed = run(cli, run_id, "npx -y skills remove cli-probe -g -y", timeout=120)
+    assert removed["exit_code"] == 0, removed
+    assert not directory.exists()
 
 
 @pytest.mark.asyncio

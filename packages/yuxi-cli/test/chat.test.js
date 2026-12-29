@@ -9,6 +9,19 @@ function turn(id, status = "completed", text = "第一行\n第二行") {
   return { id, status, yuxi: { result_run_id: `${id}-run`, output: status === "completed" ? [{ id: `${id}-item`, type: "message", role: "assistant", content: [{ type: "output_text", text }] }] : null } };
 }
 
+test("chat 不把异常的 Input 或 Turn 标识转换成请求路径", async () => {
+  for (const [inputId, turnId, field] of [[42, null, "input_id"], ["input", {}, "turn_id"]]) {
+    const client = {
+      async send() { return { input_id: inputId }; },
+      async input(_session, id) {
+        assert.equal(id, "input");
+        return { status: "consumed", turn_id: turnId };
+      },
+    };
+    await assert.rejects(new ChatSession(client, "thread").send("消息", assert.fail), new RegExp(field));
+  }
+});
+
 test("当前 Turn 的增量保留换行，持久输出确认完成且重复事件不会叠加", async () => {
   const cursors = [];
   let count = 0;

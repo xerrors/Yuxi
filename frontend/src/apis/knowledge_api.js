@@ -18,6 +18,8 @@ import {
 // === 知识库管理分组 ===
 // =============================================================================
 
+const accessibleReads = new WeakMap()
+
 export const knowledgeBaseApi = {
   /**
    * 获取所有知识库
@@ -80,11 +82,16 @@ export const knowledgeBaseApi = {
   },
 
   /**
-   * 获取当前用户有权访问的知识库列表（用于智能体配置）
-   * @returns {Promise} - 可访问的知识库列表
+   * 仅同一权限身份共用尚未返回的目录请求。不传身份时强制重读，身份对象不发给后端。
    */
-  getAccessibleKnowledgeBases: async () => {
-    return apiGet('/api/knowledge/knowledge-bases/accessible')
+  getAccessibleKnowledgeBases: (identity) => {
+    const path = '/api/knowledge/knowledge-bases/accessible'
+    if (!identity) return apiGet(path)
+    const pending = accessibleReads.get(identity)
+    if (pending) return pending
+    const request = apiGet(path).finally(() => accessibleReads.delete(identity))
+    accessibleReads.set(identity, request)
+    return request
   }
 }
 

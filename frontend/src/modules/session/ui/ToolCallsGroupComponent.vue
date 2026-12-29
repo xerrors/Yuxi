@@ -1,5 +1,5 @@
 <template>
-  <div v-if="displayEntries.length > 0" class="tool-calls-container">
+  <div v-if="entries.length" class="tool-calls-container">
     <div v-if="shouldCollapseToolCalls" class="tool-calls-heading" :class="{ 'is-active': isActive }">
       <!-- 复用最新条目的原始 header；交互由同级展开按钮统一承接。 -->
       <div v-if="isActive" class="live-header" inert aria-hidden="true">
@@ -29,12 +29,10 @@
         </span>
         <span v-if="!isActive" class="summary-content">
           <span class="summary-title">{{ toolCallsSummaryTitle }}</span>
-          <span class="summary-separator" v-if="normalizedToolCalls.length > 1 && toolCallsNamesMeta"
-            >·</span
-          >
-          <span class="summary-meta" v-if="normalizedToolCalls.length > 1 && toolCallsNamesMeta">{{
-            toolCallsNamesMeta
-          }}</span>
+          <template v-if="toolCallsNamesMeta">
+            <span class="summary-separator">·</span>
+            <span class="summary-meta">{{ toolCallsNamesMeta }}</span>
+          </template>
           <span class="summary-status-tag" v-if="statusSummary">{{ statusSummary }}</span>
         </span>
         <span class="summary-trailing">
@@ -58,7 +56,7 @@
             <ReasoningBlockComponent
               v-if="entry.type === 'reasoning'"
               :content="entry.content"
-              :is-active="isActive && entry === displayEntries[displayEntries.length - 1]"
+              :is-active="isActive && entry === latestEntry"
             />
             <CooperationTool
               v-else-if="entry.type === 'cooperation'"
@@ -83,117 +81,66 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { ChevronDown, Atom } from '@lucide/vue'
-import { storeToRefs } from 'pinia'
 import { useAgentStore } from '@/modules/agents'
 import ReasoningBlockComponent from '@/modules/session/ui/ReasoningBlockComponent.vue'
 import { groupCooperationEntries } from '@/modules/session/model/cooperationToolView'
-import { ToolCallRenderer } from '@/modules/session/ui/tools/index.js'
-import {
-  getToolCallId,
-  getToolCallDisplayStatus,
-  getToolName,
-  findToolInList,
-  normalizeToolCalls
-} from '@/modules/session/ui/tools/toolRegistry'
-
+import ToolCallRenderer from './tools/ToolCallRenderer.vue'
+import { getToolCallId, getToolCallDisplayStatus, getToolName } from './tools/toolRegistry'
 import { CooperationTool } from './tools/toolRenderers.js'
 
 const agentStore = useAgentStore()
-const { availableTools, toolMetadata } = storeToRefs(agentStore)
-
-
 const props = defineProps({
   cooperationView: { type: Object, default: null },
-  toolCalls: {
-    type: Array,
-    default: () => []
-  },
-  entries: {
-    type: Array,
-    default: () => []
-  },
-  isActive: {
-    type: Boolean,
-    default: false
-  }
+  entries: { type: Array, required: true },
+  isActive: Boolean
 })
 
-const normalizedToolCalls = computed(() => normalizeToolCalls(props.toolCalls))
-
-const displayEntries = computed(() =>
-  props.entries.length
-    ? props.entries
-    : normalizedToolCalls.value.map((toolCall, index) => ({
-        type: 'tool',
-        key: toolCall.id || `${getToolCallId(toolCall)}-${index}`,
-        toolCall
-      }))
+// 协作合并只影响展示。摘要和状态统计仍按原调用计数，推理不计入工具。
+const groupedEntries = computed(() =>
+  props.cooperationView ? groupCooperationEntries(props.entries) : props.entries
 )
-const groupedEntries = computed(() => props.cooperationView ? groupCooperationEntries(displayEntries.value) : displayEntries.value)
-const hasReasoning = computed(() =>
-  displayEntries.value.some((entry) => entry.type === 'reasoning')
+const toolCalls = computed(() =>
+  props.entries.filter((entry) => entry.type === 'tool').map((entry) => entry.toolCall)
 )
-const shouldCollapseToolCalls = computed(() => displayEntries.value.length > 1 || hasReasoning.value)
+const hasReasoning = computed(() => props.entries.some((entry) => entry.type === 'reasoning'))
+const shouldCollapseToolCalls = computed(() => props.entries.length > 1 || hasReasoning.value)
 const areToolCallsExpanded = ref(false)
 
 watch(() => props.isActive, () => {
   areToolCallsExpanded.value = false
 })
 
-const latestEntry = computed(() => displayEntries.value.at(-1))
+// 分组摘要保留旧调用的专属标签，工具卡片使用通用工具名。
+const getToolCallLabel = (call) =>
+  String(call?.display_label || '').trim() || getToolName(getToolCallId(call), agentStore)
+
+const latestEntry = computed(() => props.entries.at(-1))
 const latestEntryLabel = computed(() =>
-  latestEntry.value?.type === 'reasoning'
-    ? '思考'
-    : getToolCallLabel(latestEntry.value?.toolCall)
+  latestEntry.value?.type === 'reasoning' ? '思考' : getToolCallLabel(latestEntry.value?.toolCall)
 )
 
-// 工具名称展示优先级：display_label > 完整工具元数据中的 display name > 前端兜底名称映射 > 工具 id
-const getToolCallLabel = (toolCall) => {
-  const displayLabel = String(toolCall?.display_label || '').trim()
-  if (displayLabel) return displayLabel
-
-  const toolId = getToolCallId(toolCall)
-  const toolsList = toolMetadata.value.length
-    ? toolMetadata.value
-    : availableTools.value
-      ? Object.values(availableTools.value)
-      : []
-  const tool = findToolInList(toolId, toolsList)
-  return tool?.name && tool.name !== toolId ? tool.name : getToolName(toolId)
-}
-
 const toolCallsSummaryTitle = computed(() => {
-  if (normalizedToolCalls.value.length === 0) return props.isActive ? 'Thinking...' : '推理过程'
-  if (hasReasoning.value) return `推理与工具调用 · ${normalizedToolCalls.value.length} 个工具`
-  if (normalizedToolCalls.value.length === 1) {
-    return `调用: ${getToolCallLabel(normalizedToolCalls.value[0])}`
-  }
-  return `已调用 ${normalizedToolCalls.value.length} 个工具`
+  const count = toolCalls.value.length
+  if (!count) return '推理过程'
+  return hasReasoning.value ? `推理与工具调用 · ${count} 个工具` : `已调用 ${count} 个工具`
 })
 
 const toolCallsNamesMeta = computed(() => {
-  const names = normalizedToolCalls.value.map(getToolCallLabel).filter(Boolean)
-  const uniqueNames = [...new Set(names)]
-  const visibleNames = uniqueNames.slice(0, 3)
-
-  if (visibleNames.length === 0) return ''
-
-  return `${visibleNames.join(' · ')}${uniqueNames.length > visibleNames.length ? ` +${uniqueNames.length - visibleNames.length}` : ''}`
+  if (toolCalls.value.length < 2) return ''
+  const names = [...new Set(toolCalls.value.map(getToolCallLabel).filter(Boolean))]
+  return names.slice(0, 3).join(' · ') + (names.length > 3 ? ` +${names.length - 3}` : '')
 })
 
 const statusSummary = computed(() => {
-  const states = normalizedToolCalls.value.map((toolCall) =>
-    getToolCallDisplayStatus(toolCall)
-  )
-  const runningCount = states.filter((state) => state === 'running').length
-  const errorCount = states.filter((state) => state === 'error').length
-  const incompleteCount = states.filter((state) => state === 'incomplete').length
-
+  const counts = {}
+  for (const call of toolCalls.value) {
+    const status = getToolCallDisplayStatus(call)
+    counts[status] = (counts[status] || 0) + 1
+  }
   const parts = []
-  if (errorCount > 0) parts.push(`${errorCount} 失败`)
-  if (incompleteCount > 0) parts.push(`${incompleteCount} 未完成`)
-  if (runningCount > 0) parts.push(`${runningCount} 进行中`)
-
+  if (counts.error) parts.push(`${counts.error} 失败`)
+  if (counts.incomplete) parts.push(`${counts.incomplete} 未完成`)
+  if (counts.running) parts.push(`${counts.running} 进行中`)
   return parts.join(' · ')
 })
 

@@ -98,12 +98,12 @@
         </div>
 
         <div v-else-if="showQuerySuggestions" class="query-suggestions">
-          <div v-if="loadingQuestions || generatingQuestions" class="suggestions-loading">
+          <div v-if="questionAction" class="suggestions-loading">
             <a-spin size="small" />
-            <span>{{ generatingQuestions ? '正在生成示例问题...' : '正在加载示例问题...' }}</span>
+            <span>{{ questionAction === 'load' ? '正在加载示例问题...' : '正在生成示例问题...' }}</span>
           </div>
 
-          <div v-else-if="queryExamples.length > 0" class="suggestions-list">
+          <div v-else-if="visibleQueryExamples.length" class="suggestions-list">
             <div class="suggestions-title">示例问题</div>
             <button
               v-for="(example, index) in visibleQueryExamples"
@@ -119,7 +119,7 @@
               v-if="canGenerateQuestions"
               type="button"
               class="suggestion-row"
-              @click="() => generateSampleQuestions(false)"
+              @click="requestQuestions('manual')"
             >
               <RefreshCw class="suggestion-icon" />
               <span class="suggestion-text">重新生成</span>
@@ -127,7 +127,7 @@
           </div>
 
           <div v-else-if="canGenerateQuestions" class="suggestions-empty">
-            <button class="suggestion-row" @click="() => generateSampleQuestions(false)">
+            <button class="suggestion-row" @click="requestQuestions('manual')">
               <RefreshCw class="suggestion-icon" />
               <span class="suggestion-text">生成示例问题</span>
             </button>
@@ -163,15 +163,17 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch, h } from 'vue'
+import { ref, computed, onBeforeUnmount, watch, h } from 'vue'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { message } from 'ant-design-vue'
 import { queryApi } from '@/apis/knowledge_api'
+import { resolveApiErrorMessage } from '@/apis/base'
 import { Braces, RefreshCw, Search as SearchOutlined } from '@lucide/vue'
 import QueryResultChunk from '@/modules/knowledge/ui/QueryResultChunk.vue'
-import FileDetailModal from '@/modules/knowledge/ui/FileDetailModal.vue'
+import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import ExternalDocumentReader from '@/modules/knowledge/ui/ExternalDocumentReader.vue'
 
+const FileDetailModal = createAsyncPanel(() => import('./FileDetailModal.vue'))
 const store = useKnowledgeBaseStore()
 const MAX_VISIBLE_EXAMPLES = 10
 
@@ -197,13 +199,12 @@ const canGenerateQuestions = computed(
 const queryText = ref('')
 
 // 示例问题相关
-const queryExamples = ref([])
 const visibleQueryExamples = ref([])
-const loadingQuestions = ref(false)
-const generatingQuestions = ref(false)
+const questionAction = ref('')
+let questionRequest = 0
+let generateAgain = false
 
 const updateQueryExamples = (questions = []) => {
-  queryExamples.value = questions
   const shuffledQuestions = [...questions]
   for (let index = shuffledQuestions.length - 1; index > 0; index--) {
     const targetIndex = Math.floor(Math.random() * (index + 1))
@@ -214,75 +215,56 @@ const updateQueryExamples = (questions = []) => {
   visibleQueryExamples.value = shuffledQuestions.slice(0, MAX_VISIBLE_EXAMPLES)
 }
 
-// 加载示例问题
-const loadSampleQuestions = async () => {
-  if (!store.knowledgeBase?.kb_id) return
-
+// 生成的结果优先于较早发出的读取。切库或清空时，旧请求也不能覆盖当前问题。
+const requestQuestions = async (action) => {
+  const kbId = store.knowledgeBase?.kb_id
+  const generate = action !== 'load'
+  if (!kbId || (generate && !canGenerateQuestions.value)) return
+  if (action === 'auto' && !store.knowledgeBase.additional_params?.auto_generate_questions) return
+  if (questionAction.value === 'manual' || questionAction.value === 'auto') {
+    // 多次文件变更只排一次补生成，不能让旧文件集的结果成为最后一次结果。
+    if (action === 'auto') generateAgain = true
+    return
+  }
+  const request = ++questionRequest
+  questionAction.value = action
   try {
-    loadingQuestions.value = true
-    const data = await queryApi.getSampleQuestions(store.knowledgeBase.kb_id)
-    if (data.questions && data.questions.length > 0) {
+    const data = generate
+      ? await queryApi.generateSampleQuestions(kbId, MAX_VISIBLE_EXAMPLES)
+      : await queryApi.getSampleQuestions(kbId)
+    if (request !== questionRequest) return
+    if (data.questions?.length) {
       updateQueryExamples(data.questions)
-    } else {
-      // 如果没有问题，清空列表
+      if (action === 'manual') message.success(`成功生成 ${data.questions.length} 个测试问题`)
+    } else if (!generate) {
       updateQueryExamples()
     }
   } catch (error) {
-    // 404表示还没有生成问题，清空问题列表
-    if (
-      error.status === 404 ||
-      error?.message?.includes('404') ||
-      error?.message?.includes('还没有生成')
-    ) {
+    if (request !== questionRequest) return
+    if (!generate && (error.status === 404 || /404|还没有生成/.test(error.message))) {
       updateQueryExamples()
+    } else if (action === 'manual') {
+      const fallback = typeof error === 'string' ? error : error.detail || '请稍后重试'
+      message.error(`生成失败 ${resolveApiErrorMessage(error, fallback)}`)
     } else {
-      console.error('加载示例问题失败:', error)
+      console.error(error)
     }
   } finally {
-    loadingQuestions.value = false
+    if (request === questionRequest) {
+      questionAction.value = ''
+      if (generateAgain) {
+        generateAgain = false
+        void requestQuestions('auto')
+      }
+    }
   }
 }
 
-// 清空问题列表
 const clearQuestions = () => {
-  updateQueryExamples()
-}
-
-// 生成示例问题
-const generateSampleQuestions = async (silent = false) => {
-  if (!store.knowledgeBase?.kb_id) return
-
-  try {
-    generatingQuestions.value = true
-    const data = await queryApi.generateSampleQuestions(store.knowledgeBase.kb_id, 10)
-    if (data.questions && data.questions.length > 0) {
-      updateQueryExamples(data.questions)
-      if (!silent) {
-        message.success(`成功生成 ${data.questions.length} 个测试问题`)
-      }
-    }
-  } catch (error) {
-    console.error('生成示例问题失败:', error)
-    // 静默模式下不显示错误消息（自动生成时）
-    if (!silent) {
-      // 提取详细错误信息
-      let errorMsg
-      if (error.response?.data?.detail) {
-        errorMsg = error.response.data.detail
-      } else if (error.detail) {
-        errorMsg = error.detail
-      } else if (error.message) {
-        errorMsg = error.message
-      } else if (typeof error === 'string') {
-        errorMsg = error
-      } else {
-        errorMsg = JSON.stringify(error)
-      }
-      message.error('生成失败: ' + errorMsg)
-    }
-  } finally {
-    generatingQuestions.value = false
-  }
+  questionRequest++
+  generateAgain = false
+  questionAction.value = ''
+  visibleQueryExamples.value = []
 }
 
 const useQueryExample = (example) => {
@@ -298,21 +280,38 @@ const clearQueryResult = () => {
   queryError.value = ''
 }
 
-// 监听知识库ID变化，切换知识库时重新加载问题
 watch(
   () => store.knowledgeBase?.kb_id,
-  async (newKbId, oldKbId) => {
-    // 如果知识库ID发生变化
-    if (newKbId && newKbId !== oldKbId) {
-      clearQueryResult()
-      // 清空当前问题列表
-      updateQueryExamples()
-      // 重新加载新知识库的问题
-      await loadSampleQuestions()
-    }
+  (kbId) => {
+    clearQueryResult()
+    clearQuestions()
+    if (kbId) void requestQuestions('load')
   },
-  { immediate: false }
+  { immediate: true }
 )
+
+// 文件数连续变化只处理最后一次。切换知识库或离开页面时由 Vue 取消定时器。
+watch(
+  [() => store.knowledgeBase?.kb_id, () => Number(store.knowledgeBase?.stats?.file_count || 0)],
+  ([kbId, count], [previousId], onCleanup) => {
+    if (!kbId || kbId !== previousId) return
+    if (!count) {
+      clearQuestions()
+      return
+    }
+    if (!canGenerateQuestions.value || !store.knowledgeBase.additional_params?.auto_generate_questions) return
+    const timer = setTimeout(() => requestQuestions('auto'), 3000)
+    onCleanup(() => {
+      clearTimeout(timer)
+      generateAgain = false
+    })
+  }
+)
+
+onBeforeUnmount(() => {
+  clearQueryResult()
+  clearQuestions()
+})
 
 const onQuery = async () => {
   if (!queryText.value.trim()) {
@@ -356,14 +355,6 @@ const onQuery = async () => {
   }
 }
 
-// 组件挂载时启动示例轮播
-onMounted(async () => {
-  // 加载示例问题
-  await loadSampleQuestions()
-  // 不自动生成，只在创建知识库和添加文件时由 KnowledgeBaseInfoView 触发生成
-})
-
-defineExpose({ generateSampleQuestions, clearQuestions })
 </script>
 
 <style scoped lang="less">
@@ -762,17 +753,6 @@ defineExpose({ generateSampleQuestions, clearQuestions })
   transition:
     color 0.2s ease,
     opacity 0.2s ease;
-}
-
-.generate-suggestions-btn {
-  height: auto;
-  background-color: var(--gray-0);
-  border-radius: 40px;
-
-  &:hover {
-    background-color: var(--gray-0);
-    box-shadow: 0 2px 8px var(--shadow-1);
-  }
 }
 
 @media (max-width: 767px) {

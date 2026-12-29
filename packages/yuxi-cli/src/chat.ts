@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Client } from "./client.js";
 import type { Json } from "./types.js";
-import { YuxiError } from "./types.js";
+import { requiredString, YuxiError } from "./types.js";
 
 export type ChatTurnStatus = "completed" | "failed" | "cancelled" | "requires_action";
 export interface ChatTurnResult { turnId: string; status: ChatTurnStatus; output: string; }
@@ -22,19 +22,19 @@ export class ChatSession {
     let accepted: Json;
     try { accepted = await this.client.send(this.threadId, message, key); }
     catch (error) { throw new ChatSessionError(`接收结果待确认；Session ${this.threadId}，Idempotency-Key ${key}：${error instanceof Error ? error.message : error}`); }
+    const inputId = requiredString(accepted?.input_id, "input_id", ChatSessionError);
     let turnId = "";
     while (!turnId) {
-      if (!accepted.input_id) throw new ChatSessionError("服务端回执缺少 input_id");
-      const input = await this.client.input(this.threadId, String(accepted.input_id));
-      if (input.status === "cancelled") throw new ChatSessionError(`Input ${accepted.input_id} 已取消`);
-      turnId = String(input.turn_id ?? "");
-      if (!turnId) await sleep(1000);
+      const input = await this.client.input(this.threadId, inputId);
+      if (input?.status === "cancelled") throw new ChatSessionError(`Input ${inputId} 已取消`);
+      if (input?.status === "pending") await sleep(1000);
+      else turnId = requiredString(input?.turn_id, "turn_id", ChatSessionError);
     }
     const printed = new Map<string, string>();
     const seenEventIds = new Set<string>();
     let reconnects = 0;
     while (true) {
-      let snapshot: Json | undefined;
+      let settled: Json | undefined;
       try {
         for await (const event of this.client.events(this.threadId, this.cursor)) {
           let data: Json;
@@ -55,31 +55,28 @@ export class ChatSession {
           const reconcile = type === "yuxi.session.resync" || (data.turn_id === turnId &&
             ["agent.session.turn.completed", "agent.session.turn.failed", "agent.session.turn.cancelled", "yuxi.session.turn.waiting"].includes(type));
           if (reconcile) {
-            snapshot = await this.client.turn(this.threadId, turnId);
-            if (isSettled(snapshot)) {
-              if (event.id) this.cursor = event.id;
-              break;
-            }
+            const snapshot = await this.client.turn(this.threadId, turnId);
+            if (isSettled(snapshot)) settled = snapshot;
           }
           // 快照应用失败不能推进恢复位置。
           if (event.id) this.cursor = event.id;
+          if (settled) break;
         }
       } catch (error) {
-        if (error instanceof ChatSessionError || (error instanceof YuxiError && error.status && error.status < 500 && error.status !== 429)) throw error;
+        if (error instanceof ChatSessionError || (error instanceof YuxiError && !error.retryable)) throw error;
       }
-      snapshot = snapshot && isSettled(snapshot) ? snapshot : await this.client.turn(this.threadId, turnId);
+      const snapshot = settled ?? await this.client.turn(this.threadId, turnId);
       if (isSettled(snapshot)) {
         const details = snapshot.yuxi as Json;
-        const output = (details.output || []) as Json[];
-        for (const item of output) {
+        let output = "";
+        for (const item of (details.output || []) as Json[]) {
           if (item.type !== "message" || item.role !== "assistant") continue;
           const text = ((item.content || []) as Json[]).filter(part => part.type === "output_text").map(part => String(part.text)).join("");
+          output += text;
           const previous = printed.get(String(item.id)) || "";
           if (text !== previous) onDelta(text.startsWith(previous) ? text.slice(previous.length) : `\n${text}`);
         }
-        return { turnId, status: snapshot.status as ChatTurnStatus,
-          output: output.filter(item => item.type === "message" && item.role === "assistant")
-            .flatMap(item => (item.content || []) as Json[]).filter(part => part.type === "output_text").map(part => String(part.text)).join("") };
+        return { turnId, status: snapshot.status as ChatTurnStatus, output };
       }
       if (reconnects >= 3) throw new ChatSessionError(`Session ${this.threadId} 的 Turn ${turnId} 尚未结束，可继续查询此 Turn`);
       await sleep(250 * 2 ** reconnects++);

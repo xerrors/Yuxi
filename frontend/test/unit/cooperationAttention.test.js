@@ -124,7 +124,8 @@ test('慢等待点恢复后才聚焦，隐藏或轮次变化撤销聚焦', async
     }
     return originalFetch(url, init)
   })
-  const { agentApi, knowledgeBaseApi, toolApi, threadApi, mcpApi } = await server.ssrLoadModule('/src/apis/index.js')
+  const { agentApi, knowledgeBaseApi, toolApi, threadApi } = await server.ssrLoadModule('/src/apis/index.js')
+  const { mcpApi } = await server.ssrLoadModule('/src/apis/mcp_api.js')
   t.mock.method(mcpApi, 'getMcpServers', async () => ({ success: true, data: [] }))
   let resumed = 0, focused = false
   t.mock.method(knowledgeBaseApi, 'getAccessibleKnowledgeBases', async () => ({ knowledge_bases: [] }))

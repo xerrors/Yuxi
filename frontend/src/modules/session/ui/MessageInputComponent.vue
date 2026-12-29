@@ -1,7 +1,7 @@
 <template>
   <div
     class="input-box"
-    :class="[customClasses, { 'dragging-files': isDraggingFiles }]"
+    :class="{ 'dragging-files': isDraggingFiles }"
     @click="handleInputBoxClick"
     @dragenter="handleDragEnter"
     @dragover="handleDragOver"
@@ -12,7 +12,7 @@
       <slot name="top"></slot>
     </div>
 
-    <div class="expand-options" v-if="hasOptionsLeft">
+    <div class="expand-options" v-if="mentionEnabled">
       <ActionTrigger
         label="添加内容"
         :open="mentionPopupVisible"
@@ -260,7 +260,7 @@
       <slot name="actions-right"></slot>
       <a-tooltip :title="isLoading ? '停止回答' : sendLabel">
         <a-button
-          @click="handleSendOrStop"
+          @click="emit('send')"
           :disabled="sendButtonDisabled"
           type="link"
           class="send-button"
@@ -268,14 +268,10 @@
         >
           <template #icon>
             <Square v-if="isLoading" :size="14" fill="currentColor" :stroke-width="0" aria-hidden="true" />
-            <component v-else :is="getIcon" class="send-btn" />
+            <ArrowUp v-else />
           </template>
         </a-button>
       </a-tooltip>
-    </div>
-
-    <div class="bottom-slot">
-      <slot name="bottom"></slot>
     </div>
   </div>
 </template>
@@ -292,15 +288,7 @@ import {
   render,
   getCurrentInstance
 } from 'vue'
-import {
-  ArrowUp as ArrowUpOutlined,
-  Square,
-  Plus,
-  Paperclip,
-  ImagePlus,
-  MessageCircle,
-  Send as SendOutlined
-} from '@lucide/vue'
+import { ArrowUp, Square, Plus, Paperclip, ImagePlus, MessageCircle } from '@lucide/vue'
 import { searchMentionFiles, searchMentionSessions } from '@/apis/mention_api'
 import { devicesApi } from '@/apis/devices_api'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
@@ -309,11 +297,10 @@ import MentionToken from '@/modules/session/ui/MentionToken.vue'
 import MentionResourceAvatar from '@/modules/session/ui/MentionResourceAvatar.vue'
 import { buildMentionResourceItems } from '@/modules/session/model/mention_resource_items'
 import {
-  buildMentionDisplayLabels,
   expandMentionDeletionRange,
   findActiveMentionQuery,
   formatMentionToken,
-  getMentionDisplayLabel,
+  mentionTokenProps,
   parseMentionText,
   replaceRawRange
 } from '@/modules/session/model/mention_utils'
@@ -354,14 +341,6 @@ const props = defineProps({
     default: false
   },
   sendLabel: { type: String, default: '' },
-  sendIcon: {
-    type: String,
-    default: 'ArrowUpOutlined'
-  },
-  customClasses: {
-    type: Object,
-    default: () => ({})
-  },
   mention: {
     type: Object,
     default: () => null
@@ -370,11 +349,7 @@ const props = defineProps({
     type: String,
     default: ''
   },
-  enableUploads: { type: Boolean, default: false },
-  showOptionsLeft: {
-    type: Boolean,
-    default: true
-  }
+  enableUploads: { type: Boolean, default: false }
 })
 
 const emit = defineEmits(['update:modelValue', 'send', 'keydown', 'paste-images', 'drop-files', 'upload-attachment', 'add-images'])
@@ -384,7 +359,6 @@ const mentionEnabled = computed(() => {
   return !!props.mention || props.enableUploads
 })
 
-const mentionDisplayLabels = computed(() => buildMentionDisplayLabels(props.mention || {}))
 const mentionResourceItems = computed(() => buildMentionResourceItems(props.mention || {}))
 
 let lastRawSelectionRange = null
@@ -472,7 +446,7 @@ const serializeEditorNode = (node) => {
 }
 
 const serializeEditorContent = () => serializeEditorNode(inputRef.value)
-const getEditorRawValue = () => (inputRef.value ? serializeEditorContent() : inputValue.value)
+const getEditorRawValue = () => (inputRef.value ? serializeEditorContent() : props.modelValue)
 
 const getRawOffsetBeforeNode = (node) => {
   const editor = inputRef.value
@@ -548,14 +522,10 @@ const cleanupDetachedEditorMentions = () => {
 
 /** 编辑器只拥有原始 token 与光标边界，外观交给共用组件。 */
 const renderEditorMention = (container) => {
-  const { mentionType: type, mentionValue: value } = container.dataset
-  const vnode = h(MentionToken, {
-    type,
-    value,
-    class: 'mention-ref-editable',
-    label: getMentionDisplayLabel(type, value, mentionDisplayLabels.value),
-    agent: props.mention?.agents?.find((agent) => agent.agent_id === value)
-  })
+  const { mentionType: type, mentionValue: value, mentionRaw: raw } = container.dataset
+  const { title, ...token } = mentionTokenProps({ type, value, raw }, props.mention)
+  container.title = title
+  const vnode = h(MentionToken, { ...token, class: 'mention-ref-editable' })
   vnode.appContext = appContext
   render(vnode, container)
 }
@@ -568,9 +538,6 @@ const createEditorMentionElement = (segment) => {
   token.dataset.mentionType = segment.type
   token.dataset.mentionValue = segment.value
   token.dataset.vueMention = 'true'
-  token.title = segment.type === 'session'
-    ? getMentionDisplayLabel(segment.type, segment.value, mentionDisplayLabels.value)
-    : segment.raw
   renderEditorMention(token)
   editorMentions.add(token)
   return token
@@ -784,43 +751,17 @@ const updateMentionItems = (query = '') => {
   sessionSearchError.value = false
 
   const lowerQuery = normalizedQuery.toLowerCase()
-  const { files = [] } = props.mention || {}
-
   const filterItems = (list) => list.filter((item) => matchesMentionQuery(item, lowerQuery))
-
-  // 本地临时文件/附件候选项过滤
-  const localFileItems = files.map((f) => {
-    const path = f.path || ''
-    const fileName = path.split('/').pop() || path
-    return {
-      value: path,
-      label: fileName,
-      type: 'file',
-      insertValue: path || fileName,
-      tokenLabel: formatMentionToken('file', fileName),
-      description: path
-    }
-  })
-
-  const filteredLocalFiles = normalizedQuery ? filterItems(localFileItems) : []
-
-  const {
-    knowledgeBases: knowledgeItems,
-    mcps: mcpItems,
-    plugins: pluginItems,
-    skills: skillItems,
-    agents: agentItems
-  } = mentionResourceItems.value
-
-  // 初始化设置 mentionItems 状态（使用前端已有的本地过滤结果，瞬间更新，达到零卡顿）
+  const items = mentionResourceItems.value
+  const filteredLocalFiles = normalizedQuery ? filterItems(items.files) : []
   mentionItems.value = {
     sessions: [],
     files: filteredLocalFiles,
-    knowledgeBases: filterItems(knowledgeItems),
-    mcps: filterItems(mcpItems),
-    plugins: filterItems(pluginItems),
-    skills: filterItems(skillItems),
-    agents: filterItems(agentItems).slice(0, 5)
+    knowledgeBases: filterItems(items.knowledgeBases),
+    mcps: filterItems(items.mcps),
+    plugins: filterItems(items.plugins),
+    skills: filterItems(items.skills),
+    agents: filterItems(items.agents).slice(0, 5)
   }
 
   const activeThreadId = props.threadId || ''
@@ -868,10 +809,8 @@ const updateMentionItems = (query = '') => {
               value: path,
               label: file.name || path.split('/').pop() || path,
               type: 'file',
-              insertValue: path,
               description: path,
-              is_dir: file.is_dir,
-              source: file.source
+              is_dir: file.is_dir
             })
           }
           const selectedIndex = mentionSelectableItems.value.indexOf(selected)
@@ -898,37 +837,20 @@ const showFileSearchPrompt = computed(() => {
   return Boolean(props.mention?.files?.length) && !mentionQuery.value
 })
 
-const commitMention = (item, range = null) => {
-  if (!inputRef.value || props.disabled) return
+// 加号使用打开菜单时记住的选区，@ 只替换光标前的查询片段。
+const insertMention = (item) => {
+  if (!inputRef.value) return
+  const currentValue = getEditorRawValue()
+  const range = addMenuRange.value || findActiveMentionQuery(currentValue, getRawSelectionRange().end)
+  addMenuRange.value = null
   const mentionValue = item?.insertValue || item?.value
-  if (!item?.type || !mentionValue) return
+  if (props.disabled || !range || !item?.type || !mentionValue) return
 
   const mentionText = `${formatMentionToken(item.type, mentionValue)} `
   mentionPopupVisible.value = false
   mentionQuery.value = ''
-
-  if (range) {
-    const currentValue = getEditorRawValue()
-    const newValue = replaceRawRange(currentValue, range.start, range.end, mentionText)
-    updateRawValue(newValue, range.start + mentionText.length)
-    return
-  }
-  replaceCurrentRawSelection(mentionText)
-}
-
-const insertMention = (item) => {
-  if (!inputRef.value) return
-
-  const currentValue = getEditorRawValue()
-  const selectionRange = getRawSelectionRange()
-  const activeMention = findActiveMentionQuery(currentValue, selectionRange.end)
-  if (addMenuRange.value) {
-    const range = addMenuRange.value
-    addMenuRange.value = null
-    commitMention(item, range)
-  } else if (activeMention) {
-    commitMention(item, { start: activeMention.start, end: activeMention.end })
-  }
+  const newValue = replaceRawRange(currentValue, range.start, range.end, mentionText)
+  updateRawValue(newValue, range.start + mentionText.length)
 }
 
 // 滚动到选中项
@@ -996,7 +918,6 @@ const handleMentionNavigation = (e) => {
   }
 }
 
-const hasOptionsLeft = computed(() => props.showOptionsLeft && mentionEnabled.value)
 const addActions = computed(() => {
   if (!props.enableUploads || props.disabled) return []
   return [
@@ -1036,23 +957,6 @@ const selectAddAction = (item) => {
   addMenuRange.value = null
   emit(item.value === 'attachment' ? 'upload-attachment' : 'add-images')
 }
-
-// 图标映射
-const iconComponents = {
-  SendOutlined: SendOutlined,
-  ArrowUpOutlined: ArrowUpOutlined
-}
-
-// 根据传入的图标名动态获取组件
-const getIcon = computed(() => {
-  return iconComponents[props.sendIcon] || ArrowUpOutlined
-})
-
-// 创建本地引用以进行双向绑定
-const inputValue = computed({
-  get: () => props.modelValue,
-  set: (val) => emit('update:modelValue', val)
-})
 
 const isDraggingFiles = ref(false)
 
@@ -1235,11 +1139,6 @@ const handleCompositionEnd = () => {
   handleInput()
 }
 
-// 处理发送按钮点击
-const handleSendOrStop = () => {
-  emit('send')
-}
-
 // @ 提及功能状态
 const mentionPopupVisible = ref(false)
 const mentionQuery = ref('')
@@ -1339,7 +1238,7 @@ watch(
 )
 
 // 监听输入值变化
-watch(inputValue, (value) => {
+watch(() => props.modelValue, (value) => {
   if (value !== lastSyncedEditorValue) {
     renderEditorContent(value || '')
   }
@@ -1362,7 +1261,7 @@ onMounted(() => {
   document.addEventListener('click', closeMentionPopup)
   nextTick(() => {
     if (inputRef.value) {
-      renderEditorContent(inputValue.value || '')
+      renderEditorContent(props.modelValue || '')
       adjustTextareaHeight()
       inputRef.value.focus()
     }
@@ -1388,7 +1287,6 @@ onBeforeUnmount(() => {
 // 公开方法供父组件调用
 defineExpose({
   focus: () => inputRef.value?.focus(),
-  insertMention: commitMention,
   closeOptions: () => {
     mentionPopupVisible.value = false
   }
@@ -1409,7 +1307,6 @@ defineExpose({
   gap: 0px;
   position: relative;
 
-  /* Default: Multi-line layout with top/bottom slots */
   padding: 0.8rem 0.75rem 0.6rem 0.75rem;
   grid-template-columns: auto 1fr;
   grid-template-rows: auto auto auto;
@@ -1438,10 +1335,6 @@ defineExpose({
   .send-button-container {
     grid-area: send;
     justify-self: end;
-  }
-
-  .bottom-slot {
-    grid-column: 1 / -1;
   }
 
   &.dragging-files {

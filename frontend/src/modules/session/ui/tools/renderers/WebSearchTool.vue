@@ -69,21 +69,6 @@ const query = computed(() => {
   background: var(--gray-0);
   border-radius: 8px;
 
-  .search-meta {
-    padding: 12px 16px;
-    background: var(--gray-25);
-    display: flex;
-    gap: 16px;
-    font-size: 12px;
-    color: var(--gray-600);
-    border-bottom: 1px solid var(--gray-100);
-
-    .query-text {
-      font-weight: 500;
-      color: var(--gray-800);
-    }
-  }
-
   .raw-content {
     padding: 12px;
     font-size: 13px;

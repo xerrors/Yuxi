@@ -132,11 +132,15 @@ class SandboxClient:
                 try:
                     await self._skills(uid, request_id, {"action": "download", "source": source, "names": list(batch)})
                 except ValueError as exc:
+                    if len(batch) == 1 and isinstance(exc, skills.SkillFileUnavailable):
+                        # 单包已明确缺文件。即使写出了 SKILL.md，也不能把残包放入草稿。
+                        errors[next(iter(batch))] = str(exc)
+                        continue
                     failure = exc
                 missing = await skills.copy_packages(uid, request_id, batch)
 
             # 单个远端文件缺失会中止整批，尚未生成的包单独取一次。
-            if len(batch) > 1 and isinstance(failure, skills.SkillFileUnavailable):
+            if isinstance(failure, skills.SkillFileUnavailable):
                 batches.extend({name: batch[name]} for name in missing)
             elif failure:
                 errors.update(dict.fromkeys(missing, "CLI 安装失败"))

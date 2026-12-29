@@ -36,11 +36,6 @@ const props = defineProps({
   url: {
     type: String,
     required: true
-  },
-  // 左右保留的安全内边距（px）
-  horizontalPadding: {
-    type: Number,
-    default: 32
   }
 })
 
@@ -50,15 +45,15 @@ const error = ref('')
 const totalPages = ref(0)
 
 const canvasMap = new Map()
-const renderTasks = new Map()
+let currentRenderTask = null
 let pdfjsLibInstance = null
 let currentPdfDoc = null
 let currentLoadingTask = null
 let resizeObserver = null
 let resizeTimer = null
 let lastRenderedWidth = 0
-// 加载代次：仅当前代次可写入组件状态，过期加载静默丢弃。
-let loadSeq = 0
+// 换文件和调整宽度都会使上一轮读取中的页面失效。
+let revision = 0
 
 const setCanvasRef = (el, pageNum) => {
   if (el) {
@@ -68,15 +63,20 @@ const setCanvasRef = (el, pageNum) => {
   }
 }
 
-const cancelOngoingRenders = () => {
-  for (const [, task] of renderTasks) {
-    try {
-      task.cancel()
-    } catch {
-      // 忽略已完成或已取消异常
-    }
-  }
-  renderTasks.clear()
+const stopRendering = () => {
+  revision += 1
+  currentRenderTask?.cancel()
+  currentRenderTask = null
+}
+
+const releasePdf = () => {
+  clearTimeout(resizeTimer)
+  stopRendering()
+  currentPdfDoc = null
+  currentLoadingTask?.destroy().catch(() => {
+    // 旧文档的清理失败不影响新文档。
+  })
+  currentLoadingTask = null
 }
 
 const getPdfjs = async () => {
@@ -109,92 +109,56 @@ const getAvailableContainerWidth = () => {
   return width
 }
 
-// 计算当前容器适合的横向 100% 缩放比例
-const calculateFitScale = (page) => {
-  const containerWidth = getAvailableContainerWidth()
-  const availableWidth = Math.max(containerWidth - props.horizontalPadding, 120)
-  const unscaledViewport = page.getViewport({ scale: 1.0 })
-  return availableWidth / unscaledViewport.width
+const renderPage = (page, canvas, availableWidth) => {
+  const scale = availableWidth / page.getViewport({ scale: 1 }).width
+  const viewport = page.getViewport({ scale })
+  const outputScale = window.devicePixelRatio || 1
+
+  // 高分屏增大画布像素数，保留页面的显示尺寸。
+  canvas.width = Math.floor(viewport.width * outputScale)
+  canvas.height = Math.floor(viewport.height * outputScale)
+  canvas.style.width = `${Math.floor(viewport.width)}px`
+  canvas.style.height = `${Math.floor(viewport.height)}px`
+
+  return page.render({
+    canvasContext: canvas.getContext('2d'),
+    transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null,
+    viewport
+  })
 }
 
-const renderSinglePage = async (pdfDoc, pageNum, seq) => {
-  const canvas = canvasMap.get(pageNum)
-  if (!canvas || !pdfDoc) return
-
-  try {
-    const page = await pdfDoc.getPage(pageNum)
-    if (seq !== loadSeq) return
-    const fitScale = calculateFitScale(page)
-    const viewport = page.getViewport({ scale: fitScale })
-
-    // 支持 HiDPI / Retina 屏幕的高清绘制
-    const outputScale = window.devicePixelRatio || 1
-    const ctx = canvas.getContext('2d')
-
-    canvas.width = Math.floor(viewport.width * outputScale)
-    canvas.height = Math.floor(viewport.height * outputScale)
-
-    // CSS 保持视口物理显示尺寸
-    canvas.style.width = `${Math.floor(viewport.width)}px`
-    canvas.style.height = `${Math.floor(viewport.height)}px`
-
-    const transform = outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null
-
-    // 取消同一页之前未完成的渲染
-    if (renderTasks.has(pageNum)) {
-      try {
-        renderTasks.get(pageNum).cancel()
-      } catch {
-        // 忽略
-      }
-      renderTasks.delete(pageNum)
-    }
-
-    const renderTask = page.render({
-      canvasContext: ctx,
-      transform,
-      viewport
-    })
-
-    renderTasks.set(pageNum, renderTask)
-    await renderTask.promise
-    if (renderTasks.get(pageNum) === renderTask) renderTasks.delete(pageNum)
-  } catch (err) {
-    if (err?.name !== 'RenderingCancelledException') {
-      console.error(`渲染 PDF 第 ${pageNum} 页失败:`, err)
-    }
-  }
-}
-
-const renderAllPages = async () => {
-  if (!currentPdfDoc) return
-  const seq = loadSeq
+const renderAllPages = async (width = getAvailableContainerWidth()) => {
   const pdfDoc = currentPdfDoc
-  cancelOngoingRenders()
+  if (!pdfDoc) return
+  stopRendering()
+  const seq = revision
+  lastRenderedWidth = width
+  const availableWidth = Math.max(width - 32, 120)
 
-  lastRenderedWidth = getAvailableContainerWidth()
-
-  for (let i = 1; i <= pdfDoc.numPages && seq === loadSeq; i++) {
-    await renderSinglePage(pdfDoc, i, seq)
+  for (let pageNum = 1; pageNum <= pdfDoc.numPages && seq === revision; pageNum++) {
+    const canvas = canvasMap.get(pageNum)
+    if (!canvas) continue
+    try {
+      const page = await pdfDoc.getPage(pageNum)
+      if (seq !== revision) return
+      currentRenderTask = renderPage(page, canvas, availableWidth)
+      await currentRenderTask.promise
+    } catch (err) {
+      if (seq === revision && err?.name !== 'RenderingCancelledException') {
+        console.error(`渲染 PDF 第 ${pageNum} 页失败:`, err)
+      }
+    } finally {
+      if (seq === revision) currentRenderTask = null
+    }
   }
 }
 
 const loadPdf = async () => {
-  const seq = ++loadSeq
+  releasePdf()
+  const seq = revision
   loading.value = true
   error.value = ''
   totalPages.value = 0
-  currentPdfDoc = null
-  cancelOngoingRenders()
-
-  if (currentLoadingTask) {
-    try {
-      currentLoadingTask.destroy()
-    } catch {
-      // 忽略
-    }
-    currentLoadingTask = null
-  }
 
   if (!props.url) {
     loading.value = false
@@ -204,7 +168,7 @@ const loadPdf = async () => {
 
   try {
     const pdfjs = await getPdfjs()
-    if (seq !== loadSeq) return
+    if (seq !== revision) return
     const loadingTask = pdfjs.getDocument({
       url: props.url,
       cMapUrl: '/assets/pdfjs-cmaps/',
@@ -213,28 +177,20 @@ const loadPdf = async () => {
     currentLoadingTask = loadingTask
 
     const pdfDoc = await loadingTask.promise
-    if (seq !== loadSeq) {
-      try {
-        loadingTask.destroy()
-      } catch {
-        // 忽略
-      }
-      return
-    }
+    if (seq !== revision) return
     currentPdfDoc = pdfDoc
     totalPages.value = pdfDoc.numPages
     loading.value = false
 
     await nextTick()
-    if (seq === loadSeq) await renderAllPages()
+    if (seq === revision) await renderAllPages()
   } catch (err) {
-    if (seq === loadSeq && err?.name !== 'RenderingCancelledException') {
+    if (seq !== revision) return
+    if (err?.name !== 'RenderingCancelledException') {
       console.error('加载 PDF 失败:', err)
       error.value = resolvePdfLoadErrorMessage(err)
     }
-    if (seq === loadSeq) {
-      loading.value = false
-    }
+    loading.value = false
   }
 }
 
@@ -246,17 +202,12 @@ const handleResize = () => {
     const currentWidth = getAvailableContainerWidth()
     // 当容器宽度变化超过阈值时自适应重绘
     if (Math.abs(currentWidth - lastRenderedWidth) > 8) {
-      renderAllPages()
+      renderAllPages(currentWidth)
     }
   }, 120)
 }
 
-watch(
-  () => props.url,
-  () => {
-    loadPdf()
-  }
-)
+watch(() => props.url, loadPdf)
 
 onMounted(() => {
   loadPdf()
@@ -270,21 +221,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  loadSeq += 1
-  clearTimeout(resizeTimer)
-  if (resizeObserver) {
-    resizeObserver.disconnect()
-    resizeObserver = null
-  }
-  cancelOngoingRenders()
-  if (currentLoadingTask) {
-    try {
-      currentLoadingTask.destroy()
-    } catch {
-      // 忽略
-    }
-  }
-  currentPdfDoc = null
+  resizeObserver?.disconnect()
+  releasePdf()
   canvasMap.clear()
 })
 </script>

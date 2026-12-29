@@ -4,9 +4,24 @@ import { message, Modal } from 'ant-design-vue'
 import { knowledgeBaseApi, documentApi } from '@/apis/knowledge_api'
 import { useBackgroundJobsStore } from '@/modules/background-jobs'
 import { useUserStore } from '@/modules/identity'
-import { parseToShanghai } from '@/shared/lib/time'
+import { copyTextToClipboard } from '@/shared/lib/clipboard'
+import { compareCreatedAtDesc } from '@/shared/lib/time'
 import { canSelectFile, isProcessingFile } from '@/modules/knowledge/model/knowledge_file_policy'
 import { buildDocumentListParams } from '@/modules/knowledge/model/document_list_params'
+
+/** 目录和详情页共用复制结果，浏览器拒绝写入时提示失败。 */
+export async function copyKnowledgeBaseId(kbId) {
+  if (!kbId) {
+    message.warning('知识库 ID 为空')
+    return
+  }
+  try {
+    await copyTextToClipboard(kbId)
+    message.success('知识库 ID 已复制')
+  } catch {
+    message.error('复制失败')
+  }
+}
 
 // 自动轮询参数：链式调度（等上一轮请求全部返回后再排下一轮），处理中文件长时间无进展时按 2 倍退避并最终自动停止；
 // 基础间隔与后端文件统计缓存节奏（10s）对齐，避免高频请求重复全表聚合
@@ -24,6 +39,20 @@ export function consumeSubmissionGrace({ hasWaitingFiles, gracePolls }) {
   return { continuePolling: true, gracePolls: gracePolls - 1 }
 }
 
+function createFileBrowser() {
+  return {
+    loading: false,
+    parentId: null,
+    page: 1,
+    pageSize: 100,
+    total: 0,
+    status: 'all',
+    recursive: false,
+    sortBy: null,
+    sortOrder: null
+  }
+}
+
 export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   const jobsStore = useBackgroundJobsStore()
   const userStore = useUserStore()
@@ -37,18 +66,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   const folderBreadcrumbs = ref([{ file_id: null, filename: '全部文件' }])
 
   const selectedRowKeys = ref([])
-  const fileBrowser = reactive({
-    loading: false,
-    parentId: null,
-    page: 1,
-    pageSize: 100,
-    total: 0,
-    hasMore: false,
-    status: 'all',
-    recursive: false,
-    sortBy: null,
-    sortOrder: null
-  })
+  const fileBrowser = reactive(createFileBrowser())
 
   const state = reactive({
     listLoading: false,
@@ -56,13 +74,12 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     knowledgeBaseLoading: false,
     lock: false,
     fileDetailModalVisible: false,
+    markdownEditRequested: false,
     batchDeleting: false,
     chunkLoading: false,
     autoRefresh: false
   })
 
-  let autoRefreshSource = null // Tracks whether auto-refresh was user-triggered or automatic
-  let autoRefreshManualOverride = false // Indicates user explicitly disabled auto-refresh
   // 自动轮询状态：refreshTimer 保存链式调度的定时器；refreshGeneration 用于废弃过期轮询轮次
   let refreshTimer = null
   let refreshGeneration = 0
@@ -71,16 +88,10 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   let refreshSubmissionGracePolls = 0
   let refreshLastProcessingCount = null
   let fileBrowserContextId = 0
+  const visitId = ref(0)
   let infoRequestId = 0
   let fileRequestId = 0
   let fileSnapshotRevision = 0
-
-  // 观察会话切换时同步失效，旧知识库或账号的提交不能延长新页面轮询。
-  watch(
-    [kbId, () => userStore.token],
-    () => { refreshSubmissionGracePolls = 0 },
-    { flush: 'sync' }
-  )
 
   function setCurrentFileMap(items = []) {
     knowledgeBase.value = {
@@ -93,48 +104,47 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     fileBrowserContextId += 1
     documentFiles.value = []
     folderBreadcrumbs.value = [{ file_id: null, filename: '全部文件' }]
-    selectedRowKeys.value = []
-    Object.assign(fileBrowser, {
-      loading: false,
-      parentId: null,
-      page: 1,
-      pageSize: 100,
-      total: 0,
-      hasMore: false,
-      status: 'all',
-      recursive: false,
-      sortBy: null,
-      sortOrder: null
-    })
+    Object.assign(fileBrowser, createFileBrowser())
     setCurrentFileMap([])
   }
 
-  // Actions
-  // 管理员获取所有知识库，普通用户获取有权限访问的知识库
-  async function loadKnowledgeBases() {
-    state.listLoading = true
-    try {
-      const data = userStore.isAdmin
-        ? await knowledgeBaseApi.getKnowledgeBases()
-        : await knowledgeBaseApi.getAccessibleKnowledgeBases()
-      const list = data?.knowledge_bases || []
-      knowledgeBases.value = list.sort((a, b) => {
-        const timeA = parseToShanghai(a.created_at)
-        const timeB = parseToShanghai(b.created_at)
-        if (!timeA && !timeB) return 0
-        if (!timeA) return 1
-        if (!timeB) return -1
-        return timeB.valueOf() - timeA.valueOf() // 降序排列，最新的在前面
-      })
-    } catch (error) {
-      console.error('加载知识库列表失败:', error)
-      if (error.message.includes('权限')) {
-        message.error('没有权限访问知识库')
-      }
-      throw error
-    } finally {
+  let listRequest = null
+  watch(
+    () => userStore.accessIdentity,
+    () => {
+      clearKnowledgeBase()
+      listRequest = null
+      knowledgeBases.value = []
       state.listLoading = false
-    }
+    },
+    { flush: 'sync' }
+  )
+
+  /** 同一身份的布局和列表共用在途读取。增删后重新请求，旧响应不能覆盖新目录。 */
+  function loadKnowledgeBases({ refresh = false } = {}) {
+    if (listRequest && !refresh) return listRequest
+    const read = userStore.isAdmin
+      ? knowledgeBaseApi.getKnowledgeBases()
+      : knowledgeBaseApi.getAccessibleKnowledgeBases(refresh ? undefined : userStore.accessIdentity)
+    const request = read
+      .then((data) => {
+        if (listRequest === request) {
+          knowledgeBases.value = [...(data?.knowledge_bases || [])].sort(compareCreatedAtDesc)
+        }
+      })
+      .catch((error) => {
+        if (listRequest !== request) return
+        if (error.message?.includes('权限')) message.error('没有权限访问知识库')
+        throw error
+      })
+      .finally(() => {
+        if (listRequest !== request) return
+        listRequest = null
+        state.listLoading = false
+      })
+    listRequest = request
+    state.listLoading = true
+    return request
   }
 
   async function createKnowledgeBase(formData) {
@@ -153,7 +163,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     try {
       const data = await knowledgeBaseApi.createKnowledgeBase(formData)
       message.success('创建成功')
-      await loadKnowledgeBases() // 刷新列表
+      await loadKnowledgeBases({ refresh: true })
       return data
     } catch (error) {
       console.error('创建知识库失败:', error)
@@ -164,11 +174,60 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     }
   }
 
+  /** 文件任务需要跨越弹窗确认和异步请求，同库重开也算一次新访问。 */
+  function captureKnowledgeBaseVisit() {
+    const revision = visitId.value
+    const id = kbId.value
+    return () => revision === visitId.value && id === kbId.value
+  }
+
+  function invalidateFileOperations() {
+    visitId.value++
+    state.chunkLoading = false
+    state.batchDeleting = false
+    state.lock = state.knowledgeBaseLoading
+    state.markdownEditRequested = false
+    selectedRowKeys.value = []
+  }
+
+  // 权限撤回后即使很快恢复，已打开的确认框和排队的下一批也不能复用。
+  watch(
+    () => knowledgeBase.value.can_manage,
+    (allowed, previous) => {
+      if (previous === true && allowed !== true && knowledgeBase.value.kb_id) invalidateFileOperations()
+    },
+    { flush: 'sync' }
+  )
+
+  function clearKnowledgeBase() {
+    infoRequestId++
+    stopAutoRefresh()
+    refreshSubmissionGracePolls = 0
+    state.knowledgeBaseLoading = false
+    invalidateFileOperations()
+    knowledgeBase.value = {}
+    closeFileDetail()
+    resetFileBrowser()
+  }
+
+  /** 离开详情页即结束这次访问，已被后端接受的作业仍由后台任务列表跟踪。 */
+  function closeKnowledgeBase() {
+    clearKnowledgeBase()
+    kbId.value = null
+  }
+
+  /** 再次打开同一知识库也要重新确认访问范围。普通刷新保留已加载的文件分页。 */
+  function openKnowledgeBase(id) {
+    clearKnowledgeBase()
+    kbId.value = id
+    return getKnowledgeBaseInfo(id)
+  }
+
   async function getKnowledgeBaseInfo(id, isBackground = false) {
     const kbIdValue = id || kbId.value
-    const token = userStore.token
-    if (!kbIdValue) return
+    if (!kbIdValue || kbIdValue !== kbId.value) return false
     const requestId = ++infoRequestId
+    const isCurrent = () => requestId === infoRequestId && kbIdValue === kbId.value
     const filesRevision = fileSnapshotRevision
 
     if (!isBackground) {
@@ -177,8 +236,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     }
     try {
       const data = await knowledgeBaseApi.getKnowledgeBaseInfo(kbIdValue)
-      if (requestId !== infoRequestId || kbIdValue !== kbId.value || token !== userStore.token)
-        return
+      if (!isCurrent()) return false
       const currentFiles = knowledgeBase.value.files || {}
       // 文件分页快照更新后，较早的元信息不能覆盖它的文件与统计。
       const current = knowledgeBase.value
@@ -190,57 +248,65 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
       }
       // 元信息响应可能不含 files；只据此开启，不能当作"无活动"停止或消耗宽限。
       ensureAutoRefreshForProcessing(knowledgeBase.value.files, knowledgeBase.value.stats, Boolean(data?.files))
+      return true
     } catch (error) {
+      if (!isCurrent()) return false
       console.error(error)
       message.error(error.message || '获取知识库信息失败')
+      return false
     } finally {
       if (requestId === infoRequestId) {
-        state.lock = false
+        if (state.knowledgeBaseLoading) state.lock = false
         state.knowledgeBaseLoading = false
       }
     }
   }
 
   async function updateKnowledgeBaseInfo(id, formData) {
-    const token = userStore.token
     if (id !== kbId.value) return
+    const isCurrent = captureKnowledgeBaseVisit()
     try {
       state.lock = true
       await knowledgeBaseApi.updateKnowledgeBase(id, formData)
-      if (id !== kbId.value || token !== userStore.token) return
+      if (!isCurrent()) return
       message.success('知识库信息更新成功')
       await getKnowledgeBaseInfo(id)
     } catch (error) {
-      if (id !== kbId.value || token !== userStore.token) return
+      if (!isCurrent()) return
       console.error(error)
       message.error(error.message || '更新失败')
     } finally {
-      if (id === kbId.value && token === userStore.token) state.lock = false
+      if (isCurrent()) state.lock = false
     }
   }
 
-  async function deleteFile(fileId) {
-    state.lock = true
-    try {
-      await documentApi.deleteDocument(kbId.value, fileId)
-      await getKnowledgeBaseInfo()
-      await loadDocumentFiles({ isBackground: true })
-    } catch (error) {
-      console.error(error)
-      message.error(error.message || '删除失败')
-      throw error
-    } finally {
-      state.lock = false
-    }
-  }
-
-  function handleDeleteFile(fileId) {
+  /** 文件和目录共用确认及刷新逻辑。确认期间切库就作废旧操作。 */
+  function handleDeleteFile(record) {
+    const isCurrent = captureKnowledgeBaseVisit()
+    const { file_id, is_folder, filename } = record
     Modal.confirm({
-      title: '删除文件',
-      content: '确定要删除该文件吗？',
+      title: is_folder ? '删除文件夹' : '删除文件',
+      content: is_folder
+        ? `确定要删除文件夹 "${filename}" 及其包含的所有内容吗？`
+        : '确定要删除该文件吗？',
       okText: '确认',
       cancelText: '取消',
-      onOk: () => deleteFile(fileId)
+      onOk: async () => {
+        if (!isCurrent()) return
+        state.lock = true
+        try {
+          await documentApi.deleteDocument(kbId.value, file_id)
+          if (!isCurrent()) return
+          await refreshFilesAndInfo()
+          if (is_folder && isCurrent()) message.success('删除成功')
+        } catch (error) {
+          if (!isCurrent()) return
+          message.error(error.message || '删除失败')
+          throw error
+        } finally {
+          if (isCurrent()) state.lock = false
+        }
+      }
     })
   }
 
@@ -256,16 +322,17 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
       return
     }
 
+    const isCurrent = captureKnowledgeBaseVisit()
     Modal.confirm({
       title: '批量删除文件',
       content: `确定要删除选中的 ${validFileIds.length} 个文件吗？`,
       okText: '确认',
       cancelText: '取消',
       onOk: async () => {
+        if (!isCurrent()) return
         state.batchDeleting = true
         let successCount = 0
         let failureCount = 0
-        let processedCount = 0
         const totalCount = validFileIds.length
         const progressKey = `batch-delete-${Date.now()}`
         message.loading({ content: `正在删除文件 0/${totalCount}`, key: progressKey, duration: 0 })
@@ -278,23 +345,20 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
             try {
               const res = await documentApi.batchDeleteDocuments(kbId.value, chunk)
               successCount += res.deleted_count || 0
-              if (res.failed_items) {
-                failureCount += res.failed_items.length
-              }
+              failureCount += res.failed_items?.length || 0
             } catch (err) {
-              console.error(`删除批次 ${i / CHUNK_SIZE + 1} 失败:`, err)
+              if (!isCurrent()) return
+              console.error(`删除批次 ${i / CHUNK_SIZE + 1} 失败`, err)
               failureCount += chunk.length
-            } finally {
-              processedCount += chunk.length
-              message.loading({
-                content: `正在删除文件 ${processedCount}/${totalCount}`,
-                key: progressKey,
-                duration: 0
-              })
             }
+            if (!isCurrent()) return
+            message.loading({
+              content: `正在删除文件 ${i + chunk.length}/${totalCount}`,
+              key: progressKey,
+              duration: 0
+            })
           }
 
-          message.destroy(progressKey)
           if (successCount > 0 && failureCount === 0) {
             message.success(`成功删除 ${successCount} 个文件`)
           } else if (successCount > 0 && failureCount > 0) {
@@ -304,65 +368,37 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
           }
 
           selectedRowKeys.value = []
-          await getKnowledgeBaseInfo()
-          await loadDocumentFiles({ isBackground: true })
+          await refreshFilesAndInfo()
         } catch (error) {
-          message.destroy(progressKey)
-          console.error('批量删除出错:', error)
-          message.error(error.message || '批量删除过程中发生错误')
+          if (isCurrent()) message.error(error.message || '批量删除过程中发生错误')
         } finally {
-          state.batchDeleting = false
+          message.destroy(progressKey)
+          if (isCurrent()) state.batchDeleting = false
         }
       }
     })
   }
 
-  function enableAutoRefresh(source = 'auto') {
-    if (autoRefreshManualOverride && source === 'auto') {
-      return
-    }
-
-    if (!state.autoRefresh) {
-      state.autoRefresh = true
-      autoRefreshSource = source
-      autoRefreshManualOverride = false
+  function ensureAutoRefreshForProcessing(filesMap, stats = null, hasFileSignal = true) {
+    if (Number(stats?.processing_count || 0) > 0) {
       startAutoRefresh()
       return
     }
 
-    if (source === 'auto' && autoRefreshSource !== 'manual') {
-      autoRefreshSource = 'auto'
-    }
-  }
-
-  function ensureAutoRefreshForProcessing(filesMap, stats = null, hasFileSignal = true) {
-    if (Number(stats?.processing_count || 0) > 0) {
-      enableAutoRefresh('auto')
-      return true
-    }
-
     const files = Array.isArray(filesMap) ? filesMap : Object.values(filesMap || {})
-    const hasPending = files.some((file) => isProcessingFile(file))
-    if (hasPending) {
-      enableAutoRefresh('auto')
-    } else if (hasFileSignal && state.autoRefresh) {
-      // 领取间隙内用有界宽限继续轮询；宽限耗尽按僵尸状态停止。
-      const grace = consumeSubmissionGrace({
-        hasWaitingFiles: files.some((file) => SUBMISSION_WAITING_STATUSES.has(file.status)),
-        gracePolls: refreshSubmissionGracePolls
-      })
-      refreshSubmissionGracePolls = grace.gracePolls
-      if (grace.continuePolling) {
-        enableAutoRefresh('auto')
-        return true
-      }
-      if (autoRefreshSource !== 'auto') return false
-      state.autoRefresh = false
-      autoRefreshSource = null
-      autoRefreshManualOverride = false
-      stopAutoRefresh()
+    if (files.some(isProcessingFile)) {
+      startAutoRefresh()
+      return
     }
-    return hasPending
+    if (!hasFileSignal || !state.autoRefresh) return
+
+    // worker 尚未领取已提交的文件时，继续轮询到宽限耗尽。
+    const grace = consumeSubmissionGrace({
+      hasWaitingFiles: files.some((file) => SUBMISSION_WAITING_STATUSES.has(file.status)),
+      gracePolls: refreshSubmissionGracePolls
+    })
+    refreshSubmissionGracePolls = grace.gracePolls
+    if (!grace.continuePolling) stopAutoRefresh()
   }
 
   async function loadDocumentFiles(options = {}) {
@@ -437,7 +473,6 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
         page: data?.page || nextPage,
         pageSize: data?.page_size || nextPageSize,
         total: data?.total || 0,
-        hasMore: Boolean(data?.has_more),
         status: nextStatus,
         recursive: nextRecursive
       })
@@ -451,6 +486,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
       }
       ensureAutoRefreshForProcessing(items, data?.stats)
     } catch (error) {
+      if (contextId !== fileBrowserContextId || requestId !== fileRequestId) return
       console.error(error)
       if (!options.isBackground) {
         message.error(error.message || '加载文件列表失败')
@@ -494,52 +530,18 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     })
   }
 
-  /** 绑定提交时的账号与知识库，在作业终态回读文件和统计。 */
-  function createFileJobRegistration() {
-    const submittedKbId = kbId.value
-    const token = userStore.token
-    return jobsStore.createJobRegistration(() => {
-      if (kbId.value !== submittedKbId || userStore.token !== token) return
-      void getKnowledgeBaseInfo(undefined, true)
-      void loadDocumentFiles({ isBackground: true })
-    })
-  }
-
   async function addFiles({ items, contentType, params, parentId }) {
-    const registerJob = createFileJobRegistration()
-    if (items.length === 0) {
+    if (!items.length) {
       message.error(contentType === 'file' ? '请先上传文件' : '请输入有效的网页链接')
       return
     }
-
-    state.chunkLoading = true
-    try {
-      const requestParams = { ...params, content_type: contentType }
-      if (parentId) {
-        requestParams.parent_id = parentId
-      }
-      const data = await documentApi.addDocuments(kbId.value, items, requestParams)
-      if (data.status === 'success' || data.status === 'queued') {
-        const itemType = contentType === 'file' ? '文件' : 'URL'
-        enableAutoRefresh('auto')
-        if (data.failed) message.warning(data.message)
-        else message.success(data.message || `${itemType}已提交处理，请查看文件列表中的状态`)
-        if (data.job_id) {
-          registerJob({ job_id: data.job_id })
-        }
-        await delayedRefresh() // 延迟1秒后刷新
-        return true // Indicate success
-      } else {
-        message.error(data.message || '处理失败')
-        return false
-      }
-    } catch (error) {
-      console.error(error)
-      message.error(error.message || '处理请求失败')
-      return false
-    } finally {
-      state.chunkLoading = false
-    }
+    const requestParams = { ...params, content_type: contentType }
+    if (parentId) requestParams.parent_id = parentId
+    return submitFileJob(
+      () => documentApi.addDocuments(kbId.value, items, requestParams),
+      `${contentType === 'file' ? '文件' : 'URL'}已提交处理，请查看文件列表中的状态`,
+      { upload: true }
+    )
   }
 
   async function parseFiles(fileIds, params = {}) {
@@ -572,48 +574,54 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     )
   }
 
-  /** 提交解析或入库作业，共用反馈、登记与刷新时序。 */
-  async function submitFileJob(submit, successMessage) {
-    const submittedKbId = kbId.value
-    const token = userStore.token
-    const registerJob = createFileJobRegistration()
+  /** 上传、解析和入库共用作业回执。离开页面后仍登记同一身份的作业，但不刷新新页面。 */
+  async function submitFileJob(submit, successMessage, { upload = false } = {}) {
+    const isCurrent = captureKnowledgeBaseVisit()
+    const identity = userStore.accessIdentity
+    const registerJob = jobsStore.createJobRegistration(() => {
+      if (isCurrent()) void refreshFilesAndInfo()
+    })
     state.chunkLoading = true
     try {
       const data = await submit()
       if (data.status !== 'success' && data.status !== 'queued') {
-        message.error(data.message || '提交失败')
+        if (isCurrent()) message.error(data.message || (upload ? '处理失败' : '提交失败'))
         return false
       }
-      if (data.job_id) {
-        registerJob({ job_id: data.job_id })
-      }
-      if (submittedKbId !== kbId.value || token !== userStore.token) return true
-      refreshSubmissionGracePolls = AUTO_REFRESH_SUBMISSION_GRACE_POLLS
-      enableAutoRefresh('auto')
-      message.success(data.message || successMessage)
-      await delayedRefresh()
+      if (data.job_id && identity === userStore.accessIdentity) registerJob({ job_id: data.job_id })
+      if (!isCurrent()) return true
+      if (!upload) refreshSubmissionGracePolls = AUTO_REFRESH_SUBMISSION_GRACE_POLLS
+      startAutoRefresh()
+      if (upload && data.failed) message.warning(data.message)
+      else message.success(data.message || successMessage)
+
+      // 留出 worker 领取作业的时间。等待期间切库不能发起新库的第二次读取。
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (isCurrent()) await refreshFilesAndInfo()
       return true
     } catch (error) {
-      console.error(error)
-      message.error(error.message || '请求失败')
+      if (isCurrent()) message.error(error.message || (upload ? '处理请求失败' : '请求失败'))
       return false
     } finally {
-      state.chunkLoading = false
+      if (isCurrent()) state.chunkLoading = false
     }
   }
 
-  function openFileDetail(fileId) {
+  /** 详情组件可能还在加载，每次打开都重新指定阅读或编辑，不能继承上次点击。 */
+  function openFileDetail(fileId, { edit = false } = {}) {
     const nextFileId = typeof fileId === 'object' ? fileId?.file_id : fileId
     if (!nextFileId) {
       message.error('文件信息不完整')
       return
     }
     fileDetailFileId.value = nextFileId
+    state.markdownEditRequested = edit
     state.fileDetailModalVisible = true
   }
 
   function closeFileDetail() {
     state.fileDetailModalVisible = false
+    state.markdownEditRequested = false
     fileDetailFileId.value = null
   }
 
@@ -628,10 +636,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     refreshTimer = null
     if (!state.autoRefresh) return
 
-    await Promise.all([
-      getKnowledgeBaseInfo(undefined, true),
-      loadDocumentFiles({ isBackground: true })
-    ])
+    await refreshFilesAndInfo()
 
     // 期间被重新 start/stop，本轮的退避结论作废
     if (generation !== refreshGeneration) return
@@ -660,9 +665,6 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     }
 
     if (refreshStablePolls >= AUTO_REFRESH_STALE_POLLS_LIMIT) {
-      state.autoRefresh = false
-      autoRefreshSource = null
-      autoRefreshManualOverride = false
       stopAutoRefresh()
       return
     }
@@ -670,19 +672,17 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   }
 
   function startAutoRefresh() {
-    if (!state.autoRefresh) return
+    if (state.autoRefresh) return
+    state.autoRefresh = true
     refreshGeneration += 1
     refreshStablePolls = 0
     refreshIntervalMs = AUTO_REFRESH_POLL_INTERVAL_MS
     refreshLastProcessingCount = Number(knowledgeBase.value?.stats?.processing_count || 0)
-    if (refreshTimer) {
-      clearTimeout(refreshTimer)
-      refreshTimer = null
-    }
     scheduleAutoRefresh()
   }
 
   function stopAutoRefresh() {
+    state.autoRefresh = false
     refreshGeneration += 1
     if (refreshTimer) {
       clearTimeout(refreshTimer)
@@ -690,26 +690,22 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     }
   }
 
-  // 延时刷新文件理解（延迟1秒后刷新）
-  async function delayedRefresh() {
-    await new Promise((resolve) => setTimeout(resolve, 1000))
-    await getKnowledgeBaseInfo()
-    await loadDocumentFiles({ isBackground: true })
+  /** 文件和统计独立请求，旧元信息不能回退较新的文件快照。 */
+  function refreshFilesAndInfo() {
+    return Promise.all([
+      getKnowledgeBaseInfo(undefined, true),
+      loadDocumentFiles({ isBackground: true })
+    ])
   }
 
-  function toggleAutoRefresh() {
-    const nextState = !state.autoRefresh
-    state.autoRefresh = nextState
-    if (nextState) {
-      autoRefreshSource = 'manual'
-      autoRefreshManualOverride = false
-      // 用户手动开启是一轮新观察：不继承上一轮提交的宽限。
-      refreshSubmissionGracePolls = 0
-      startAutoRefresh()
-    } else {
-      autoRefreshManualOverride = true
-      autoRefreshSource = null
-      stopAutoRefresh()
+  /** 命中缺少能力字段时只查所属库，目录未加载时保留未知的读取能力。 */
+  function getDocumentCapabilities(item) {
+    const kb =
+      knowledgeBases.value.find((kb) => kb.kb_id === item.kb_id) ||
+      (knowledgeBase.value?.kb_id === item.kb_id ? knowledgeBase.value : null)
+    return {
+      supports_document_read: item.supports_document_read ?? kb?.supports_document_read,
+      supports_documents: item.supports_documents ?? kb?.supports_documents ?? false
     }
   }
 
@@ -741,9 +737,11 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     state,
     loadKnowledgeBases,
     createKnowledgeBase,
+    captureKnowledgeBaseVisit,
+    openKnowledgeBase,
+    closeKnowledgeBase,
     getKnowledgeBaseInfo,
     updateKnowledgeBaseInfo,
-    deleteFile,
     handleDeleteFile,
     handleBatchDelete,
     addFiles,
@@ -756,11 +754,10 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     loadDocumentFiles,
     enterFolder,
     goToFolder,
-    resetFileBrowser,
+    refreshFilesAndInfo,
 
-    startAutoRefresh,
     stopAutoRefresh,
-    toggleAutoRefresh,
+    getDocumentCapabilities,
     getKnowledgeBaseNameById
   }
 })

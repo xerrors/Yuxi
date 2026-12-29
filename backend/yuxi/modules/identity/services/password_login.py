@@ -40,12 +40,11 @@ async def login_with_password(db: AsyncSession, identifier: str, password: str, 
     # 过期锁定先清零，避免解锁后的首次失败立即再次锁定。
     if user.login_locked_until is not None:
         user.reset_failed_login()
-        await repository.save(user)
+        await db.flush()
 
     if not AuthUtils.verify_password(user.password_hash, password):
         await record_login_failure(client_ip, identifier)
         user.increment_failed_login()
-        await repository.save(user)
         await db.commit()
         if user.is_login_locked():
             raise PasswordLoginRejected("newly_locked", user.get_remaining_lock_time())
@@ -53,7 +52,7 @@ async def login_with_password(db: AsyncSession, identifier: str, password: str, 
 
     user.reset_failed_login()
     user.last_login = utc_now()
-    await repository.save(user)
+    await db.flush()
     await clear_login_failures(client_ip, identifier)
     access_token = AuthUtils.create_access_token({"sub": str(user.id), "auth_method": "password"})
     department_name = await DepartmentRepository(db).get_name_by_id(user.department_id) if user.department_id else None

@@ -92,12 +92,11 @@ import { useUserStore } from '@/modules/identity'
 const props = defineProps({
   modelValue: { type: String, default: '' },
   allowedEngines: { type: Array, default: () => [] },
-  includeDisable: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
   placeholder: { type: String, default: '请选择 OCR 方法' }
 })
 
-const emit = defineEmits(['update:modelValue', 'change', 'options-loaded'])
+const emit = defineEmits(['update:modelValue', 'change', 'options-loaded', 'options-error'])
 
 const userStore = useUserStore()
 const { openSettingsModal } = inject('settingsModal', {})
@@ -108,19 +107,12 @@ const optionsLoading = ref(false)
 const healthLoading = ref(false)
 const unavailableExpanded = ref(false)
 
-const allowedEngineSet = computed(() => new Set(props.allowedEngines || []))
-const selectableEngines = computed(() => {
-  if (!props.includeDisable || engines.value.some((engine) => engine.engine_id === 'disable')) {
-    return engines.value
-  }
-  return [{ engine_id: 'disable', display_name: '禁用 OCR' }, ...engines.value]
+const visibleEngines = computed(() => {
+  const allowed = new Set(props.allowedEngines)
+  return engines.value.filter(({ engine_id }) =>
+    engine_id !== 'disable' && (!allowed.size || allowed.has(engine_id))
+  )
 })
-const visibleEngines = computed(() =>
-  selectableEngines.value.filter((engine) => {
-    if (!props.includeDisable && engine.engine_id === 'disable') return false
-    return allowedEngineSet.value.size === 0 || allowedEngineSet.value.has(engine.engine_id)
-  })
-)
 
 const selectedEngineLabel = computed(() => {
   if (props.modelValue === 'disable') return '已禁用 OCR'
@@ -142,12 +134,14 @@ const activeEngines = computed(() =>
 )
 
 const loadOptions = async () => {
+  if (optionsLoading.value) return
   optionsLoading.value = true
   try {
     const data = await ocrApi.getOptions()
     engines.value = Array.isArray(data?.engines) ? data.engines : []
     emit('options-loaded', data)
   } catch (error) {
+    emit('options-error', error)
     console.error('获取 OCR 方法失败:', error)
   } finally {
     optionsLoading.value = false
@@ -193,7 +187,6 @@ const healthStatus = (engineId) => health.value[engineId]?.status || ''
 const isHealthy = (engineId) => ['healthy', 'configured', 'ok'].includes(healthStatus(engineId))
 
 const healthClass = (engineId) => {
-  if (engineId === 'disable') return 'healthy'
   if (healthLoading.value && !healthStatus(engineId)) return 'checking'
   if (!healthStatus(engineId)) return 'unknown'
   if (healthStatus(engineId) === 'configured') return 'unknown'
@@ -201,16 +194,13 @@ const healthClass = (engineId) => {
 }
 
 const healthLabel = (engineId) => {
-  if (engineId === 'disable') return '无需检测'
   if (healthLoading.value && !healthStatus(engineId)) return '检测中'
   if (!healthStatus(engineId)) return '未检测'
   if (healthStatus(engineId) === 'configured') return '已配置，未验证'
   return isHealthy(engineId) ? '可用' : '不可用'
 }
 
-onMounted(() => {
-  void loadOptions()
-})
+onMounted(loadOptions)
 </script>
 
 <style lang="less" scoped>

@@ -1343,10 +1343,6 @@ const formattedToolArgs = computed(() => formatToolApprovalArgs(activeToolReques
     margin-bottom: 10px;
   }
 
-  .question-dialog-heading {
-    font-size: 13px;
-  }
-
   .question-icon-button {
     width: 40px;
     height: 40px;

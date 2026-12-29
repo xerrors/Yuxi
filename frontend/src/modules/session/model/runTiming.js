@@ -34,7 +34,8 @@ const METRICS = [
 const finiteDuration = (value) =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 
-const parseTimestamp = (value) => {
+/** 运行阶段和调试记录使用同一毫秒时间轴，无效时间保留为空。 */
+export const parseTimestamp = (value) => {
   if (typeof value !== 'string' || !value.trim()) return null
   const timestamp = Date.parse(value)
   return Number.isFinite(timestamp) ? timestamp : null
@@ -158,31 +159,29 @@ export const buildSequentialRunTiming = (timings) => {
   return segments.length ? { durationMs, segments } : null
 }
 
+/** 把时间段限制在本次 Run 的窗口内。缺少时间的调试记录覆盖整段，瞬时事件保留最小可见宽度。 */
+export function projectTimelineSpan(window, range) {
+  const { startMs, durationMs } = window
+  const offset = (value) => Math.max(0, Math.min(durationMs, value - startMs))
+  const startOffsetMs = range ? offset(range.startMs) : 0
+  const endOffsetMs = range ? offset(range.endMs) : durationMs
+  return {
+    startOffsetMs,
+    endOffsetMs,
+    leftPercent: (startOffsetMs / durationMs) * 100,
+    widthPercent: Math.max(((endOffsetMs - startOffsetMs) / durationMs) * 100, 0.35)
+  }
+}
+
 /** 将相邻的 Run 时间点映射为时间概览阶段，不补齐缺失阶段。 */
 export const buildRunTimingPhases = (timing) => {
-  if (!timing || typeof timing !== 'object') return []
   const window = getRunTimingWindow(timing)
   if (!window || window.durationMs <= 0) return []
 
   return TIMELINE_PHASES.flatMap((phase) => {
-    const phaseStart = parseTimestamp(timing[phase.start])
-    const phaseEnd = parseTimestamp(timing[phase.end])
-    if (phaseStart === null || phaseEnd === null || phaseEnd < phaseStart) return []
-
-    const startOffsetMs = Math.max(0, Math.min(window.durationMs, phaseStart - window.startMs))
-    const endOffsetMs = Math.max(
-      startOffsetMs,
-      Math.min(window.durationMs, phaseEnd - window.startMs)
-    )
-    return [
-      {
-        key: phase.key,
-        label: phase.label,
-        startOffsetMs,
-        endOffsetMs,
-        leftPercent: (startOffsetMs / window.durationMs) * 100,
-        widthPercent: Math.max(((endOffsetMs - startOffsetMs) / window.durationMs) * 100, 0.35)
-      }
-    ]
+    const startMs = parseTimestamp(timing[phase.start])
+    const endMs = parseTimestamp(timing[phase.end])
+    if (startMs === null || endMs === null || endMs < startMs) return []
+    return [{ key: phase.key, label: phase.label, ...projectTimelineSpan(window, { startMs, endMs }) }]
   })
 }

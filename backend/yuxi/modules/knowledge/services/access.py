@@ -3,12 +3,13 @@
 from dataclasses import replace
 from typing import Any, Literal
 
-from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions import ResourcePermission, resolve_knowledge_base_permission
+from yuxi.modules.knowledge.models import KnowledgeBase
 from yuxi.modules.knowledge.read_models import KnowledgeBaseSummary
 from yuxi.modules.knowledge.services import bases
 from yuxi.modules.knowledge.utils.security import redact_sensitive_params
+from yuxi.shared.errors import PermissionDeniedError, ResourceNotFoundError
 
 
 async def visible_knowledge_bases(
@@ -33,41 +34,25 @@ async def visible_knowledge_bases(
     ]
 
 
-async def get_knowledge_bases_by_uid(uid: str) -> list[KnowledgeBaseSummary]:
-    """根据 uid 获取知识库列表"""
+async def _current_user(uid: str) -> User | None:
+    """重新读取身份，避免入口认证后已经注销的用户继续读取知识库。"""
+    from yuxi.infrastructure.postgres.manager import pg_manager
     from yuxi.modules.identity.repositories.users import UserRepository
 
-    user_repo = UserRepository()
-    user: User | None = await user_repo.get_by_uid(uid)
-    if not user:
-        logger.warning(f"User not found: {uid}")
+    async with pg_manager.get_async_session_context() as db:
+        user = await UserRepository(db).get_by_uid(uid)
+    return user if user and not user.is_deleted else None
+
+
+async def get_knowledge_bases_by_uid(uid: str) -> list[KnowledgeBaseSummary]:
+    """按当前权限过滤列表，向只读用户隐藏连接凭据。"""
+    user = await _current_user(uid)
+    if user is None:
         return []
-    return await get_knowledge_bases_by_user(user)
 
-
-async def get_knowledge_bases_by_user(user: User | dict) -> list[KnowledgeBaseSummary]:
-    """根据用户权限获取知识库列表"""
-
-    # 构建用户信息字典（支持 User 对象或 dict）
-    if isinstance(user, dict):
-        user_info = user
-    else:
-        user_info = {
-            "uid": user.uid,
-            "role": user.role,
-            "department_id": user.department_id,
-        }
-
-    user_role = user_info.get("role")
-    user_dept = user_info.get("department_id")
-    logger.info(f"Getting knowledge_bases for user with role {user_role} and department {user_dept}")
-
-    all_knowledge_bases = await bases.get_knowledge_bases()
-
-    # 超级管理员可以看到所有知识库
     filtered_knowledge_bases: list[KnowledgeBaseSummary] = []
-    for knowledge_base in all_knowledge_bases:
-        permission = resolve_knowledge_base_permission(user_info, knowledge_base)
+    for knowledge_base in await bases.get_knowledge_bases():
+        permission = resolve_knowledge_base_permission(user, knowledge_base)
         if permission == ResourcePermission.NONE:
             continue
         additional_params = knowledge_base.additional_params
@@ -84,16 +69,16 @@ async def get_knowledge_bases_by_user(user: User | dict) -> list[KnowledgeBaseSu
     return filtered_knowledge_bases
 
 
-async def check_accessible(user: dict, kb_id: str) -> bool:
-    """检查用户是否可访问知识库；超级管理员直通，库不存在视为不可访问。"""
-    # 超级管理员有权访问所有
-    if user.get("role") == "superadmin":
-        return True
-
+async def require_readable_knowledge_base(uid: str, kb_id: str) -> KnowledgeBase:
+    """工作区用同一行判断权限和文件能力，不向普通用户透露库是否存在。"""
     from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
+    user = await _current_user(uid)
+    if user is None:
+        raise PermissionDeniedError("Access denied")
     kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
-    if kb is None:
-        return False
-
-    return resolve_knowledge_base_permission(user, kb) != ResourcePermission.NONE
+    if kb is None and user.role == "superadmin":
+        raise ResourceNotFoundError(f"知识库 {kb_id} 不存在")
+    if kb is None or resolve_knowledge_base_permission(user, kb) == ResourcePermission.NONE:
+        raise PermissionDeniedError("Access denied")
+    return kb

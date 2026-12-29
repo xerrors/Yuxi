@@ -62,7 +62,7 @@
       </template>
 
       <template #cell-modified_at="{ row }">
-        <span>{{ formatRelativeTime(row.modified_at) }}</span>
+        <span>{{ formatRelative(row.modified_at) }}</span>
       </template>
 
       <template #row-actions="{ row }">
@@ -115,7 +115,8 @@ import { computed, ref } from 'vue'
 import { Download, ListChecks, MoreHorizontal, Trash2, Upload } from '@lucide/vue'
 import FileBrowserTable from '@/shared/ui/FileBrowserTable.vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
-import { formatFileSize, formatRelativeTime } from '@/shared/lib/file_utils'
+import { formatFileSize } from '@/shared/lib/file_utils'
+import { formatRelative } from '@/shared/lib/time'
 import { collectDragUploadRoots } from '@/modules/workspace'
 
 const props = defineProps({
@@ -157,7 +158,6 @@ const entryPathSet = computed(() => new Set(props.entries.map((entry) => entry.p
 const readonlyPathSet = computed(
   () => new Set(props.entries.filter((entry) => entry.readonly).map((entry) => entry.path))
 )
-const normalizedCurrentPath = computed(() => (props.currentPath || '/').replace(/\/+$/, '') || '/')
 const effectiveSelectionMode = computed(() => !props.readonly && props.selectionMode)
 const entryCountText = computed(() => {
   if (props.pagination?.total !== undefined) {
@@ -167,23 +167,15 @@ const entryCountText = computed(() => {
 })
 
 const resolvedBreadcrumbItems = computed(() => {
+  // 知识库路径保留目录 ID。个人空间从当前路径生成各级入口。
   if (props.breadcrumbItems?.length) return props.breadcrumbItems
-
-  const normalizedPath = normalizedCurrentPath.value
-  if (normalizedPath === '/') {
-    return [{ name: props.rootLabel, path: '/' }]
+  const items = [{ name: props.rootLabel, path: '/' }]
+  let path = ''
+  for (const name of (props.currentPath || '').split('/').filter(Boolean)) {
+    path += `/${name}`
+    items.push({ name, path })
   }
-
-  const segments = normalizedPath.split('/').filter(Boolean)
-  return segments.reduce(
-    (items, segment) => {
-      const parentPath = items[items.length - 1].path
-      const path = parentPath === '/' ? `/${segment}` : `${parentPath}/${segment}`
-      items.push({ name: segment, path })
-      return items
-    },
-    [{ name: props.rootLabel, path: '/' }]
-  )
+  return items
 })
 
 const tableSelection = computed(() => {

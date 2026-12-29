@@ -47,13 +47,10 @@ class KnowledgeChunkRepository:
 
     # ─── 写入 ────────────────────────────────────────────────────────
 
-    async def batch_upsert(self, chunks: list[dict[str, Any]]) -> list[KnowledgeChunk]:
-        """按 chunk_id 批量新增或覆盖 chunk，单个事务内完成并按入参顺序返回记录。
-
-        入参先过滤到 _writable_fields 白名单，未知键直接丢弃。
-        """
+    async def batch_upsert(self, chunks: list[dict[str, Any]]) -> None:
+        """在同一事务内按 chunk_id 新增或更新分块，只写入允许的字段。"""
         if not chunks:
-            return []
+            return
 
         sanitized_chunks = [{key: value for key, value in chunk.items() if key in self._writable_fields} for chunk in chunks]
         chunk_ids = [chunk["chunk_id"] for chunk in sanitized_chunks]
@@ -64,18 +61,13 @@ class KnowledgeChunkRepository:
                 result = await session.execute(select(KnowledgeChunk).where(KnowledgeChunk.chunk_id.in_(batch)))
                 existing_by_chunk_id.update({chunk.chunk_id: chunk for chunk in result.scalars().all()})
 
-            records: list[KnowledgeChunk] = []
             for chunk_data in sanitized_chunks:
                 record = existing_by_chunk_id.get(chunk_data["chunk_id"])
                 if record is None:
-                    record = KnowledgeChunk(**chunk_data)
-                    session.add(record)
+                    session.add(KnowledgeChunk(**chunk_data))
                 else:
                     for key, value in chunk_data.items():
                         setattr(record, key, value)
-                records.append(record)
-
-            return records
 
     # ─── 按代次查询 ──────────────────────────────────────────────────
 

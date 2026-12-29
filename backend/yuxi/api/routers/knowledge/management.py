@@ -12,6 +12,7 @@ from starlette.responses import StreamingResponse
 from yuxi.api.dependencies.auth import get_admin_user, get_required_user
 from yuxi.api.dependencies.knowledge import (
     ensure_knowledge_base_permission,
+    readable_knowledge_base,
     require_knowledge_base_manage,
     require_knowledge_base_read,
 )
@@ -27,6 +28,7 @@ from yuxi.modules.knowledge.base import KBNameConflictError, KBNotFoundError
 from yuxi.modules.knowledge.chunking.presets import get_chunk_preset_options, normalize_chunk_preset_id
 from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
+from yuxi.modules.knowledge.models import KnowledgeBase
 from yuxi.modules.knowledge.runtime import knowledge_base as knowledge_base_manager
 from yuxi.modules.knowledge.services import access as knowledge_access
 from yuxi.modules.knowledge.services import administration, documents, graph_build
@@ -90,43 +92,6 @@ class PendingParseDocumentsRequest(BaseModel):
 
 class PendingIndexDocumentsRequest(BaseModel):
     params: dict | None = None
-
-
-media_types = {
-    ".pdf": "application/pdf",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".txt": "text/plain",
-    ".md": "text/markdown",
-    ".json": "application/json",
-    ".csv": "text/csv",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".xls": "application/vnd.ms-excel",
-    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ".ppt": "application/vnd.ms-powerpoint",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".gif": "image/gif",
-    ".bmp": "image/bmp",
-    ".svg": "image/svg+xml",
-    ".zip": "application/zip",
-    ".rar": "application/x-rar-compressed",
-    ".7z": "application/x-7z-compressed",
-    ".tar": "application/x-tar",
-    ".gz": "application/gzip",
-    ".html": "text/html",
-    ".htm": "text/html",
-    ".xml": "text/xml",
-    ".css": "text/css",
-    ".js": "application/javascript",
-    ".py": "text/x-python",
-    ".java": "text/x-java-source",
-    ".cpp": "text/x-c++src",
-    ".c": "text/x-csrc",
-    ".h": "text/x-chdr",
-    ".hpp": "text/x-c++hdr",
-}
-# 导出与下载响应使用的扩展名到 Content-Type 映射。
 
 
 # --- 知识库管理 ---
@@ -442,10 +407,10 @@ async def list_documents(
     recursive: bool = Query(False, description="是否跨目录筛选"),
     sort_by: str | None = Query(None, description="排序字段：filename、content_amount、status、created_at"),
     sort_order: str | None = Query(None, description="排序方向：ascend 或 descend"),
-    current_user: User = Depends(require_knowledge_base_read),
+    knowledge_base: KnowledgeBase = Depends(readable_knowledge_base),
 ):
     """分页获取知识库文件列表。排序可选，作用于筛选后的全部记录。"""
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档查看")
+    _check_document_support(knowledge_base, "文档查看")
     try:
         return await documents.list_document_files(
             kb_id,
@@ -467,15 +432,10 @@ async def search_documents(
     query: str = Query("", description="文件名关键词，仅匹配文件名不匹配内容"),
     offset: int = Query(0, ge=0, description="偏移量，从 0 开始"),
     limit: int = Query(100, ge=1, le=500, description="每页数量"),
-    current_user: User = Depends(require_knowledge_base_read),
+    knowledge_base: KnowledgeBase = Depends(readable_knowledge_base),
 ):
     """按文件名搜索知识库文件（仅匹配文件名，不搜索文件内容）。"""
-    knowledge_base = await knowledge_bases.get_knowledge_base_info(kb_id)
-    if not knowledge_base:
-        raise HTTPException(status_code=404, detail=f"知识库 {kb_id} 不存在或无权访问")
-    if not KnowledgeBaseFactory.supports_documents(knowledge_base.kb_type):
-        kb_type = knowledge_base.kb_type.lower()
-        raise HTTPException(status_code=400, detail=f"{knowledge_base.name or kb_type} 只支持检索，不支持文档搜索")
+    _check_document_support(knowledge_base, "文档搜索")
     normalized_query = (query or "").strip()
     if not normalized_query:
         return {"files": [], "total": 0, "offset": 0, "limit": limit, "has_more": False}
@@ -492,10 +452,10 @@ async def search_documents(
 async def document_file_exists(
     kb_id: str,
     filename: str = Query(..., min_length=1, description="知识库文件展示名或相对路径"),
-    current_user: User = Depends(require_knowledge_base_read),
+    knowledge_base: KnowledgeBase = Depends(readable_knowledge_base),
 ):
     """检查知识库中是否已存在指定文件名或相对路径的文件。"""
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档存在性检查")
+    _check_document_support(knowledge_base, "文档存在性检查")
     normalized_filename = filename.strip()
     if not normalized_filename:
         raise HTTPException(status_code=400, detail="filename is required")
@@ -515,9 +475,22 @@ async def add_documents(
     current_user: User = Depends(require_knowledge_base_manage),
 ):
     """添加文档到知识库（上传 -> 解析 -> 可选入库）"""
-    logger.debug("Add documents for kb_id {}", kb_id)
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档添加/解析/入库")
+    return await _register_documents(kb_id, items, params, import_id, current_user.uid, process=True)
 
+
+@knowledge.post("/knowledge-bases/{kb_id}/documents/add")
+async def add_uploaded_documents(
+    kb_id: str,
+    payload: AddUploadedDocumentsRequest,
+    current_user: User = Depends(require_knowledge_base_manage),
+):
+    """将已上传的 MinIO 文件同步添加为知识库文档记录，不解析、不入库。"""
+    return await _register_documents(kb_id, payload.items, payload.params, payload.import_id, current_user.uid, process=False)
+
+
+async def _register_documents(kb_id: str, items: list[str], params: dict | None, import_id: str | None, operator_id: str, *, process: bool):
+    """两种上传入口共用校验和登记，只有请求处理时才创建作业。"""
+    await _ensure_knowledge_base_supports_documents(kb_id, "文档添加/解析/入库" if process else "文档添加")
     params = _ensure_document_params(params)
     content_type = params.get("content_type", "file")
     if content_type == "url":
@@ -533,42 +506,10 @@ async def add_documents(
     return await register_import(
         kb_id=kb_id,
         items=items,
-        params=_ensure_document_params(params),
-        operator_id=current_user.uid,
+        params=params,
+        operator_id=operator_id,
         import_id=import_id,
-        process=True,
-        additional_params=config.additional_params,
-    )
-
-
-@knowledge.post("/knowledge-bases/{kb_id}/documents/add")
-async def add_uploaded_documents(
-    kb_id: str,
-    payload: AddUploadedDocumentsRequest,
-    current_user: User = Depends(require_knowledge_base_manage),
-):
-    """将已上传的 MinIO 文件同步添加为知识库文档记录，不解析、不入库。"""
-    logger.debug("Add uploaded documents for kb_id {}", kb_id)
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档添加")
-
-    params = _ensure_document_params(payload.params)
-    content_type = params.get("content_type", "file")
-    if content_type == "url":
-        raise HTTPException(status_code=400, detail="URL 处理方式已变更，请使用 fetch-url 接口先获取内容")
-    if content_type != "file":
-        raise HTTPException(status_code=400, detail=f"Unsupported content_type: {content_type}")
-
-    _validate_uploaded_document_items(payload.items, params)
-
-    from yuxi.modules.knowledge.services.imports import register_import
-
-    config = await knowledge_base_manager.get_kb_config(kb_id)
-    return await register_import(
-        kb_id=kb_id,
-        items=payload.items,
-        params=_ensure_document_params(params),
-        operator_id=current_user.uid,
-        import_id=payload.import_id,
+        process=process,
         additional_params=config.additional_params,
     )
 
@@ -590,7 +531,6 @@ async def parse_documents(
     logger.debug("Parse documents for kb_id {}", kb_id)
     kb_info = await _ensure_knowledge_base_supports_documents(kb_id, "文档解析")
     return await submit_document_action(
-        kb_id=kb_id,
         file_ids=file_ids,
         params=_ensure_document_params(params),
         operator_id=current_user.uid,
@@ -606,11 +546,10 @@ async def parse_pending_documents(
     current_user: User = Depends(require_knowledge_base_manage),
 ):
     """按状态手动触发全部待解析文档解析。"""
-    params = (payload.params if payload else None) or {}
+    params = payload.params if payload else None
     logger.debug("Parse pending documents for kb_id {}", kb_id)
     kb_info = await _ensure_knowledge_base_supports_documents(kb_id, "文档解析")
     return await submit_pending_document_action(
-        kb_id=kb_id,
         params=_ensure_document_params(params),
         operator_id=current_user.uid,
         kb_info=kb_info,
@@ -627,11 +566,9 @@ async def index_documents(
 ):
     """手动触发文档入库（Indexing），支持更新参数"""
     file_ids = _validate_direct_document_action_file_ids(file_ids)
-    params = params or {}
     logger.debug("Index documents for kb_id {}", kb_id)
     kb_info = await _ensure_knowledge_base_supports_documents(kb_id, "文档入库")
     return await submit_document_action(
-        kb_id=kb_id,
         file_ids=file_ids,
         params=_ensure_document_params(params),
         operator_id=current_user.uid,
@@ -647,11 +584,10 @@ async def index_pending_documents(
     current_user: User = Depends(require_knowledge_base_manage),
 ):
     """按状态手动触发全部待入库文档入库。"""
-    params = (payload.params if payload else None) or {}
+    params = payload.params if payload else None
     logger.debug("Index pending documents for kb_id {}", kb_id)
     kb_info = await _ensure_knowledge_base_supports_documents(kb_id, "文档入库")
     return await submit_pending_document_action(
-        kb_id=kb_id,
         params=_ensure_document_params(params),
         operator_id=current_user.uid,
         kb_info=kb_info,
@@ -660,10 +596,10 @@ async def index_pending_documents(
 
 
 @knowledge.get("/knowledge-bases/{kb_id}/documents/{doc_id}")
-async def get_document_info(kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read)):
+async def get_document_info(kb_id: str, doc_id: str, knowledge_base: KnowledgeBase = Depends(readable_knowledge_base)):
     """获取文档详细信息（包含基本信息和内容信息）"""
+    _check_document_support(knowledge_base, "文档查看")
     logger.debug("GET document {} info in {}", doc_id, kb_id)
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档查看")
 
     try:
         info = await documents.get_file_info(kb_id, doc_id)
@@ -678,10 +614,10 @@ async def get_document_info(kb_id: str, doc_id: str, current_user: User = Depend
 
 
 @knowledge.get("/knowledge-bases/{kb_id}/documents/{doc_id}/basic")
-async def get_document_basic_info(kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read)):
+async def get_document_basic_info(kb_id: str, doc_id: str, knowledge_base: KnowledgeBase = Depends(readable_knowledge_base)):
     """获取文档基本信息（仅元数据）"""
+    _check_document_support(knowledge_base, "文档查看")
     logger.debug("GET document {} basic info in {}", doc_id, kb_id)
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档查看")
 
     try:
         info = await documents.get_file_basic_info(kb_id, doc_id)
@@ -734,10 +670,10 @@ async def save_document_markdown(
 
 
 @knowledge.get("/knowledge-bases/{kb_id}/documents/{doc_id}/content")
-async def get_document_content(kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read)):
+async def get_document_content(kb_id: str, doc_id: str, knowledge_base: KnowledgeBase = Depends(readable_knowledge_base)):
     """获取文档内容信息（chunks和lines）"""
+    _check_document_support(knowledge_base, "文档查看")
     logger.debug("GET document {} content in {}", doc_id, kb_id)
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档查看")
 
     try:
         info = await documents.get_file_content(kb_id, doc_id)
@@ -773,9 +709,9 @@ async def delete_document(kb_id: str, doc_id: str, current_user: User = Depends(
 
 
 @knowledge.get("/knowledge-bases/{kb_id}/documents/{doc_id}/download")
-async def download_document(kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read)):
+async def download_document(kb_id: str, doc_id: str, knowledge_base: KnowledgeBase = Depends(readable_knowledge_base)):
     """下载原始文件"""
-    await _ensure_knowledge_base_supports_documents(kb_id, "文档下载")
+    _check_document_support(knowledge_base, "文档下载")
     try:
         source, filename, media_type = await documents.open_original_file(kb_id, doc_id)
     except (HTTPException, DomainError):
@@ -1184,14 +1120,21 @@ async def _require_manage_permission_if_kb_id(kb_id: str | None, current_user: U
         await ensure_knowledge_base_permission(kb_id, current_user, ResourcePermission.MANAGE)
 
 
-async def _ensure_knowledge_base_supports_documents(kb_id: str, operation: str) -> dict:
-    kb_info, supports_documents = await documents.get_knowledge_base_document_support(kb_id)
-    if not kb_info:
-        raise HTTPException(status_code=404, detail=f"知识库 {kb_id} 不存在")
-    kb_type = kb_info.kb_type.lower()
-    if not supports_documents:
-        raise HTTPException(status_code=400, detail=f"{kb_info.name or kb_type} 只支持检索，不支持{operation}")
-    return kb_info
+def _check_document_support(kb: KnowledgeBase, operation: str) -> KnowledgeBase:
+    """请求通过参数校验后再检查文档能力，保留管理接口的 400 响应。"""
+    try:
+        return documents.check_document_support(kb, operation)
+    except documents.UnsupportedDocumentOperation as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+async def _ensure_knowledge_base_supports_documents(kb_id: str, operation: str) -> KnowledgeBase:
+    """保留管理接口的 404 和只读类型拒绝响应。"""
+    try:
+        kb = await documents.get_document_library(kb_id)
+    except KBNotFoundError as error:
+        raise HTTPException(status_code=404, detail=f"知识库 {kb_id} 不存在") from error
+    return _check_document_support(kb, operation)
 
 
 def _ensure_document_params(params: dict | None) -> dict:
@@ -1210,31 +1153,22 @@ def _validate_uploaded_document_items(items: list[str], params: dict) -> None:
     if not items:
         raise HTTPException(status_code=400, detail="items must not be empty")
 
-    content_hashes = params.get("content_hashes")
-    if content_hashes is not None and not isinstance(content_hashes, dict):
-        raise HTTPException(status_code=400, detail="params.content_hashes must be an object")
-
-    file_sizes = params.get("file_sizes")
-    if file_sizes is not None and not isinstance(file_sizes, dict):
-        raise HTTPException(status_code=400, detail="params.file_sizes must be an object")
-
+    for key in ("content_hashes", "file_sizes", PREPROCESSED_UPLOADS_KEY):
+        if params.get(key) is not None and not isinstance(params[key], dict):
+            raise HTTPException(status_code=400, detail=f"params.{key} must be an object")
     if "source_paths" in params and not isinstance(params["source_paths"], dict):
         raise HTTPException(status_code=400, detail="params.source_paths must be an object")
 
-    preprocessed_map = params.get(PREPROCESSED_UPLOADS_KEY)
-    if preprocessed_map is not None and not isinstance(preprocessed_map, dict):
-        raise HTTPException(status_code=400, detail="params._preprocessed_map must be an object")
-
+    content_hashes = params.get("content_hashes") or {}
+    preprocessed_map = params.get(PREPROCESSED_UPLOADS_KEY) or {}
     for item in items:
         if not isinstance(item, str) or not item.strip():
             raise HTTPException(status_code=400, detail="items must only contain non-empty strings")
         if not is_minio_url(item):
             raise HTTPException(status_code=400, detail="File source must be a MinIO URL")
 
-        has_content_hash = isinstance(content_hashes, dict) and bool(content_hashes.get(item))
-        preprocessed = preprocessed_map.get(item) if isinstance(preprocessed_map, dict) else None
-        has_preprocessed_hash = isinstance(preprocessed, dict) and bool(preprocessed.get("content_hash"))
-        if not has_content_hash and not has_preprocessed_hash:
+        preprocessed = preprocessed_map.get(item)
+        if not content_hashes.get(item) and not (isinstance(preprocessed, dict) and preprocessed.get("content_hash")):
             raise HTTPException(status_code=400, detail=f"Missing content_hash for file: {item}")
 
 

@@ -4,10 +4,10 @@
       <div class="graph-wrapper">
         <GraphCanvas
           ref="graphRef"
-          :graph-data="graph.graphData"
-          @node-click="handleGraphNodeClick"
-          @edge-click="handleGraphEdgeClick"
-          @canvas-click="graph.handleCanvasClick"
+          :graph-data="graphData"
+          @node-click="showDetail('node', $event)"
+          @edge-click="showDetail('edge', $event)"
+          @canvas-click="closeDetail"
         >
           <template #top>
             <div class="compact-actions">
@@ -19,9 +19,9 @@
                   aria-label="搜索"
                 >
                   <component
-                    :is="graph.fetching ? Loader2 : Search"
+                    :is="graphFetching ? Loader2 : Search"
                     :size="16"
-                    :class="{ spin: graph.fetching }"
+                    :class="{ spin: graphFetching }"
                   />
                 </a-button>
                 <a-input
@@ -105,7 +105,7 @@
           </template>
         </GraphCanvas>
         <ResourceEmptyState
-          v-if="graphError && !graph.fetching"
+          v-if="graphError && !graphFetching"
           class="graph-empty-state"
           title="加载图谱失败"
           description="请检查网络或稍后重试。"
@@ -162,7 +162,7 @@
               构建全库图谱
             </a-button>
             <a-button v-else class="lucide-icon-btn" @click="loadGraph">
-              <RefreshCw :size="16" :class="{ spin: graph.fetching }" />
+              <RefreshCw :size="16" :class="{ spin: graphFetching }" />
               刷新图谱
             </a-button>
           </template>
@@ -170,10 +170,10 @@
 
         <!-- 详情浮动卡片 -->
         <GraphDetailPanel
-          :visible="graph.showDetailDrawer"
-          :item="graph.selectedItem"
-          :type="graph.selectedItemType"
-          @close="graph.handleCanvasClick"
+          :visible="Boolean(selection)"
+          :item="selection?.item"
+          :type="selection?.type"
+          @close="closeDetail"
         />
 
         <!-- 设置浮动面板 -->
@@ -207,8 +207,8 @@
                   <a-switch v-model:checked="subgraphParams.excludeChunk" />
                 </div>
                 <div class="settings-actions">
-                  <a-button @click="loadGraph" :disabled="graph.fetching">
-                    <RefreshCw :size="14" :class="{ spin: graph.fetching }" />
+                  <a-button @click="loadGraph" :disabled="graphFetching">
+                    <RefreshCw :size="14" :class="{ spin: graphFetching }" />
                     刷新
                   </a-button>
                   <a-button type="primary" @click="applySettings">应用</a-button>
@@ -432,7 +432,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onUnmounted, reactive } from 'vue'
+import { ref, shallowRef, computed, watch, nextTick, onUnmounted, reactive } from 'vue'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { useBackgroundJobsStore } from '@/modules/background-jobs'
 import { useConfigStore } from '@/modules/settings'
@@ -454,7 +454,6 @@ import { graphApi } from '@/apis/graph_api'
 import { documentApi, graphBuildApi } from '@/apis/knowledge_api'
 import { Modal, message } from 'ant-design-vue'
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
-import { useGraph } from '@/modules/knowledge/model/useGraph'
 
 const MILVUS_KB_TYPE = 'milvus'
 
@@ -565,25 +564,26 @@ const graphIndexButtonTitle = computed(() => {
 const toggleBuildPanel = () => {
   showBuildPanel.value = !showBuildPanel.value
   showSettings.value = false
-  if (showBuildPanel.value) graph.handleCanvasClick()
+  if (showBuildPanel.value) closeDetail()
 }
 
 const toggleSettingsPanel = () => {
   showSettings.value = !showSettings.value
   showBuildPanel.value = false
-  if (showSettings.value) graph.handleCanvasClick()
+  if (showSettings.value) closeDetail()
 }
 
-const handleGraphNodeClick = (nodeData) => {
+const selection = shallowRef(null)
+
+const showDetail = (type, item) => {
   showSettings.value = false
   showBuildPanel.value = false
-  graph.handleNodeClick(nodeData)
+  selection.value = { type, item }
 }
 
-const handleGraphEdgeClick = (edgeData) => {
-  showSettings.value = false
-  showBuildPanel.value = false
-  graph.handleEdgeClick(edgeData)
+const closeDetail = () => {
+  selection.value = null
+  graphRef.value?.clearFocus()
 }
 
 const isEditingGraphConfig = computed(() => Boolean(graphBuildStatus.value?.locked))
@@ -641,10 +641,16 @@ const graphConfigForm = reactive({
   model_params_text: ''
 })
 
-const graph = reactive(useGraph(graphRef))
+// 每次请求替换整张子图，详情仅属于当前结果。
+const graphData = shallowRef({ nodes: [], edges: [] })
+const graphFetching = ref(false)
+const setGraphData = (nodes, edges) => {
+  selection.value = null
+  graphData.value = { nodes: nodes || [], edges: edges || [] }
+}
 const graphLoaded = ref(false)
 
-const hasGraphNodes = computed(() => graph.graphData.nodes.length > 0)
+const hasGraphNodes = computed(() => graphData.value.nodes.length > 0)
 const showGraphConfigEmpty = computed(
   () => !props.fileId && !props.readonly && isMilvus.value && Boolean(graphBuildStatus.value) && !graphBuildStatus.value.locked && !graphBuildLoading.value && !graphBuildStatusError.value && !graphError.value
 )
@@ -654,7 +660,7 @@ const showGraphDataEmpty = computed(
     (props.readonly || Boolean(graphBuildStatus.value?.locked) || Boolean(props.fileId)) &&
     !graphError.value &&
     graphLoaded.value &&
-    !graph.fetching &&
+    !graphFetching.value &&
     !hasGraphNodes.value
 )
 const graphDataEmptyTitle = computed(() =>
@@ -865,7 +871,7 @@ const resetGraphBuild = async () => {
     message.success('图谱构建状态已重置')
     showGraphConfig.value = false
     graphLoaded.value = false
-    graph.clearGraph()
+    setGraphData()
     await loadGraphBuildStatus()
   } catch (e) {
     console.error('Failed to reset graph build:', e)
@@ -880,7 +886,7 @@ const loadGraph = async () => {
   const currentKnowledgeBaseId = kbId.value
   const currentFileId = props.fileId
   graphError.value = false
-  graph.fetching = true
+  graphFetching.value = true
   if (!hasGraphNodes.value) {
     graphLoaded.value = false
   }
@@ -900,17 +906,17 @@ const loadGraph = async () => {
       currentFileId === props.fileId
     ) {
       if (!res.success || !res.data) throw new Error('加载图谱失败')
-      graph.updateGraphData(res.data.nodes, res.data.edges)
+      setGraphData(res.data.nodes, res.data.edges)
     }
   } catch (e) {
     if (requestSeq === graphLoadRequestSeq && currentKnowledgeBaseId === kbId.value && currentFileId === props.fileId) {
       console.error('Failed to load graph:', e)
-      graph.clearGraph()
+      setGraphData()
       graphError.value = true
     }
   } finally {
     if (requestSeq === graphLoadRequestSeq && currentKnowledgeBaseId === kbId.value && currentFileId === props.fileId) {
-      graph.fetching = false
+      graphFetching.value = false
       graphLoaded.value = true
     }
   }
@@ -958,10 +964,10 @@ watch(
   [() => props.fileId, kbId],
   async ([fileId, currentKnowledgeBaseId], previous) => {
     graphLoadRequestSeq++
-    graph.fetching = false
+    graphFetching.value = false
     graphLoaded.value = false
     graphError.value = false
-    graph.clearGraph()
+    setGraphData()
     const requestSeq = ++fileInfoRequestSeq
     scheduleGraphLoad(0)
     loadFileBuildStatus()
@@ -972,7 +978,7 @@ watch(
       selectedFile.value = null
       try {
         const response = await documentApi.getDocumentBasicInfo(currentKnowledgeBaseId, fileId)
-        if (requestSeq === fileInfoRequestSeq) selectedFile.value = response?.meta || response
+        if (requestSeq === fileInfoRequestSeq) selectedFile.value = response.meta
       } catch {
         // 文件名不可用时仍保留文件范围，图谱请求负责报告错误。
       }
@@ -1008,7 +1014,7 @@ watch(kbId, () => {
   graphBuildLoading.value = false
   graphLoadRequestSeq += 1
   graphLoaded.value = false
-  graph.clearGraph()
+  setGraphData()
   graphBuildStatus.value = null
   graphBuildStatusError.value = false
   showFailedChunkSamples.value = false
@@ -1026,9 +1032,9 @@ watch(isMilvus, (supported) => {
     graphStatusInFlight = null
     graphBuildLoading.value = false
     graphLoadRequestSeq++
-    graph.fetching = false
+    graphFetching.value = false
     graphLoaded.value = false
-    graph.clearGraph()
+    setGraphData()
     graphBuildStatus.value = null
     graphBuildStatusError.value = false
     return

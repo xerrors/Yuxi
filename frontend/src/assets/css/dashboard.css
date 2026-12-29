@@ -1,57 +1,5 @@
 /* Dashboard 共享样式文件 */
 
-/* Chart Color System - 图表颜色系统 */
-/* 注意：CSS 变量不支持对象语法，这些渐变定义仅作为参考 */
-/* 如需在 ECharts 中使用渐变，请在 JavaScript 中配置 */
-
-/* Chart Color Palette - 图表调色板 */
-.chart-color-palette {
-  --palette-1: var(--chart-palette-1);
-  --palette-2: var(--chart-palette-2);
-  --palette-3: var(--chart-palette-3);
-  --palette-4: var(--chart-palette-4);
-  --palette-5: var(--chart-palette-5);
-  --palette-6: var(--chart-palette-6);
-  --palette-7: var(--chart-palette-7);
-  --palette-8: var(--chart-palette-8);
-  --palette-9: var(--chart-palette-9);
-  --palette-10: var(--chart-palette-10);
-}
-
-/* Chart Area Gradient - 图表区域渐变 */
-.chart-area-gradient-primary {
-  background: linear-gradient(180deg, rgba(57, 150, 174, 0.3) 0%, rgba(57, 150, 174, 0.05) 100%);
-}
-
-.chart-area-gradient-success {
-  background: linear-gradient(180deg, rgba(82, 196, 26, 0.3) 0%, rgba(82, 196, 26, 0.05) 100%);
-}
-
-.chart-area-gradient-warning {
-  background: linear-gradient(180deg, rgba(250, 173, 20, 0.3) 0%, rgba(250, 173, 20, 0.05) 100%);
-}
-
-.chart-area-gradient-error {
-  background: linear-gradient(180deg, rgba(245, 34, 45, 0.3) 0%, rgba(245, 34, 45, 0.05) 100%);
-}
-
-/* Chart Shadow Effects - 图表阴影效果 */
-.chart-shadow-primary {
-  box-shadow: 0 4px 12px rgba(57, 150, 174, 0.15);
-}
-
-.chart-shadow-success {
-  box-shadow: 0 4px 12px rgba(82, 196, 26, 0.15);
-}
-
-.chart-shadow-warning {
-  box-shadow: 0 4px 12px rgba(250, 173, 20, 0.15);
-}
-
-.chart-shadow-error {
-  box-shadow: 0 4px 12px rgba(245, 34, 45, 0.15);
-}
-
 /* 共享的卡片样式 */
 :root.dark .dashboard-card {
   border-color: var(--border-surface);
@@ -136,20 +84,6 @@
     border-radius: 8px;
     padding: 10px;
     border: 1px solid var(--gray-100);
-  }
-
-  .chart-medium {
-    height: 180px;
-    width: 100%;
-    background-color: var(--gray-0);
-    border-radius: 8px;
-    padding: 8px;
-    border: 1px solid var(--gray-100);
-  }
-
-  .chart-small {
-    height: 180px;
-    width: 100%;
   }
 }
 

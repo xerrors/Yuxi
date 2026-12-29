@@ -1,12 +1,13 @@
 from types import SimpleNamespace
 
 import pytest
-import yuxi.modules.extensions.skills.runtime as skill_runtime
 from sqlalchemy.dialects import postgresql
+
+import yuxi.modules.extensions.skills.runtime as skill_runtime
+from yuxi.modules.extensions.skills.repository import SkillRepository as RealSkillRepository
 from yuxi.modules.extensions.skills.runtime import (
     resolve_runtime_skills_for_context,
 )
-from yuxi.modules.extensions.skills.repository import SkillRepository as RealSkillRepository
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 
@@ -101,8 +102,7 @@ async def test_personal_skills_are_available_independently_of_shared_selection(t
     from yuxi.modules.workspace import paths
 
     monkeypatch.setattr(paths, "get_user_data_dir", lambda: tmp_path / "user-data")
-    monkeypatch.setattr(service, "get_skill_data_dir", lambda: tmp_path)
-    monkeypatch.setattr("yuxi.modules.extensions.skills.access.get_skill_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(tmp_path))
     shared_dir = tmp_path / "shared" / "extra"
     shared_dir.mkdir(parents=True)
     (shared_dir / "SKILL.md").write_text("# Extra shared body", encoding="utf-8")

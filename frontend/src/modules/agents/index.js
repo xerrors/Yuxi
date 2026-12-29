@@ -10,4 +10,4 @@ export {
   resolveAgentContextConfig
 } from './model/agentConfigUtils'
 export { AgentValidator } from './model/agentValidator'
-export { cloneShareConfig, getShareConfigLabel } from './model/shareConfig'
+export { cloneShareConfig, createGlobalReadShareConfig, getShareConfigLabel } from './model/shareConfig'

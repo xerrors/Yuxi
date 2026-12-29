@@ -284,6 +284,30 @@
       </div>
     </main>
 
+    <a-modal
+      v-model:open="agreementModalOpen"
+      title="用户协议与隐私协议"
+      :width="420"
+      centered
+      ok-text="同意并登录"
+      cancel-text="取消"
+      @ok="acceptAndLogin"
+    >
+      登录前，请阅读并同意<a
+        class="agreement-link"
+        :href="userAgreementUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        >《用户协议》</a
+      >和<a
+        class="agreement-link"
+        :href="privacyPolicyUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        >《隐私协议》</a
+      >。
+    </a-modal>
+
     <!-- 页面底部：版权信息等 -->
     <footer class="page-footer">
       <div class="footer-links">
@@ -303,7 +327,7 @@ import { ref, reactive, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '@/modules/identity/model/user'
 import { useInfoStore } from '@/modules/settings/model/info'
-import { useAgentStore } from '@/modules/agents/model/agent'
+import { useAgentStore } from '@/modules/agents'
 import { message } from 'ant-design-vue'
 import { healthApi } from '@/apis/system_api'
 import { authApi } from '@/apis/auth_api'
@@ -325,8 +349,9 @@ const router = useRouter()
 const route = useRoute()
 const userStore = useUserStore()
 const infoStore = useInfoStore()
-const agentStore = useAgentStore()
 const themeStore = useThemeStore()
+// 登录前监听账号切换，清空上个账号保存的选择。目录由目标页加载。
+useAgentStore()
 
 // 历史默认图片不再随包提供；若部署者沿用同一路径配置图片，仍优先显示该图片。
 const STOCK_LOGIN_BG = '/login-bg.jpg'
@@ -358,6 +383,8 @@ const showAgreementConsent = computed(() => {
 const isFirstRun = ref(false)
 const loading = ref(false)
 const agreementAccepted = ref(false)
+const agreementModalOpen = ref(false)
+const needsAgreement = computed(() => showAgreementConsent.value && !agreementAccepted.value)
 const serverStatus = ref('loading')
 const serverError = ref('')
 const healthChecking = ref(false)
@@ -458,7 +485,7 @@ const handleFormInvalid = ({ errorFields } = {}) => {
 }
 
 const ensureAgreementAccepted = () => {
-  if (!showAgreementConsent.value || agreementAccepted.value) {
+  if (!needsAgreement.value) {
     return true
   }
 
@@ -466,15 +493,25 @@ const ensureAgreementAccepted = () => {
   return false
 }
 
+const acceptAndLogin = () => {
+  if (!agreementModalOpen.value) return
+  agreementModalOpen.value = false
+  agreementAccepted.value = true
+  return handleLogin()
+}
+
 // 处理登录
 const handleLogin = async () => {
+  if (loading.value) return
+
   // 如果当前被锁定，不允许登录
   if (isLocked.value) {
     message.warning(`账户被锁定，请等待 ${formatTime(lockRemainingTime.value)}`)
     return
   }
 
-  if (!ensureAgreementAccepted()) {
+  if (needsAgreement.value) {
+    agreementModalOpen.value = true
     return
   }
 
@@ -489,24 +526,9 @@ const handleLogin = async () => {
 
     message.success('登录成功')
 
-    // 获取重定向路径
     const redirectPath = sessionStorage.getItem('redirect') || '/'
-    sessionStorage.removeItem('redirect') // 清除重定向信息
-
-    // 根据用户角色决定重定向目标
-    if (redirectPath === '/') {
-      // 统一跳转到聊天页面（管理员与普通用户共享同一聊天界面）
-      try {
-        await agentStore.initialize()
-        router.push('/agent')
-      } catch (error) {
-        console.error('获取智能体信息失败:', error)
-        router.push('/agent')
-      }
-    } else {
-      // 跳转到其他预设的路径
-      router.push(redirectPath)
-    }
+    sessionStorage.removeItem('redirect')
+    router.push(redirectPath === '/' ? '/agent' : redirectPath)
   } catch (error) {
     console.error('登录失败:', error)
 
@@ -763,21 +785,6 @@ onUnmounted(() => {
   height: 32px;
   width: auto;
   object-fit: contain;
-}
-
-.top-logo {
-  height: 32px;
-  width: auto;
-  object-fit: contain;
-}
-
-.back-home-btn {
-  color: var(--gray-600);
-  font-size: 14px;
-  &:hover {
-    color: var(--main-color);
-    background-color: transparent;
-  }
 }
 
 /* Main Content: Card Layout */

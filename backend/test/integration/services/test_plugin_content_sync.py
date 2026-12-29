@@ -5,10 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test.integration.support.module_audit import isolated_audit_store
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.extensions.plugins import registry
 from yuxi.modules.extensions.skills import projection
@@ -34,9 +33,8 @@ async def test_plugin_bundled_skills_sync_preserves_shared_identity_and_disabled
     for slug, source in expected_sources.items():
         assert specs[slug]["source_dir"] == source
 
-    schema, admin, engine, _manager = await create_isolated_manager("pytest_plugin_content")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    try:
+    async with isolated_schema("pytest_plugin_content") as (_, engine, manager):
+        sessions = manager.AsyncSession
         async with engine.begin() as connection:
             await connection.run_sync(Agent.__table__.create)
             await connection.run_sync(Skill.__table__.create)
@@ -83,8 +81,6 @@ async def test_plugin_bundled_skills_sync_preserves_shared_identity_and_disabled
                 }
                 assert (shared_root / row.slug / "SKILL.md").read_bytes() == (expected_sources[row.slug] / "SKILL.md").read_bytes()
                 assert row.content_hash == compute_skill_directory_hash(shared_root / row.slug).hex()
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 async def test_plugin_private_skill_uses_entry_permission_and_projection(tmp_path, monkeypatch):
@@ -101,7 +97,7 @@ async def test_plugin_private_skill_uses_entry_permission_and_projection(tmp_pat
     state = tmp_path / "data"
     (state / "shared").mkdir(parents=True)
     monkeypatch.setattr(sync, "get_skills_root_dir", lambda: state / "shared")
-    monkeypatch.setattr(projection, "get_skill_data_dir", lambda: state)
+    monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(state))
     monkeypatch.setenv("YUXI_SKILL_PROJECTION_DIR", str(tmp_path / "projections"))
     uid = "plugin-reader"
 

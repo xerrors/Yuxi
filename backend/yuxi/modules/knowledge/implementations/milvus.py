@@ -4,6 +4,7 @@ import os
 import re
 import time
 import traceback
+from collections.abc import Awaitable, Callable
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from typing import Any
 
@@ -364,88 +365,50 @@ class MilvusKB(KnowledgeExecutor):
 
             output_fields = ["content", "chunk_id", "file_id", "generation", "chunk_index"]
             retrieved_chunks: list[dict] = []
-            if search_mode == "vector":
+            constraints = {"expr": filter_expr, "expr_params": active_params}
+            query_embedding = None
+            vector_search = {}
+            if search_mode != "keyword":
                 embedding_function = get_embedding_function(embedding_model_spec, sync=True)
                 query_embedding = await run_milvus_query_io(embedding_function, [query_text])
-
-                search_params = {"metric_type": VECTOR_METRIC_TYPE, "params": {"nprobe": 10}}
-
-                results = await run_milvus_query_io(
-                    collection.search,
-                    data=query_embedding,
-                    anns_field="embedding",
-                    param=search_params,
-                    limit=recall_top_k,
-                    expr=filter_expr,
-                    expr_params=active_params,
-                    output_fields=output_fields,
-                    highlighter=highlighter,
-                )
-
-                for hit in results[0] if results else []:
-                    if hit.distance < similarity_threshold:
-                        continue
-                    retrieved_chunks.append(self._build_chunk_from_hit(hit, hit.distance, include_distances))
-
-                logger.debug(f"Milvus vector query response: {len(retrieved_chunks)} chunks found (after similarity filtering)")
-
-            elif search_mode == "keyword":
-                bm25_top_k = min(
-                    max(int(merged_kwargs["bm25_top_k"]), 1),
-                    self.MAX_BM25_TOP_K,
-                )
-                bm25_drop_ratio_search = float(merged_kwargs["bm25_drop_ratio_search"])
-                bm25_search_params = {
-                    "metric_type": "BM25",
-                    "params": {"drop_ratio_search": bm25_drop_ratio_search},
+                vector_search = {
+                    "data": query_embedding,
+                    "anns_field": "embedding",
+                    "param": {"metric_type": VECTOR_METRIC_TYPE, "params": {"nprobe": 10}},
+                    "limit": recall_top_k,
+                }
+            bm25_search = {}
+            if search_mode != "vector":
+                bm25_search = {
+                    "data": [query_text],
+                    "anns_field": CONTENT_SPARSE_FIELD,
+                    "limit": min(max(int(merged_kwargs["bm25_top_k"]), 1), self.MAX_BM25_TOP_K),
+                    "param": {
+                        "metric_type": "BM25",
+                        "params": {"drop_ratio_search": float(merged_kwargs["bm25_drop_ratio_search"])},
+                    },
                 }
 
+            if search_mode != "hybrid":
+                is_vector = search_mode == "vector"
                 results = await run_milvus_query_io(
                     collection.search,
-                    data=[query_text],
-                    anns_field=CONTENT_SPARSE_FIELD,
-                    param=bm25_search_params,
-                    limit=bm25_top_k,
-                    expr=filter_expr,
-                    expr_params=active_params,
+                    **(vector_search if is_vector else bm25_search),
+                    **constraints,
                     output_fields=output_fields,
                     highlighter=highlighter,
                 )
-
+                score_field = None if is_vector else "bm25_score"
                 for hit in results[0] if results else []:
-                    retrieved_chunks.append(self._build_chunk_from_hit(hit, hit.distance, include_distances, score_field="bm25_score"))
-
-                logger.debug(f"Milvus BM25 query response: {len(retrieved_chunks)} chunks found")
+                    if is_vector and hit.distance < similarity_threshold:
+                        continue
+                    retrieved_chunks.append(self._build_chunk_from_hit(hit, hit.distance, include_distances, score_field=score_field))
+                logger.debug(f"Milvus {search_mode} query response: {len(retrieved_chunks)} chunks found")
             else:
-                embedding_function = get_embedding_function(embedding_model_spec, sync=True)
-                query_embedding = await run_milvus_query_io(embedding_function, [query_text])
-                bm25_top_k = min(
-                    max(int(merged_kwargs["bm25_top_k"]), 1),
-                    self.MAX_BM25_TOP_K,
-                )
-                bm25_drop_ratio_search = float(merged_kwargs["bm25_drop_ratio_search"])
                 vector_weight = float(merged_kwargs["vector_weight"])
                 bm25_weight = float(merged_kwargs["bm25_weight"])
-
-                vector_request = AnnSearchRequest(
-                    data=query_embedding,
-                    anns_field="embedding",
-                    param={"metric_type": VECTOR_METRIC_TYPE, "params": {"nprobe": 10}},
-                    limit=recall_top_k,
-                    expr=filter_expr,
-                    expr_params=active_params,
-                )
-                bm25_request = AnnSearchRequest(
-                    data=[query_text],
-                    anns_field=CONTENT_SPARSE_FIELD,
-                    param={
-                        "metric_type": "BM25",
-                        "params": {"drop_ratio_search": bm25_drop_ratio_search},
-                    },
-                    limit=bm25_top_k,
-                    expr=filter_expr,
-                    expr_params=active_params,
-                )
+                vector_request = AnnSearchRequest(**vector_search, **constraints)
+                bm25_request = AnnSearchRequest(**bm25_search, **constraints)
                 results = await run_milvus_query_io(
                     collection.hybrid_search,
                     reqs=[vector_request, bm25_request],
@@ -464,7 +427,7 @@ class MilvusKB(KnowledgeExecutor):
                         collection.search,
                         data=query_embedding,
                         anns_field="embedding",
-                        param={"metric_type": VECTOR_METRIC_TYPE, "params": {"nprobe": 10}},
+                        param=vector_search["param"],
                         limit=len(chunk_ids),
                         expr=f"chunk_id in {json.dumps(chunk_ids)}",
                         output_fields=output_fields,
@@ -480,14 +443,16 @@ class MilvusKB(KnowledgeExecutor):
 
                 logger.debug(f"Milvus hybrid query response: {len(retrieved_chunks)} chunks found")
 
-            if use_graph_retrieval:
-                graph_chunks = await self._retrieve_graph_chunks(
-                    query_text,
-                    kb_id,
-                    retrieved_chunks,
-                    merged_kwargs,
-                    embedding_model_spec,
-                )
+            if use_graph_retrieval and embedding_model_spec:
+
+                async def get_query_embedding() -> list[list[float]]:
+                    """复用本次检索的向量。关键词检索只在图谱需要时编码。"""
+                    if query_embedding is not None:
+                        return query_embedding
+                    embed = get_embedding_function(embedding_model_spec)
+                    return await embed([query_text])
+
+                graph_chunks = await self._retrieve_graph_chunks(kb_id, retrieved_chunks, merged_kwargs, get_query_embedding)
                 if graph_chunks and filter_expr:
                     chunk_ids = [chunk["metadata"]["chunk_id"] for chunk in graph_chunks]
                     allowed = await run_milvus_query_io(
@@ -566,16 +531,9 @@ class MilvusKB(KnowledgeExecutor):
                 logger.error(f"Error checking file existence in Milvus: {e}")
                 raise
         # 外部删除成功后再移除 chunk 事实，失败时保留可重试的元数据。
-        if generation is None:
-            await chunk_repo.delete_by_file_id(file_id)
-        else:
-            await chunk_repo.delete_by_file_id(file_id, generation=generation)
+        await chunk_repo.delete_by_file_id(file_id, generation=generation)
         if generation is None and update_file_stats:
-            await KnowledgeFileRepository().update_fields(
-                file_id=file_id,
-                kb_id=kb_id,
-                data={"chunk_count": 0, "token_count": 0},
-            )
+            await KnowledgeFileRepository().clear_chunk_stats(kb_id=kb_id, file_id=file_id)
 
     async def cleanup_knowledge_base_resources(self, kb_id: str) -> dict:
         """清理知识库资源，同时删除 Milvus 集合。"""
@@ -656,12 +614,10 @@ class MilvusKB(KnowledgeExecutor):
         if not embedding_info or embedding_info.model_type != "embedding":
             raise ValueError(f"Unsupported embedding model: {embedding_model_spec}")
 
-        collection_name = kb_id
+        if not utility.has_collection(kb_id, using=self.connection_alias):
+            return self._create_new_collection(kb_id, embedding_info)
 
-        if not utility.has_collection(collection_name, using=self.connection_alias):
-            return self._create_new_collection(collection_name, embedding_info, kb_id)
-
-        collection = Collection(name=collection_name, using=self.connection_alias)
+        collection = Collection(name=kb_id, using=self.connection_alias)
         expected_description = f"Knowledge base collection for {kb_id} using {embedding_info.model_id}"
         # 局部命名与导入的 embedding_field 构造函数区分开：这里检查已建集合的 schema。
         embedding_field_schema = next((field for field in collection.schema.fields if field.name == "embedding"), None)
@@ -671,16 +627,16 @@ class MilvusKB(KnowledgeExecutor):
             or embedding_field_schema.params.get("dim") != (embedding_info.dimension or 1024)
             or not self._collection_supports_text_retrieval(collection)
         ):
-            raise RuntimeError(f"Collection {collection_name} does not match the knowledge base schema or model")
+            raise RuntimeError(f"Collection {kb_id} does not match the knowledge base schema or model")
         return collection
 
-    def _create_new_collection(self, collection_name: str, embedding_info: Any, kb_id: str) -> Collection:
-        """创建新的 Milvus 集合"""
+    def _create_new_collection(self, kb_id: str, embedding_info: Any) -> Collection:
+        """用知识库 ID 创建对应的 Milvus 集合。"""
         embedding_dim = embedding_info.dimension or 1024
         model_name = embedding_info.model_id
 
         collection = create_collection(
-            collection_name,
+            kb_id,
             fields=[
                 *content_fields(),
                 FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=100),
@@ -693,7 +649,7 @@ class MilvusKB(KnowledgeExecutor):
             using=self.connection_alias,
         )
 
-        logger.info(f"Created new Milvus collection: {collection_name} '{model_name=}', {embedding_dim=}")
+        logger.info(f"Created new Milvus collection: {kb_id} '{model_name=}', {embedding_dim=}")
 
         return collection
 
@@ -792,14 +748,13 @@ class MilvusKB(KnowledgeExecutor):
         params = dict(file_meta.get("processing_params") or {})
         generation = await file_repo.begin_index_generation(kb_id=kb_id, file_id=file_id, **owner_filter)
         try:
-            file_meta["generation"] = generation
             chunk_parser_config = dict(params.get("chunk_parser_config") or {})
             chunk_parser_config.setdefault("embed_model_id", (await system_options.get())["embed_model"])
             params["chunk_parser_config"] = chunk_parser_config
             markdown_content = await documents.read_markdown_from_minio(file_meta["markdown_file"])
             filename = file_meta.get("filename")
 
-            chunks = self._split_text_into_chunks(markdown_content, file_id, filename, params)
+            chunks = chunk_markdown(markdown_content, file_id, filename, params)
             for chunk in chunks:
                 chunk["generation"] = generation
                 chunk["chunk_id"] = f"{chunk['chunk_id'][:80]}-g{generation}"[:100]
@@ -854,10 +809,6 @@ class MilvusKB(KnowledgeExecutor):
                 raise asyncio.CancelledError("File processing owner was lost")
             raise
 
-    def _split_text_into_chunks(self, text: str, file_id: str, filename: str, params: dict) -> list[IngestionChunk]:
-        """将文本分割成块"""
-        return chunk_markdown(text, file_id, filename, params)
-
     async def _embed_and_store_chunks(
         self,
         kb_id: str,
@@ -865,25 +816,12 @@ class MilvusKB(KnowledgeExecutor):
         collection: Collection,
         chunks: list[IngestionChunk],
         embedding_function,
-        *,
-        chunk_batch_size: int = MILVUS_CHUNK_EMBED_BATCH_SIZE,
     ) -> None:
-        """对 chunks 进行分批嵌入并存储到 Milvus 和 PostgreSQL"""
-        if not chunks:
-            return
-
-        chunk_batch_size = max(int(chunk_batch_size), 1)
-        for start in range(0, len(chunks), chunk_batch_size):
-            batch_chunks = chunks[start : start + chunk_batch_size]
-            texts = [chunk["content"] for chunk in batch_chunks]
-            embeddings = await embedding_function(texts)
-            await self._insert_chunks_to_stores(
-                kb_id,
-                file_id,
-                collection,
-                batch_chunks,
-                embeddings,
-            )
+        """分批生成向量，每批写入 PostgreSQL 和 Milvus。"""
+        for start in range(0, len(chunks), MILVUS_CHUNK_EMBED_BATCH_SIZE):
+            batch = chunks[start : start + MILVUS_CHUNK_EMBED_BATCH_SIZE]
+            embeddings = await embedding_function([chunk["content"] for chunk in batch])
+            await self._insert_chunks_to_stores(kb_id, file_id, collection, batch, embeddings)
 
     def _build_chunk_pg_records(self, kb_id: str, chunks: list[IngestionChunk]) -> list[dict[str, Any]]:
         """把 chunk 列表映射为 PG batch_upsert 记录。"""
@@ -918,9 +856,6 @@ class MilvusKB(KnowledgeExecutor):
         embeddings: list,
     ) -> None:
         """先落 PG 权威事实，再把派生向量 upsert 进 Milvus。"""
-        if not chunks:
-            return
-
         entities = [
             [chunk["chunk_id"] for chunk in chunks],
             [chunk["content"] for chunk in chunks],
@@ -930,27 +865,19 @@ class MilvusKB(KnowledgeExecutor):
             embeddings,
             [int(chunk.get("generation", 1) or 1) for chunk in chunks],
         ]
-        chunk_repo = KnowledgeChunkRepository()
-
-        def _upsert_milvus_records():
-            collection.upsert(entities)
 
         # PG 为权威源，先落 chunk 事实；Milvus 只是派生索引，失败不回滚 PG。
-        await chunk_repo.batch_upsert(self._build_chunk_pg_records(kb_id, chunks))
+        await KnowledgeChunkRepository().batch_upsert(self._build_chunk_pg_records(kb_id, chunks))
 
-        last_error: Exception | None = None
-        for attempt in range(MILVUS_CHUNK_UPSERT_ATTEMPTS):
+        for attempt in range(1, MILVUS_CHUNK_UPSERT_ATTEMPTS + 1):
             try:
-                await await_io(asyncio.to_thread(_upsert_milvus_records))
+                await await_io(asyncio.to_thread(collection.upsert, entities))
                 return
             except Exception as e:
-                last_error = e
-                logger.warning(f"Milvus chunk upsert failed for file {file_id} (attempt {attempt + 1}/{MILVUS_CHUNK_UPSERT_ATTEMPTS}): {e}")
-                if attempt + 1 < MILVUS_CHUNK_UPSERT_ATTEMPTS:
-                    await asyncio.sleep(MILVUS_CHUNK_UPSERT_RETRY_DELAY_SECONDS)
-
-        assert last_error is not None
-        raise last_error
+                logger.warning(f"Milvus chunk upsert failed for file {file_id} (attempt {attempt}/{MILVUS_CHUNK_UPSERT_ATTEMPTS}): {e}")
+                if attempt == MILVUS_CHUNK_UPSERT_ATTEMPTS:
+                    raise
+                await asyncio.sleep(MILVUS_CHUNK_UPSERT_RETRY_DELAY_SECONDS)
 
     async def _delete_file_chunks_from_milvus(self, collection: Collection, file_id: str, generation: int | None = None) -> None:
         """删除文件在 Milvus 中的派生向量；文件不存在时跳过删除。"""
@@ -1145,17 +1072,13 @@ class MilvusKB(KnowledgeExecutor):
 
     async def _retrieve_graph_chunks(
         self,
-        query_text: str,
         kb_id: str,
         base_chunks: list[dict],
         query_params: dict[str, Any],
-        embedding_model_spec: str | None,
+        get_query_embedding: Callable[[], Awaitable[list[list[float]]]],
     ) -> list[dict]:
-        """图扩散召回候选 chunk；失败降级为空结果，不阻断主检索。"""
+        """图扩散召回候选 chunk，失败时保留主检索结果。"""
         try:
-            if not embedding_model_spec:
-                return []
-
             entity_top_k = min(
                 max(int(query_params.get("graph_entity_top_k", 10)), 1),
                 self.MAX_GRAPH_ENTITY_TOP_K,
@@ -1168,21 +1091,13 @@ class MilvusKB(KnowledgeExecutor):
             graph_max_nodes = min(max(int(query_params.get("graph_max_nodes", 10000)), 1), self.MAX_GRAPH_NODES)
 
             vector_store = await self.graph_service.get_graph_vector_store()
-            entity_hits, triple_hits = await asyncio.gather(
-                vector_store.search_entities(
-                    kb_id=kb_id,
-                    query_text=query_text,
-                    embedding_model_spec=embedding_model_spec,
-                    top_k=entity_top_k,
-                ),
-                vector_store.search_triples(
-                    kb_id=kb_id,
-                    query_text=query_text,
-                    embedding_model_spec=embedding_model_spec,
-                    top_k=triple_top_k,
-                ),
+            entity_hits, triple_hits = await vector_store.search_seeds(
+                kb_id=kb_id,
+                entity_top_k=entity_top_k,
+                triple_top_k=triple_top_k,
+                get_query_embedding=get_query_embedding,
             )
-            seed_weights = await self._build_graph_seed_weights(kb_id, base_chunks, entity_hits, triple_hits)
+            seed_weights = await self._build_graph_seed_weights(base_chunks, entity_hits, triple_hits)
             if not seed_weights:
                 return []
 
@@ -1198,14 +1113,13 @@ class MilvusKB(KnowledgeExecutor):
 
             chunks = await KnowledgeChunkRepository().list_by_chunk_ids([chunk_id for chunk_id, _ in graph_scores])
             score_by_chunk_id = dict(graph_scores)
-            return [self._build_chunk_from_record(chunk, score_by_chunk_id[chunk.chunk_id], score_field="graph_score") for chunk in chunks]
+            return [self._build_graph_chunk(chunk, score_by_chunk_id[chunk.chunk_id]) for chunk in chunks]
         except Exception as exc:  # noqa: BLE001
             logger.error(f"Graph retrieval failed for {kb_id}: {exc}")
             return []
 
     async def _build_graph_seed_weights(
         self,
-        kb_id: str,
         base_chunks: list[dict],
         entity_hits: list[dict[str, Any]],
         triple_hits: list[dict[str, Any]],
@@ -1242,19 +1156,17 @@ class MilvusKB(KnowledgeExecutor):
             return {}
         return {entity_id: weight / total for entity_id, weight in seed_weights.items()}
 
-    def _build_chunk_from_record(self, chunk: Any, score: float, score_field: str | None = None) -> dict:
-        """将 PG chunk 记录转成统一返回的 Chunk 结构。"""
+    @staticmethod
+    def _build_graph_chunk(chunk: Any, score: float) -> dict:
+        """融合排名会重写 score，graph_score 保留图谱原始分数。"""
         metadata = {
             "source": "未知来源",
             "chunk_id": chunk.chunk_id,
             "file_id": chunk.file_id,
             "chunk_index": chunk.chunk_index,
         }
-        result = {"content": chunk.content, "metadata": metadata, "score": float(score or 0.0)}
-        result["score_type"] = "graph"
-        if score_field:
-            result[score_field] = float(score or 0.0)
-        return result
+        score = float(score or 0.0)
+        return {"content": chunk.content, "metadata": metadata, "score": score, "score_type": "graph", "graph_score": score}
 
     def _fuse_chunk_rankings(
         self,

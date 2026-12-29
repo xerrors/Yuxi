@@ -249,6 +249,6 @@ def test_turn_lifecycle_events_keep_required_protocol_fields(name, status):
         error_type=None,
     )
     turn = SimpleNamespace(id="turn", thread_id="thread", created_at=now, finished_at=now, result_run_id="run", current_run_id="run")
-    event = events._turn_event(None, run, turn, name, status, now, ["input"])
+    event = events._turn_event(run, turn, name, status, now, ["input"])
     jsonschema.validate(event, SCHEMA)
     assert event["turn"]["subagent_id"] is None

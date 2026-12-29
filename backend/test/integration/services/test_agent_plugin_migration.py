@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from test.integration.support.postgres_schema import create_isolated_manager, create_legacy_sandbox_commands, drop_isolated_schema
+from test.integration.support.postgres_schema import create_legacy_sandbox_commands, isolated_schema
 from yuxi.infrastructure.postgres.schema import require_current_schema
 from yuxi.migrations.agent_plugins import apply_plugin_migration, export_plugin_migration
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, create_schema_version_table, record_schema_version
@@ -103,8 +103,7 @@ async def assert_legacy_schema(conn):
 )
 async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions, apply_error, apply_message):
     """混合或未发布版本在读取计划和写入前失败，源配置与表结构保持原样。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_version_guard")
-    try:
+    async with isolated_schema("pytest_plugin_version_guard") as (_, engine, manager):
         await create_legacy_schema(manager)
         async with engine.begin() as conn:
             await conn.execute(
@@ -139,49 +138,12 @@ async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, ve
             columns = set(rows.scalars())
             assert {"tool_dependencies", "mcp_dependencies", "skill_dependencies"} <= columns
             assert "code_owned" not in columns
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
-
-
-@pytest.fixture
-def report_plugins(monkeypatch):
-    """安装接管旧连接的报表插件和仅发布新连接的插件。"""
-    from yuxi.modules.extensions.mcp import builtin
-    from yuxi.modules.extensions.mcp.config import BuiltinMCP
-    from yuxi.modules.extensions.plugins import registry
-    from yuxi.modules.extensions.plugins.base import YuxiPlugin
-
-    class Reports(YuxiPlugin):
-        """发布既有报表连接的业务插件。"""
-
-        plugin_id = entry_skill = "report-plugin"
-        name = description = "报表"
-        skills = ("report-plugin",)
-        mcps = (BuiltinMCP(slug="reports", manifest={"type": "http", "url": "https://reports.example/mcp"}),)
-
-    class NewPlugin(YuxiPlugin):
-        """接管已被旧管理员删除的连接标识。"""
-
-        plugin_id = entry_skill = "new-report"
-        name = description = "新报表"
-        skills = ("new-report",)
-        mcps = (BuiltinMCP(slug="removed", manifest={"type": "http", "url": "https://removed.example/mcp"}),)
-
-    class DeployedReports(Reports):
-        """部署插件可以继承业务基类的运行钩子。"""
-
-    monkeypatch.setattr(registry, "REGISTERED_PLUGINS", (*registry.REGISTERED_PLUGINS, DeployedReports, NewPlugin))
-    monkeypatch.setattr(builtin, "BUILTIN_MCP_SERVERS", builtin.builtin_mcp_servers())
-    try:
-        yield Reports
-    finally:
-        registry.get_plugins.cache_clear()
 
 
 async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path):
     """验证冷进程的插件迁移及正式 v0.8.0 到当前版本的完整升级。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_cli")
-    script = textwrap.dedent('''
+    async with isolated_schema("pytest_plugin_cli") as (schema, engine, manager):
+        script = textwrap.dedent('''
         import os
         import runpy
         import sys
@@ -202,13 +164,12 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             models.load_models = lambda: None
         runpy.run_module(sys.argv.pop(1), run_name="__main__")
     ''')
-    review = tmp_path / "review"
-    isolated_env = {
-        **os.environ,
-        "PLUGIN_CLI_TEST_SCHEMA": schema,
-        "YUXI_SKILL_DATA_DIR": str(tmp_path / "skills"),
-    }
-    try:
+        review = tmp_path / "review"
+        isolated_env = {
+            **os.environ,
+            "PLUGIN_CLI_TEST_SCHEMA": schema,
+            "YUXI_SKILL_DATA_DIR": str(tmp_path / "skills"),
+        }
         await create_legacy_schema(manager)
         with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
             await require_current_schema(manager)
@@ -325,14 +286,11 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
         await apply_plugin_migration(manager, review)
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT applied_at FROM yuxi_schema_migrations WHERE domain='business'")) == version_row
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 async def test_plugin_upgrade_rejects_old_cube_process_before_any_mutation(tmp_path):
     """导出后出现旧版沙盒进程，apply 仍拒绝迁移并保留该进程的归属。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_legacy_command")
-    try:
+    async with isolated_schema("pytest_plugin_legacy_command") as (_, engine, manager):
         await create_legacy_schema(manager)
         review = tmp_path / "review"
         await export_plugin_migration(manager, review)
@@ -356,8 +314,6 @@ async def test_plugin_upgrade_rejects_old_cube_process_before_any_mutation(tmp_p
             assert await conn.scalar(text("SELECT to_regclass('session_commands')")) is None
             record = await conn.execute(text("SELECT kind,phase,pgid FROM sandbox_commands WHERE id='legacy-exec'"))
             assert record.one() == ("file", "starting", None)
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 @pytest.mark.parametrize(
@@ -371,8 +327,7 @@ async def test_plugin_upgrade_rejects_old_cube_process_before_any_mutation(tmp_p
 )
 async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_path, table, status, cleanup_pending):
     """存在可恢复执行或未完成清理时，升级保留源状态。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_plugin_pending")
-    try:
+    async with isolated_schema("pytest_plugin_pending") as (_, engine, manager):
         await create_legacy_schema(manager)
         async with engine.begin() as conn:
             await create_legacy_project(conn, "owner")
@@ -414,8 +369,6 @@ async def test_plugin_upgrade_rejects_resumable_work_before_any_mutation(tmp_pat
             await conn.execute(text(f"UPDATE {table} SET status=:status{assignments[table]}"), {"status": terminal})
         plan = await export_plugin_migration(manager, tmp_path / "review")
         assert plan["configs"] == [] and plan["skills"] == []
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 async def create_legacy_project(conn, uid):

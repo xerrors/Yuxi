@@ -668,41 +668,6 @@ onUnmounted(() => {
     0 2px 12px var(--shadow-0);
 }
 
-.global-search-mode-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 10px 14px 0;
-  border-bottom: 1px solid var(--gray-100);
-}
-
-.global-search-mode-tab {
-  height: 30px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--gray-500);
-  font-size: 14px;
-  line-height: 20px;
-  cursor: pointer;
-  transition:
-    background-color 0.18s ease,
-    color 0.18s ease;
-
-  &:hover,
-  &:focus-visible {
-    background: var(--gray-50);
-    color: var(--gray-900);
-    outline: none;
-  }
-
-  &.active {
-    background: color-mix(in srgb, var(--main-color) 10%, transparent);
-    color: var(--main-700);
-    font-weight: 600;
-  }
-}
-
 .global-search-input-row {
   display: flex;
   align-items: center;

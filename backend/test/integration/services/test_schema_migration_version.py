@@ -10,17 +10,9 @@ import pytest
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from test.integration.support.postgres_schema import (
-    create_isolated_manager as _create_isolated_manager,
-)
-from test.integration.support.postgres_schema import (
-    drop_isolated_schema as _drop_isolated_schema,
-)
-from test.integration.support.postgres_schema import (
-    scoped_manager as _scoped_manager,
-)
+from test.integration.support.postgres_schema import isolated_schema, scoped_manager as _scoped_manager
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
 from yuxi.infrastructure.postgres.schema import (
     BUSINESS_SCHEMA_VERSION,
@@ -43,8 +35,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 @pytest.mark.parametrize("business,knowledge", [(2, 1), (2, 2), (4, 2)])
 async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatch, business, knowledge):
     """初始化器不隐式升级旧库，业务数据与两个域的版本均须保持原值。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_old_business")
-    try:
+    async with isolated_schema("pytest_old_business") as (schema, engine, manager):
         await create_business_tables(manager)
         await create_schema_version_table(manager)
         await record_schema_version(manager, "business", business)
@@ -66,8 +57,6 @@ async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatc
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT password_hash FROM users WHERE uid='existing'")) == "original"
             assert await conn.scalar(text("SELECT count(*) FROM oidc_identities")) == 0
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_schema_migration_lock_serializes_real_postgres_sessions() -> None:
@@ -108,9 +97,7 @@ async def test_schema_migration_lock_serializes_real_postgres_sessions() -> None
 
 async def test_schema_version_is_persisted_and_runtime_validation_fails_closed() -> None:
     """缺失、旧版、未来版本与有效 Schema 都形成精确启动结论。"""
-    schema, admin_engine, scoped_engine, manager = await _create_isolated_manager("pytest_schema_version")
-
-    try:
+    async with isolated_schema("pytest_schema_version") as (_, scoped_engine, manager):
         with pytest.raises(RuntimeError, match="business=missing"):
             await require_current_schema(manager)
 
@@ -159,81 +146,81 @@ async def test_schema_version_is_persisted_and_runtime_validation_fails_closed()
             "business": BUSINESS_SCHEMA_VERSION,
             "knowledge": KNOWLEDGE_SCHEMA_VERSION,
         }
-    finally:
-        await _drop_isolated_schema(schema, admin_engine, scoped_engine)
 
 
 async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_changing_data(monkeypatch):
     """真实入口直接建立约束、沙盒与 checkpoint，重跑保留持久事实。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_initial_baseline")
-    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
-    pool = AsyncConnectionPool(
-        conninfo=postgres_conninfo(os.environ["POSTGRES_URL"]),
-        kwargs={"autocommit": True, "options": f"-c search_path={schema}"},
-        open=False,
-    )
-    manager.langgraph_pool = pool
-    monkeypatch.setattr(manager, "initialize", lambda: None)
-    monkeypatch.setattr(manager, "close", AsyncMock())
-    try:
-        await pool.open()
-        await schema_bootstrap.initialize_schema(manager)
-        await require_current_schema(manager)
-        assert await get_schema_versions(manager) == {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
-        async with engine.connect() as conn:
-            tables = set((await conn.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))).scalars())
-            assert {
-                "user_sandboxes",
-                "session_commands",
-                "sandbox_executions",
-                "checkpoints",
-                "checkpoint_blobs",
-                "checkpoint_writes",
-            } <= tables
-            assert await conn.scalar(text("SELECT count(*) FROM checkpoint_migrations")) > 0
-            paused_at = (
-                await conn.execute(
-                    text(
-                        "SELECT data_type, is_nullable FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = 'user_sandboxes' AND column_name = 'paused_at'"
-                    )
-                )
-            ).one()
-            assert tuple(paused_at) == ("timestamp with time zone", "YES")
-        async with engine.connect() as conn:
-            mcp_columns = set(
-                (
+    async with isolated_schema("pytest_initial_baseline") as (schema, engine, manager):
+        pool = AsyncConnectionPool(
+            conninfo=postgres_conninfo(os.environ["POSTGRES_URL"]),
+            kwargs={"autocommit": True, "options": f"-c search_path={schema}"},
+            open=False,
+        )
+        manager.langgraph_pool = pool
+        monkeypatch.setattr(manager, "initialize", lambda: None)
+        monkeypatch.setattr(manager, "close", AsyncMock())
+        try:
+            await pool.open()
+            await schema_bootstrap.initialize_schema(manager)
+            await require_current_schema(manager)
+            assert await get_schema_versions(manager) == {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION}
+            async with engine.connect() as conn:
+                tables = set((await conn.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))).scalars())
+                assert {
+                    "user_sandboxes",
+                    "session_commands",
+                    "sandbox_executions",
+                    "checkpoints",
+                    "checkpoint_blobs",
+                    "checkpoint_writes",
+                } <= tables
+                assert await conn.scalar(text("SELECT count(*) FROM checkpoint_migrations")) > 0
+                paused_at = (
                     await conn.execute(
                         text(
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_schema=current_schema() AND table_name='mcp_servers'"
+                            "SELECT data_type, is_nullable FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = 'user_sandboxes' AND column_name = 'paused_at'"
                         )
                     )
-                ).scalars()
-            )
-        assert {"mcp_servers", "mcp_connections", "mcp_oauth_attempts"} <= tables
-        assert {"auth_mode", "oauth_config", "oauth_secret", "oauth_registration"} <= mcp_columns
-        assert {"icon", "tags"}.isdisjoint(mcp_columns)
-        async with manager.AsyncSession.begin() as session:
-            session.add(UserSandbox(uid="fixture", envd_token="fixture-token", operation_id="fixture-operation"))
-            session.add(KnowledgeBase(kb_id="existing", name="Preserved", kb_type="milvus"))
-        async with engine.connect() as conn:
-            sandbox_before = dict((await conn.execute(text("SELECT * FROM user_sandboxes WHERE uid='fixture'"))).mappings().one())
-            assert sandbox_before["paused_at"] is None
-            versions_before = (await conn.execute(text("SELECT * FROM yuxi_schema_migrations ORDER BY domain"))).all()
-        await schema_bootstrap.initialize_schema(manager)
-        async with engine.connect() as conn:
-            assert dict((await conn.execute(text("SELECT * FROM user_sandboxes WHERE uid='fixture'"))).mappings().one()) == sandbox_before
-            assert (await conn.execute(text("SELECT * FROM yuxi_schema_migrations ORDER BY domain"))).all() == versions_before
-            assert await conn.scalar(text("SELECT name FROM knowledge_bases WHERE kb_id='existing'")) == "Preserved"
-        with pytest.raises(IntegrityError, match="uq_knowledge_bases_active_name"):
+                ).one()
+                assert tuple(paused_at) == ("timestamp with time zone", "YES")
+            async with engine.connect() as conn:
+                mcp_columns = set(
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_schema=current_schema() AND table_name='mcp_servers'"
+                            )
+                        )
+                    ).scalars()
+                )
+            assert {"mcp_servers", "mcp_connections", "mcp_oauth_attempts"} <= tables
+            assert {"auth_mode", "oauth_config", "oauth_secret", "oauth_registration"} <= mcp_columns
+            assert {"icon", "tags"}.isdisjoint(mcp_columns)
+            async with manager.AsyncSession.begin() as session:
+                session.add(UserSandbox(uid="fixture", envd_token="fixture-token", operation_id="fixture-operation"))
+                session.add(KnowledgeBase(kb_id="existing", name="Preserved", kb_type="milvus"))
+            async with engine.connect() as conn:
+                sandbox_before = dict((await conn.execute(text("SELECT * FROM user_sandboxes WHERE uid='fixture'"))).mappings().one())
+                assert sandbox_before["paused_at"] is None
+                versions_before = (await conn.execute(text("SELECT * FROM yuxi_schema_migrations ORDER BY domain"))).all()
+            await schema_bootstrap.initialize_schema(manager)
+            async with engine.connect() as conn:
+                assert (
+                    dict((await conn.execute(text("SELECT * FROM user_sandboxes WHERE uid='fixture'"))).mappings().one()) == sandbox_before
+                )
+                assert (await conn.execute(text("SELECT * FROM yuxi_schema_migrations ORDER BY domain"))).all() == versions_before
+                assert await conn.scalar(text("SELECT name FROM knowledge_bases WHERE kb_id='existing'")) == "Preserved"
+            with pytest.raises(IntegrityError, match="uq_knowledge_bases_active_name"):
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text("INSERT INTO knowledge_bases (kb_id, name, kb_type) VALUES ('duplicate', 'PRESERVED', 'milvus')")
+                    )
             async with engine.begin() as conn:
-                await conn.execute(text("INSERT INTO knowledge_bases (kb_id, name, kb_type) VALUES ('duplicate', 'PRESERVED', 'milvus')"))
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE knowledge_bases SET deleted_at=CURRENT_TIMESTAMP WHERE kb_id='existing'"))
-            await conn.execute(text("INSERT INTO knowledge_bases (kb_id, name, kb_type) VALUES ('replacement', 'preserved', 'milvus')"))
-        async with engine.connect() as conn:
-            assert await conn.scalar(text("SELECT count(*) FROM knowledge_bases")) == 2
-    finally:
-        await pool.close()
-        await _drop_isolated_schema(schema, admin, engine)
+                await conn.execute(text("UPDATE knowledge_bases SET deleted_at=CURRENT_TIMESTAMP WHERE kb_id='existing'"))
+                await conn.execute(text("INSERT INTO knowledge_bases (kb_id, name, kb_type) VALUES ('replacement', 'preserved', 'milvus')"))
+            async with engine.connect() as conn:
+                assert await conn.scalar(text("SELECT count(*) FROM knowledge_bases")) == 2
+        finally:
+            await pool.close()

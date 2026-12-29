@@ -4,42 +4,21 @@ import asyncio
 import os
 import re
 import uuid
-from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from test.integration.api.helpers import create_default_agent_thread, database_connection, default_agent_slug
 from test.live_api_cleanup import (
-    make_test_session_title,
     make_test_resource_id,
+    make_test_session_title,
 )
-from yuxi.modules.workspace.services.projects import delete_project_view
-from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.workspace.models import Project
-from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.paths import user_workdir_host_dir
+from yuxi.modules.workspace.services.projects import delete_project_view
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
-
-
-@asynccontextmanager
-async def _database_connection():
-    """为当前测试 loop 创建独立 PostgreSQL 连接。"""
-    dsn = os.environ["POSTGRES_URL"].replace("+asyncpg", "")
-    connection = await asyncpg.connect(dsn)
-    try:
-        yield connection
-    finally:
-        await connection.close()
-
-
-async def _default_agent_slug(test_client, headers: dict[str, str]) -> str:
-    response = await test_client.get("/api/agent", headers=headers)
-    assert response.status_code == 200, response.text
-    agent = next(item for item in response.json()["agents"] if item.get("is_default"))
-    return str(agent.get("slug") or agent["agent_id"])
 
 
 def _public_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -70,57 +49,13 @@ async def linked_directory(test_client, admin_headers):
         assert response.status_code in {200, 404}, response.text
 
 
-@pytest_asyncio.fixture()
-async def project_lifecycle_database():
-    """为 Project 生命周期竞态测试隔离数据库资源。"""
-    engine = create_async_engine(os.environ["POSTGRES_URL"])
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    uid = f"pytest-user-{uuid.uuid4()}"
-    project_id = str(uuid.uuid4())
-
-    try:
-        async with session_factory() as session:
-            session.add(User(username=uid, uid=uid, password_hash="test"))
-            await session.flush()
-            session.add(
-                Project(
-                    id=project_id,
-                    uid=uid,
-                    name="Session lifecycle",
-                    selection_status="selectable",
-                    workdir_path=f"projects/{project_id}",
-                    directory_mode="managed",
-                )
-            )
-            await session.commit()
-
-        try:
-            yield session_factory, uid, project_id
-        finally:
-            async with session_factory() as session:
-                await session.execute(delete(Session).where(Session.uid == uid))
-                await session.execute(delete(Project).where(Project.uid == uid))
-                await session.execute(delete(User).where(User.uid == uid))
-                await session.commit()
-    finally:
-        await engine.dispose()
-
-
 async def test_default_thread_creates_implicit_project_with_exclusive_binding(test_client, admin_headers):
-    response = await test_client.post(
-        "/api/v1/agents/sessions",
-        headers=_public_headers(admin_headers),
-        json={
-            "agent_id": await _default_agent_slug(test_client, admin_headers),
-            "title": make_test_session_title("implicit-project"),
-        },
-    )
-    assert response.status_code == 201, response.text
-    snapshot = await test_client.get(f"/api/v1/agents/sessions/{response.json()['id']}", headers=admin_headers)
+    thread_id = await create_default_agent_thread(test_client, admin_headers, title_prefix="implicit-project")
+    snapshot = await test_client.get(f"/api/v1/agents/sessions/{thread_id}", headers=admin_headers)
     assert snapshot.status_code == 200, snapshot.text
     payload = snapshot.json()["yuxi"]
     assert payload["project_id"]
-    async with _database_connection() as db:
+    async with database_connection() as db:
         row = await db.fetchrow(
             "SELECT c.uid, c.project_id, p.selection_status, p.directory_mode, p.workdir_path "
             "FROM sessions c JOIN projects p ON p.id = c.project_id AND p.uid = c.uid "
@@ -131,7 +66,7 @@ async def test_default_thread_creates_implicit_project_with_exclusive_binding(te
     assert row["selection_status"] == "implicit"
     assert row["directory_mode"] == "managed"
     assert re.fullmatch(
-        rf"projects/\d{{8}}/{re.escape(payload['project_id'][:6])}(?:-[1-9]\d*)?",
+        rf"agents/tasks/\d{{4}}-\d{{2}}-\d{{2}}/new-chat-{re.escape(payload['project_id'][:6])}(?:-[1-9]\d*)?",
         row["workdir_path"],
     )
     assert user_workdir_host_dir(str(row["uid"]), str(row["workdir_path"])).is_dir()
@@ -160,7 +95,7 @@ async def test_linked_project_and_thread_selection_keep_directory_bytes(
         "/api/v1/agents/sessions",
         headers=_public_headers(admin_headers),
         json={
-            "agent_id": await _default_agent_slug(test_client, admin_headers),
+            "agent_id": await default_agent_slug(test_client, admin_headers),
             "project_id": project["id"],
             "title": title,
         },
@@ -185,7 +120,7 @@ async def test_linked_project_and_thread_selection_keep_directory_bytes(
         "/api/v1/agents/sessions",
         headers=_public_headers(admin_headers),
         json={
-            "agent_id": await _default_agent_slug(test_client, admin_headers),
+            "agent_id": await default_agent_slug(test_client, admin_headers),
             "workdir_path": directory_name,
         },
     )
@@ -248,7 +183,7 @@ async def test_project_rename_and_delete_soft_delete_sessions_but_keep_workdir(
     )
     assert marker_response.status_code == 200, marker_response.text
 
-    agent_slug = await _default_agent_slug(test_client, admin_headers)
+    agent_slug = await default_agent_slug(test_client, admin_headers)
     thread_ids = []
     for suffix in ("one", "two"):
         thread_response = await test_client.post(
@@ -307,7 +242,7 @@ async def test_project_rename_and_delete_soft_delete_sessions_but_keep_workdir(
     assert marker_read.status_code == 200, marker_read.text
     assert "keep" in {entry["name"] for entry in marker_read.json()["entries"]}
 
-    async with _database_connection() as db:
+    async with database_connection() as db:
         project_row = await db.fetchrow(
             "SELECT status, deleted_at FROM projects WHERE id = $1",
             project["id"],
@@ -393,7 +328,7 @@ async def test_project_delete_waits_for_locked_session_creation(
         delete_result = await asyncio.wait_for(delete_task, timeout=5)
         assert delete_result["archived_threads"] == 1
 
-        async with _database_connection() as database:
+        async with database_connection() as database:
             project_status = await database.fetchval("SELECT status FROM projects WHERE id = $1", project["id"])
             session_status = await database.fetchval(
                 "SELECT status FROM sessions WHERE thread_id = $1",

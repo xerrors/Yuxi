@@ -287,6 +287,7 @@ import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import MediaFilePreview from './MediaFilePreview.vue'
 import { useThemeStore } from '@/shared/model/theme'
 import { escapeHtml } from '@/shared/lib/html'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import {
   getCodeLanguageByPath,
   getPreviewFileExtension,
@@ -310,10 +311,6 @@ const props = defineProps({
     default: null
   },
   filePath: {
-    type: String,
-    default: ''
-  },
-  errorMessage: {
     type: String,
     default: ''
   },
@@ -379,7 +376,6 @@ const currentStatus = computed(() => {
 })
 const currentErrorMessage = computed(() => {
   return (
-    props.errorMessage ||
     props.file?.errorMessage ||
     (typeof props.file?.error === 'string' ? props.file.error : '') ||
     props.file?.message ||
@@ -409,12 +405,7 @@ const downloadPreviewFile = () => {
     return
   }
   const original = props.file.previewFile
-  const url = URL.createObjectURL(original)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = original.name
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
+  downloadBlob(original, original.name)
 }
 
 const isMarkdown = computed(() => isMarkdownPreview(props.filePath, props.file?.previewType))
@@ -761,13 +752,6 @@ watch([() => props.filePath, () => props.file?.previewType, () => props.file?.co
   background: var(--gray-0);
   color: var(--gray-900);
   box-shadow: 0 1px 2px var(--shadow-2);
-}
-
-.text-mode-btn {
-  width: auto;
-  min-width: 48px;
-  padding: 0 8px;
-  font-size: 12px;
 }
 
 .preview-mode-divider {

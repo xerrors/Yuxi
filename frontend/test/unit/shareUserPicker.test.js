@@ -155,7 +155,7 @@ test('标签未返回时移除旧授权，不会从在途候选响应中重新�
   assert.deepEqual(labelList(picker.candidates), ['saved'])
 })
 
-test('共享表单自身 v-model 回传不关闭列表，替换外部配置会关闭并重置旧请求', async (t) => {
+async function setupShareForm(t) {
   const server = await createTestServer({ server: { middlewareMode: true }, appType: 'custom' })
   const pinia = createPinia()
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -201,6 +201,11 @@ test('共享表单自身 v-model 回传不关闭列表，替换外部配置会�
   app.mount({})
   const state = toRaw(app._instance.subTree.component.setupState)
   await nextTick()
+  return { server, state, model, config }
+}
+
+test('共享表单自身 v-model 回传不关闭列表，替换外部配置会关闭并重置旧请求', async (t) => {
+  const { state, model, config } = await setupShareForm(t)
   await state.handleSelectionOpen(true, 'manage_scope', 'user')
   state.toggleSelection('manage_scope', 'user', 'candidate')
   await nextTick()
@@ -216,4 +221,22 @@ test('共享表单自身 v-model 回传不关闭列表，替换外部配置会�
   assert.equal(picker.query.value, '')
   assert.deepEqual(picker.candidates.value, [])
   assert.deepEqual(picker.selected.value, [{ label: 'other', value: 'other' }])
+})
+
+test('共享表单读取和管理共用在途部门请求，失败后重开可重试', async (t) => {
+  const { server, state } = await setupShareForm(t)
+  const { departmentApi } = await server.ssrLoadModule('/src/apis/department_api.js')
+  const load = t.mock.method(departmentApi, 'getDepartments', async () => [{ id: 7, name: '部门甲' }])
+  load.mock.mockImplementationOnce(async () => { throw new Error('请求超时') })
+  state.setAccessLevel('read_scope', 'department')
+  state.setAccessLevel('manage_scope', 'department')
+  const open = (key) => state.handleSelectionOpen(true, key, 'department')
+  await Promise.all([open('read_scope'), open('manage_scope')])
+  assert.equal(load.mock.callCount(), 1)
+  await open('manage_scope')
+  await open('read_scope')
+  assert.equal(load.mock.callCount(), 2)
+  assert.deepEqual(state.getSelectionGroups('manage_scope', 'department')[0].options, [
+    { label: '部门甲', value: 7 }
+  ])
 })

@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Client } from "../dist/client.js";
+import { loadConfig, saveConfig } from "../dist/config.js";
 
 async function withServer(handler, run) {
   const server = createServer(handler).listen(0, "127.0.0.1");
@@ -15,6 +22,65 @@ function json(response, status, value) {
   response.writeHead(status, { "Content-Type": "application/json" });
   response.end(JSON.stringify(value));
 }
+
+test("浏览器登录接受整数和字符串密钥编号，退出时撤销同一把密钥", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "yuxi-login-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const config = join(home, ".yuxi", "config.json");
+  const cli = (...args) => promisify(execFile)(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), ...args], {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 5000,
+  });
+  const secret = "yxkey_fixture";
+  const revoked = [];
+  let id;
+  await withServer((request, response) => {
+    request.resume();
+    if (request.url === "/api/system/discovery") return json(response, 200, { version: "test" });
+    if (request.url === "/api/auth/cli/sessions") return json(response, 200, {
+      device_code: "fixture", user_code: "test", verification_uri: "/auth/cli/authorize", expires_in: 60, interval: 1,
+    });
+    if (request.url === "/api/auth/cli/sessions/token") return json(response, 200, { api_key: { id }, secret });
+    if (request.method === "DELETE" && request.headers.authorization === `Bearer ${secret}`) {
+      revoked.push(request.url);
+      return json(response, 200, { success: true });
+    }
+    json(response, 404, { detail: "unexpected request" });
+  }, async url => {
+    await saveConfig({ current: "test", remotes: { test: { name: "test", url } } }, config);
+    for (id of [7, "8"]) {
+      const { stdout, stderr } = await cli("login", "--no-open");
+      assert.ok(!stdout.includes(secret) && !stderr.includes(secret));
+      assert.equal((await loadConfig(config)).remotes.test.apiKeyId, String(id));
+      await cli("logout");
+      const remote = (await loadConfig(config)).remotes.test;
+      assert.ok(!remote.apiKey && !remote.apiKeyId);
+    }
+    assert.deepEqual(revoked, ["/api/user/apikey/7", "/api/user/apikey/8"]);
+    for (id of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(cli("login", "--no-open"), { code: 1, stderr: /api_key\.id/ });
+      assert.ok(!(await loadConfig(config)).remotes.test.apiKey);
+    }
+  });
+});
+
+test("chat 创建响应缺少会话 ID 时失败退出，不显示或使用错误会话", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "yuxi-chat-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const requests = [];
+  await withServer((request, response) => {
+    requests.push([request.method, request.url]);
+    json(response, 200, { object: "agent.session" });
+  }, async url => {
+    const remote = { name: "test", url, apiKey: "yxkey_test" };
+    await saveConfig({ current: "test", remotes: { test: remote } }, join(home, ".yuxi", "config.json"));
+    const run = promisify(execFile)(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "chat"], {
+      env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 5000,
+    });
+    run.child.stdin.end("一条消息\n");
+    await assert.rejects(run, { code: 1, stdout: "", stderr: /错误: .*缺少 id/ });
+    assert.deepEqual(requests, [["POST", "/api/v1/agents/sessions"]]);
+  });
+});
 
 test("uses Public v1 knowledge paths, bodies, and bearer authentication", async () => {
   const seen = [];
@@ -146,7 +212,8 @@ test("已接收的 POST 响应被断开后用原键读取回执，不重新提�
     else json(response, 200, receipt);
   }, async url => {
     const client = new Client({ name: "test", url });
-    assert.deepEqual(await client.send("session", "original", "key/with spaces"), receipt);
+    // HTTP 请求头去掉首尾空白。回执查询要保留键内空格，并用服务端实际收到的值。
+    assert.deepEqual(await client.send("session", "original", " \tkey/with spaces \t"), receipt);
   });
   assert.deepEqual(seen, [
     { method: "POST", path: "/api/v1/agents/sessions/session/events", key: "key/with spaces" },

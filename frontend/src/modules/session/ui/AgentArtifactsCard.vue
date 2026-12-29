@@ -113,7 +113,7 @@ import { threadApi } from '@/apis/agent_api'
 import ActionDropdown from '@/shared/ui/ActionDropdown.vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import WorkspacePathPicker from '@/modules/workspace/ui/WorkspacePathPicker.vue'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 
 const props = defineProps({
   artifacts: {
@@ -160,18 +160,7 @@ const downloadFile = async (file) => {
 
   try {
     const response = await threadApi.downloadThreadArtifact(props.threadId, file.path)
-    const blob = await response.blob()
-    const contentDisposition =
-      response.headers.get('Content-Disposition') || response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || file.name
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, file.name)
   } catch (error) {
     message.error(error?.message || '下载文件失败')
   }

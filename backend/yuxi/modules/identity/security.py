@@ -92,14 +92,6 @@ def _get_jwt_issuer() -> str:
 
 class AuthUtils:
     @staticmethod
-    def generate_api_key() -> tuple[str, str, str]:
-        random_part = secrets.token_hex(24)
-        full_key = f"yxkey_{random_part}"
-        key_hash = hashlib.sha256(full_key.encode()).hexdigest()
-        key_prefix = full_key[:12]
-        return full_key, key_hash, key_prefix
-
-    @staticmethod
     def derive_api_key(idempotency_scope: str, subject_id: int | str) -> tuple[str, str, str]:
         """由稳定幂等域确定性派生可重放的 API Key，数据库仍只保存 hash。"""
 
@@ -143,20 +135,6 @@ class AuthUtils:
         expire = utc_now() + (expires_delta or timedelta(seconds=JWT_EXPIRATION))
         to_encode.update({"exp": expire, "iss": _get_jwt_issuer(), "aud": JWT_AUDIENCE, "jti": secrets.token_urlsafe(32)})
         return jwt.encode(to_encode, _get_jwt_secret_key(), algorithm=JWT_ALGORITHM)
-
-    @staticmethod
-    def decode_token(token: str) -> dict[str, Any] | None:
-        try:
-            return jwt.decode(
-                token,
-                _get_jwt_secret_key(),
-                algorithms=[JWT_ALGORITHM],
-                issuer=_get_jwt_issuer(),
-                audience=JWT_AUDIENCE,
-                options={"require": ["exp", "sub", "iss", "aud"]},
-            )
-        except (jwt.PyJWTError, ValueError):
-            return None
 
     @staticmethod
     def verify_access_token(token: str) -> dict[str, Any]:

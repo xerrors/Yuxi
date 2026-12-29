@@ -148,7 +148,7 @@ def test_fetch_rejects_arbitrary_commands_and_options(payload):
         TypeAdapter(SkillOperation).validate_python(payload)
 
 
-@pytest.mark.parametrize("expires_at", [str(time.time() - 1), "invalid"])
+@pytest.mark.parametrize("expires_at", [pytest.param(str(time.time() - 1), id="expired"), "invalid"])
 def test_expired_fetch_is_removed_without_run_lookup(fetch_manager, expires_at):
     """runner 崩溃遗留的请求按自己的期限回收。"""
     manager, engine, _ = fetch_manager

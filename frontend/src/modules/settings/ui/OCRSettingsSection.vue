@@ -17,6 +17,8 @@
               :model-value="configStore.config?.default_ocr_engine"
               :disabled="savingDefault"
               @update:model-value="saveDefaultEngine"
+              @options-loaded="handleOptionsLoaded"
+              @options-error="showLoadError"
             />
           </div>
         </div>
@@ -146,13 +148,15 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { configOptionsApi, ocrApi } from '@/apis/system_api'
+import { configOptionsApi } from '@/apis/system_api'
 import { useConfigStore } from '@/modules/settings/model/config'
 import OCRSelector from '@/modules/settings/ui/OCRSelector.vue'
 
 const configStore = useConfigStore()
 const items = computed(() => configStore.config?._config_items || {})
-const configOptions = ref([])
+const serviceOptions = ref([])
+const optionKeys = ref(new Set())
+const configOptions = computed(() => serviceOptions.value.filter(option => optionKeys.value.has(option.key)))
 const editingKey = ref('')
 const draftValue = ref({})
 const clearedFields = ref({})
@@ -171,19 +175,19 @@ const saveDefaultEngine = async (engine) => {
   }
 }
 
+// 选择器提供 OCR 配置项清单，刷新目录时保留已保存的值和编辑草稿。
+const handleOptionsLoaded = (directory) => {
+  optionKeys.value = new Set(directory?.option_keys)
+}
+
+const showLoadError = (error) => message.error(error.message || '加载 OCR 服务配置失败')
+
 const loadConfigOptions = async () => {
   try {
-    const [data, directory] = await Promise.all([configOptionsApi.getOptions(), ocrApi.getOptions()])
-    const optionKeys = new Set(directory.option_keys)
-    configOptions.value = (data.options || [])
-      .filter((option) => optionKeys.has(option.key))
-      .map((option) => ({
-        ...option,
-        value: { ...(option.value || {}) },
-        sensitive_state: { ...(option.sensitive_state || {}) }
-      }))
+    const data = await configOptionsApi.getOptions()
+    serviceOptions.value = data.options || []
   } catch (error) {
-    message.error(error.message || '加载 OCR 服务配置失败')
+    showLoadError(error)
   }
 }
 

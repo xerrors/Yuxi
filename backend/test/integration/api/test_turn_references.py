@@ -604,6 +604,8 @@ async def test_incomplete_turn_and_oversize_sources_do_not_call_model(
     """非完成回答与超预算输入在模型副作用发生前拒绝。"""
     target = reference_turn
     url = target.references_path
+    missing = await test_client.get(url.replace(target.turn_id, str(uuid.uuid4())), headers=admin_headers)
+    assert missing.status_code == 404
     async with target.sessions() as db:
         turn = await db.get(AgentTurn, target.turn_id)
         turn.status = "running"
@@ -616,6 +618,14 @@ async def test_incomplete_turn_and_oversize_sources_do_not_call_model(
     async with target.sessions() as db:
         turn = await db.get(AgentTurn, target.turn_id)
         turn.status = "completed"
+        turn.result_run_id = None
+        await db.commit()
+    unbound = await test_client.get(url, headers=admin_headers)
+    assert unbound.status_code == 200
+    assert unbound.json() == {"turn_id": target.turn_id, "available": False, "sources": [], "references": None}
+    async with target.sessions() as db:
+        turn = await db.get(AgentTurn, target.turn_id)
+        turn.result_run_id = target.result_id
         tools = list(await db.scalars(select(Message).where(Message.turn_id == target.turn_id, Message.role == "tool")))
         knowledge = next(message for message in tools if message.extra_metadata["tool_name"] == "query_kb")
         knowledge.extra_metadata = {**knowledge.extra_metadata, "output": json.dumps({"results": [{"content": "证据" * 40000}]})}

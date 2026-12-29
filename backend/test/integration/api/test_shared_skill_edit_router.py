@@ -11,13 +11,14 @@ import pytest
 import yaml
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from yuxi.modules.extensions.skills.repository import SkillRepository
-from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir, sync_user_accessible_skills
+
+from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.access import (
     lock_accessible_shared_skills_for_runtime,
 )
 from yuxi.modules.extensions.skills.models import Skill
-from yuxi.infrastructure.runtime_settings import get_skill_data_dir
+from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir, sync_user_accessible_skills
+from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -290,8 +291,7 @@ async def test_delete_cleanup_preserves_reinstalled_same_slug(test_client, admin
     try:
         monkeypatch.setattr(asyncio, "to_thread", reinstall_before_cleanup)
         async with factory() as db:
-            operator = await db.scalar(select(User).where(User.uid == me.json()["uid"]))
-            await shared.delete_skill(db, slug=slug, operator=operator)
+            await shared.delete_skill(db, slug=slug, operator_uid=me.json()["uid"])
         assert replacement is not None and replacement != old
         assert not old.exists()
         assert replacement.joinpath("SKILL.md").read_text() == root.replace("old", "new")

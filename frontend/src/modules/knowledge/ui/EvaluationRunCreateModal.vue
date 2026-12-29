@@ -84,8 +84,7 @@ import { evaluationApi } from '@/apis/knowledge_api'
 const props = defineProps({
   open: { type: Boolean, default: false },
   kbId: { type: String, required: true },
-  datasets: { type: Array, default: () => [] },
-  initialDatasetId: { type: String, default: '' }
+  datasets: { type: Array, default: () => [] }
 })
 
 const emit = defineEmits(['update:open', 'success'])
@@ -139,10 +138,7 @@ const evaluationHint = computed(() => {
 
 const resetForm = () => {
   form.name = buildDefaultName()
-  form.datasetId =
-    props.datasets.find((dataset) => dataset.dataset_id === props.initialDatasetId)?.dataset_id ||
-    props.datasets[0]?.dataset_id ||
-    ''
+  form.datasetId = props.datasets[0]?.dataset_id || ''
   form.answerModel = ''
   form.judgeModel = ''
   formRef.value?.clearValidate()

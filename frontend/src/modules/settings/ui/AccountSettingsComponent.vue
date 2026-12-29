@@ -154,7 +154,7 @@
             <span class="identity-icon"><ShieldCheck :size="15" /></span>
             <span class="profile-label">权限</span>
             <span class="profile-value" :style="{ color: getRoleColor(userStore.userRole) }">
-              {{ userRoleText }}
+              {{ getRoleDisplayName(userStore.userRole) }}
             </span>
           </div>
           <div class="identity-item">
@@ -193,7 +193,7 @@ import UserConfigSettingsCard from '@/modules/settings/ui/UserConfigSettingsCard
 import ChangePasswordModal from '@/modules/settings/ui/ChangePasswordModal.vue'
 import DashboardActivityHeatmap from '@/modules/dashboard/ui/DashboardActivityHeatmap.vue'
 
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import {
   Building2,
@@ -210,6 +210,7 @@ import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { useUserStore } from '@/modules/identity'
 import { userApi } from '@/apis/user_api'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
+import { getRoleDisplayName } from '../model/userRoles'
 
 const userStore = useUserStore()
 const avatarUploading = ref(false)
@@ -226,19 +227,6 @@ const activityLoading = ref(false)
 const profileDraft = reactive({
   username: '',
   phone_number: ''
-})
-
-const userRoleText = computed(() => {
-  switch (userStore.userRole) {
-    case 'superadmin':
-      return '超级管理员'
-    case 'admin':
-      return '管理员'
-    case 'user':
-      return '普通用户'
-    default:
-      return '未知角色'
-  }
 })
 
 const syncProfileDraft = () => {

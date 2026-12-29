@@ -380,7 +380,7 @@ import {
   searchWorkspaceFiles
 } from '@/apis/workspace_api'
 import { normalizePreviewResponse } from '@/shared/lib/file_preview'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 import { threadApi } from '@/apis/agent_api'
 
 defineOptions({
@@ -1155,18 +1155,7 @@ const downloadFile = async (fileItem) => {
       : fileItem.workdir
         ? await downloadViewerFile(threadId, fileItem.path)
         : await threadApi.downloadThreadArtifact(threadId, fileItem.path)
-    const blob = await response.blob()
-    const contentDisposition =
-      response.headers.get('Content-Disposition') || response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || getFileName(fileItem)
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, getFileName(fileItem))
   } catch (error) {
     console.error('下载文件失败:', error)
     message.error('文件下载失败，请重试')
@@ -1559,8 +1548,7 @@ watch(
   }
 
   > svg,
-  > :deep(svg),
-  > :deep(.custom-avatar) {
+  > :deep(svg) {
     flex-shrink: 0;
   }
 

@@ -4,10 +4,15 @@ import asyncio
 import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from yuxi.infrastructure.observability.langfuse import CallbackHandler, export_turn_root, get_langfuse_client
 from yuxi.infrastructure.observability.logging import logger
+
+if TYPE_CHECKING:
+    from yuxi.modules.agents.models.definitions import Agent
+    from yuxi.modules.agents.models.runs import AgentRun
+    from yuxi.modules.identity.models import User
 
 
 @dataclass(slots=True)
@@ -16,120 +21,42 @@ class LangfuseRunContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)
     trace_id: str | None = None
-    root_observation_id: str | None = None
-    run_observation_id: str | None = None
     run_observation: Any | None = None
     terminal_status: str | None = None
 
 
-def build_trace_metadata(
-    *,
-    user_id: str,
-    thread_id: str,
-    agent_id: str,
-    turn_id: str,
-    run_id: str,
-    operation: str,
-    backend_id: str | None = None,
-    message_type: str | None = None,
-    username: str | None = None,
-    login_user_id: str | None = None,
-    department_id: int | str | None = None,
-    extra_metadata: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    metadata: dict[str, Any] = {
-        "langfuse_user_id": user_id,
-        "langfuse_session_id": thread_id,
-        "turn_id": turn_id,
-        "run_id": run_id,
-        "thread_id": thread_id,
-        "agent_id": agent_id,
+def build_run_context(*, run: AgentRun, user: User, agent: Agent, message_type: str | None) -> LangfuseRunContext:
+    """同一 Turn 的各次执行共用追踪标识，父观察在持久化时绑定。"""
+    operation = "agent_chat_resume" if run.run_type == "resume" else "agent_chat_stream"
+    metadata = {
+        "langfuse_user_id": str(user.uid),
+        "langfuse_session_id": run.thread_id,
+        "turn_id": run.turn_id,
+        "run_id": run.id,
+        "thread_id": run.thread_id,
+        "agent_id": agent.slug,
         "operation": operation,
         "source": "yuxi",
         "feature": "chat",
+        "login_user_id": user.uid,
     }
-
-    if backend_id:
-        metadata["backend_id"] = backend_id
+    tags = ["yuxi", "chat", operation, f"agent:{agent.slug}"]
+    if agent.backend_id:
+        metadata["backend_id"] = agent.backend_id
     if message_type:
         metadata["message_type"] = message_type
-    if username:
-        metadata["username"] = username
-    if login_user_id:
-        metadata["login_user_id"] = login_user_id
-    if department_id is not None:
-        metadata["department_id"] = str(department_id)
-    if extra_metadata:
-        metadata.update(extra_metadata)
-
-    return metadata
-
-
-def build_trace_tags(
-    *,
-    agent_id: str,
-    operation: str,
-    message_type: str | None = None,
-    extra_tags: list[str] | None = None,
-) -> list[str]:
-    tags = ["yuxi", "chat", operation, f"agent:{agent_id}"]
-    if message_type:
         tags.append(f"message_type:{message_type}")
-    for tag in extra_tags or []:
-        if tag and tag not in tags:
-            tags.append(tag)
-    return tags
-
-
-def build_run_context(
-    *,
-    user_id: str,
-    thread_id: str,
-    agent_id: str,
-    turn_id: str,
-    run_id: str,
-    operation: str,
-    backend_id: str | None = None,
-    message_type: str | None = None,
-    username: str | None = None,
-    login_user_id: str | None = None,
-    department_id: int | str | None = None,
-    extra_metadata: dict[str, Any] | None = None,
-    extra_tags: list[str] | None = None,
-    parent_observation_id: str | None = None,
-) -> LangfuseRunContext:
-    """为同一 Turn 的执行段复用 trace，并设置可持久恢复的父观察。"""
-    metadata = build_trace_metadata(
-        user_id=user_id,
-        thread_id=thread_id,
-        agent_id=agent_id,
-        turn_id=turn_id,
-        run_id=run_id,
-        operation=operation,
-        backend_id=backend_id,
-        message_type=message_type,
-        username=username,
-        login_user_id=login_user_id,
-        department_id=department_id,
-        extra_metadata=extra_metadata,
-    )
-    tags = build_trace_tags(
-        agent_id=agent_id,
-        operation=operation,
-        message_type=message_type,
-        extra_tags=extra_tags,
-    )
+    if user.username:
+        metadata["username"] = user.username
+    if user.department_id is not None:
+        metadata["department_id"] = str(user.department_id)
 
     client = get_langfuse_client()
     if client is None or CallbackHandler is None:
         return LangfuseRunContext(metadata=metadata, tags=tags)
-
     try:
-        trace_id = client.create_trace_id(seed=turn_id)
-        trace_context = {"trace_id": trace_id}
-        if parent_observation_id:
-            trace_context["parent_span_id"] = parent_observation_id
-        handler = CallbackHandler(trace_context=trace_context)
+        trace_id = client.create_trace_id(seed=run.turn_id)
+        handler = CallbackHandler(trace_context={"trace_id": trace_id})
     except Exception as exc:
         logger.warning("初始化 Langfuse Run 回调失败: {}", exc)
         return LangfuseRunContext(metadata=metadata, tags=tags)
@@ -188,7 +115,6 @@ def attach_run_observation(
     client = get_langfuse_client()
     if client is None or CallbackHandler is None or not context.trace_id:
         return None
-    context.root_observation_id = root_observation_id
     observation_id = existing_observation_id
     if observation_id is None:
         try:
@@ -215,7 +141,6 @@ def attach_run_observation(
             context.terminal_status = "abandoned"
             finish_run_observation(context)
         return None
-    context.run_observation_id = observation_id
     context.callbacks = [callback]
     return observation_id
 
@@ -248,14 +173,9 @@ def get_trace_info(run_context: LangfuseRunContext | None) -> dict[str, Any]:
     if not trace_id:
         return {}
 
-    trace_info = {
+    # 解析追踪链接需要远程请求，执行期间只记录标识。
+    return {
         "langfuse_trace_id": trace_id,
         "langfuse_user_id": metadata.get("langfuse_user_id"),
         "langfuse_session_id": metadata.get("langfuse_session_id"),
     }
-
-    # Do not fetch trace_url on the request critical path. Langfuse resolves the
-    # project id via a remote API call, which can add noticeable latency when the
-    # base URL is slow or unreachable. If a trace URL is still needed, fetch it
-    # later via get_trace_url_by_id_async() and patch message metadata asynchronously.
-    return trace_info

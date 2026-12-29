@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from yuxi.infrastructure.filesystem import open_directory_fd
+from yuxi.infrastructure.filesystem import await_io, open_directory_fd
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.access import (
@@ -26,6 +26,8 @@ from yuxi.modules.extensions.skills.package import (
     compute_skill_directory_hash,
     copy_skill_snapshot,
     parse_skill_dir_metadata,
+    read_skill_file_bytes,
+    shared_skill_path,
     validate_content_budget,
     validated_shared_skill_parts,
     validated_skill_file_parts,
@@ -42,7 +44,6 @@ class SkillCommit:
     skill: Skill
     revision: str
     published_version: dict | None = None
-    root_revision: str = ""
 
 
 async def save_skill_content(
@@ -55,7 +56,7 @@ async def save_skill_content(
     release: bool = False,
 ) -> SkillCommit:
     """一次提交全部文件与配置编辑，以整包修订保护覆盖。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug, for_update=True)
+    item = await get_manageable_skill_or_raise(db, operator, slug)
     return await commit_skill_content(
         db,
         item=item,
@@ -84,7 +85,7 @@ async def commit_skill_content(
         raise ValueError("内置 skill 不允许直接修改文件")
     if release and item.bound_agent_id is None:
         raise ValueError("只有 Agent 专属 Skill 支持历史版本")
-    current = content_path(item) if item.dir_path else None
+    current = shared_skill_path(item.slug, item.dir_path) if item.dir_path else None
     if current is not None:
         try:
             revision = (await asyncio.to_thread(compute_skill_directory_hash, current)).hex()
@@ -93,12 +94,8 @@ async def commit_skill_content(
         if expected_file:
             path, expected = expected_file
             parts = validated_skill_file_parts(path)
-            from yuxi.infrastructure.filesystem import open_regular_file_fd
-
             try:
-                with open_regular_file_fd(current, parts) as (fd, _):
-                    with os.fdopen(os.dup(fd), "rb") as stream:
-                        file_revision = hashlib.sha256(stream.read()).hexdigest()
+                file_revision = hashlib.sha256(read_skill_file_bytes(current, parts)).hexdigest()
             except FileNotFoundError as exc:
                 raise ValueError("文件不存在") from exc
             if not expected or file_revision != expected:
@@ -109,52 +106,54 @@ async def commit_skill_content(
         raise SkillEditConflict("专属 Skill 绑定已变化，请重新加载")
 
     reuse = content_ref is not None or (not changes and source is None and item.dir_path.startswith("packages/"))
-    parent_fd = open_directory_fd(get_skill_data_dir(), ("packages", item.slug), create=True)
+    slug = item.slug
+    parent_fd = open_directory_fd(get_skill_data_dir(), ("packages", slug), create=True)
     os.close(parent_fd)
-    target = (content_ref or current) if reuse else get_skill_data_dir() / "packages" / item.slug / uuid.uuid4().hex
-    committed = False
-    try:
+    target = (content_ref or current) if reuse else get_skill_data_dir() / "packages" / slug / uuid.uuid4().hex
+
+    def prepare_content() -> tuple[dict, str]:
+        """复制、编辑和校验共用一个线程，取消时等它结束再清理。"""
+        parsed = None
         if not reuse:
-            await asyncio.to_thread(
-                copy_skill_snapshot,
-                source or current,
-                target,
-                expected_slug=source_slug or item.slug,
-                final_slug=item.slug,
-            )
-            await asyncio.to_thread(apply_content_changes, target, changes or [])
-        await asyncio.to_thread(validate_content_budget, target)
-        parsed = await asyncio.to_thread(parse_skill_dir_metadata, target)
-        if parsed["slug"] != item.slug:
+            parsed = copy_skill_snapshot(source or current, target, expected_slug=source_slug or slug, final_slug=slug)
+            if changes:
+                apply_content_changes(target, changes)
+                parsed = None
+        validate_content_budget(target)
+        if parsed is None:
+            parsed = parse_skill_dir_metadata(target)
+        if parsed["slug"] != slug:
             raise ValueError("SKILL.md frontmatter.slug 必须与 skill slug 一致")
+        return parsed, compute_skill_directory_hash(target).hex()
+
+    commit_started = False
+    try:
+        parsed, content_hash = await await_io(asyncio.to_thread(prepare_content))
         item.name, item.description = parsed["name"], parsed["description"]
         item.dir_path = target.relative_to(get_skill_data_dir()).as_posix()
-        item.content_hash = (await asyncio.to_thread(compute_skill_directory_hash, target)).hex()
+        item.content_hash = content_hash
         item.updated_by = operator.uid
         db.add(item)
         await db.flush()
         snapshot = await record_skill_version(db, item=item, operator=operator) if release else None
-        result = SkillCommit(
-            item,
-            item.content_hash,
-            snapshot.to_dict() if snapshot else None,
-            hashlib.sha256((target / "SKILL.md").read_bytes()).hexdigest(),
-        )
-        slug = item.slug
+        result = SkillCommit(item, item.content_hash, snapshot.to_dict() if snapshot else None)
+        commit_started = True
         await db.commit()
-        committed = True
-    except Exception:
+    except BaseException:
         await db.rollback()
-        raise
-    finally:
-        if not committed and not reuse:
-            await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
+        if not reuse:
+            if commit_started:
+                # 数据库可能已经提交，回执丢失时只能按持久引用回收。
+                await prune_skill_content(db, slug, failed_target=target)
+            else:
+                await await_io(asyncio.to_thread(shutil.rmtree, target, ignore_errors=True))
             try:
                 # 只回收空的 Skill 目录，已有当前或历史内容时保留目录。
-                await asyncio.to_thread(target.parent.rmdir)
+                await await_io(asyncio.to_thread(target.parent.rmdir))
             except OSError as exc:
                 if exc.errno not in {errno.ENOTEMPTY, errno.ENOENT}:
                     logger.exception("Skill 失败内容的空目录清理失败: {}", target.parent)
+        raise
     await prune_skill_content(db, slug)
     return result
 
@@ -181,29 +180,35 @@ async def record_skill_version(db: AsyncSession, *, item: Skill, operator: User)
     return row
 
 
-async def prune_skill_content(owner_db: AsyncSession, slug: str) -> None:
-    """在新事务的内容锁下清理无当前或历史引用的目录；失败留待下次提交。"""
+async def prune_skill_content(owner_db: AsyncSession, slug: str, *, failed_target: Path | None = None) -> None:
+    """在新事务的内容锁下清理无引用包。提交结果不明时只检查本次新建的包。"""
     try:
         async with async_sessionmaker(owner_db.bind, expire_on_commit=False)() as db:
             repo = SkillRepository(db)
             item = await repo.get_by_slug(slug, for_update=True)
-            if item is None:
+            if item is None and failed_target is None:
                 return
-            keep = {item.dir_path, *(row.dir_path for row in await repo.list_versions(item.id))}
-            root = get_skill_data_dir() / "packages" / slug
-            if root.is_dir():
+            keep = {item.dir_path, *(row.dir_path for row in await repo.list_versions(item.id))} if item else set()
+            data_dir = get_skill_data_dir()
+            # 当前或历史引用能证明提交成功，此时也要回收已被替换的旧包。
+            committed = failed_target is None or failed_target.relative_to(data_dir).as_posix() in keep
+
+            def prune_packages() -> None:
+                """持锁等到目录清理结束，首次安装失败也不能删除同名并发安装的包。"""
+                root = data_dir / "packages" / slug
+                if not root.is_dir():
+                    return
                 for child in root.iterdir():
-                    relative = child.relative_to(get_skill_data_dir()).as_posix()
+                    if not committed and child != failed_target:
+                        continue
+                    relative = child.relative_to(data_dir).as_posix()
                     if relative not in keep:
                         validated_shared_skill_parts(slug, relative)
-                        await asyncio.to_thread(shutil.rmtree, child)
+                        shutil.rmtree(child)
+
+            await await_io(asyncio.to_thread(prune_packages))
     except Exception:
         logger.exception("Skill 无引用内容清理失败: {}", slug)
-
-
-def content_path(item: Skill) -> Path:
-    """只使用 Skill 自身的合法持久内容引用。"""
-    return get_skill_data_dir().joinpath(*validated_shared_skill_parts(item.slug, item.dir_path))
 
 
 def apply_content_changes(target: Path, changes: list[dict]) -> None:

@@ -3,19 +3,16 @@ import { computed, onScopeDispose, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { backgroundJobsApi } from '@/apis/background_jobs'
 import { useUserStore } from '@/modules/identity'
-import { parseToShanghai } from '@/shared/lib/time'
+import { compareCreatedAtDesc } from '@/shared/lib/time'
 
-const ACTIVE_STATUSES = new Set(['pending', 'running'])
-// 失败计数只认 failed。cancelled 仍是终态，留在「全部」里显示为已取消。
-const FAILED_STATUSES = new Set(['failed'])
+const ACTIVE_STATUSES = ['pending', 'running']
 const TERMINAL_STATUSES = new Set(['success', 'failed', 'cancelled'])
 
-const createDefaultSummary = () => ({
-  total: 0,
-  filtered_total: 0,
-  status_counts: {},
-  type_counts: {}
-})
+/** 列表筛选和轮询只认等待与运行两种活跃状态。 */
+export const isActiveJob = (job) => ACTIVE_STATUSES.includes(job.status)
+
+/** 未知状态不能触发完成通知或删除入口。 */
+export const isTerminalJob = (job) => TERMINAL_STATUSES.has(job.status)
 
 const toJob = (raw = {}) => ({
   id: raw.id,
@@ -25,7 +22,6 @@ const toJob = (raw = {}) => ({
   progress: raw.progress ?? 0,
   message: raw.message || '',
   created_at: raw.created_at,
-  updated_at: raw.updated_at,
   started_at: raw.started_at,
   completed_at: raw.completed_at,
   result: raw.result,
@@ -39,7 +35,7 @@ export const useBackgroundJobsStore = defineStore('backgroundJobs', () => {
   const loading = ref(false)
   const lastError = ref(null)
   const isDrawerOpen = ref(false)
-  const summary = ref(createDefaultSummary())
+  const summary = ref(null)
   let pollingTimer = null
   let sessionGeneration = 0
   let listRequestId = 0
@@ -49,42 +45,23 @@ export const useBackgroundJobsStore = defineStore('backgroundJobs', () => {
   const pendingReceipts = new Set()
   const completionCallbacks = new Map()
 
-  const sortedJobs = computed(() => {
-    return [...jobs.value].sort((a, b) => {
-      const timeA = parseToShanghai(a.created_at)
-      const timeB = parseToShanghai(b.created_at)
-      if (!timeA && !timeB) return 0
-      if (!timeA) return 1
-      if (!timeB) return -1
-      return timeB.valueOf() - timeA.valueOf()
-    })
-  })
-
+  const sortedJobs = computed(() => [...jobs.value].sort(compareCreatedAtDesc))
   const statusCounts = computed(() => summary.value?.status_counts || {})
 
   const activeCount = computed(() =>
-    Array.from(ACTIVE_STATUSES).reduce(
-      (count, status) => count + (statusCounts.value?.[status] || 0),
-      0
-    )
+    ACTIVE_STATUSES.reduce((count, status) => count + (statusCounts.value[status] || 0), 0)
   )
-  const failedCount = computed(() =>
-    Array.from(FAILED_STATUSES).reduce(
-      (count, status) => count + (statusCounts.value?.[status] || 0),
-      0
-    )
-  )
-  const successCount = computed(() => statusCounts.value?.success || 0)
+  // 已取消的作业保留在「全部」，不计入失败数。
+  const failedCount = computed(() => statusCounts.value.failed || 0)
+  const successCount = computed(() => statusCounts.value.success || 0)
   const totalCount = computed(() => summary.value?.total || 0)
 
   // 是否存在需要持续轮询的作业：summary 统计或详情快照中的活跃作业
-  const hasActiveJobs = computed(
-    () => activeCount.value > 0 || jobs.value.some((job) => ACTIVE_STATUSES.has(job.status))
-  )
+  const hasActiveJobs = computed(() => activeCount.value > 0 || jobs.value.some(isActiveJob))
 
   /** 作业终态只通知一次，页面重新读取自己的业务资源。 */
   function notifyCompletion(job) {
-    if (!TERMINAL_STATUSES.has(job.status)) return
+    if (!isTerminalJob(job)) return
     const callback = completionCallbacks.get(job.id)
     completionCallbacks.delete(job.id)
     callback?.()
@@ -118,10 +95,7 @@ export const useBackgroundJobsStore = defineStore('backgroundJobs', () => {
       const response = await backgroundJobsApi.fetchJobs(params)
       if (requestId !== listRequestId || revision !== jobRevision) return
       const jobList = response?.jobs || []
-      summary.value = {
-        ...createDefaultSummary(),
-        ...(response?.summary || {})
-      }
+      summary.value = response?.summary
       jobs.value = jobList.map(toJob)
       pendingReceipts.clear()
       pollingFailures = 0
@@ -277,7 +251,7 @@ export const useBackgroundJobsStore = defineStore('backgroundJobs', () => {
     jobs.value = []
     lastError.value = null
     isDrawerOpen.value = false
-    summary.value = createDefaultSummary()
+    summary.value = null
   }
 
   // 同步失效：退出或切换账号后，旧请求即使完成也不能写回新会话。

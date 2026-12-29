@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import piniaPluginPersistedstate from 'pinia-plugin-persistedstate'
+import { createRenderer, ssrContextKey } from 'vue'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重试，401 仍退出', async (t) => {
@@ -14,13 +17,14 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
     name: 'identity-route-browser-boundaries', enforce: 'pre',
     resolveId(id, importer) {
       if (id === 'vue-router' && importer?.endsWith('/app/router/index.js')) return '\0memory-history'
-      if (id.endsWith('.vue')) return '\0route-page'
+      if (id.endsWith('.vue') && !id.endsWith('/LoginView.vue')) return '\0route-page'
       if (id === 'ant-design-vue') return '\0route-feedback'
     },
     load(id) {
       if (id === '\0memory-history') return "export { createRouter, createMemoryHistory as createWebHistory } from 'vue-router'"
       if (id === '\0route-page') return 'export default { render: () => null }'
-      if (id === '\0route-feedback') return 'export const message = { error() {}, warning() {} }'
+      if (id === '\0route-feedback') return 'export const message = { error() {}, warning() {}, success() {} }'
+      if (id.endsWith('/src/shared/model/theme.js')) return 'export const useThemeStore = () => ({})'
     }
   }] })
   const pinia = createPinia()
@@ -96,4 +100,55 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
       assert.equal(user.isSuperAdmin, false)
     })
   }
+
+  await t.test('登录先进入目标页，目录未返回时已清空上一账号的智能体选择', async t => {
+    const { default: Login } = await server.ssrLoadModule('/src/pages/LoginView.vue')
+    const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
+    const { agentApi, knowledgeBaseApi, toolApi } = await server.ssrLoadModule('/src/apis/index.js')
+    const { healthApi } = await server.ssrLoadModule('/src/apis/system_api.js')
+    t.mock.method(healthApi, 'checkHealth', async () => ({ status: 'ok' }))
+    t.mock.method(authApi, 'checkFirstRun', async () => ({ first_run: false }))
+    t.mock.method(authApi, 'getOIDCConfig', async () => ({ enabled: false }))
+    t.mock.method(authApi, 'login', async () => ({ access_token: 'new-session', user_id: 3, role: 'user' }))
+    t.mock.method(knowledgeBaseApi, 'getAccessibleKnowledgeBases', async () => ({ knowledge_bases: [] }))
+    t.mock.method(toolApi, 'getTools', async () => ({ data: [] }))
+    pinia.use(piniaPluginPersistedstate)
+    const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+    storage.set('agent-store', JSON.stringify({ selectedAgentId: 'previous-agent' }))
+    storage.delete('redirect')
+    for (const destination of ['/agent', '/workspace?open=notes#intro']) {
+      user.logout()
+      await router.push(destination === '/agent' ? '/login' : destination)
+      assert.equal(router.currentRoute.value.path, '/login')
+      let form
+      const app = renderer.createApp({ setup(props, context) {
+        form = Login.setup(props, context)
+        return () => null
+      } }).use(pinia).use(router)
+      app.provide(ssrContextKey, { modules: new Set() })
+      app.mount({})
+      await setImmediate()
+
+      const directory = Promise.withResolvers()
+      const started = Promise.withResolvers()
+      t.mock.method(agentApi, 'getAgents', () => {
+        started.resolve(router.currentRoute.value.fullPath)
+        return directory.promise
+      })
+      // 目标页沿用布局的目录初始化。请求发出后先挂起响应，检查此时的路由和选择。
+      const navigation = Promise.withResolvers()
+      const stop = router.afterEach(() => navigation.resolve(useAgentStore(pinia).initialize()))
+      const submission = form.handleLogin()
+      try {
+        assert.equal(await started.promise, destination)
+        assert.equal(useAgentStore(pinia).selectedAgentId, null)
+        assert.equal(storage.has('redirect'), false)
+      } finally {
+        directory.resolve({ agents: [] })
+        await Promise.all([submission, navigation.promise])
+        stop()
+        app.unmount()
+      }
+    }
+  })
 })

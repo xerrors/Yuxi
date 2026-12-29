@@ -76,13 +76,15 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     }
   }
 
-  const syncThreadStatuses = async (agentId = null) => {
+  /** 列表写操作可能耗时，轮到后台刷新时再确认侧栏仍需更新。 */
+  const syncThreadStatuses = async (agentId = null, shouldRefresh = () => true) => {
     const currentGeneration = threadListGeneration
     return withThreadListUpdate(async () => {
-      if (currentGeneration !== threadListGeneration) return
+      if (currentGeneration !== threadListGeneration || !shouldRefresh()) return
       try {
-        const [page, pinnedThreads] = await fetchSidebarPages(agentId)
-        if (currentGeneration !== threadListGeneration) return
+        const pages = await fetchSidebarPages(agentId, shouldRefresh)
+        if (!pages || currentGeneration !== threadListGeneration) return
+        const [page, pinnedThreads] = pages
         const statusById = new Map(
           [...page.data, ...pinnedThreads].map((thread) => [thread.id, thread])
         )
@@ -152,8 +154,8 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     })
   }
 
-  /** 每次成功刷新只保留当前普通首页及遍历过的置顶分页。 */
-  const fetchSidebarPages = async (agentId) => {
+  /** 后台翻页中断时保留上次完整缓存。用户主动读取始终取完所有置顶页。 */
+  const fetchSidebarPages = async (agentId, shouldRefresh) => {
     const pageCache = { previous: sidebarPages, next: new Map() }
     const [page, firstPinned] = await Promise.all([
       threadApi.getThreads(agentId, PAGE_SIZE, undefined, { pageCache }),
@@ -162,6 +164,7 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     const pinned = [...firstPinned.data]
     let pinnedPage = firstPinned
     while (pinnedPage.has_more && sidebarPages === pageCache.previous) {
+      if (shouldRefresh && !shouldRefresh()) return null
       pinnedPage = await threadApi.getThreads(agentId, PAGE_SIZE, pinnedPage.last_id, {
         isPinned: true,
         pageCache

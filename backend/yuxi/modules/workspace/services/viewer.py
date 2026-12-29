@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import tempfile
 from pathlib import PurePosixPath
 
 from yuxi.infrastructure.file_preview import prepare_file_preview, preview_too_large
@@ -13,10 +11,10 @@ from yuxi.modules.workspace.errors import FileTransferLimitError
 from yuxi.modules.workspace.runtime_paths import is_conversation_archive_path, is_runtime_path, runtime_path_for_workdir_scope
 from yuxi.modules.workspace.services.bindings import AuthorizedWorkdir, resolve_authorized_workdir
 from yuxi.modules.workspace.services.file_entries import file_entry, sort_file_entries
+from yuxi.modules.workspace.services.files import prepare_download
 from yuxi.modules.workspace.services.quota import require_upload_capacity
-from yuxi.modules.workspace.workdir import Workdir
 from yuxi.shared.errors import ContentTooLargeError, InvalidOperationError, PermissionDeniedError, ResourceNotFoundError, StateConflictError
-from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES, FileInput, PreparedFile, PreviewResult, detect_media_type
+from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES, FileInput, PreparedFile, PreviewResult
 
 SEARCH_MAX_RESULTS = 100
 SEARCH_MAX_DIRECTORIES = 600
@@ -81,7 +79,11 @@ async def download_viewer_file(*, thread_id: str, path: str, current_user, db) -
     access = await resolve_authorized_workdir(thread_id=thread_id, uid=str(current_user.uid), db=db)
     _validate_viewer_path(access, path)
     try:
-        temp_path = await _download_to_temp(access.workdir, path, MAX_VIEWER_DOWNLOAD_BYTES)
+        return await prepare_download(
+            path,
+            lambda target: access.workdir.copy_file_to_path(path, target, MAX_VIEWER_DOWNLOAD_BYTES),
+            prefix="yuxi-viewer-",
+        )
     except PermissionError as exc:
         raise PermissionDeniedError("Access denied") from exc
     except IsADirectoryError as exc:
@@ -90,13 +92,6 @@ async def download_viewer_file(*, thread_id: str, path: str, current_user, db) -
         raise ContentTooLargeError("文件超过下载大小限制") from exc
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         raise ResourceNotFoundError("文件不存在") from exc
-    file_name = PurePosixPath(path).name or "download"
-    return PreparedFile(
-        temp_path,
-        media_type=detect_media_type(file_name),
-        filename=file_name,
-        explicit_disposition=True,
-    )
 
 
 async def delete_viewer_file(*, thread_id: str, path: str, current_user, db) -> dict:
@@ -210,18 +205,3 @@ async def _list_directory(access: AuthorizedWorkdir, scope: str) -> list[dict]:
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         raise ResourceNotFoundError("目录不存在") from exc
     return sort_file_entries(_entry(access, scope, item) for item in items)
-
-
-async def _download_to_temp(workdir: Workdir, path: str, max_bytes: int) -> str:
-    """把 Workdir 文件限量复制到临时文件，失败时负责清理临时文件。"""
-    descriptor, temp_path = tempfile.mkstemp(prefix="yuxi-viewer-", suffix=PurePosixPath(path).suffix)
-    os.close(descriptor)
-    try:
-        await await_io(asyncio.to_thread(workdir.copy_file_to_path, path, temp_path, max_bytes))
-    except BaseException:
-        try:
-            os.unlink(temp_path)
-        except FileNotFoundError:
-            pass
-        raise
-    return temp_path

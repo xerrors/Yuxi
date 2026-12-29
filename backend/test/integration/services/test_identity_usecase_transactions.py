@@ -114,7 +114,7 @@ async def test_http_key_replay_permissions_and_tombstone(scenario):
     assert changed.status_code == 409
     denied = await http.put(f"/api/user/apikey/{key_id}", headers=scenario["manager"], json={"name": "stolen"})
     assert denied.status_code == 403
-    invalid = await http.put(f"/api/user/apikey/{key_id}", headers=scenario["member"], json={"access_level": "agents"})
+    invalid = await http.put(f"/api/user/apikey/{key_id}", headers=scenario["member"], json={"access_level": "unknown"})
     assert invalid.status_code == 422
     valid = await http.put(f"/api/user/apikey/{key_id}", headers=scenario["member"], json={"name": "renamed"})
     assert valid.status_code == 200 and valid.json()["api_key"]["name"] == "renamed"
@@ -149,6 +149,41 @@ async def test_http_cli_exchange_replays_and_rejects_revocation(scenario):
     assert (await http.delete(f"/api/user/apikey/{data['api_key']['id']}", headers=scenario["member"])).status_code == 200
     retry = await http.post("/api/auth/cli/sessions/token", json={"device_code": session["device_code"]})
     assert retry.status_code == 409 and retry.json()["detail"]["error"] == "api_key_revoked"
+
+
+async def test_new_member_joins_the_default_department_after_rename(scenario):
+    """部门改名后，复用旧名称的部门不能接收新成员。"""
+    http, headers = scenario["http"], scenario["admin"]
+    changed = await http.put("/api/departments/1", headers=headers, json={"name": "总部"})
+    assert changed.status_code == 200
+    renamed = await http.put(f"/api/departments/{scenario['ids'][3]}", headers=headers, json={"name": "默认部门"})
+    assert renamed.status_code == 200
+    created = await http.post("/api/auth/users", headers=headers, json={"username": "New_member", "password": "FixturePassword123!"})
+    assert created.status_code == 200
+    async with scenario["db"]() as db:
+        assert (await db.get(User, created.json()["id"])).department_id == 1
+
+
+async def test_missing_default_department_does_not_create_unassigned_members(scenario):
+    """旧库缺少一号部门时，先拒绝开户，恢复默认部门名称后再接收新成员。"""
+    http, headers = scenario["http"], scenario["admin"]
+    other_id = scenario["ids"][3]
+    async with scenario["db"].begin() as db:
+        await db.execute(text("UPDATE users SET department_id = :target WHERE department_id = 1"), {"target": other_id})
+        await db.execute(text("DELETE FROM departments WHERE id = 1"))
+
+    payload = {"username": "Legacy_member", "password": "FixturePassword123!"}
+    refused = await http.post("/api/auth/users", headers=headers, json=payload)
+    assert refused.status_code == 400
+    async with scenario["db"]() as db:
+        assert await db.scalar(select(User.id).where(User.username == payload["username"])) is None
+
+    renamed = await http.put(f"/api/departments/{other_id}", headers=headers, json={"name": "默认部门"})
+    assert renamed.status_code == 200
+    created = await http.post("/api/auth/users", headers=headers, json=payload)
+    assert created.status_code == 200
+    async with scenario["db"]() as db:
+        assert (await db.get(User, created.json()["id"])).department_id == other_id
 
 
 async def test_http_user_department_and_config_changes(scenario):
@@ -317,7 +352,7 @@ async def test_repositories_do_not_commit_callers_transaction(scenario, operatio
         elif operation == "config":
             await upsert_user_config(db, uid="member", enable_memory=False)
         else:
-            await DepartmentRepository(db).update(scenario["ids"][3], {"name": "must rollback"})
+            await DepartmentRepository(db).delete_and_migrate_users(scenario["ids"][3], default_id=1)
         await db.rollback()
     async with scenario["db"]() as db:
         key = await db.get(APIKey, key_id)

@@ -6,7 +6,6 @@ import os
 from dataclasses import dataclass
 from datetime import timedelta
 from io import BytesIO
-from typing import Any
 from urllib.parse import quote, urlsplit
 
 from urllib3 import BaseHTTPResponse
@@ -295,23 +294,6 @@ class MinIOClient:
 
         await asyncio.to_thread(_delete_objects)
         return deleted_count
-
-    async def alist_object_metadata(self, bucket_name: str, prefix: str) -> list[dict[str, Any]]:
-        """在线程池中列出过期清理所需的对象元数据。"""
-
-        def list_metadata() -> list[dict[str, Any]]:
-            try:
-                return [
-                    {
-                        "object_name": str(item.object_name),
-                        "last_modified": item.last_modified,
-                    }
-                    for item in self.client.list_objects(bucket_name, prefix=prefix, recursive=True)
-                ]
-            except S3Error as exc:
-                raise StorageError(f"列出对象前缀失败: {bucket_name}/{prefix}: {exc}") from exc
-
-        return await asyncio.to_thread(list_metadata)
 
     def stat_file(self, bucket_name: str, object_name: str) -> int | None:
         """返回对象字节数，对象不存在时返回 None。"""

@@ -8,10 +8,8 @@ import textwrap
 import pytest
 from sqlalchemy import insert, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.support.postgres_schema import create_isolated_manager as _create_isolated_manager
-from test.integration.support.postgres_schema import drop_isolated_schema as _drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, ensure_business_schema
 from yuxi.modules.knowledge.models import KnowledgeChunk, KnowledgeGraphEntity, KnowledgeGraphTriple
 
@@ -20,15 +18,15 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semantics():
     """单 ID 都合法仍不能跨 KB 或 Dataset 归属。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_relations")
-    try:
+    async with isolated_schema("pytest_relations") as (_, engine, manager):
         await create_knowledge_tables(manager)
         async with engine.begin() as conn:
             for sql in (
                 "INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES ('a','A','milvus'),('b','B','milvus')",
                 "INSERT INTO knowledge_files (file_id,kb_id,filename) VALUES ('fa','a','a'),('fb','b','b'),('folder','a','folder')",
                 "INSERT INTO evaluation_datasets (dataset_id,kb_id,name) VALUES ('da','a','A'),('db','b','B'),('da2','a','A2')",
-                "INSERT INTO evaluation_dataset_items (item_id,dataset_id,kb_id,item_index,query_text) VALUES ('ia','da','a',0,'a'),('ib','db','b',0,'b'),('ia2','da2','a',0,'a2')",
+                "INSERT INTO evaluation_dataset_items (item_id,dataset_id,kb_id,item_index,query_text) "
+                "VALUES ('ia','da','a',0,'a'),('ib','db','b',0,'b'),('ia2','da2','a',0,'a2')",
                 "INSERT INTO evaluation_runs (run_id,kb_id,dataset_id,name) VALUES ('ra','a','da','run')",
             ):
                 await conn.execute(text(sql))
@@ -40,11 +38,13 @@ async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semant
             ),
             (
                 "fk_evaluation_run_items_run_dataset",
-                "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) VALUES ('ra','db','ib',0,'bad')",
+                "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) "
+                "VALUES ('ra','db','ib',0,'bad')",
             ),
             (
                 "fk_evaluation_run_items_item_dataset",
-                "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) VALUES ('ra','da','ia2',0,'bad')",
+                "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) "
+                "VALUES ('ra','da','ia2',0,'bad')",
             ),
             (
                 "fk_evaluation_run_items_item_dataset",
@@ -60,7 +60,8 @@ async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semant
             await conn.execute(text("DELETE FROM knowledge_files WHERE file_id='folder'"))
             await conn.execute(
                 text(
-                    "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) VALUES ('ra','da','ia',0,'snapshot')"
+                    "INSERT INTO evaluation_run_items (run_id,dataset_id,dataset_item_id,item_index,query_text) "
+                    "VALUES ('ra','da','ia',0,'snapshot')"
                 )
             )
             await conn.execute(text("DELETE FROM evaluation_datasets WHERE dataset_id='da'"))
@@ -68,7 +69,8 @@ async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semant
             assert (
                 await conn.scalar(
                     text(
-                        "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='knowledge_files' AND column_name='active_version_id'"
+                        "SELECT count(*) FROM information_schema.columns "
+                        "WHERE table_schema=current_schema() AND table_name='knowledge_files' AND column_name='active_version_id'"
                     )
                 )
                 == 0
@@ -76,7 +78,8 @@ async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semant
             assert (
                 await conn.scalar(
                     text(
-                        "SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='knowledge_file_versions'"
+                        "SELECT count(*) FROM information_schema.tables "
+                        "WHERE table_schema=current_schema() AND table_name='knowledge_file_versions'"
                     )
                 )
                 == 0
@@ -87,23 +90,25 @@ async def test_knowledge_relationships_reject_cross_scope_and_keep_delete_semant
                 await conn.execute(text("SELECT dataset_id,dataset_item_id,query_text FROM evaluation_run_items WHERE run_id='ra'"))
             ).one()
             assert tuple(row) == (None, None, "snapshot")
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_unselected_message_and_run_thread_must_match_execution_scope():
     """不被结果指针选择的审计消息也必须属于相同 Thread/Turn/Run。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_message_scope")
-    try:
+    async with isolated_schema("pytest_message_scope") as (_, engine, manager):
         await create_business_tables(manager)
         await ensure_business_schema(manager)
         async with engine.begin() as conn:
             for sql in (
                 "INSERT INTO users (uid,username,password_hash,role,is_deleted,login_failed_count) VALUES ('u','u','fixture','user',0,0)",
-                "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) VALUES ('p','u','implicit','projects/p','managed')",
-                "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) VALUES ('ta','ta','u','main','p','active',false),('tb','tb','u','main','p','active',false)",
+                "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) "
+                "VALUES ('p','u','implicit','projects/p','managed')",
+                "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) "
+                "VALUES ('ta','ta','u','main','p','active',false),('tb','tb','u','main','p','active',false)",
                 "INSERT INTO agent_turns (id,thread_id,uid,status,created_at) VALUES ('turn','ta','u','running',CURRENT_TIMESTAMP)",
-                "INSERT INTO agent_runs (id,thread_id,runtime_scope_id,turn_id,session_record_id,agent_slug,uid,status,source,channel,run_type,origin_metadata,input_payload,token_usage,runtime_cleanup_pending) SELECT 'run','ta','ta','turn',id,'main','u','pending','chat','web','chat','{}','{}','{}',false FROM sessions WHERE thread_id='ta'",
+                "INSERT INTO agent_runs (id,thread_id,runtime_scope_id,turn_id,session_record_id,agent_slug,uid,status,source,"
+                "channel,run_type,origin_metadata,input_payload,token_usage,runtime_cleanup_pending) "
+                "SELECT 'run','ta','ta','turn',id,'main','u','pending','chat','web','chat','{}','{}','{}',false FROM sessions "
+                "WHERE thread_id='ta'",
             ):
                 await conn.execute(text(sql))
         with pytest.raises(IntegrityError, match="fk_messages_run_turn_session"):
@@ -122,23 +127,27 @@ async def test_unselected_message_and_run_thread_must_match_execution_scope():
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT count(*) FROM messages")) == 0
             assert await conn.scalar(text("SELECT thread_id FROM agent_runs WHERE id='run'")) == "ta"
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_input_consumption_and_receipt_references_stay_in_owning_thread():
     """合法单 ID 不能把 Input 消费或接收回执连接到其他 Thread。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_input_scope")
-    try:
+    async with isolated_schema("pytest_input_scope") as (_, engine, manager):
         await create_business_tables(manager)
         await ensure_business_schema(manager)
         async with engine.begin() as conn:
             for sql in (
                 "INSERT INTO users (uid,username,password_hash,role,is_deleted,login_failed_count) VALUES ('u','u','fixture','user',0,0)",
-                "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) VALUES ('p','u','implicit','projects/p','managed')",
-                "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) VALUES ('ta','ta','u','main','p','active',false),('tb','tb','u','main','p','active',false)",
-                "INSERT INTO agent_turns (id,thread_id,uid,status,created_at) VALUES ('turn-a','ta','u','completed',now()),('turn-b','tb','u','completed',now()),('turn-a2','ta','u','completed',now())",
-                "INSERT INTO agent_runs (id,thread_id,runtime_scope_id,turn_id,session_record_id,agent_slug,uid,status,source,channel,run_type,origin_metadata,input_payload,token_usage,runtime_cleanup_pending) SELECT 'run-a','ta','ta','turn-a',id,'main','u','completed','chat','web','chat','{}','{}','{}',false FROM sessions WHERE thread_id='ta'",
+                "INSERT INTO projects (id,uid,selection_status,workdir_path,directory_mode) "
+                "VALUES ('p','u','implicit','projects/p','managed')",
+                "INSERT INTO sessions (thread_id,tree_root_thread_id,uid,agent_id,project_id,status,is_pinned) "
+                "VALUES ('ta','ta','u','main','p','active',false),('tb','tb','u','main','p','active',false)",
+                "INSERT INTO agent_turns (id,thread_id,uid,status,created_at) "
+                "VALUES ('turn-a','ta','u','completed',now()),('turn-b','tb','u','completed',now()),('turn-a2','ta','u','completed',"
+                "now())",
+                "INSERT INTO agent_runs (id,thread_id,runtime_scope_id,turn_id,session_record_id,agent_slug,uid,status,source,"
+                "channel,run_type,origin_metadata,input_payload,token_usage,runtime_cleanup_pending) "
+                "SELECT 'run-a','ta','ta','turn-a',id,'main','u','completed','chat','web','chat','{}','{}','{}',false FROM sessions "
+                "WHERE thread_id='ta'",
                 "INSERT INTO agent_inputs (id,thread_id,uid,agent_slug,kind,status,messages,input_payload,source,channel,"
                 "origin_metadata,created_at,attachment_file_ids) VALUES "
                 "('input-a','ta','u','main','follow_up','pending','[]','{}','chat','web','{}',now(),'[]'),"
@@ -152,19 +161,23 @@ async def test_input_consumption_and_receipt_references_stay_in_owning_thread():
             ),
             (
                 "fk_agent_input_receipts_input_thread",
-                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,input_id,created_at) VALUES ('bad','bad','u','ta','input','fixture','input-b',now())",
+                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,input_id,created_at) "
+                "VALUES ('bad','bad','u','ta','input','fixture','input-b',now())",
             ),
             (
                 "fk_agent_input_receipts_turn_thread",
-                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,turn_id,created_at) VALUES ('bad','bad','u','ta','cancel','fixture','turn-b',now())",
+                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,turn_id,created_at) "
+                "VALUES ('bad','bad','u','ta','cancel','fixture','turn-b',now())",
             ),
             (
                 "fk_agent_input_receipts_run_turn",
-                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,turn_id,run_id,created_at) VALUES ('bad','bad','u','ta','cancel','fixture','turn-a2','run-a',now())",
+                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,turn_id,run_id,"
+                "created_at) VALUES ('bad','bad','u','ta','cancel','fixture','turn-a2','run-a',now())",
             ),
             (
                 "ck_agent_input_receipts_run_turn",
-                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,run_id,created_at) VALUES ('bad','bad','u','tb','cancel','fixture','run-a',now())",
+                "INSERT INTO agent_input_receipts (id,idempotency_key,uid,thread_id,event_type,intent_hash,run_id,created_at) "
+                "VALUES ('bad','bad','u','tb','cancel','fixture','run-a',now())",
             ),
             (
                 "ck_agent_input_receipts_target",
@@ -179,7 +192,8 @@ async def test_input_consumption_and_receipt_references_stay_in_owning_thread():
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "UPDATE agent_inputs SET status='consumed',turn_id='turn-a',consumed_run_id='run-a',consumed_at=now() WHERE id='input-a'"
+                    "UPDATE agent_inputs SET status='consumed',turn_id='turn-a',consumed_run_id='run-a',consumed_at=now() "
+                    "WHERE id='input-a'"
                 )
             )
             await conn.execute(
@@ -211,14 +225,11 @@ async def test_input_consumption_and_receipt_references_stay_in_owning_thread():
                 "turn-a",
                 "run-a",
             )
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_graph_mentions_reject_wrong_file_inside_same_knowledge_base():
     """实体和三元组来源必须指向 Chunk 所属文件，删除只级联该文件。"""
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_mention_file")
-    try:
+    async with isolated_schema("pytest_mention_file") as (_, engine, manager):
         await create_knowledge_tables(manager)
         async with engine.begin() as conn:
             await conn.execute(text("INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES ('k','K','milvus')"))
@@ -260,8 +271,6 @@ async def test_graph_mentions_reject_wrong_file_inside_same_knowledge_base():
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT count(*) FROM knowledge_graph_entity_mentions")) == 0
             assert await conn.scalar(text("SELECT count(*) FROM knowledge_graph_triple_mentions")) == 0
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_killed_fresh_initializer_is_recoverable_without_adopting_old_data(monkeypatch):
@@ -273,21 +282,23 @@ async def test_killed_fresh_initializer_is_recoverable_without_adopting_old_data
         KNOWLEDGE_SCHEMA_VERSION,
     )
 
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_killed_initializer")
-    code = textwrap.dedent("""
+    async with isolated_schema("pytest_killed_initializer") as (schema, engine, manager):
+        code = textwrap.dedent("""
         import asyncio, os
         from sqlalchemy.ext.asyncio import create_async_engine
         from yuxi.infrastructure.postgres.manager import PostgresManager
         from yuxi.migrations import main
         manager = PostgresManager()
-        manager.async_engine = create_async_engine(os.environ['POSTGRES_URL'], connect_args={'server_settings': {'search_path': os.environ['INITIALIZER_TEST_SCHEMA']}})
+        manager.async_engine = create_async_engine(
+            os.environ['POSTGRES_URL'],
+            connect_args={'server_settings': {'search_path': os.environ['INITIALIZER_TEST_SCHEMA']}},
+        )
         manager._initialized = True
         async def stop_after_tables(manager):
             os._exit(23)
         main.setup_langgraph_checkpointer = stop_after_tables
         asyncio.run(main.initialize_schema(manager))
     """)
-    try:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",
@@ -296,12 +307,20 @@ async def test_killed_fresh_initializer_is_recoverable_without_adopting_old_data
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, error = await asyncio.wait_for(process.communicate(), timeout=30)
+        try:
+            _, error = await asyncio.wait_for(process.communicate(), timeout=30)
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                # 读完 stderr 并回收子进程，再由外层删除它正在使用的 Schema。
+                await process.communicate()
         assert process.returncode == 23, error.decode()
         assert await get_schema_versions(manager) == {"initializing": 1}
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT to_regclass('agent_runs') IS NOT NULL"))
-        manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
 
         async def checkpoint_setup(manager):
             """本例只验证初始化进程恢复；checkpoint 装配由真实 E2E 覆盖。"""
@@ -312,8 +331,6 @@ async def test_killed_fresh_initializer_is_recoverable_without_adopting_old_data
             "business": BUSINESS_SCHEMA_VERSION,
             "knowledge": KNOWLEDGE_SCHEMA_VERSION,
         }
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_persisted_timestamps_keep_the_same_instant_across_session_timezones():
@@ -322,9 +339,8 @@ async def test_persisted_timestamps_keep_the_same_instant_across_session_timezon
 
     from yuxi.modules.identity.models import User
 
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_utc")
-    instant = datetime(2026, 10, 4, 10, 30, tzinfo=timezone(timedelta(hours=8)))
-    try:
+    async with isolated_schema("pytest_utc") as (_, engine, manager):
+        instant = datetime(2026, 10, 4, 10, 30, tzinfo=timezone(timedelta(hours=8)))
         await create_business_tables(manager)
         await create_knowledge_tables(manager)
         async with engine.begin() as conn:
@@ -349,8 +365,6 @@ async def test_persisted_timestamps_keep_the_same_instant_across_session_timezon
             assert await conn.scalar(text("SELECT EXTRACT(EPOCH FROM last_login) FROM users WHERE uid='utc-user'")) == instant.timestamp()
             created = await conn.scalar(select(User.created_at).where(User.uid == "utc-user"))
             assert created.tzinfo is not None
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)
 
 
 async def test_job_and_cleanup_intent_reject_unknown_states():
@@ -358,12 +372,11 @@ async def test_job_and_cleanup_intent_reject_unknown_states():
     from yuxi.modules.knowledge.models import KnowledgeProjectionOutbox
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
 
-    schema, admin, engine, manager = await _create_isolated_manager("pytest_states")
-    job = insert(BackgroundJobRecord).values(id="job", name="fixture", type="fixture")
-    cleanup = insert(KnowledgeProjectionOutbox).values(
-        event_key="cleanup", kb_id="kb", aggregate_id="file", generation=1, operation="generation_cleanup"
-    )
-    try:
+    async with isolated_schema("pytest_states") as (_, engine, manager):
+        job = insert(BackgroundJobRecord).values(id="job", name="fixture", type="fixture")
+        cleanup = insert(KnowledgeProjectionOutbox).values(
+            event_key="cleanup", kb_id="kb", aggregate_id="file", generation=1, operation="generation_cleanup"
+        )
         await create_business_tables(manager)
         await create_knowledge_tables(manager)
         for constraint, statement in (
@@ -379,5 +392,3 @@ async def test_job_and_cleanup_intent_reject_unknown_states():
         async with engine.connect() as conn:
             assert await conn.scalar(select(BackgroundJobRecord.status)) == "pending"
             assert await conn.scalar(select(KnowledgeProjectionOutbox.status)) == "pending"
-    finally:
-        await _drop_isolated_schema(schema, admin, engine)

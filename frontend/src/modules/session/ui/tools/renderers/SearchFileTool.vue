@@ -11,42 +11,45 @@
     </template>
 
     <template #result="{ resultContent }">
-      <div v-if="isError(resultContent)" class="plain-result">
-        {{ stringifyResult(resultContent) }}
-      </div>
+      <ToolResultContent v-if="!files" :content="resultContent" />
       <div v-else class="search-file-result">
         <div class="result-count">
-          共 {{ resultData(resultContent).total }} 个文件<span
-            v-if="resultData(resultContent).has_more"
+          共 {{ result.total ?? files.length }} 个文件<span
+            v-if="result.has_more"
             class="more-hint"
-            >（仅展示前 {{ resultData(resultContent).files.length }} 个）</span
+            >（仅展示前 {{ files.length }} 个）</span
           >
         </div>
-        <div v-if="resultData(resultContent).files.length" class="file-list">
-          <div
-            v-for="file in resultData(resultContent).files"
-            :key="file.file_id"
+        <div v-if="files.length" class="file-list">
+          <button
+            v-for="file in files"
+            :key="`${file.kb_id}:${file.file_id}`"
+            type="button"
             class="file-item"
-            @click="openFileDetail(file)"
+            :disabled="!canReadDocument(file)"
+            @click="openDocument(file)"
           >
             <FileText class="file-icon" :size="12" />
-            <span class="file-name" :title="file.filename">{{ file.filename }}</span>
-          </div>
+            <span class="file-name" :title="file.title">{{ file.title }}</span>
+            <span v-if="!canReadDocument(file)" class="unavailable">原文不可读</span>
+          </button>
         </div>
         <div v-else class="empty-result">未找到匹配的文件</div>
       </div>
-      <FileDetailModal v-model:open="modalOpen" :kb-id="selectedKbId" :file-id="selectedFileId" />
+      <KbDocumentModal v-if="selectedDocument" v-model:open="modalOpen" :document="selectedDocument" />
     </template>
   </BaseToolCall>
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { FileText } from '@lucide/vue'
 import BaseToolCall from '../BaseToolCall.vue'
-import FileDetailModal from '@/modules/knowledge/ui/FileDetailModal.vue'
+import ToolResultContent from '../ToolResultContent.vue'
+import { useKnowledgeBaseStore } from '@/modules/knowledge'
+import KbDocumentModal from '@/modules/knowledge/ui/KbDocumentModal.vue'
 import { parseToolCallArgs } from '../toolRegistry'
-import { unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
+import { getToolCallResultContent, unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
 
 const props = defineProps({
   toolCall: {
@@ -61,35 +64,34 @@ const kbNameLabel = computed(() => args.value.kb_name || '')
 const queryLabel = computed(() => args.value.query || '')
 
 const modalOpen = ref(false)
-const selectedKbId = ref('')
-const selectedFileId = ref('')
+const selectedDocument = ref(null)
+const knowledgeBaseStore = useKnowledgeBaseStore()
+const knowledgeEnabled = inject('knowledgeEnabled', ref(true))
 
-const openFileDetail = (file) => {
-  selectedKbId.value = file.kb_id || args.value.kb_id || ''
-  selectedFileId.value = file.file_id || ''
-  modalOpen.value = Boolean(selectedKbId.value && selectedFileId.value)
-}
+const result = computed(() => unwrapToolResultContent(getToolCallResultContent(props.toolCall)))
+const files = computed(() => {
+  const hits = result.value?.files
+  if (!Array.isArray(hits) || hits.some((file) => typeof file?.filename !== 'string')) return null
+  return hits.map((file) => {
+    const kb_id = file.kb_id || args.value.kb_id
+    return {
+      kb_id,
+      file_id: file.file_id,
+      title: file.filename,
+      ...knowledgeBaseStore.getDocumentCapabilities({ ...file, kb_id })
+    }
+  })
+})
 
-const parseResult = (content) => {
-  // MCP 信封先解包；解不开的内嵌文本保持字符串以便错误分支展示提示。
-  return unwrapToolResultContent(content)
-}
+// 等待部署开关确认。目录尚未加载时，允许发起只读请求，由服务端核对当前权限。
+const canReadDocument = (file) => Boolean(
+  knowledgeEnabled.value === true && file.kb_id && file.file_id && file.supports_document_read !== false
+)
 
-// 工具在缺少参数 / 知识库不可见等情况下返回字符串提示，其余返回结构化对象。
-const isError = (content) => typeof parseResult(content) !== 'object'
-
-const resultData = (content) => {
-  const data = parseResult(content)
-  return {
-    files: Array.isArray(data?.files) ? data.files : [],
-    total: data?.total ?? 0,
-    has_more: Boolean(data?.has_more)
-  }
-}
-
-const stringifyResult = (content) => {
-  const result = parseResult(content)
-  return typeof result === 'string' ? result : JSON.stringify(result, null, 2)
+const openDocument = (file) => {
+  if (!canReadDocument(file)) return
+  selectedDocument.value = file
+  modalOpen.value = true
 }
 </script>
 
@@ -120,13 +122,25 @@ const stringifyResult = (content) => {
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
+    border: 0;
+    text-align: left;
     background: var(--gray-10);
     border-radius: 4px;
     cursor: pointer;
     transition: background 0.15s;
 
-    &:hover {
+    &:enabled:hover {
       background: var(--gray-50);
+    }
+
+    &:disabled {
+      cursor: default;
+    }
+
+    .unavailable {
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--gray-600);
     }
 
     .file-icon {
@@ -148,15 +162,5 @@ const stringifyResult = (content) => {
     color: var(--gray-600);
     padding: 4px 0;
   }
-}
-
-.plain-result {
-  border: 1px solid var(--gray-150);
-  border-radius: 8px;
-  padding: 10px 12px;
-  color: var(--gray-700);
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 </style>

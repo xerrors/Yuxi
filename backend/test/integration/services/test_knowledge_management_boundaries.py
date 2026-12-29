@@ -2,16 +2,15 @@
 
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test.integration.support.module_audit import serve_http
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.api.dependencies.auth import get_admin_user, get_required_user
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.knowledge import management as router
@@ -21,6 +20,7 @@ from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables
 from yuxi.modules.identity.models import User
 from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeFile, KnowledgeProjectionOutbox
+from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.modules.knowledge.services import statistics
 from yuxi.shared.errors import DomainError
@@ -31,47 +31,46 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 @pytest_asyncio.fixture
 async def management_http(monkeypatch):
     """身份由 fixture 提供，权限、类型、事务与 HTTP 响应均走真实实现。"""
-    schema, admin, engine, manager = await create_isolated_manager("pytest_kb_management")
-    await create_knowledge_tables(manager)
-    await create_business_tables(manager)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with isolated_schema("pytest_kb_management") as (schema, _, manager):
+        await create_knowledge_tables(manager)
+        await create_business_tables(manager)
+        sessions = manager.AsyncSession
 
-    @asynccontextmanager
-    async def transaction():
-        """保留生产 repository 的提交边界。"""
-        async with sessions() as session, session.begin():
-            yield session
+        @asynccontextmanager
+        async def transaction():
+            """保留生产 repository 的提交边界。"""
+            async with sessions() as session, session.begin():
+                yield session
 
-    monkeypatch.setattr(pg_manager, "get_async_session_context", transaction)
-    user = User(uid="owner", username="owner", password_hash="fixture", role="admin")
-    async with sessions.begin() as session:
-        session.add(user)
-        session.add(User(uid="reader", username="reader", password_hash="fixture", role="admin"))
-        session.add(
-            KnowledgeBase(
-                kb_id=schema,
-                name="Original",
-                kb_type="milvus",
-                created_by="owner",
-                share_config={
-                    "version": 2,
-                    "read_scope": {"access_level": "global", "department_ids": [], "user_uids": []},
-                    "manage_scope": None,
-                },
+        monkeypatch.setattr(pg_manager, "get_async_session_context", transaction)
+        user = User(uid="owner", username="owner", password_hash="fixture", role="admin")
+        async with sessions.begin() as session:
+            session.add(user)
+            session.add(User(uid="reader", username="reader", password_hash="fixture", role="admin"))
+            session.add(
+                KnowledgeBase(
+                    kb_id=schema,
+                    name="Original",
+                    kb_type="milvus",
+                    created_by="owner",
+                    share_config={
+                        "version": 2,
+                        "read_scope": {"access_level": "global", "department_ids": [], "user_uids": []},
+                        "manage_scope": None,
+                    },
+                )
             )
-        )
-    app = FastAPI()
-    app.include_router(router.knowledge, prefix="/api")
-    app.include_router(workspace_knowledge, prefix="/api")
-    app.add_exception_handler(DomainError, domain_error_handler)
-    app.dependency_overrides[get_admin_user] = lambda: user
-    app.dependency_overrides[get_required_user] = lambda: user
-    try:
-        async with serve_http(app) as client:
-            yield client, sessions, user, schema
-    finally:
-        await close_async_redis_client()
-        await drop_isolated_schema(schema, admin, engine)
+        app = FastAPI()
+        app.include_router(router.knowledge, prefix="/api")
+        app.include_router(workspace_knowledge, prefix="/api")
+        app.add_exception_handler(DomainError, domain_error_handler)
+        app.dependency_overrides[get_admin_user] = lambda: user
+        app.dependency_overrides[get_required_user] = lambda: user
+        try:
+            async with serve_http(app) as client:
+                yield client, sessions, user, schema
+        finally:
+            await close_async_redis_client()
 
 
 async def test_management_metadata_create_update_visible_list_and_delete(management_http, monkeypatch):
@@ -125,6 +124,32 @@ async def test_management_metadata_create_update_visible_list_and_delete(managem
         assert len(events) == 1 and events[0].operation == "knowledge_base_deleted" and events[0].status == "pending"
 
 
+async def test_deleted_owner_loses_knowledge_access_after_authentication(management_http):
+    """入口取到身份后发生注销，列表复查和工作区文件入口都不能沿用原权限。"""
+    client, sessions, user, kb_id = management_http
+    async with sessions.begin() as session:
+        (await session.get(User, user.id)).is_deleted = 1
+
+    listed = await client.get("/api/knowledge/knowledge-bases")
+    assert listed.status_code == 200
+    assert listed.json()["knowledge_bases"] == []
+
+    for action in ("tree", "file", "download"):
+        response = await client.get(f"/api/workspace/knowledge/{action}", params={"kb_id": kb_id, "file_id": "unknown"})
+        assert response.status_code == 403
+
+
+async def test_missing_workspace_library_stays_hidden_from_non_owners(management_http):
+    """普通用户不能用缺失资源的响应探测库名，超级管理员可以识别不存在的库。"""
+    client, sessions, user, _ = management_http
+    for role, expected in (("admin", 403), ("superadmin", 404)):
+        async with sessions.begin() as session:
+            (await session.get(User, user.id)).role = role
+        for action in ("tree", "file", "download"):
+            response = await client.get(f"/api/workspace/knowledge/{action}", params={"kb_id": "missing", "file_id": "unknown"})
+            assert response.status_code == expected
+
+
 async def test_directory_list_search_and_cross_library_rejection(management_http):
     """目录身份在改名移动后稳定；分页、搜索和跨库拒绝可由真实行独立确认。"""
     client, sessions, user, kb_id = management_http
@@ -134,16 +159,27 @@ async def test_directory_list_search_and_cross_library_rejection(management_http
     folder = created.json()["file_id"]
     renamed = await client.put(base + f"/folders/{folder}/rename", json={"folder_name": "资料"})
     assert renamed.status_code == 200 and renamed.json()["file_id"] == folder
-    repo = KnowledgeFileRepository()
-    await repo.upsert("report", {"kb_id": kb_id, "filename": "Report.md", "status": "indexed", "created_by": "owner"})
-    await repo.upsert("draft", {"kb_id": kb_id, "filename": "Draft.md", "status": "uploaded", "created_by": "owner"})
+    async with sessions.begin() as session:
+        session.add(KnowledgeFile(file_id="report", kb_id=kb_id, filename="Report.md", status="indexed", created_by="owner"))
+        session.add(KnowledgeFile(file_id="draft", kb_id=kb_id, filename="Draft.md", status="uploaded", created_by="owner"))
     moved = await client.put(base + "/documents/report/move", json={"new_parent_id": folder})
     assert moved.status_code == 200 and moved.json()["parent_id"] == folder
-    listed = await client.get(base + "/documents", params={"parent_id": folder, "status": "indexed", "page_size": 1})
+    with (
+        patch.object(KnowledgeFileRepository, "get_kb_file_stats", wraps=KnowledgeFileRepository().get_kb_file_stats) as stats,
+        patch.object(KnowledgeBaseRepository, "get_by_kb_id", wraps=KnowledgeBaseRepository().get_by_kb_id) as library,
+    ):
+        listed = await client.get(base + "/documents", params={"parent_id": folder, "status": "indexed", "page_size": 1})
+        library.assert_awaited_once_with(kb_id)
+        library.reset_mock()
+        found = await client.get(base + "/documents/search", params={"query": " REPORT "})
+        library.assert_awaited_once_with(kb_id)
+    # 只有列表返回全库统计。鉴权、能力检查和搜索不应各自扫描文件表。
+    stats.assert_awaited_once_with(kb_id)
     assert listed.status_code == 200, listed.text
+    assert listed.json()["stats"]["file_count"] == 2
+    assert listed.json()["stats"]["pending_parse_count"] == 1
     assert [item["file_id"] for item in listed.json()["items"]] == ["report"]
     assert listed.json()["total"] == 1 and not listed.json()["has_more"]
-    found = await client.get(base + "/documents/search", params={"query": " REPORT "})
     assert found.status_code == 200, found.text
     assert [(item["file_id"], item["parent_id"]) for item in found.json()["files"]] == [("report", folder)]
     async with sessions.begin() as session:
@@ -169,6 +205,24 @@ async def test_directory_list_search_and_cross_library_rejection(management_http
         )
         kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
         assert kb.additional_params["stats"]["folder_count"] == 1
+
+
+async def test_document_reads_recheck_sharing_before_disclosing_capabilities(management_http):
+    """撤权后立即拒绝读者，只有获授权者能看到不支持文档的原因。"""
+    client, sessions, user, kb_id = management_http
+    url = f"/api/knowledge/knowledge-bases/{kb_id}/documents"
+    user.uid = "reader"
+    assert (await client.get(url)).status_code == 200
+    async with sessions.begin() as db:
+        kb = await db.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
+        kb.share_config = {"version": 2, "read_scope": None, "manage_scope": None}
+        kb.kb_type = "dify"
+    assert (await client.get(url)).status_code == 403
+    user.uid = "owner"
+    assert (await client.get(url, params={"page": 0})).status_code == 422
+    assert (await client.get(url + "/exists")).status_code == 422
+    unsupported = await client.get(url)
+    assert unsupported.status_code == 400 and "不支持文档查看" in unsupported.json()["detail"]
 
 
 @pytest.mark.parametrize("rejection", ["permission", "read_only", "stats_failure"])
@@ -206,3 +260,7 @@ async def test_workspace_download_keeps_read_only_type_boundary(management_http,
     response = await client.get("/api/workspace/knowledge/download", params={"kb_id": kb_id, "file_id": "remote-document"})
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == "Original 只支持检索，不支持文件下载"
+    for action in ("tree", "file"):
+        response = await client.get(f"/api/workspace/knowledge/{action}", params={"kb_id": kb_id, "file_id": "remote-document"})
+        assert response.status_code == 501
+        assert response.json()["detail"] == "Original 不支持文件浏览"

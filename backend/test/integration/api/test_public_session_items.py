@@ -7,7 +7,7 @@ import uuid
 import asyncpg
 import pytest
 
-from test.integration.api.helpers import delete_created_threads
+from test.integration.api.helpers import delete_created_threads, pause_after_queueing
 from test.live_api_cleanup import make_test_session_title
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -379,7 +379,7 @@ async def test_items_page_bounds_database_rows_and_splits_one_message(test_clien
         await delete_created_threads(session_id)
 
 
-async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client, admin_headers, api_key_factory):
+async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client, admin_headers, api_key_factory, postgres_sessions):
     """相同原键找回同一排队 Input；其他 APP 和变更意图不能冒用回执。"""
     sessions, headers = [], []
     conn = await asyncpg.connect(os.environ["POSTGRES_URL"].replace("+asyncpg", ""))
@@ -403,7 +403,6 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
             assert created.status_code == 201, created.text
             sessions.append(created.json()["id"])
         session_id = sessions[0]
-        await conn.execute("UPDATE sessions SET queue_paused=true WHERE thread_id=$1", session_id)
         url = f"/api/v1/agents/sessions/{session_id}"
         body = {
             "events": [
@@ -415,7 +414,8 @@ async def test_receipt_recovery_is_scoped_and_preserves_queued_input(test_client
             ]
         }
         send_key = f"send-{original_key}"
-        accepted = await test_client.post(f"{url}/events", headers={**headers[0], "Idempotency-Key": send_key}, json=body)
+        async with pause_after_queueing(postgres_sessions, session_id):
+            accepted = await test_client.post(f"{url}/events", headers={**headers[0], "Idempotency-Key": send_key}, json=body)
         assert accepted.status_code == 202, accepted.text
         receipt = await test_client.get(f"{url}/receipt", headers=headers[0], params={"idempotency_key": send_key})
         assert receipt.status_code == 200 and receipt.json() == accepted.json()

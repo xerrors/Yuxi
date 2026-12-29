@@ -63,7 +63,6 @@ export const useChunkPresetOptions = () => {
   }
 
   return {
-    chunkPresetOptions,
     chunkPresetSelectOptions,
     chunkPresetLabelMap,
     chunkPresetLoading,

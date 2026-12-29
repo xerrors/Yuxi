@@ -16,8 +16,6 @@ from test.e2e.e2e_helpers import (
     wait_for_terminal_turn,
 )
 from test.support.permission_convergence import SHARED, create_agent
-from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.modules.workspace.runtime_paths import WORKSPACE_PATH
 from yuxi.modules.workspace.services.quota import scan_workspace_usage
@@ -25,6 +23,7 @@ from yuxi.modules.workspace.services.quota import scan_workspace_usage
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
 
 
+@pytest.mark.usefixtures("service_postgres")
 async def test_over_quota_allows_active_turn_and_defers_new_turns_in_order(actors, replay):
     """用量超额时阻止上传，新消息继续入队，已开始的 Turn 可完成审批。"""
     expected = os.getenv("E2E_WORKSPACE_QUOTA_BYTES")
@@ -239,17 +238,12 @@ async def test_over_quota_allows_active_turn_and_defers_new_turns_in_order(actor
 
 async def _scan_and_wait_for_usage(client, headers, usage_url, *, over_quota):
     """实际计量隔离卷并回读持久快照，避免等待完整巡检周期。"""
-    load_models()
-    pg_manager.initialize()
-    try:
-        async with asyncio.timeout(20):
-            while True:
-                await scan_workspace_usage()
-                response = await client.get(usage_url, headers=headers)
-                assert response.status_code == 200, response.text
-                usage = response.json()
-                if usage["measured_at"] and usage["over_quota"] == over_quota:
-                    return
-                await asyncio.sleep(0.1)
-    finally:
-        await pg_manager.close()
+    async with asyncio.timeout(20):
+        while True:
+            await scan_workspace_usage()
+            response = await client.get(usage_url, headers=headers)
+            assert response.status_code == 200, response.text
+            usage = response.json()
+            if usage["measured_at"] and usage["over_quota"] == over_quota:
+                return
+            await asyncio.sleep(0.1)

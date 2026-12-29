@@ -1,13 +1,14 @@
 <template>
-  <div class="kb-document-preview">
+  <ToolResultContent v-if="!preview" :content="content" />
+  <div v-else class="kb-document-preview">
     <div class="document-summary">
-      <div class="summary-main">{{ summaryText }}</div>
-      <div v-if="result?.file_id" class="summary-meta">file_id: {{ result.file_id }}</div>
+      <div class="summary-main">{{ preview.summary }}</div>
+      <div v-if="preview.fileId" class="summary-meta">file_id: {{ preview.fileId }}</div>
     </div>
 
-    <div v-if="documentWindows.length > 0" class="window-list">
+    <div v-if="preview.windows.length > 0" class="window-list">
       <div
-        v-for="(window, windowIndex) in documentWindows"
+        v-for="(window, windowIndex) in preview.windows"
         :key="windowKey(window, windowIndex)"
         class="window-card"
       >
@@ -32,35 +33,38 @@
 
 <script setup>
 import { computed } from 'vue'
+import { unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
+import ToolResultContent from '../ToolResultContent.vue'
 
 const props = defineProps({
-  result: {
-    type: Object,
-    required: true
-  },
+  content: { required: true },
   mode: {
     type: String,
     default: 'open'
   }
 })
 
-const documentWindows = computed(() => {
-  if (Array.isArray(props.result.windows)) return props.result.windows
-  if (props.result.content) return [props.result]
-  return []
-})
-
-const summaryText = computed(() => {
+const preview = computed(() => {
+  const result = unwrapToolResultContent(props.content)
   if (props.mode === 'find') {
-    const modeText = props.result.match_mode === 'regex' ? '正则' : '关键词'
-    return `${modeText}查找: ${props.result.total_matches || 0} 处匹配，${documentWindows.value.length} 个上下文窗口`
+    const windows = result?.windows
+    if (!Array.isArray(windows) || windows.some((item) => typeof item?.content !== 'string')) return null
+    const mode = result.match_mode === 'regex' ? '正则' : '关键词'
+    return {
+      fileId: result.file_id,
+      windows,
+      summary: `${mode}查找: ${result.total_matches || 0} 处匹配，${windows.length} 个上下文窗口`
+    }
   }
 
-  const startLine = props.result.start_line || 0
-  const endLine = props.result.end_line || 0
-  const totalLines = props.result.total_lines || 0
-  const moreText = props.result.has_more_after ? `，下一段 offset ${props.result.next_offset}` : ''
-  return `打开文档: 第 ${startLine}-${endLine} 行 / 共 ${totalLines} 行${moreText}`
+  if (typeof result?.content !== 'string') return null
+  const range = `第 ${result.start_line || 0}-${result.end_line || 0} 行 / 共 ${result.total_lines || 0} 行`
+  const more = result.has_more_after ? `，下一段 offset ${result.next_offset}` : ''
+  return {
+    fileId: result.file_id,
+    windows: result.content ? [result] : [],
+    summary: `打开文档: ${range}${more}`
+  }
 })
 
 const splitContent = (content = '') => String(content).split('\n')
@@ -70,9 +74,9 @@ const lineNumber = (line) => {
   return match ? Number(match[1]) : null
 }
 
-const isMatchedLine = (line, matchedLines = []) => {
+const isMatchedLine = (line, matchedLines) => {
   const number = lineNumber(line)
-  return number !== null && matchedLines.includes(number)
+  return number !== null && Array.isArray(matchedLines) && matchedLines.includes(number)
 }
 
 const windowKey = (window, index) => `${window.start_line || 0}-${window.end_line || 0}-${index}`

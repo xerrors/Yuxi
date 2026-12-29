@@ -150,6 +150,54 @@ test('没有 reasoning.done 时，正文或工具开始仍隐藏当前思考', a
   assert.ok(h.state.itemState.items.thinking.yuxi.reasoning[0])
 })
 
+test('迟到的思考和已结束消息的增量不能让正文重新播放', async (t) => {
+  const h = await setupReasoningStream(t)
+  const { useThreadMessageProjection } = await server.ssrLoadModule('/src/modules/session/model/threadMessageProjection.js')
+  const { runGroups } = useThreadMessageProjection({ value: 'thread' })
+  let nextFrame
+  globalThis.requestAnimationFrame = (callback) => {
+    nextFrame = callback
+    return 0
+  }
+  t.after(() => { delete globalThis.requestAnimationFrame })
+  const answer = () => runGroups.value[0].messages[0].content
+  const text = '已确认的完整正文'
+  await h.reasoning('思考')
+  await h.send({ type: 'agent.session.turn.output_text.done', item_id: h.item.id, content_index: 0, text })
+  await h.reasoning('迟到的思考')
+  assert.equal(answer(), text, '迟到的思考不能遮住正文')
+  await h.send({ type: 'agent.session.turn.output_text.delta', item_id: h.item.id,
+    content_index: 1, delta: '第二段' })
+  assert.equal(answer(), text, '新一段开始播放前保留已完成的正文')
+  nextFrame()
+  assert.ok(answer().length > text.length, '新一段继续播放')
+  await h.send({ type: 'agent.session.turn.item.done', item: {
+    ...h.state.itemState.items.thinking, status: 'completed'
+  } })
+  await h.send({ type: 'agent.session.turn.output_text.delta', item_id: h.item.id,
+    content_index: 0, delta: '迟到的正文' })
+  assert.equal(answer(), text + '第二段', '消息结束后忽略迟到的正文增量')
+})
+
+test('当前会话更新时复用其他会话的历史，最后一个读者离开后释放', async (t) => {
+  const h = await setupReasoningStream(t)
+  const detach = h.runtime.observeThread('history', {})
+  const state = h.runtime.getThreadState('history')
+  state.itemState.items.old = { ...h.item, id: 'old', status: 'completed',
+    content: [{ type: 'output_text', text: '历史正文' }] }
+  const history = h.runtime.threadMessages.history
+  assert.equal(history[0].content, '历史正文')
+  await h.reasoning('新思考')
+  assert.equal(h.visible()[0].reasoning_content, '新思考')
+  assert.equal(h.runtime.threadMessages.history, history)
+  detach()
+  assert.equal(h.runtime.threadMessages.history, undefined)
+  const reopen = h.runtime.observeThread('history', {})
+  h.runtime.getThreadState('history').historyLoaded = true
+  assert.deepEqual(h.runtime.threadMessages.history, [])
+  reopen()
+})
+
 test('新思考替换旧思考，重复事件和其他 Run 事件不改变当前展示', async (t) => {
   const h = await setupReasoningStream(t)
   await h.reasoning('旧段')

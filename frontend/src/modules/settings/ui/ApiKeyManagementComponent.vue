@@ -18,7 +18,7 @@
         >
           <template #icon><RefreshCw :size="16" :class="{ 'yuxi-rotate': refreshing }" /></template>
         </a-button>
-        <a-button type="primary" @click="showCreateModal" class="lucide-icon-btn">
+        <a-button type="primary" @click="openForm()" class="lucide-icon-btn">
           <Plus :size="14" />
           创建 API Key
         </a-button>
@@ -63,6 +63,7 @@
                   <div class="status-cell">
                     <a-switch
                       :checked="record.is_enabled"
+                      :aria-label="`启用 API Key ${record.name}`"
                       size="small"
                       @change="toggleEnabled(record)"
                     />
@@ -76,7 +77,13 @@
                 </template>
                 <template v-if="column.key === 'action'">
                   <a-tooltip title="调整权限和来源">
-                    <a-button type="text" size="small" class="yuxi-table-action lucide-icon-btn" @click="openEdit(record)">
+                    <a-button
+                      type="text"
+                      size="small"
+                      class="yuxi-table-action lucide-icon-btn"
+                      :aria-label="`调整 ${record.name} 的权限和来源`"
+                      @click="openForm(record)"
+                    >
                       <Pencil :size="14" />
                     </a-button>
                   </a-tooltip>
@@ -87,7 +94,13 @@
                     cancel-text="取消"
                   >
                     <a-tooltip title="删除 API Key">
-                      <a-button type="text" size="small" danger class="yuxi-table-action lucide-icon-btn">
+                      <a-button
+                        type="text"
+                        size="small"
+                        danger
+                        class="yuxi-table-action lucide-icon-btn"
+                        :aria-label="`删除 API Key ${record.name}`"
+                      >
                         <Trash2 :size="14" />
                       </a-button>
                     </a-tooltip>
@@ -98,55 +111,71 @@
           </div>
         </template>
 
-        <div v-else class="settings-empty">
+        <div v-else-if="!error" class="settings-empty">
           <a-empty description="暂无 API Key，点击上方按钮创建一个" />
         </div>
       </a-spin>
     </div>
 
-    <!-- 创建 Modal -->
     <a-modal
-      v-model:open="createModalVisible"
-      title="创建 API Key"
-      @ok="handleCreate"
-      @cancel="handleCreateCancel"
-      :confirmLoading="createLoading"
-      ok-text="创建"
+      v-if="form"
+      v-model:open="form.open"
+      :title="form.key ? '调整 API Key 权限' : '创建 API Key'"
+      :ok-text="form.key ? '保存' : '创建'"
       cancel-text="取消"
+      :confirm-loading="form.saving"
+      :cancel-button-props="{ disabled: form.saving }"
+      :closable="!form.saving"
+      :keyboard="!form.saving"
+      :mask-closable="!form.saving"
+      @ok="submitForm"
+      @cancel="clearCreateRequest(form)"
     >
-      <a-form layout="vertical" :model="createForm">
-        <a-form-item label="名称" required>
-          <a-input v-model:value="createForm.name" placeholder="如：生产环境API" />
+      <a-form layout="vertical" :model="form" :disabled="form.saving">
+        <a-form-item v-if="!form.key" label="名称" required>
+          <a-input v-model:value="form.name" placeholder="如：生产环境API" />
         </a-form-item>
+        <a-alert
+          v-if="editScopeChanged"
+          type="warning"
+          :message="
+            appId
+              ? `保存后切换到 APP「${appId}」的终端用户资源`
+              : '保存后切换到 Key 所属用户的本人资源'
+          "
+          :description="`当前身份：${form.key.app_id ? `APP「${form.key.app_id}」终端用户` : '本人'}。切换立即改变此 Key 可访问的会话和工作区范围，不移动历史数据。`"
+          show-icon
+          class="scope-notice"
+        />
         <a-form-item label="访问权限" required>
-          <a-select v-model:value="createForm.access_level">
+          <a-select v-model:value="form.access_level">
             <a-select-option value="agents">仅 Agents Public API</a-select-option>
             <a-select-option value="knowledge">仅 Knowledge Public API</a-select-option>
             <a-select-option value="full">完整访问（含产品内接口）</a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item v-if="createForm.access_level !== 'knowledge'" label="资源身份" required>
-          <a-radio-group v-model:value="createForm.identity_scope" aria-label="资源身份">
+        <a-form-item v-if="form.access_level !== 'knowledge'" label="资源身份" required>
+          <a-radio-group v-model:value="form.identity_scope" aria-label="资源身份">
             <a-radio value="self">本人身份</a-radio>
             <a-radio value="app">APP 终端用户身份</a-radio>
           </a-radio-group>
         </a-form-item>
         <a-form-item
-          v-if="createForm.access_level === 'knowledge' || createForm.identity_scope === 'app'"
+          v-if="showAppId"
           label="APP 标识"
-          :required="createForm.access_level !== 'knowledge'"
+          :required="form.access_level !== 'knowledge'"
         >
           <a-input
-            v-model:value="createForm.app_id"
+            v-model:value="form.app_id"
             :maxlength="64"
             placeholder="如：customer-service"
           />
         </a-form-item>
         <a-alert
-          v-if="createForm.access_level === 'agents'"
+          v-if="form.access_level === 'agents'"
           type="info"
           :message="
-            createForm.identity_scope === 'self'
+            form.identity_scope === 'self'
               ? '可访问本人已有的可见会话和工作区，并通过 Agent 使用已授权工具；不限于此 Key 新建的会话，也不是只读凭据。'
               : '会话和工作区属于 APP 的独立终端用户；未声明终端用户时使用该 APP 的默认终端用户。'
           "
@@ -154,14 +183,14 @@
           class="scope-notice"
         />
         <a-alert
-          v-if="createForm.access_level === 'full'"
+          v-if="form.access_level === 'full'"
           type="warning"
-          message="完整访问允许这把 Key 调用产品内接口。"
+          :message="form.key ? '完整访问允许这把 Key 调用产品内接口，保存后立即生效。' : '完整访问允许这把 Key 调用产品内接口。'"
           show-icon
         />
-        <a-form-item label="过期时间">
+        <a-form-item v-if="!form.key" label="过期时间">
           <a-date-picker
-            v-model:value="createForm.expires_at"
+            v-model:value="form.expires_at"
             show-time
             placeholder="留空表示永不过期"
             style="width: 100%"
@@ -170,76 +199,12 @@
       </a-form>
     </a-modal>
 
-    <a-modal
-      v-model:open="editModalVisible"
-      title="调整 API Key 权限"
-      ok-text="保存"
-      :confirmLoading="editLoading"
-      @ok="handleEdit"
-    >
-      <a-form layout="vertical" :model="editForm">
-        <a-alert
-          v-if="editScopeChanged"
-          type="warning"
-          :message="
-            editAppId
-              ? `保存后切换到 APP「${editAppId}」的终端用户资源`
-              : '保存后切换到 Key 所属用户的本人资源'
-          "
-          :description="`当前身份：${editingKey.app_id ? `APP「${editingKey.app_id}」终端用户` : '本人'}。切换立即改变此 Key 可访问的会话和工作区范围，不移动历史数据。`"
-          show-icon
-          class="scope-notice"
-        />
-        <a-form-item label="访问权限" required>
-          <a-select v-model:value="editForm.access_level">
-            <a-select-option value="agents">仅 Agents Public API</a-select-option>
-            <a-select-option value="knowledge">仅 Knowledge Public API</a-select-option>
-            <a-select-option value="full">完整访问（含产品内接口）</a-select-option>
-          </a-select>
-        </a-form-item>
-        <a-form-item v-if="editForm.access_level !== 'knowledge'" label="资源身份" required>
-          <a-radio-group v-model:value="editForm.identity_scope" aria-label="资源身份">
-            <a-radio value="self">本人身份</a-radio>
-            <a-radio value="app">APP 终端用户身份</a-radio>
-          </a-radio-group>
-        </a-form-item>
-        <a-form-item
-          v-if="editForm.access_level === 'knowledge' || editForm.identity_scope === 'app'"
-          label="APP 标识"
-          :required="editForm.access_level !== 'knowledge'"
-        >
-          <a-input
-            v-model:value="editForm.app_id"
-            :maxlength="64"
-            placeholder="如：customer-service"
-          />
-        </a-form-item>
-        <a-alert
-          v-if="editForm.access_level === 'agents'"
-          type="info"
-          :message="
-            editForm.identity_scope === 'self'
-              ? '可访问本人已有的可见会话和工作区，并通过 Agent 使用已授权工具；不限于此 Key 新建的会话，也不是只读凭据。'
-              : '会话和工作区属于 APP 的独立终端用户；未声明终端用户时使用该 APP 的默认终端用户。'
-          "
-          show-icon
-          class="scope-notice"
-        />
-        <a-alert
-          v-if="editForm.access_level === 'full'"
-          type="warning"
-          message="完整访问允许这把 Key 调用产品内接口；保存后立即生效。"
-          show-icon
-        />
-      </a-form>
-    </a-modal>
-
     <!-- 密钥显示 Modal (创建后一次性显示) -->
     <a-modal
-      v-model:open="secretModalVisible"
+      :open="Boolean(createdSecret)"
       title="API Key 已创建"
       :closable="true"
-      @cancel="secretModalVisible = false"
+      @cancel="createdSecret = ''"
       :footer="null"
       width="520px"
     >
@@ -263,10 +228,9 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, onMounted } from 'vue'
+import { computed, ref, onBeforeUnmount, onMounted } from 'vue'
 import { message } from 'ant-design-vue'
-import { Plus, RefreshCw, Trash2, Copy, Pencil } from '@lucide/vue'
-import { Key as KeyIcon } from '@lucide/vue'
+import { Plus, RefreshCw, Trash2, Copy, Pencil, Key as KeyIcon } from '@lucide/vue'
 import { apikeyApi } from '@/apis/apikey_api'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 
@@ -275,14 +239,8 @@ const refreshing = ref(false)
 const error = ref(null)
 const apiKeys = ref([])
 
-const createModalVisible = ref(false)
-const secretModalVisible = ref(false)
-const createLoading = ref(false)
-const editModalVisible = ref(false)
-const editLoading = ref(false)
-const editingKey = ref(null)
+const form = ref(null)
 const createdSecret = ref('')
-const createRequestId = ref('')
 const CREATE_REQUEST_STORAGE_KEY = 'yuxi_pending_api_key_request_id'
 
 const columns = [
@@ -296,29 +254,13 @@ const columns = [
   { title: '操作', key: 'action', width: 90, align: 'center' }
 ]
 
-const createForm = reactive({
-  name: '',
-  expires_at: null,
-  access_level: 'agents',
-  identity_scope: 'self',
-  app_id: ''
-})
-const editForm = reactive({ access_level: 'agents', identity_scope: 'self', app_id: '' })
-const createAppId = computed(() =>
-  createForm.access_level === 'knowledge' || createForm.identity_scope === 'app'
-    ? createForm.app_id || null
-    : null
+const showAppId = computed(() =>
+  form.value.access_level === 'knowledge' || form.value.identity_scope === 'app'
 )
-const editAppId = computed(() =>
-  editForm.access_level === 'knowledge' || editForm.identity_scope === 'app'
-    ? editForm.app_id || null
-    : null
-)
-const editScopeChanged = computed(
-  () =>
-    editingKey.value &&
-    editForm.access_level !== 'knowledge' &&
-    editAppId.value !== editingKey.value.app_id
+// 切回本人身份必须提交 null，省略 app_id 会保留原来的 APP 绑定。
+const appId = computed(() => showAppId.value ? form.value.app_id || null : null)
+const editScopeChanged = computed(() =>
+  form.value.key && form.value.access_level !== 'knowledge' && appId.value !== form.value.key.app_id
 )
 const APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 
@@ -345,16 +287,22 @@ const formatTime = (timeStr) => {
   })
 }
 
+let listRequestId = 0
 const loadApiKeys = async () => {
+  const request = ++listRequestId
   loading.value = true
   error.value = null
   try {
     const res = await apikeyApi.list()
+    if (request !== listRequestId) return false
     apiKeys.value = res.api_keys || []
+    return true
   } catch (e) {
+    if (request !== listRequestId) return false
     error.value = e.message || '加载失败'
+    return false
   } finally {
-    loading.value = false
+    if (request === listRequestId) loading.value = false
   }
 }
 
@@ -363,109 +311,79 @@ const handleRefresh = async () => {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    await loadApiKeys()
-    message.success('刷新成功')
-  } catch (e) {
-    console.error('刷新失败:', e)
-    message.error('刷新失败')
+    if (await loadApiKeys()) message.success('刷新成功')
   } finally {
     refreshing.value = false
   }
 }
 
-const showCreateModal = () => {
-  createForm.name = ''
-  createForm.expires_at = null
-  createForm.access_level = 'agents'
-  createForm.identity_scope = 'self'
-  createForm.app_id = ''
-  createRequestId.value =
-    sessionStorage.getItem(CREATE_REQUEST_STORAGE_KEY) ||
-    Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, '0')
-    ).join('')
-  sessionStorage.setItem(CREATE_REQUEST_STORAGE_KEY, createRequestId.value)
-  createModalVisible.value = true
+/** 创建失败后重试同一次请求。编辑现有 Key 不读写创建请求 ID。 */
+function getCreateRequestId() {
+  const pending = sessionStorage.getItem(CREATE_REQUEST_STORAGE_KEY)
+  if (pending) return pending
+  const id = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('')
+  sessionStorage.setItem(CREATE_REQUEST_STORAGE_KEY, id)
+  return id
 }
 
-const handleCreateCancel = () => {
-  sessionStorage.removeItem(CREATE_REQUEST_STORAGE_KEY)
-  createRequestId.value = ''
+function clearCreateRequest(draft) {
+  if (draft.requestId && sessionStorage.getItem(CREATE_REQUEST_STORAGE_KEY) === draft.requestId) {
+    sessionStorage.removeItem(CREATE_REQUEST_STORAGE_KEY)
+  }
 }
 
-const handleCreate = async () => {
-  if (!createForm.name.trim()) {
+function openForm(key = null) {
+  // 密钥只展示一次，必须等当前表单和密钥弹窗都关闭才能开启下一次操作。
+  if (form.value?.open || createdSecret.value) return
+  form.value = {
+    key,
+    open: true,
+    saving: false,
+    name: '',
+    expires_at: null,
+    access_level: key?.access_level || 'agents',
+    identity_scope: key?.app_id ? 'app' : 'self',
+    app_id: key?.app_id || '',
+    requestId: key ? null : getCreateRequestId()
+  }
+}
+
+async function submitForm() {
+  const draft = form.value
+  if (!draft?.open || draft.saving) return
+  if (!draft.key && !draft.name.trim()) {
     message.error('请输入名称')
     return
   }
-  if (
-    !validAppId(
-      createAppId.value,
-      createForm.access_level !== 'knowledge' && createForm.identity_scope === 'app'
-    )
-  ) {
+  if (!validAppId(appId.value, draft.access_level !== 'knowledge' && draft.identity_scope === 'app')) {
     message.error('来源须为 1–64 位字母、数字、点、下划线、冒号或短横线，且以字母或数字开头')
     return
   }
 
-  createLoading.value = true
+  draft.saving = true
   try {
-    const data = {
-      name: createForm.name,
-      request_id: createRequestId.value,
-      access_level: createForm.access_level,
-      app_id: createAppId.value
+    const data = { access_level: draft.access_level, app_id: appId.value }
+    if (draft.key) {
+      await apikeyApi.update(draft.key.id, data)
+      if (form.value !== draft) return
+      message.success('权限已更新')
+    } else {
+      data.name = draft.name
+      data.request_id = draft.requestId
+      if (draft.expires_at) data.expires_at = draft.expires_at.format('YYYY-MM-DDTHH:mm:ss')
+      const res = await apikeyApi.create(data)
+      if (form.value !== draft) return
+      clearCreateRequest(draft)
+      createdSecret.value = res.secret
     }
-    if (createForm.expires_at) {
-      data.expires_at = createForm.expires_at.format('YYYY-MM-DDTHH:mm:ss')
-    }
-
-    const res = await apikeyApi.create(data)
-    sessionStorage.removeItem(CREATE_REQUEST_STORAGE_KEY)
-    createRequestId.value = ''
-    createdSecret.value = res.secret
-    createModalVisible.value = false
-    secretModalVisible.value = true
+    draft.open = false
     await loadApiKeys()
   } catch (e) {
-    message.error(e.message || '创建失败')
+    if (form.value === draft) message.error(e.message || (draft.key ? '更新失败' : '创建失败'))
   } finally {
-    createLoading.value = false
-  }
-}
-
-const openEdit = (key) => {
-  editingKey.value = key
-  editForm.access_level = key.access_level
-  editForm.app_id = key.app_id || ''
-  editForm.identity_scope = key.app_id ? 'app' : 'self'
-  editModalVisible.value = true
-}
-
-const handleEdit = async () => {
-  if (!editingKey.value) return
-  if (
-    !validAppId(
-      editAppId.value,
-      editForm.access_level !== 'knowledge' && editForm.identity_scope === 'app'
-    )
-  ) {
-    message.error('请填写有效的调用来源')
-    return
-  }
-  editLoading.value = true
-  try {
-    await apikeyApi.update(editingKey.value.id, {
-      access_level: editForm.access_level,
-      app_id: editAppId.value
-    })
-    editModalVisible.value = false
-    message.success('权限已更新')
-    await loadApiKeys()
-  } catch (e) {
-    message.error(e.message || '更新失败')
-  } finally {
-    editLoading.value = false
+    draft.saving = false
   }
 }
 
@@ -498,8 +416,11 @@ const deleteKey = async (key) => {
   }
 }
 
-onMounted(() => {
-  loadApiKeys()
+onMounted(loadApiKeys)
+onBeforeUnmount(() => {
+  listRequestId += 1
+  // 设置页已关闭时无法展示新密钥，保留请求 ID 供下次重试。
+  form.value = null
 })
 </script>
 

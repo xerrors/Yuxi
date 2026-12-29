@@ -34,8 +34,7 @@
         </template>
       </nav>
     </div>
-    <div v-if="$slots.info || $slots.actions" class="page-header-right">
-      <slot name="info" />
+    <div v-if="$slots.actions" class="page-header-right">
       <slot name="actions" />
     </div>
   </div>

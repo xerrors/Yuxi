@@ -37,7 +37,7 @@ from yuxi.modules.agents.runtime.context import (
 )
 from yuxi.modules.agents.runtime.middlewares.filesystem import ToolResultWriter
 from yuxi.modules.agents.tool_results import SAVED_MEDIA_KEY, iter_saved_image_records, media_blob_path
-from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
+from yuxi.modules.models.chat import load_chat_model
 
 _APPROX_CHARS_PER_TOKEN = 4
 _DEFAULT_TOOL_ARG_MAX_LENGTH = 2000
@@ -378,8 +378,7 @@ def create_summary_middleware_from_context(context, *, backend, model=None) -> Y
     """按 Agent 运行时配置创建自动与主动压缩共用的摘要器。"""
     trigger_tokens = getattr(context, "summary_threshold", DEFAULT_SUMMARY_THRESHOLD_K) * 1024
     if model is None:
-        model_spec = resolve_chat_model_spec(context.model)
-        model = load_chat_model(fully_specified_name=model_spec, session_id=context.thread_id, uid=context.uid, max_retries=0)
+        model = load_chat_model(fully_specified_name=context.model, session_id=context.thread_id, uid=context.uid, max_retries=0)
     return create_summary_middleware(
         model=model,
         backend=backend,

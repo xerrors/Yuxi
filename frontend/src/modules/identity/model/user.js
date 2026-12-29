@@ -18,6 +18,13 @@ export const useUserStore = defineStore('user', () => {
 
   // 计算属性
   const isLoggedIn = computed(() => !!token.value)
+  // 只供内存中的权限检查使用，昵称和头像变化不影响目录。
+  const accessIdentity = computed(() => ({
+    token: token.value,
+    sessionRevision: sessionRevision.value,
+    role: userRole.value,
+    departmentId: departmentId.value
+  }))
   const isEnterpriseAccount = computed(() => uid.value.startsWith('oidc:'))
   // 开户随机后缀用于唯一性；资料与菜单共享同一可读名称。
   const displayName = computed(() =>
@@ -208,6 +215,7 @@ export const useUserStore = defineStore('user', () => {
 
     // 计算属性
     isLoggedIn,
+    accessIdentity,
     isEnterpriseAccount,
     displayName,
     isAdmin,

@@ -7,6 +7,7 @@ import contextlib
 import errno
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -222,7 +223,7 @@ async def write_workspace_file_content(*, path: str, content: str, current_user:
 
     return {
         "success": True,
-        "path": _normalize_workspace_path(path).as_posix(),
+        "path": workspace_path,
         "entry": _entry_from_metadata(workspace_path, item),
     }
 
@@ -250,7 +251,7 @@ async def delete_workspace_path(*, path: str, current_user: User) -> dict:
     except (PermissionError, NotADirectoryError, ValueError) as exc:
         raise PermissionDeniedError("Access denied") from exc
 
-    return {"success": True, "path": _normalize_workspace_path(path).as_posix()}
+    return {"success": True, "path": workspace_path}
 
 
 async def create_workspace_directory(*, parent_path: str, name: str, current_user: User) -> dict:
@@ -338,39 +339,36 @@ async def upload_workspace_files(
 
 
 async def download_workspace_file(*, path: str, current_user: User) -> PreparedFile:
-    """把工作区文件有界复制到服务临时文件，失败时回收临时文件。"""
+    """下载个人工作区内的普通文件。"""
     backend = _workspace_backend(current_user)
     workspace_path = _workspace_path(path)
-    file_name = PurePosixPath(workspace_path).name or "download"
-    media_type = detect_media_type(file_name)
-    descriptor, temp_path = tempfile.mkstemp(prefix="yuxi-workspace-download-", suffix=PurePosixPath(file_name).suffix)
-    os.close(descriptor)
-    completed = False
+
+    def copy_to(target: str) -> int:
+        try:
+            return backend.download_authorized_file_to_path(workspace_path, target, MAX_WORKSPACE_DOWNLOAD_SIZE_BYTES)
+        except FileNotFoundError as exc:
+            raise ResourceNotFoundError("文件不存在") from exc
+        except FileTransferLimitError as exc:
+            raise ContentTooLargeError("文件超过下载大小限制") from exc
+        except (PermissionError, IsADirectoryError, NotADirectoryError, ValueError) as exc:
+            raise PermissionDeniedError("Access denied") from exc
+
+    return await prepare_download(workspace_path, copy_to, prefix="yuxi-workspace-download-")
+
+
+async def prepare_download(path: str, copy_to: Callable[[str], int], *, prefix: str) -> PreparedFile:
+    """由调用方校验来源和复制上限。复制结束后，成功交给响应清理，取消或失败则在此回收。"""
+    source = PurePosixPath(path)
+    file_name = source.name or "download"
+    descriptor, temp_path = tempfile.mkstemp(prefix=prefix, suffix=source.suffix)
     try:
-        await asyncio.to_thread(
-            backend.download_authorized_file_to_path,
-            workspace_path,
-            temp_path,
-            MAX_WORKSPACE_DOWNLOAD_SIZE_BYTES,
-        )
-        completed = True
-    except FileNotFoundError as exc:
-        raise ResourceNotFoundError("文件不存在") from exc
-    except FileTransferLimitError as exc:
-        raise ContentTooLargeError("文件超过下载大小限制") from exc
-    except (PermissionError, IsADirectoryError, NotADirectoryError, ValueError) as exc:
-        raise PermissionDeniedError("Access denied") from exc
-    finally:
-        # 下载失败时回收服务临时文件；成功时其所有权移交给 PreparedFile。
-        if not completed:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temp_path)
-    return PreparedFile(
-        path=temp_path,
-        media_type=media_type,
-        filename=file_name,
-        explicit_disposition=True,
-    )
+        os.close(descriptor)
+        await await_io(asyncio.to_thread(copy_to, temp_path))
+        return PreparedFile(temp_path, media_type=detect_media_type(file_name), filename=file_name, explicit_disposition=True)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_path)
+        raise
 
 
 def _workspace_backend(user: User) -> Workspace:
@@ -383,18 +381,14 @@ def _workspace_backend(user: User) -> Workspace:
     return backend
 
 
-def _normalize_workspace_path(path: str | None) -> PurePosixPath:
+def _workspace_path(path: str | None) -> str:
     raw_path = (path or "/").strip() or "/"
     if not raw_path.startswith("/"):
         raw_path = f"/{raw_path}"
     try:
-        return PurePosixPath(normalize_workspace_scope(raw_path))
+        return normalize_workspace_scope(raw_path)
     except ValueError as exc:
         raise PermissionDeniedError("Access denied") from exc
-
-
-def _workspace_path(path: str | None) -> str:
-    return _normalize_workspace_path(path).as_posix()
 
 
 def _validate_child_name(name: str, *, field_name: str) -> str:

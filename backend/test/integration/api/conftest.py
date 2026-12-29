@@ -8,6 +8,17 @@ import httpx
 import pytest_asyncio
 
 
+@pytest_asyncio.fixture
+async def job_connections(service_postgres):
+    """测试进程直接投递作业时，数据库和队列连接都要在当前事件循环结束前释放。"""
+    from yuxi.infrastructure.redis.queue import close_queue_clients
+
+    try:
+        yield service_postgres
+    finally:
+        await close_queue_clients()
+
+
 @dataclass(frozen=True)
 class ApiKeyIssue:
     """保存签发响应及后续认证信息。"""

@@ -56,11 +56,6 @@ class KnowledgeFileRepository:
             result = await session.execute(select(KnowledgeFile).where(*filters))
             return result.scalar_one_or_none()
 
-    async def list_by_kb_id(self, kb_id: str) -> list[KnowledgeFile]:
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(select(KnowledgeFile).where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)))
-            return list(result.scalars().all())
-
     async def list_documents(
         self,
         *,
@@ -79,21 +74,25 @@ class KnowledgeFileRepository:
         page_size = min(max(int(page_size or 100), 1), 500)
         offset = (page - 1) * page_size
         order_by = self._document_order_by(sort_by, sort_order)
-        has_status_filter = self._status_condition(status) is not None
-        effective_recursive = recursive and has_status_filter
-        filters = self._document_filters(
-            kb_id=kb_id,
-            parent_id=parent_id,
-            status=status,
-            recursive=effective_recursive,
-            files_only=files_only,
-        )
+        statuses = status_filter_values(status)
+        filters = [KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)]
+        # 只有状态筛选允许跨目录递归，目录本身不参与状态筛选。
+        if not (recursive and statuses):
+            filters.append(KnowledgeFile.parent_id == parent_id if parent_id else KnowledgeFile.parent_id.is_(None))
+        if files_only or statuses:
+            filters.append(KnowledgeFile.is_folder.is_(False))
+        if statuses:
+            filters.append(KnowledgeFile.status.in_(statuses))
 
+        return await self._file_page(filters, order_by, offset=offset, limit=page_size)
+
+    @staticmethod
+    async def _file_page(filters: list, order_by: tuple, *, offset: int, limit: int) -> tuple[list[KnowledgeFile], int]:
+        """列表和搜索的总数与分页结果使用相同的筛选条件。"""
         async with pg_manager.get_async_session_context() as session:
             total_result = await session.execute(select(func.count()).select_from(KnowledgeFile).where(*filters))
             total = int(total_result.scalar_one() or 0)
-
-            result = await session.execute(select(KnowledgeFile).where(*filters).order_by(*order_by).offset(offset).limit(page_size))
+            result = await session.execute(select(KnowledgeFile).where(*filters).order_by(*order_by).offset(offset).limit(limit))
             return list(result.scalars().all()), total
 
     @staticmethod
@@ -138,40 +137,6 @@ class KnowledgeFileRepository:
         )
         return (status_weight.desc() if descending else status_weight.asc(), tie)
 
-    @staticmethod
-    def _status_condition(status: str | None):
-        values = status_filter_values(status)
-        return KnowledgeFile.status.in_(values) if values else None
-
-    @staticmethod
-    def _parent_condition(parent_id: str | None):
-        if parent_id:
-            return KnowledgeFile.parent_id == parent_id
-        return KnowledgeFile.parent_id.is_(None)
-
-    def _document_filters(
-        self,
-        *,
-        kb_id: str,
-        parent_id: str | None,
-        status: str | None,
-        recursive: bool,
-        files_only: bool,
-    ) -> list:
-        filters = [KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)]
-        if not recursive:
-            filters.append(self._parent_condition(parent_id))
-        if files_only:
-            filters.append(KnowledgeFile.is_folder.is_(False))
-
-        status_condition = self._status_condition(status)
-        if status_condition is not None:
-            # 状态是文件语义，按状态过滤时隐含只返回文件。
-            filters.append(KnowledgeFile.is_folder.is_(False))
-            filters.append(status_condition)
-
-        return filters
-
     async def count_children_by_parent_ids(self, *, kb_id: str, parent_ids: list[str]) -> dict[str, int]:
         if not parent_ids:
             return {}
@@ -196,11 +161,9 @@ class KnowledgeFileRepository:
         statuses: set[str] | None = None,
         offset: int = 0,
         limit: int = 100,
-        files_only: bool = True,
     ) -> tuple[list[KnowledgeFile], int]:
-        filters = [KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)]
-        if files_only:
-            filters.append(KnowledgeFile.is_folder.is_(False))
+        """按文件名搜索可见文件，目录不参与搜索。"""
+        filters = [KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None), KnowledgeFile.is_folder.is_(False)]
         if statuses is not None:
             filters.append(KnowledgeFile.status.in_(statuses))
 
@@ -209,20 +172,12 @@ class KnowledgeFileRepository:
             escaped_query = self._escape_like_pattern(normalized_query)
             filters.append(func.lower(KnowledgeFile.filename).like(f"%{escaped_query}%", escape="\\"))
 
-        normalized_offset = max(int(offset or 0), 0)
-        normalized_limit = min(max(int(limit or 100), 1), 10_000)
-
-        async with pg_manager.get_async_session_context() as session:
-            total_result = await session.execute(select(func.count()).select_from(KnowledgeFile).where(*filters))
-            total = int(total_result.scalar_one() or 0)
-            result = await session.execute(
-                select(KnowledgeFile)
-                .where(*filters)
-                .order_by(KnowledgeFile.updated_at.desc(), KnowledgeFile.file_id.asc())
-                .offset(normalized_offset)
-                .limit(normalized_limit)
-            )
-            return list(result.scalars().all()), total
+        return await self._file_page(
+            filters,
+            (KnowledgeFile.updated_at.desc(), KnowledgeFile.file_id.asc()),
+            offset=max(int(offset or 0), 0),
+            limit=min(max(int(limit or 100), 1), 10_000),
+        )
 
     async def list_file_ids_by_filename_contains(
         self,
@@ -451,90 +406,26 @@ class KnowledgeFileRepository:
             "file_status_counts": counts,
         }
 
-    _writable_fields = {
-        "kb_id",
-        "parent_id",
-        "filename",
-        "original_filename",
-        "file_type",
-        "path",
-        "minio_url",
+    # 处理参数必须在领取文件的事务内合并，不能通过 data 覆盖。
+    _processing_fields = {
         "markdown_file",
         "status",
-        "content_hash",
-        "file_size",
-        "chunk_count",
-        "token_count",
-        "content_type",
-        "processing_params",
-        "is_folder",
         "error_message",
         "processing_job_id",
         "processing_owner",
-        "created_by",
         "updated_by",
-        "generation",
-        "active_generation",
-        "building_generation",
-        "deleted_at",
         "projection_status",
         "projection_error",
     }
 
-    @classmethod
-    def _sanitize_data(cls, data: dict[str, Any]) -> dict[str, Any]:
-        sanitized = {key: value for key, value in data.items() if key in cls._writable_fields}
-        if sanitized:
-            sanitized["updated_at"] = utc_now()
-        return sanitized
-
-    async def upsert(self, file_id: str, data: dict[str, Any]) -> KnowledgeFile:
-        """写入文件事实。"""
-        sanitized_data = self._sanitize_data(data)
+    async def clear_chunk_stats(self, *, kb_id: str, file_id: str) -> None:
+        """清除全部代次后归零文件统计，已软删除的文件也要更新。"""
         async with pg_manager.get_async_session_context() as session:
-            # 先锁知识库再锁文件，与 fail_job_processing_in_session 保持同一 KB → File 锁序。
-            kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == sanitized_data["kb_id"]).with_for_update())
-            if kb is None or kb.deleted_at is not None:
-                raise ValueError("Knowledge base not found or deleted")
-            result = await session.execute(select(KnowledgeFile).where(KnowledgeFile.file_id == file_id).with_for_update())
-            record = result.scalar_one_or_none()
-            if record is None:
-                record = KnowledgeFile(file_id=file_id, **sanitized_data)
-                session.add(record)
-            else:
-                for key, value in sanitized_data.items():
-                    setattr(record, key, value)
-            await session.flush()
-
-            return record
-
-    async def update_fields(
-        self,
-        *,
-        file_id: str,
-        data: dict[str, Any],
-        kb_id: str | None = None,
-    ) -> KnowledgeFile | None:
-        sanitized_data = self._sanitize_data(data)
-        if not sanitized_data:
-            return await self.get_by_file_id(file_id)
-
-        filters = [KnowledgeFile.file_id == file_id]
-        if kb_id:
-            filters.append(KnowledgeFile.kb_id == kb_id)
-
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(select(KnowledgeFile).where(*filters))
-            record = result.scalar_one_or_none()
-            if record is None:
-                return None
-            if "processing_params" in sanitized_data:
-                from yuxi.modules.knowledge.repositories.document_resets import DocumentResetRepository
-
-                await DocumentResetRepository.require_processing(session, record.kb_id, file_id)
-            for key, value in sanitized_data.items():
-                setattr(record, key, value)
-            return record
+            await session.execute(
+                update(KnowledgeFile)
+                .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id)
+                .values(chunk_count=0, token_count=0, updated_at=utc_now())
+            )
 
     async def update_fields_if_status(
         self,
@@ -557,9 +448,10 @@ class KnowledgeFileRepository:
         lease_owner = processing_owner or data.get("processing_owner")
         if (lease_job_id is None) != (lease_owner is None):
             raise ValueError("File processing owner must include job and worker")
-        sanitized_data = self._sanitize_data(data)
+        sanitized_data = {key: value for key, value in data.items() if key in self._processing_fields}
         if not sanitized_data:
-            return await self.get_by_file_id(file_id)
+            return None
+        sanitized_data["updated_at"] = utc_now()
 
         status_match = KnowledgeFile.status.in_(sorted(allowed_statuses))
         if missing_markdown_statuses:
@@ -809,12 +701,6 @@ class KnowledgeFileRepository:
                 )
             )
         return event_key
-
-    async def delete(self, file_id: str) -> None:
-        """禁止绕过删除语义；调用方必须提供知识库并走 mark_deleted。"""
-        record = await self.get_by_file_id(file_id, include_deleted=True)
-        if record is not None:
-            await self.mark_deleted(kb_id=record.kb_id, file_id=file_id)
 
     async def delete_by_kb_id(self, kb_id: str) -> None:
         async with pg_manager.get_async_session_context() as session:

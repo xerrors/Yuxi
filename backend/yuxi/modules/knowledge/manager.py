@@ -204,10 +204,8 @@ class KnowledgeBaseManager:
 
         不支持文档全文操作的知识库（如 dify 只读源）抛 ValueError。
         """
-        kb_info, supports_documents = await documents.get_knowledge_base_document_support(kb_id)
-        if kb_info is None:
-            raise KBNotFoundError(f"知识库资源 '{kb_id}' 不存在")
-        if supports_documents:
+        kb_info = await documents.get_document_library(kb_id)
+        if KnowledgeBaseFactory.supports_documents(kb_info.kb_type):
             window = await documents.open_file_content(kb_id, file_id, offset=offset, limit=limit)
         else:
             kb_class = KnowledgeBaseFactory.get_kb_class(kb_info.kb_type)

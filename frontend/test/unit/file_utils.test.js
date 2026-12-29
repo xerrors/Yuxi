@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { resolveObjectURL } from 'node:buffer'
 import test, { after, before } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createTestServer } from '../helpers/createTestServer.js'
 
-let parseDownloadFilename
+let downloadBlob, parseDownloadFilename
 let server
 
 before(async () => {
@@ -12,11 +13,34 @@ before(async () => {
     server: { middlewareMode: true },
     appType: 'custom'
   })
-  ;({ parseDownloadFilename } = await server.ssrLoadModule('/src/shared/lib/file_utils.js'))
+  ;({ downloadBlob, parseDownloadFilename } = await server.ssrLoadModule('/src/shared/lib/file_utils.js'))
 })
 
 after(async () => {
   await server?.close()
+})
+
+test('下载失败时保留原错误和预览地址，释放下载专用的地址', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const blob = new Blob(['<doc/>'], { type: 'application/xml' })
+  const previewUrl = URL.createObjectURL(blob)
+  const previousDocument = globalThis.document
+  t.after(() => {
+    URL.revokeObjectURL(previewUrl)
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  })
+  const error = new Error('下载被阻止')
+  const link = { click() { throw error }, remove: t.mock.fn() }
+  globalThis.document = { createElement: () => link, body: { appendChild() {} } }
+
+  assert.throws(() => downloadBlob(blob, '无扩展名'), error)
+  assert.equal(link.download, '无扩展名')
+  assert.equal(link.remove.mock.callCount(), 1)
+  assert.equal(resolveObjectURL(link.href).type, 'application/xml')
+  t.mock.timers.tick(0)
+  assert.equal(resolveObjectURL(link.href), undefined)
+  assert.equal(resolveObjectURL(previewUrl).size, blob.size)
 })
 
 test('parseDownloadFilename 在 filename* 与 filename 并存时优先解码 UTF-8 filename*', () => {

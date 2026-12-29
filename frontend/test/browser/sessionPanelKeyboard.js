@@ -20,7 +20,9 @@ async page => {
   await page.waitForFunction(() => window.readingFixture)
   await page.evaluate(async () => {
     const fixture = window.readingFixture
-    for (const view of fixture.views) view.active = false
+    // 只借用页面的 Pinia 和组件。先卸载示例会话，避免登录后触发无关的详情请求。
+    fixture.views.length = 0
+    await fixture.nextTick()
     fixture.user.token = 'session-panel-fixture'
     const source = await (await fetch('/src/app/main.js')).text()
     const { computed, createApp, h, ref } = await import(source.match(/from "([^"]*\/vue\.js[^"']*)"/)[1])

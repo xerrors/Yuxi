@@ -14,9 +14,9 @@ import pytest_asyncio
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.models import Skill, SkillVersion
 from yuxi.modules.extensions.skills.projection import get_user_skills_root_dir, refresh_user_skill_projection_async
-from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
@@ -206,6 +206,9 @@ async def test_bound_permission_follows_agent_and_removes_revoked_projection(tes
         assert readable.status_code == 200, readable.text
         assert readable.json()["skill"]["slug"] == skill_slug
         assert readable.json()["revision"] == bound.json()["revision"]
+        versions = await test_client.get(f"/api/system/skills/{skill_slug}/versions", headers=standard_user["headers"])
+        assert versions.status_code == 200, versions.text
+        assert versions.json()["data"]["revision"] == readable.json()["revision"]
         assert await current_content(skill_slug) == before
         await refresh_user_skill_projection_async(user_uid)
         projection = get_user_skills_root_dir(user_uid) / skill_slug
@@ -230,6 +233,7 @@ async def test_bound_permission_follows_agent_and_removes_revoked_projection(tes
         for path in (
             f"/api/agent/{slug}/self-skill",
             f"/api/system/skills/{skill_slug}/file?path=SKILL.md",
+            f"/api/system/skills/{skill_slug}/versions",
             f"/api/system/skills/{skill_slug}",
         ):
             result = await test_client.get(path, headers=standard_user["headers"])
@@ -262,6 +266,7 @@ async def test_bound_skill_upload_rejects_runtime_dependencies_without_creating_
 async def test_bound_runtime_uses_app_agent_visibility_without_management(test_client, admin_headers, standard_user):
     """Key 所属账号的显式范围允许 APP 自动加载绑定，不借用管理员治理权。"""
     from sqlalchemy import delete
+
     from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
     from yuxi.modules.extensions.skills.runtime import resolve_runtime_skills_for_context
     from yuxi.modules.identity.models import User
@@ -572,13 +577,21 @@ async def test_save_release_restore_delete_complete_package(test_client, admin_h
         await engine.dispose()
 
 
-async def test_save_release_commit_failure_keeps_old_reference(test_client, admin_headers, bound_version_skill, monkeypatch):
-    """真实 PG 提交失败，旧引用和字节保持有效，新包与历史均不留下。"""
+@pytest.mark.parametrize(
+    ("committed", "failure"),
+    [(False, RuntimeError), (True, RuntimeError), (True, asyncio.CancelledError)],
+    ids=["rollback", "response-lost", "cancelled-after-commit"],
+)
+async def test_save_release_commit_error_keeps_referenced_package(
+    test_client, admin_headers, bound_version_skill, monkeypatch, committed, failure
+):
+    """提交前失败只留下旧包，提交后丢失回执仍能读取当前包和历史。"""
     from yuxi.modules.extensions.skills.content import save_skill_content
     from yuxi.modules.identity.models import User
 
     _, slug = bound_version_skill
     before = (await test_client.get(f"/api/system/skills/{slug}/content", headers=admin_headers)).json()["data"]
+    changed = before["files"]["SKILL.md"] + " changed"
     original = await current_content(slug)
     original_bytes = original.joinpath("SKILL.md").read_bytes()
     me = await test_client.get("/api/auth/me", headers=admin_headers)
@@ -587,27 +600,37 @@ async def test_save_release_commit_failure_keeps_old_reference(test_client, admi
     try:
         async with factory() as db:
             user = await db.scalar(select(User).where(User.uid == me.json()["uid"]))
+            commit = db.commit
 
             async def fail_commit():
-                """在已写入完整包后拒绝数据库提交。"""
-                raise RuntimeError("injected commit failure")
+                """模拟提交请求失败，或数据库提交成功后响应丢失。"""
+                if committed:
+                    await commit()
+                raise failure("injected commit failure")
 
             monkeypatch.setattr(db, "commit", fail_commit)
-            with pytest.raises(RuntimeError, match="commit failure"):
+            with pytest.raises(failure, match="commit failure"):
                 await save_skill_content(
                     db,
                     slug=slug,
                     operator=user,
                     expected_revision=before["revision"],
-                    changes=[{"action": "write", "path": "SKILL.md", "content": before["files"]["SKILL.md"] + " changed"}],
+                    changes=[{"action": "write", "path": "SKILL.md", "content": changed}],
                     release=True,
                 )
-        assert await current_content(slug) == original
-        assert original.joinpath("SKILL.md").read_bytes() == original_bytes
-        assert list(original.parent.iterdir()) == [original]
         async with factory() as db:
             item = await db.scalar(select(Skill).where(Skill.slug == slug))
-            assert await db.scalar(select(SkillVersion.id).where(SkillVersion.skill_id == item.id)) is None
+            version = (await db.scalars(select(SkillVersion).where(SkillVersion.skill_id == item.id))).one_or_none()
+            current = get_skill_data_dir() / item.dir_path
+            if committed:
+                assert current != original
+                assert current.joinpath("SKILL.md").read_text(encoding="utf-8") == changed
+                assert version is not None and version.dir_path == item.dir_path and version.content_hash == item.content_hash
+            else:
+                assert version is None
+                assert current == original
+                assert original.joinpath("SKILL.md").read_bytes() == original_bytes
+            assert list(original.parent.iterdir()) == [current]
     finally:
         await engine.dispose()
 
@@ -685,8 +708,8 @@ async def test_concurrent_content_save_only_one_commits(test_client, admin_heade
 
 async def test_content_save_does_not_refresh_all_users(test_client, admin_headers, bound_version_skill, monkeypatch):
     """普通内容变更保持现有投影，执行准备从当前持久引用刷新。"""
-    from yuxi.modules.extensions.skills.content import save_skill_content
     from yuxi.modules.extensions.skills import projection
+    from yuxi.modules.extensions.skills.content import save_skill_content
     from yuxi.modules.identity.models import User
 
     _, slug = bound_version_skill
@@ -766,6 +789,7 @@ async def test_restore_rejects_legacy_runtime_dependencies(test_client, admin_he
 async def test_release_collision_preserves_existing_history(test_client, admin_headers, bound_version_skill, monkeypatch):
     """相同版本标识被唯一约束拒绝，不删除已发布内容。"""
     from types import SimpleNamespace
+
     from yuxi.modules.extensions.skills import content
     from yuxi.modules.identity.models import User
 

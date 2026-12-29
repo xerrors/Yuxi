@@ -7,11 +7,10 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test.integration.services.agent_run_test_helpers import create_agent_run
 from test.integration.support.module_audit import serve_http
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.api.routers.extensions.skills import user_skills
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.migrations.schema import create_business_tables
@@ -44,16 +43,12 @@ async def builtin_store(monkeypatch, tmp_path):
     monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "true")
     monkeypatch.setenv("JWT_SECRET_KEY", uuid4().hex + uuid4().hex)
     monkeypatch.setenv("YUXI_INSTANCE_ID", "pytest-builtin-access")
-    schema, admin, engine, manager = await create_isolated_manager("pytest_builtin_access")
-    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(pg_manager, "get_async_session_context", manager.get_async_session_context)
-    try:
+    async with isolated_schema("pytest_builtin_access") as (_, _, manager):
+        monkeypatch.setattr(pg_manager, "get_async_session_context", manager.get_async_session_context)
         await create_business_tables(manager)
         async with manager.get_async_session_context() as db:
             await init_builtin_skills(db)
         yield SimpleNamespace(sessions=manager.AsyncSession, skill_root=tmp_path / "skills")
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 async def test_new_builtin_is_readable_and_preloads_for_employee(builtin_store):
@@ -103,9 +98,9 @@ async def test_new_builtin_is_readable_and_preloads_for_employee(builtin_store):
         await refresh_agent_context_resources(context, db=db, user=user)
     assert context.skills == context.preload_skills == [slug]
     assert context.mcps == []
-    assert context.skill_runtime_snapshot["preloaded_skill_contents"][slug] == (
-        store.skill_root / "shared" / slug / "SKILL.md"
-    ).read_text(encoding="utf-8")
+    assert context.skill_runtime_snapshot["preloaded_skill_contents"][slug] == (store.skill_root / "shared" / slug / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
 
 
 @pytest.mark.parametrize(

@@ -20,7 +20,7 @@
               :widget-action="widgetAction"
               :widgets-disabled="widgetsDisabled"
             />
-            <ToolCallsGroupComponent v-else :cooperation-view="cooperationView" :tool-calls="item.toolCalls" :entries="item.entries" />
+            <ToolCallsGroupComponent v-else :cooperation-view="cooperationView" :entries="item.entries" />
           </template>
         </div>
       </div>

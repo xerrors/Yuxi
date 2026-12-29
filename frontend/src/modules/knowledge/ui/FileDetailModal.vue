@@ -3,7 +3,6 @@
     :is="embedded ? 'section' : Modal"
     v-bind="containerProps"
     @update:open="visible = $event"
-    @after-open-change="afterOpenChange"
   >
     <div class="modal-title-wrapper">
       <!-- 左侧：文件名和图标 -->
@@ -44,11 +43,11 @@
                 {{ option.title }}
               </a-menu-item>
               <a-menu-divider v-if="viewModeOptions.length" />
-              <a-menu-item key="download-original" :disabled="!file.file_id" @click="handleDownloadMenuClick({ key: 'original' })">
+              <a-menu-item key="download-original" :disabled="!file.file_id" @click="handleDownloadOriginal">
                 <template #icon><Download :size="16" aria-hidden="true" /></template>
                 下载原文
               </a-menu-item>
-              <a-menu-item key="download-markdown" :disabled="contentState.loading || !mergedContent" @click="handleDownloadMenuClick({ key: 'markdown' })">
+              <a-menu-item key="download-markdown" :disabled="contentState.loading || !mergedContent" @click="handleDownloadMarkdown">
                 <template #icon><FileText :size="16" aria-hidden="true" /></template>
                 下载 Markdown
               </a-menu-item>
@@ -88,7 +87,7 @@
               <a-menu-item
                 key="download-original"
                 :disabled="!file.file_id"
-                @click="handleDownloadMenuClick({ key: 'original' })"
+                @click="handleDownloadOriginal"
               >
                 <template #icon><Download :size="16" aria-hidden="true" /></template>
                 下载原文
@@ -96,7 +95,7 @@
               <a-menu-item
                 key="download-markdown"
                 :disabled="contentState.loading || !mergedContent"
-                @click="handleDownloadMenuClick({ key: 'markdown' })"
+                @click="handleDownloadMarkdown"
               >
                 <template #icon><FileText :size="16" aria-hidden="true" /></template>
                 下载 Markdown
@@ -202,7 +201,7 @@
           <a-spin tip="正在加载解析内容..." />
         </div>
         <template v-else>
-          <p v-if="(chunkId || referenceSource) && contentState.loaded && locationNotice" class="location-notice">
+          <p v-if="chunkId && contentState.loaded && locationNotice" class="location-notice">
             {{ locationNotice }}
           </p>
           <p v-else-if="chunkId && contentState.loaded && !targetChunk" class="location-notice">
@@ -289,7 +288,7 @@ import { useUserStore } from '@/modules/identity'
 import { getWorkspaceKnowledgeFileContent } from '@/apis/workspace_api'
 import { mergeChunks } from '@/modules/knowledge/model/chunkUtils'
 import { getPreviewTypeByPath, normalizePreviewResponse } from '@/shared/lib/file_preview'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadBlob, downloadResponse } from '@/shared/lib/file_utils'
 import {
   canPreviewChunks,
   canPreviewOriginal,
@@ -305,7 +304,6 @@ import { Download, ChevronDown, FileSearch, FileText, Rows3, Code2, X, MoreHoriz
 const props = defineProps({
   editable: { type: Boolean, default: false },
   editRequested: { type: Boolean, default: false },
-  referenceSource: { type: Object, default: null },
   embedded: { type: Boolean, default: false },
   chunkId: { type: String, default: '' },
   startLine: { type: Number, default: null },
@@ -348,6 +346,9 @@ const containerProps = computed(() =>
         maskClosable: true,
         keyboard: true,
         wrapClassName: 'file-detail',
+        afterClose: () => {
+          if (!props.open) emit('closed')
+        },
         bodyStyle: { height: '80vh', padding: '0', display: 'flex', flexDirection: 'column' }
       }
 )
@@ -423,12 +424,8 @@ const confirmMarkdownExit = () => {
 /** 导出当前草稿，允许在保存结果未知时自行恢复。 */
 const downloadMarkdownDraft = () => {
   const blob = new Blob([markdownEditor.value.draft], { type: 'text/markdown;charset=utf-8' })
-  const url = window.URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `${(file.value?.filename || 'document').replace(/\.[^.]+$/, '')}-草稿.md`
-  link.click()
-  window.URL.revokeObjectURL(url)
+  const filename = `${(file.value?.filename || 'document').replace(/\.[^.]+$/, '')}-草稿.md`
+  downloadBlob(blob, filename)
 }
 
 /** 冲突后读取最新版本供核对，读取过程不改变草稿或原修订。 */
@@ -544,8 +541,6 @@ const finishFileAction = ({ domEvent }, compact) => {
 }
 const basicLoading = ref(false)
 const detailError = ref('')
-const downloadingOriginal = ref(false)
-const downloadingMarkdown = ref(false)
 const contentState = ref({
   loading: false,
   loaded: false,
@@ -613,8 +608,6 @@ const resetLocalState = () => {
   file.value = null
   basicLoading.value = false
   detailError.value = ''
-  downloadingOriginal.value = false
-  downloadingMarkdown.value = false
   resetContentState()
   resetSourcePreview()
   viewMode.value = 'markdown'
@@ -634,29 +627,12 @@ const normalizeFileMeta = (meta = {}) => ({
     'has_parsed_markdown' in meta ? Boolean(meta.has_parsed_markdown) : Boolean(meta.markdown_file)
 })
 
-const ensureApiSuccess = (data, fallbackMessage) => {
-  if (data?.status === 'failed') {
-    throw new Error(data.message || fallbackMessage)
-  }
-}
-
 // 视图模式
 const viewMode = ref('markdown')
 const targetChunk = computed(() =>
   contentState.value.lines.find((chunk) => chunk.id === props.chunkId)
 )
 const locationNotice = computed(() => {
-  if (props.referenceSource && contentState.value.loaded) {
-    const source = props.referenceSource
-    if (source.generation && source.generation !== file.value?.active_generation) {
-      return '文档已更新，原引用行号已失效。'
-    }
-    if (!source.generation) {
-      const lines = contentState.value.content.split(/\r\n|\r|\n/)
-      const window = lines.slice(source.start_line - 1, source.end_line).join('\n')
-      if (!source.numbered || window !== source.content) return '原引用位置无法核验，请查看检索片段。'
-    }
-  }
   if (contentState.value.lineLocation?.available !== false) return ''
   const reasons = {
     document_not_indexed: '文档尚未完成入库，完成入库后重新检索可定位高亮。',
@@ -748,9 +724,7 @@ const loadBasicInfo = async () => {
   try {
     const data = await documentApi.getDocumentBasicInfo(kbId, fileId)
     if (requestId !== basicRequestSeq) return
-    ensureApiSuccess(data, '加载文件信息失败')
-
-    const nextFile = normalizeFileMeta(data?.meta || data)
+    const nextFile = normalizeFileMeta(data.meta)
     if (nextFile.is_folder) {
       detailError.value = '文件夹不支持详情预览'
       return
@@ -788,7 +762,6 @@ const loadParsedContent = async () => {
   try {
     const data = await documentApi.getDocumentContent(props.kbId, props.fileId)
     if (requestId !== contentRequestSeq) return
-    ensureApiSuccess(data, '加载解析内容失败')
     contentState.value = {
       loading: false,
       loaded: true,
@@ -847,22 +820,9 @@ watch(
       (currentViewMode === 'chunks' && canPreviewChunks(currentFile))
     ) {
       await loadParsedContent()
+    } else if (currentViewMode === 'source' && hasSourcePreview.value) {
+      await loadSourcePreview()
     }
-  },
-  { immediate: true }
-)
-
-watch(
-  [visible, file, viewMode, () => markdownEditor.value.active],
-  async ([open, currentFile, currentViewMode]) => {
-    if (!open || !currentFile || markdownEditor.value.active || !hasSourcePreview.value || currentViewMode !== 'source') {
-      if (!open || !hasSourcePreview.value) {
-        resetSourcePreview()
-      }
-      return
-    }
-
-    await loadSourcePreview()
   },
   { immediate: true }
 )
@@ -902,13 +862,6 @@ function formatTextLength(length) {
     return `${length}`
   } else {
     return `${(length / 1000).toFixed(1)}k`
-  }
-}
-
-const afterOpenChange = (open) => {
-  if (!open && !props.open) {
-    resetLocalState()
-    emit('closed')
   }
 }
 
@@ -953,15 +906,6 @@ const loadSourcePreview = async () => {
   }
 }
 
-// 下载菜单点击处理
-const handleDownloadMenuClick = ({ key }) => {
-  if (key === 'original') {
-    handleDownloadOriginal()
-  } else if (key === 'markdown') {
-    handleDownloadMarkdown()
-  }
-}
-
 // 下载原文
 const handleDownloadOriginal = async () => {
   if (!file.value || !props.kbId || !props.fileId) {
@@ -969,29 +913,14 @@ const handleDownloadOriginal = async () => {
     return
   }
 
-  downloadingOriginal.value = true
   try {
+    const filename = file.value.filename
     const response = await documentApi.downloadDocument(props.kbId, props.fileId)
-
-    const contentDisposition = response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || file.value.filename
-    // 创建blob并下载
-    const blob = await response.blob()
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, filename)
     message.success('下载成功')
   } catch (error) {
     console.error('下载文件时出错:', error)
     message.error(error.message || '下载文件失败')
-  } finally {
-    downloadingOriginal.value = false
   }
 }
 
@@ -1004,37 +933,20 @@ const handleDownloadMarkdown = () => {
     return
   }
 
-  downloadingMarkdown.value = true
   try {
-    // 生成文件名（如果原文件没有 .md 扩展名，则添加）
     let filename = file.value.filename || 'document.md'
     if (!filename.toLowerCase().endsWith('.md')) {
-      // 移除原扩展名，添加 .md
       const lastDotIndex = filename.lastIndexOf('.')
-      if (lastDotIndex > 0) {
-        filename = filename.substring(0, lastDotIndex) + '.md'
-      } else {
-        filename = filename + '.md'
-      }
+      if (lastDotIndex > 0) filename = filename.slice(0, lastDotIndex)
+      filename += '.md'
     }
 
-    // 创建 blob 并下载
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    downloadBlob(blob, filename)
     message.success('下载成功')
   } catch (error) {
     console.error('下载 Markdown 时出错:', error)
     message.error(error.message || '下载 Markdown 失败')
-  } finally {
-    downloadingMarkdown.value = false
   }
 }
 
@@ -1250,12 +1162,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
   font-size: 15px;
   color: var(--gray-900);
-}
-
-.title-info {
-  font-size: 13px;
-  color: var(--gray-600);
-  font-weight: 500;
 }
 
 .header-controls {

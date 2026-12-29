@@ -2,29 +2,27 @@
   <section class="file-browser-table-shell">
     <div class="file-browser-header">
       <div class="file-browser-path">
-        <slot name="toolbar-left">
-          <nav class="file-browser-breadcrumbs" aria-label="文件路径">
-            <button
-              v-for="(item, index) in resolvedBreadcrumbs"
-              :key="item.key || item.path || item.name || index"
-              type="button"
-              class="file-browser-breadcrumb-item"
-              :class="{
-                active: isCurrentBreadcrumb(index),
-                'is-drop-target': breadcrumbDropIndex === index
-              }"
-              :disabled="isBreadcrumbDisabled(item, index)"
-              :title="item.title || item.path || item.name"
-              @click="handleBreadcrumbClick(item, index)"
-              @dragover="handleBreadcrumbDragOver($event, item, index)"
-              @dragleave="handleBreadcrumbDragLeave($event, index)"
-              @drop="handleBreadcrumbDrop($event, item, index)"
-            >
-              <span class="file-browser-breadcrumb-label">{{ item.name || rootLabel }}</span>
-            </button>
-            <slot name="breadcrumb-suffix" />
-          </nav>
-        </slot>
+        <nav class="file-browser-breadcrumbs" aria-label="文件路径">
+          <button
+            v-for="(item, index) in resolvedBreadcrumbs"
+            :key="item.key || item.path || item.name || index"
+            type="button"
+            class="file-browser-breadcrumb-item"
+            :class="{
+              active: isCurrentBreadcrumb(index),
+              'is-drop-target': breadcrumbDropIndex === index
+            }"
+            :disabled="isBreadcrumbDisabled(item, index)"
+            :title="item.title || item.path || item.name"
+            @click="handleBreadcrumbClick(item, index)"
+            @dragover="handleBreadcrumbDragOver($event, item, index)"
+            @dragleave="handleBreadcrumbDragLeave($event, index)"
+            @drop="handleBreadcrumbDrop($event, item, index)"
+          >
+            <span class="file-browser-breadcrumb-label">{{ item.name || rootLabel }}</span>
+          </button>
+          <slot name="breadcrumb-suffix" />
+        </nav>
       </div>
 
       <div class="file-browser-actions">
@@ -51,7 +49,7 @@
       :row-key="rowKey"
       :loading="loading"
       :pagination="tablePagination"
-      :row-selection="tableSelection"
+      :row-selection="selection"
       :scroll="scroll"
       :row-class-name="resolveRowClassName"
       :custom-row="resolveCustomRow"
@@ -69,26 +67,11 @@
           :text="text"
           :index="index"
         >
-          <template v-if="isNameColumn(column)">
-            <slot name="name" :row="record" :record="record" :text="text" :index="index">
-              <span class="file-browser-default-name">
-                <FileTypeIcon :name="resolveRowName(record)" :is-dir="resolveRowIsDir(record)" />
-                <span class="file-browser-name-text" :title="resolveRowName(record)">
-                  {{ resolveRowName(record) }}
-                </span>
-              </span>
-            </slot>
-          </template>
-          <template v-else-if="isStatusColumn(column)">
-            <slot name="status" :row="record" :record="record" :text="text" :index="index">
-              {{ text || '-' }}
-            </slot>
-          </template>
-          <template v-else-if="isActionColumn(column)">
-            <div class="file-browser-row-actions" @click.stop>
-              <slot name="row-actions" :row="record" :record="record" :index="index" />
-            </div>
-          </template>
+          <slot v-if="column.key === 'name' || column.key === 'filename'" name="name" :row="record" />
+          <slot v-else-if="column.key === 'status'" name="status" :row="record" :text="text" />
+          <div v-else-if="column.key === 'action'" class="file-browser-row-actions" @click.stop>
+            <slot name="row-actions" :row="record" />
+          </div>
           <template v-else>
             {{ text ?? '-' }}
           </template>
@@ -96,9 +79,7 @@
       </template>
 
       <template #emptyText>
-        <slot name="empty">
-          <a-empty :description="emptyText" />
-        </slot>
+        <a-empty :description="emptyText" />
       </template>
     </a-table>
   </section>
@@ -107,7 +88,6 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { ListRestart } from '@lucide/vue'
-import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import { canDropOnFileBreadcrumb } from '@/shared/lib/fileDrop'
 
 const props = defineProps({
@@ -115,10 +95,9 @@ const props = defineProps({
   columns: { type: Array, default: () => [] },
   breadcrumbs: { type: Array, default: () => [] },
   loading: { type: Boolean, default: false },
-  rowKey: { type: [String, Function], default: 'key' },
+  rowKey: { type: String, required: true },
   selectedKey: { type: [String, Number], default: '' },
-  rowClickable: { type: Boolean, default: true },
-  rowClassName: { type: [String, Function], default: '' },
+  rowClassName: Function,
   pagination: { type: Object, default: null },
   selection: { type: Object, default: null },
   scroll: { type: Object, default: undefined },
@@ -132,7 +111,6 @@ const props = defineProps({
 const emit = defineEmits([
   'open-row',
   'breadcrumb-click',
-  'update:selectedKeys',
   'page-change',
   'table-change',
   'refresh',
@@ -155,49 +133,7 @@ const tablePagination = computed(() => {
   }
 })
 
-const tableSelection = computed(() => {
-  if (!props.selection) return null
-
-  const disabledKeys = new Set(props.selection.disabledKeys || [])
-  const getCheckboxProps = props.selection.getCheckboxProps
-
-  return {
-    selectedRowKeys: props.selection.selectedRowKeys || props.selection.selectedKeys || [],
-    preserveSelectedRowKeys: Boolean(props.selection.preserveSelectedRowKeys),
-    hideSelectAll: Boolean(props.selection.hideSelectAll),
-    getCheckboxProps: (row) => {
-      if (typeof getCheckboxProps === 'function') {
-        return getCheckboxProps(row)
-      }
-      return { disabled: disabledKeys.has(resolveRowKey(row)) }
-    },
-    onChange: (keys, selectedRows, info) => {
-      if (typeof props.selection.onChange === 'function') {
-        props.selection.onChange(keys, selectedRows, info)
-      }
-      emit('update:selectedKeys', keys)
-    }
-  }
-})
-
-const resolveRowKey = (row) => {
-  if (typeof props.rowKey === 'function') return props.rowKey(row)
-  return row?.[props.rowKey]
-}
-
-const resolveRowName = (row) => row?.name || row?.filename || row?.displayName || ''
-
-const resolveRowIsDir = (row) => Boolean(row?.isDir ?? row?.is_dir ?? row?.is_folder)
-
-const columnKey = (column) => column?.key || column?.dataIndex || ''
-
-const cellSlotName = (column) => `cell-${columnKey(column)}`
-
-const isNameColumn = (column) => ['name', 'filename'].includes(columnKey(column))
-
-const isStatusColumn = (column) => columnKey(column) === 'status'
-
-const isActionColumn = (column) => ['action', 'actions'].includes(columnKey(column))
+const cellSlotName = (column) => `cell-${column.key || column.dataIndex}`
 
 const isCurrentBreadcrumb = (index) => index === resolvedBreadcrumbs.value.length - 1
 
@@ -236,18 +172,13 @@ const handleBreadcrumbDrop = (event, item, index) => {
 }
 
 const resolveRowClassName = (row, index) => {
-  const classes = []
-  if (props.rowClickable) classes.push('file-browser-row-clickable')
-  if (props.selectedKey && String(resolveRowKey(row)) === String(props.selectedKey)) {
+  const classes = ['file-browser-row-clickable']
+  if (props.selectedKey && String(row[props.rowKey]) === String(props.selectedKey)) {
     classes.push('file-browser-row-selected')
   }
 
-  if (typeof props.rowClassName === 'function') {
-    const customClass = props.rowClassName(row, index)
-    if (customClass) classes.push(customClass)
-  } else if (props.rowClassName) {
-    classes.push(props.rowClassName)
-  }
+  const customClass = props.rowClassName?.(row, index)
+  if (customClass) classes.push(customClass)
 
   return classes.join(' ')
 }
@@ -260,23 +191,18 @@ const isInteractiveTarget = (event) => {
   )
 }
 
-const resolveCustomRow = (row, index) => {
-  if (!props.rowClickable) return {}
-
-  return {
-    tabindex: 0,
-    onClick: (event) => {
-      if (isInteractiveTarget(event)) return
-      emit('open-row', row, index)
-    },
-    onKeydown: (event) => {
-      if (event.key !== 'Enter') return
-      if (isInteractiveTarget(event)) return
-      event.preventDefault()
-      emit('open-row', row, index)
-    }
+const resolveCustomRow = (row, index) => ({
+  tabindex: 0,
+  onClick: (event) => {
+    if (isInteractiveTarget(event)) return
+    emit('open-row', row, index)
+  },
+  onKeydown: (event) => {
+    if (event.key !== 'Enter' || isInteractiveTarget(event)) return
+    event.preventDefault()
+    emit('open-row', row, index)
   }
-}
+})
 
 const handleTableChange = (pagination, filters, sorter, extra) => {
   emit('table-change', { pagination, filters, sorter, extra })
@@ -517,22 +443,6 @@ const handleTableChange = (pagination, filters, sorter, extra) => {
 .file-browser-ant-table :deep(.ant-table-pagination) {
   margin: 10px 0;
   padding: 0 6px;
-}
-
-.file-browser-default-name {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  min-width: 0;
-  gap: 8px;
-  vertical-align: middle;
-}
-
-.file-browser-name-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .file-browser-row-actions {

@@ -3,9 +3,10 @@
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.background_jobs.dispatch import dispatch_job, register_job_in_session
 from yuxi.modules.knowledge.file_status import needs_parse_before_index
-from yuxi.modules.knowledge.read_models import KnowledgeBaseDetail
+from yuxi.modules.knowledge.models import KnowledgeBase
 from yuxi.modules.knowledge.repositories.directories import DirectoryRepository
 from yuxi.modules.knowledge.repositories.document_resets import DocumentResetRepository
+from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.modules.knowledge.services import documents, statistics
 
 PENDING_PARSE_STATUSES = ["uploaded"]
@@ -14,11 +15,10 @@ PENDING_INDEX_STATUSES = ["parsed", "error_indexing"]
 
 async def submit_document_action(
     *,
-    kb_id: str,
+    kb_info: KnowledgeBase,
     file_ids: list[str],
     params: dict,
     operator_id: str,
-    kb_info: KnowledgeBaseDetail,
     action: str,
 ) -> dict:
     """提交指定文件的解析或入库任务。"""
@@ -27,7 +27,7 @@ async def submit_document_action(
         name=f"文档{label} ({kb_info.name})",
         job_type=f"knowledge_{action}",
         payload={
-            "kb_id": kb_id,
+            "kb_id": kb_info.kb_id,
             "file_ids": file_ids,
             "params": params,
             "operator_id": operator_id,
@@ -38,20 +38,16 @@ async def submit_document_action(
 
 async def submit_pending_document_action(
     *,
-    kb_id: str,
+    kb_info: KnowledgeBase,
     params: dict,
     operator_id: str,
-    kb_info: KnowledgeBaseDetail,
     action: str,
 ) -> dict:
     """提交按状态全量的解析或入库任务，重复请求复用活动作业。"""
     label = _action_label(action)
-    if action == "parse":
-        pending_count = kb_info.pending_parse_count
-        statuses = PENDING_PARSE_STATUSES
-    else:
-        pending_count = kb_info.pending_index_count
-        statuses = PENDING_INDEX_STATUSES
+    stats = await KnowledgeFileRepository().get_kb_file_stats(kb_info.kb_id)
+    pending_count = stats["pending_parse_count" if action == "parse" else "pending_index_count"]
+    statuses = PENDING_PARSE_STATUSES if action == "parse" else PENDING_INDEX_STATUSES
 
     if pending_count <= 0:
         return {"message": f"没有待{label}文档", "status": "success", "queued_count": 0}
@@ -60,7 +56,7 @@ async def submit_pending_document_action(
         name=f"待{label}文档{label} ({kb_info.name})",
         job_type=f"knowledge_{action}",
         payload={
-            "kb_id": kb_id,
+            "kb_id": kb_info.kb_id,
             "scope": "pending",
             "action": action,
             "statuses": statuses,
@@ -68,7 +64,7 @@ async def submit_pending_document_action(
             "params": params,
             "operator_id": operator_id,
         },
-        payload_match={"kb_id": kb_id, "scope": "pending", "action": action},
+        payload_match={"kb_id": kb_info.kb_id, "scope": "pending", "action": action},
     )
     return {
         "message": f"{label}任务已提交" if created else f"已有待{label}任务正在执行",

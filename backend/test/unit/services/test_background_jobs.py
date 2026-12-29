@@ -80,16 +80,12 @@ class FakeRepo:
         self.renew_error: Exception | None = None
         self.release_calls: list[str] = []
 
-    async def create(self, job_id: str, data: dict[str, Any]):
+    async def create_or_get_in_session(self, session, job_id: str, data: dict[str, Any]):
         self.events.append("persist")
         if self.record is not None and self.record.dedupe_key == data.get("dedupe_key"):
             return self.record, False
         self.record = make_record(id=job_id, **data)
         return self.record, True
-
-    async def create_or_get_in_session(self, session, job_id, data):
-        """登记接口复用同一持久测试替身。"""
-        return await self.create(job_id, data)
 
     async def get_by_id(self, job_id: str):
         return self.record if self.record and self.record.id == job_id else None
@@ -483,9 +479,12 @@ async def test_pending_cancel_is_only_an_intent_until_execution_acknowledges(mon
 async def test_registration_and_cancel_do_not_require_a_worker_handler():
     observer = JobTracker()
     observer._repo = FakeRepo()
-    job, created = await observer.register(name="业务动作", job_type="domain-owned", handler_version=99)
+    job, created = await observer.register_in_session(
+        object(), name="业务动作", job_type="domain-owned", payload={}, handler_version=99, timeout_seconds=60
+    )
 
     assert created is True
+    assert job is observer._repo.record
     assert job.type == "domain-owned"
     assert job.handler_version == 99
     assert observer._repo.events == ["persist"]
@@ -706,15 +705,6 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
     assert record.result["items"][1]["status"] == ("failed" if failure else "parsed")
     if failure:
         assert "失败 1 个" in record.error
-
-
-async def test_registration_returns_repository_record_without_state_copy(monkeypatch):
-    """内部返回同一持久实体，时间和状态不经序列化重建。"""
-    repository = FakeRepo()
-    monkeypatch.setattr(job_service, "BackgroundJobRepository", lambda: repository)
-    job, created = await JobTracker().register(name="direct-record", job_type="domain-owned")
-    assert created and job is repository.record
-    assert job.created_at == repository.record.created_at
 
 
 def test_job_summary_does_not_construct_full_result():

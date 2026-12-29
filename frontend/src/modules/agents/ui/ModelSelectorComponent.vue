@@ -173,19 +173,19 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onScopeDispose, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import ActionDropdown from '@/shared/ui/ActionDropdown.vue'
 import ActionTrigger from '@/shared/ui/ActionTrigger.vue'
 import { modelProviderApi } from '@/apis/system_api'
 import { Eye, RefreshCw, X, Check } from '@lucide/vue'
-import { useModelStatus } from '@/modules/settings'
 import { useUserStore } from '@/modules/identity'
 import {
   invalidateModelDirectory,
   loadModelMetadataCatalog,
   resolveModelDisplayMetadata,
-  useModelDirectory
+  useModelDirectory,
+  useModelStatus
 } from '@/modules/settings'
 
 const props = defineProps({
@@ -225,13 +225,12 @@ const props = defineProps({
 
 const emit = defineEmits(['select-model'])
 const userStore = useUserStore()
-const modelDirectory = useModelDirectory(props.modelType)
+const modelDirectory = useModelDirectory(() => props.modelType)
 const { getStatusIcon, getStatusClass, getStatusTooltip, checkV2Statuses } = useModelStatus()
 const MODEL_METADATA_NOTICE_DISMISSED_KEY = 'yuxi_model_metadata_notice_dismissed'
 
 // v2 模型数据：每次展开下拉时实时从后端拉取
-const v2Models = ref({})
-const loadingV2Models = ref(false)
+const { data: v2Models, loading: loadingV2Models } = modelDirectory
 const modelsError = ref('')
 const dropdownOpen = ref(false)
 const modelSearchKeyword = ref('')
@@ -239,7 +238,7 @@ const modelMetadataBySpec = ref({})
 const modelMetadataNoticeDismissed = ref(
   localStorage.getItem(MODEL_METADATA_NOTICE_DISMISSED_KEY) === 'true'
 )
-let fetchV2ModelsPromise = null
+let contextId = 0
 
 const dismissModelMetadataNotice = () => {
   modelMetadataNoticeDismissed.value = true
@@ -290,39 +289,32 @@ const getProviderDisplayName = (providerId, providerData = {}) => {
 
 /** 加载真实模型目录，可选元数据独立补齐，不阻塞选项。 */
 const fetchV2Models = async () => {
-  if (fetchV2ModelsPromise) return fetchV2ModelsPromise
-  loadingV2Models.value = true
+  const context = contextId
   modelsError.value = ''
-  fetchV2ModelsPromise = (async () => {
-    try {
-      const response = await modelProviderApi.getV2Models(props.modelType)
-      if (!response.success) throw new Error('模型目录请求失败')
-      v2Models.value = response.data || {}
-      if (props.modelType === 'embedding') {
-        const models = Object.values(v2Models.value).flatMap((provider) => provider.models || [])
-        void checkV2Statuses(models)
-      }
-      if (props.modelType === 'chat') {
-        loadModelMetadataCatalog()
-          .then((catalog) => {
-            modelMetadataBySpec.value = catalog
-              ? buildModelMetadataBySpec(v2Models.value, catalog.providers)
-              : {}
-          })
-          .catch((error) => {
-            console.warn('Failed to load model metadata catalog:', error)
-          })
-      }
-    } catch (error) {
-      modelsError.value = '模型加载失败，请重试'
-      console.warn('Failed to load v2 models:', error)
-    } finally {
-      loadingV2Models.value = false
-      fetchV2ModelsPromise = null
-    }
-  })()
-  return fetchV2ModelsPromise
+  try {
+    await modelDirectory.load({ refresh: true })
+  } catch (error) {
+    if (context !== contextId) return
+    modelsError.value = '模型加载失败，请重试'
+    console.warn('Failed to load v2 models:', error)
+  }
 }
+
+const openDirectory = computed(() =>
+  dropdownOpen.value && !loadingV2Models.value ? v2Models.value : null
+)
+watch(openDirectory, (directory, _, onCleanup) => {
+  if (!directory || !Object.keys(directory).length) return
+  if (props.modelType === 'embedding') {
+    void checkV2Statuses(Object.values(directory).flatMap((provider) => provider.models || []), onCleanup)
+  }
+  if (props.modelType === 'chat') {
+    loadModelMetadataCatalog().then((catalog) => {
+      if (directory !== openDirectory.value) return
+      modelMetadataBySpec.value = catalog ? buildModelMetadataBySpec(directory, catalog.providers) : {}
+    }).catch((error) => console.warn('Failed to load model metadata catalog:', error))
+  }
+}, { flush: 'sync' })
 
 const buildModelMetadataBySpec = (modelsByProvider, providers) => {
   return Object.entries(modelsByProvider).reduce((result, [providerId, providerData]) => {
@@ -336,27 +328,28 @@ const buildModelMetadataBySpec = (modelsByProvider, providers) => {
 
 const getModelInfo = (model) => modelMetadataBySpec.value[model.spec] || {}
 
-/** 先展开再加载，关闭后完成请求不会重新打开弹层。 */
+/** 先标记目录读取，展开时不检查旧选项，也不等待请求完成。 */
 const handleOpenChange = (open) => {
+  if (open && !props.disabled) void fetchV2Models()
   dropdownOpen.value = open && !props.disabled
-  if (dropdownOpen.value) void fetchV2Models()
 }
 
 // 强制刷新缓存
 const refreshCache = async () => {
   if (props.disabled || state.refreshingCache) return
+  const context = contextId
   state.refreshingCache = true
   try {
     await modelProviderApi.refreshModelCache()
+    if (context !== contextId) return
     invalidateModelDirectory(props.modelType)
-    // 刷新后重新拉取模型列表与别名
     await fetchV2Models()
-    await syncResolvedModelAlias()
   } catch (error) {
+    if (context !== contextId) return
     modelsError.value = '模型刷新失败，请重试'
     console.error('Failed to refresh cache:', error)
   } finally {
-    state.refreshingCache = false
+    if (context === contextId) state.refreshingCache = false
   }
 }
 
@@ -365,15 +358,6 @@ const state = reactive({
   checkingStatus: false,
   refreshingCache: false
 })
-
-watch(
-  () => props.model_spec,
-  (spec, previousSpec) => {
-    if (spec !== previousSpec) {
-      state.currentModelStatus = null
-    }
-  }
-)
 
 const resolvedSize = computed(() => props.size || 'small')
 const modelSelectClasses = computed(() => ({
@@ -393,25 +377,43 @@ const extractModelName = (spec) => {
   return separatorIndex >= 0 ? spec.slice(separatorIndex + 1) : spec
 }
 
-// 选中态优先展示后端配置的别名，目录未就绪时回退到供应商原始模型名。
-const resolvedModelAlias = ref('')
+// 记录这次读取对应的选项。其他选择器更新目录时，同一模型的别名也跟着变化。
+const requestedSpec = ref('')
+const resolvedModelAlias = computed(() =>
+  requestedSpec.value === props.model_spec
+    ? modelDirectory.resolveDisplayName({ spec: requestedSpec.value })
+    : ''
+)
 const syncResolvedModelAlias = async () => {
-  const spec = props.model_spec
-  if (!spec) {
-    resolvedModelAlias.value = ''
-    return
-  }
+  requestedSpec.value = props.model_spec
+  if (!requestedSpec.value) return
   try {
     await modelDirectory.load()
-    // 目录加载期间 spec 已切换时放弃本次结果，由 watch 重新触发解析。
-    if (props.model_spec !== spec) return
-    resolvedModelAlias.value = modelDirectory.resolveDisplayName({ spec })
   } catch {
-    resolvedModelAlias.value = ''
+    // 读取失败时保留原始模型名，下次展开重试。
   }
 }
 
-watch(() => props.model_spec, syncResolvedModelAlias)
+// 先使旧请求失效，等登录信息更新完毕再为当前选项加载一次别名。
+const contextSources = [() => userStore.accessIdentity, () => props.modelType]
+const invalidateContext = () => { contextId++ }
+watch(contextSources, invalidateContext, { flush: 'sync' })
+onScopeDispose(invalidateContext)
+watch(contextSources, () => {
+  dropdownOpen.value = false
+  state.refreshingCache = false
+  state.checkingStatus = false
+  state.currentModelStatus = null
+  modelsError.value = ''
+  modelMetadataBySpec.value = {}
+  requestedSpec.value = ''
+  if (userStore.isLoggedIn) void syncResolvedModelAlias()
+})
+
+watch(() => props.model_spec, () => {
+  state.currentModelStatus = null
+  void syncResolvedModelAlias()
+})
 onMounted(syncResolvedModelAlias)
 
 const displayModelText = computed(() => {
@@ -436,20 +438,18 @@ const checkCurrentModelStatus = async () => {
   const spec = props.model_spec
   if (!spec) return
 
+  const context = contextId
   try {
     state.checkingStatus = true
     const response = await modelProviderApi.getModelStatusBySpec(spec)
-    if (props.model_spec !== spec) return
-    if (response.data) {
-      state.currentModelStatus = response.data
-    } else {
-      state.currentModelStatus = null
-    }
+    if (context !== contextId || props.model_spec !== spec) return
+    state.currentModelStatus = response.data || null
   } catch (error) {
+    if (context !== contextId || props.model_spec !== spec) return
     console.error(`检查模型 ${spec} 状态失败:`, error)
-    if (props.model_spec === spec) state.currentModelStatus = { status: 'error', message: error.message }
+    state.currentModelStatus = { status: 'error', message: error.message }
   } finally {
-    state.checkingStatus = false
+    if (context === contextId) state.checkingStatus = false
   }
 }
 

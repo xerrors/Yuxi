@@ -1,22 +1,14 @@
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
-import { createTestServer } from '../helpers/createTestServer.js'
-import MessageProcessor from '../../src/modules/session/model/messageProcessor.js'
+import test from 'node:test'
+import { itemsToMessages } from '../../src/modules/session/model/agentItems.js'
+import { getMessageGroupDisplayItems } from '../../src/modules/session/model/messageGrouping.js'
+import { MessageProcessor } from '../../src/modules/session/model/messageProcessor.js'
 import {
   groupRunContinuations,
   collapseRunProcess,
   getRunStatusNotice,
   isRunGroupSettled
 } from '../../src/modules/session/model/runProcessGrouping.js'
-
-let server, getMessageGroupDisplayItems
-before(async () => {
-  server = await createTestServer({ server: { middlewareMode: true, hmr: false } })
-  ;({ getMessageGroupDisplayItems } = await server.ssrLoadModule(
-    '/src/modules/session/model/messageGrouping.js'
-  ))
-})
-after(async () => { await server?.close() })
 
 test('关联续跑组成连续回答，消息归属不变且只累计执行耗时', () => {
   const groups = [
@@ -94,7 +86,10 @@ test('已完成对话使用后端 Run 总耗时聚合过程组', () => {
     [
       { key: 'h1', type: 'message', message: { type: 'human' } },
       { key: 'a1', type: 'message', message: { type: 'ai' } },
-      { key: 'tools', type: 'tool-group', toolCalls: [{ id: 't1' }, { id: 't2' }] },
+      { key: 'tools', type: 'tool-group', entries: [
+        { type: 'tool', toolCall: { id: 't1' } },
+        { type: 'tool', toolCall: { id: 't2' } }
+      ] },
       {
         key: 'a3',
         type: 'message',
@@ -111,7 +106,7 @@ test('已完成对话使用后端 Run 总耗时聚合过程组', () => {
   )
   assert.deepEqual(items.map((item) => item.type), ['message', 'process-group', 'message'])
   assert.deepEqual(items[1].items.map((item) => item.key), ['a1', 'tools'])
-  assert.deepEqual(items[1].items[1].toolCalls.map((call) => call.id), ['t1', 't2'])
+  assert.deepEqual(items[1].items[1].entries.map((entry) => entry.toolCall.id), ['t1', 't2'])
   assert.equal(items[1].durationMs, 64000)
 })
 
@@ -120,7 +115,7 @@ test('只有旧 Run 时间戳时不推算过程耗时', () => {
     [
       { key: 'h1', type: 'message', message: { type: 'human' } },
       { key: 'a1', type: 'message', message: { type: 'ai' } },
-      { key: 'thinking', type: 'tool-group', toolCalls: [], entries: [{ type: 'reasoning', content: '检查结果' }] },
+      { key: 'thinking', type: 'tool-group', entries: [{ type: 'reasoning', content: '检查结果' }] },
       {
         key: 'a2',
         type: 'message',
@@ -141,7 +136,7 @@ test('运行中或最终消息后仍有工具调用时不聚合过程', () => {
   const items = [
     { key: 'h1', type: 'message', message: { type: 'human' } },
     { key: 'a1', type: 'message', message: { type: 'ai' } },
-    { key: 'tools', type: 'tool-group', toolCalls: [{ id: 't1' }] }
+    { key: 'tools', type: 'tool-group', entries: [{ type: 'tool', toolCall: { id: 't1' } }] }
   ]
   assert.equal(collapseRunProcess(items).some((item) => item.type === 'process-group'), false)
   assert.equal(
@@ -207,13 +202,11 @@ test('审批前后的工具和思考跨关联 Run 连续展示，正文仍独立
         { id: 't3', name: 'ask_user_question', args: {}, status: 'success' }
       ]
     },
-    {
-      id: 'answer',
-      run_id: 'resume',
-      type: 'human',
-      content: '{"type":"approval","decisions":[{"call_id":"t3","decision":"approve"}]}',
-      message_type: 'resume'
-    },
+    ...itemsToMessages([{
+      id: 'answer', type: 'message', role: 'user',
+      content: [{ type: 'input_text', text: '{"type":"approval","decisions":[{"call_id":"t3","decision":"approve"}]}' }],
+      yuxi: { run_id: 'resume', message_id: 3, message_type: 'resume' }
+    }]),
     {
       id: 'm3',
       run_id: 'resume',
@@ -265,7 +258,7 @@ test('协作恢复的实时消息没有 Run 快照时，仍与等待工具连续
   const items = getMessageGroupDisplayItems(groups[0])
   assert.equal(items.length, 1)
   assert.deepEqual(items[0].entries.map((entry) => entry.type), ['tool', 'reasoning'])
-  assert.equal(items[0].toolCalls[0].status, 'waiting')
+  assert.equal(items[0].entries[0].toolCall.status, 'waiting')
   assert.deepEqual(groups[0].messages.map((message) => message.run_id), ['before', 'after'])
   assert.equal(groups[0].run.id, 'after')
   assert.equal(groups[0].status, 'streaming')
@@ -288,7 +281,6 @@ test('thinking 与相邻工具按顺序合并，正文和错误仍独立显示',
   assert.deepEqual(items.map((item) => item.type), ['tool-group', 'message'])
   assert.deepEqual(items[0].entries.map((entry) => entry.type), ['reasoning', 'tool', 'reasoning', 'tool', 'reasoning'])
   assert.deepEqual(items[0].entries.filter((entry) => entry.type === 'reasoning').map((entry) => entry.content), ['先检查', '再确认', '得到结论'])
-  assert.equal(items[0].toolCalls.length, 2)
   assert.equal(items[1].message.content, '最终回答')
   assert.equal(items[1].message.reasoning_content, '')
   assert.equal(messages[2].reasoning_content, '得到结论')
@@ -297,12 +289,24 @@ test('thinking 与相邻工具按顺序合并，正文和错误仍独立显示',
   assert.equal(thinkingOnly.length, 1)
   assert.equal(thinkingOnly[0].type, 'tool-group')
   assert.equal(thinkingOnly[0].entries[0].content, '思考中')
-  assert.deepEqual(thinkingOnly[0].toolCalls, [])
+  assert.deepEqual(thinkingOnly[0].entries.filter((entry) => entry.type === 'tool'), [])
   assert.deepEqual(getMessageGroupDisplayItems({ messages: [{ type: 'ai', content: '' }] }), [])
 
   const failed = getMessageGroupDisplayItems({ messages: [{ type: 'ai', reasoning_content: '检查中断', error_type: 'interrupted' }] })
   assert.deepEqual(failed.map((item) => item.type), ['tool-group', 'message'])
   assert.equal(failed[1].message.error_type, 'interrupted')
+})
+
+test('最终回答前只有推理时不套用处理过程，工具调用仍可折叠', () => {
+  const messages = [
+    { type: 'human', content: '检查状态' },
+    { type: 'ai', reasoning_content: '正在核对' },
+    { type: 'ai', content: '已完成' }
+  ]
+  const display = () => getMessageGroupDisplayItems({ messages }, { collapseIntermediate: true })
+  assert.deepEqual(display().map((item) => item.type), ['message', 'tool-group', 'message'])
+  messages[1].tool_calls = [{ function: { name: 'ls', arguments: '{}' } }]
+  assert.deepEqual(display().map((item) => item.type), ['message', 'process-group', 'message'])
 })
 
 test('同一消息的 thinking、正文和工具分段使用不同的稳定 key', () => {
@@ -331,7 +335,7 @@ test('交付物展示不把最后可见工具后的正文收入过程区', () =>
     const items = getMessageGroupDisplayItems({ messages }, { collapseIntermediate: true })
     assert.deepEqual(items.map(item => item.type), ['message', 'process-group', 'message', 'message'])
     assert.deepEqual(items[1].items.map(item => item.key), ['prepare', 'tool-group-prepare-tools'])
-    assert.deepEqual(items[1].items[1].toolCalls.map((call) => call.name), ['ls'])
+    assert.deepEqual(items[1].items[1].entries.map((entry) => entry.toolCall.name), ['ls'])
     assert.deepEqual(items.slice(2).map(item => item.message.id), ['answer', 'confirm'])
     assert.deepEqual(MessageProcessor.extractArtifactsFromMessageGroup({ messages }), ['/dog.png'])
     assert.deepEqual(messages, original)
@@ -354,7 +358,7 @@ test('只有交付物展示时正文全部保留，混合调用或后续执行�
   ]) {
     const items = getMessageGroupDisplayItems({ messages }, { collapseIntermediate: true })
     assert.deepEqual(items.map(item => item.type), ['process-group', 'message'])
-    assert.deepEqual(items[0].items.at(-1).toolCalls.map((call) => call.name), ['bash'])
+    assert.deepEqual(items[0].items.at(-1).entries.map((entry) => entry.toolCall.name), ['bash'])
     assert.equal(items[1].message.id, 'confirm')
     const live = getMessageGroupDisplayItems({ messages })
     assert.equal(live.some(item => item.type === 'process-group'), false)

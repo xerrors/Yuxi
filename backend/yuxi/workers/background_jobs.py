@@ -13,7 +13,7 @@ from yuxi.modules.background_jobs.dispatch import (
     BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS,
     publish_job,
 )
-from yuxi.modules.background_jobs.registry import get_job_definition
+from yuxi.modules.background_jobs.registry import JOB_DEFINITIONS, get_job_definition
 from yuxi.modules.background_jobs.repository import TERMINAL_JOB_STATUSES, BackgroundJobRepository
 from yuxi.workers.background_job_context import BackgroundJobContext
 
@@ -182,7 +182,10 @@ async def publish_pending_jobs(*, limit: int = 200) -> list[str]:
     """重发 PG 中待执行的任务；重复 ARQ 消息由 job_id/attempt 去重。"""
     published: list[str] = []
     repository = BackgroundJobRepository()
-    for record in await repository.list_pending(limit=limit):
+    paused_handlers = ()
+    if not knowledge_enabled():
+        paused_handlers = tuple((job.job_type, job.version) for job in JOB_DEFINITIONS.values() if job.requires_knowledge)
+    for record in await repository.list_pending(limit=limit, paused_handlers=paused_handlers):
         handler_version = int(record.handler_version)
         if record.cancel_requested:
             failure_handler = _failure_handler_for(record)
@@ -190,15 +193,13 @@ async def publish_pending_jobs(*, limit: int = 200) -> list[str]:
             await repository.confirm_pending_cancel(record.id, before_cancel=before_cancel)
             continue
         try:
-            definition = get_job_definition(record.type, handler_version)
+            get_job_definition(record.type, handler_version)
         except ValueError as exc:
             error = str(exc)
             logger.error("Cannot publish durable job: job_id={}, type={}, error={}", record.id, record.type, error)
             failure_handler = _failure_handler_for(record)
             before_fail = partial(failure_handler, error=error) if failure_handler is not None else None
             await repository.fail_pending(record.id, error=error, before_fail=before_fail)
-            continue
-        if definition.requires_knowledge and not knowledge_enabled():
             continue
         await publish_job(record.id)
         published.append(record.id)
@@ -221,9 +222,7 @@ async def _heartbeat_job(context: BackgroundJobContext, execution: asyncio.Task[
             raise
         except Exception:
             logger.opt(exception=True).error("Job heartbeat failed; cancelling owner: job_id={}", context.job_id)
-            context._request_cancel("lease_lost")
-            execution.cancel()
-            return
+            renewed = False
         if not renewed:
             context._request_cancel("lease_lost")
             execution.cancel()

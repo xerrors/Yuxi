@@ -33,7 +33,7 @@ import {
 } from '@lucide/vue'
 import { getSkillIcon } from '../../../shared/lib/skill_icon_utils.js'
 
-export const TOOL_ICON_MAP = {
+const TOOL_ICON_MAP = {
   devices_list: Computer,
   device_get: Monitor,
   session_open: Plug,

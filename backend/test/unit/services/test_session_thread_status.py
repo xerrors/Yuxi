@@ -3,21 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from yuxi.modules.agents.services import thread_access
 from types import SimpleNamespace
 
 import pytest
-import pytest_asyncio
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import event
 
+import test.support.sqlite as sqlite
 import yuxi.modules.agents.services.threads as thread_service
-from test.support.sqlite import create_utc_sqlite_engine
-from yuxi.infrastructure.postgres.base import Base
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.sessions import UNVIEWED_RUN_MARKER, SessionRepository
 from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services import thread_access
 from yuxi.modules.agents.services.threads import (
     archive_thread,
     get_session_resource,
@@ -28,19 +26,8 @@ from yuxi.modules.workspace.models import Project
 from yuxi.shared.errors import DomainError, ResourceNotFoundError, StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
+session = sqlite.utc_session
 SCOPE = ActorScope(uid="user-1", app_id=None)
-
-
-@pytest_asyncio.fixture()
-async def session():
-    """创建与生产 ORM 同形的独立内存数据库。"""
-    engine = create_utc_sqlite_engine()
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as db:
-        yield db
-    await engine.dispose()
 
 
 async def _seed_thread(
@@ -154,7 +141,18 @@ async def test_latest_run_wins_and_viewed_mark_tracks_exact_run(session):
 
     before = (await list_session_page(db=session, scope=SCOPE, agent_slug=None, after=None, limit=50, order="desc"))[0]
     assert before[0]["yuxi"]["unread"] is True
-    await mark_thread_viewed(db=session, thread_id=thread.thread_id, scope=SCOPE)
+    reads = []
+
+    def record_read(state):
+        if state.is_select:
+            reads.append(state.statement)
+
+    event.listen(session.sync_session, "do_orm_execute", record_read)
+    try:
+        await mark_thread_viewed(db=session, thread_id=thread.thread_id, scope=SCOPE)
+    finally:
+        event.remove(session.sync_session, "do_orm_execute", record_read)
+    assert len(reads) <= 2  # 锁定会话和读取最新运行，不重查已锁定的会话。
     after = (await list_session_page(db=session, scope=SCOPE, agent_slug=None, after=None, limit=50, order="desc"))[0]
     assert after[0]["yuxi"]["unread"] is False
     assert thread.last_viewed_run_id == "run-new"

@@ -83,19 +83,18 @@ async def create_agent_definition(db, *, operator, skill_upload=None, **fields):
     return agent
 
 
-async def commit_agent_definition(db, agent, user, *, refresh_binding: bool = True) -> None:
-    """定义授权变化时校验绑定内容并撤下旧投影，再共同提交。"""
+async def commit_agent_definition(db, agent, *, refresh_binding: bool = True) -> None:
+    """授权变化时锁定专属 Skill，撤下旧投影，提交后刷新。"""
     item = await SkillRepository(db).get_by_bound_agent_id(agent.id, for_update=True) if refresh_binding else None
     uids = []
     if item is not None:
-        item.bound_agent = agent
         uids = await invalidate_skill_projections(db, item.slug)
     await db.commit()
     await refresh_committed_skill_projections(uids)
 
 
 async def update_agent_definition(db, agent, **kwargs):
-    """锁内准备配置与共享补丁，绑定内容与定义共同提交。"""
+    """锁内更新配置和共享权限，授权变化时刷新专属 Skill 投影。"""
     try:
         repo = AgentRepository(db)
         agent, operator = await repo.lock_for_management(agent_id=agent.id, user=kwargs.pop("updater", None))
@@ -121,7 +120,7 @@ async def update_agent_definition(db, agent, **kwargs):
         if share_config is not None:
             kwargs["share_config"] = await validate_shared_grants(db, share_config)
         agent = await repo.update_record(agent, **kwargs)
-        await commit_agent_definition(db, agent, operator, refresh_binding=share_config is not None or kwargs.get("visibility") is not None)
+        await commit_agent_definition(db, agent, refresh_binding=share_config is not None or kwargs.get("visibility") is not None)
         return agent
 
     except Exception:
@@ -179,8 +178,6 @@ async def serialize_agent_definition(
     data["effective_permission"] = permission.value
     data["is_builtin"] = is_builtin
     data["permission_locked"] = is_builtin
-
-    from yuxi.modules.agents.runtime.agent_backends import get_agent_backend
 
     backend = get_agent_backend(agent.backend_id)
     data["config_json"] = filter_declared_config(data.get("config_json") or {}, context_schema=backend.context_schema)

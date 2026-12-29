@@ -1,3 +1,12 @@
+/** 每份表单独立持有全局只读范围。仅所有者、指定用户和损坏配置另行处理。 */
+export function createGlobalReadShareConfig() {
+  return {
+    version: 2,
+    read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
+    manage_scope: null
+  }
+}
+
 export function getShareConfigLabel(shareConfig, invalid = false) {
   if (invalid) return '共享配置无效'
   const config = shareConfig || {}

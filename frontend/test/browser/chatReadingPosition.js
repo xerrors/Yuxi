@@ -70,8 +70,9 @@ async page => {
   await page.setViewportSize({ width: 1440, height: 960 })
   await page.goto(origin + '/agent/reading-thread')
   const chat = page.locator('.chat-main').filter({ visible: true })
+  const readingMessage = chat.locator('.history-display-item').nth(12)
   try {
-    await chat.locator('.history-display-item').nth(12).waitFor()
+    await readingMessage.waitFor()
   } finally {
     agentReady.resolve()
   }
@@ -138,10 +139,12 @@ async page => {
   }
   await page.setViewportSize({ width: 1440, height: 960 })
   await page.waitForTimeout(400) // 等待首次历史定位和布局过渡结束。
+  // 折叠区外的字符仍有 Range 坐标，先展开正文再定位。
+  await readingMessage.getByRole('button', { name: '显示更多', exact: true }).click()
   /** 使用独立字符作为 oracle，记录同一文字重排前后的视窗坐标。 */
   const placeAnchor = async () => {
-    await chat.evaluate(el => {
-      const message = el.querySelectorAll('.history-display-item')[12]
+    await readingMessage.evaluate(message => {
+      const el = message.closest('.chat-main')
       const walker = document.createTreeWalker(message, NodeFilter.SHOW_TEXT)
       let node
       while ((node = walker.nextNode()) && node.length < 1800) { /* 找长段落正文 */ }
@@ -155,7 +158,13 @@ async page => {
     await page.waitForTimeout(120)
     return readAnchor()
   }
-  const readAnchor = () => chat.evaluate(el => window.__readingOracle.getBoundingClientRect().top - el.getBoundingClientRect().top)
+  const readAnchor = () => chat.evaluate(el => {
+    const range = window.__readingOracle
+    const rect = range.getBoundingClientRect()
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+    if (!range.startContainer.parentElement?.contains(hit)) throw new Error('阅读定位字符不可见')
+    return rect.top - el.getBoundingClientRect().top
+  })
   const assertAnchor = async (top, label) => {
     await page.waitForTimeout(400) // 宽度过渡期间每帧均重新布局，检查最终坐标。
     const next = await readAnchor()

@@ -30,7 +30,7 @@ from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backen
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
 from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
-from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
+from yuxi.modules.models.chat import load_chat_model
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
@@ -113,7 +113,7 @@ class ChatbotAgent(BaseAgent):
             await sync_agent_context_skills(context)
             file_backend = create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path)
             model = load_chat_model(
-                fully_specified_name=resolve_chat_model_spec(context.model),
+                fully_specified_name=context.model,
                 session_id=context.thread_id,
                 uid=context.uid,
                 max_retries=0,

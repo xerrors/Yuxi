@@ -16,7 +16,14 @@ from yuxi.modules.agents.models.cooperation import CooperationRuntime, Dispatche
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay, tool_idempotency_key
+from yuxi.modules.agents.receipts import (
+    ReceiptIntent,
+    accepted_input,
+    control_intent_hash,
+    require_idempotency_key,
+    require_receipt_replay,
+    tool_idempotency_key,
+)
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
@@ -234,18 +241,17 @@ class SessionCooperationService:
             raise StateConflictError("协作树已停止，不能提交新工作")
 
         key = tool_idempotency_key(f"cooperation:{run.turn_id}:{call_id}")
+        message_intent = ReceiptIntent(key, "agent.session.input.message", intent)
         existing = await self.repo.lock_tool_receipt(run, target, key)
         if existing is not None:
-            require_receipt_replay(existing, "agent.session.input.message", intent)
+            require_receipt_replay(existing, message_intent.event_type, message_intent.intent_hash)
             return {"thread_id": existing.thread_id, "input_id": existing.input_id}
         await ensure_session_workdir_available(agent_session=target, uid=run.uid, db=self.db)
         receipt = await accept_locked(
             db=self.db,
             scope=ActorScope(uid=run.uid, app_id=run.app_id, api_key_id=run.api_key_id),
             agent_session=target,
-            idempotency_key=key,
-            event_type="agent.session.input.message",
-            intent_hash=intent,
+            intent=message_intent,
             mode=mode,
             messages=[build_chat_input_message(content).with_metadata({"cooperation_sender_thread_id": run.thread_id})],
             model_spec=None,
@@ -451,22 +457,18 @@ async def control_tree(*, db, scope: ActorScope, thread_id: str, idempotency_key
 
     from sqlalchemy.dialects.postgresql import insert
 
-    from yuxi.modules.agents.services.threads import control_accepted
-
     require_idempotency_key(idempotency_key)
     member = await require_thread(db=db, scope=scope, thread_id=thread_id)
     event_type = "yuxi.session.tree.stop" if stopped else "yuxi.session.tree.continue"
-    intent = control_intent_hash(event_type)
+    intent = ReceiptIntent(idempotency_key, event_type, control_intent_hash(event_type))
     # Session → 树锁；停止意图提交时固定全树队列，避免恢复早于逐成员取消。
     members = await SessionRepository(db).lock_tree_sessions(
         tree_root_thread_id=member.tree_root_thread_id, uid=scope.uid, app_id=scope.app_id, active_only=True
     )
     await CooperationRepository(db).lock_tree(member.tree_root_thread_id)
-    repo = AgentInputReceiptRepository(db)
-    receipt = await repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    receipt = await intent.replay(db, scope, thread_id)
     if receipt is not None:
-        require_receipt_replay(receipt, event_type, intent)
-        return control_accepted(receipt)
+        return accepted_input(receipt)
     if not stopped:
         await _require_tree_resumable(db=db, member=member)
         await ensure_session_workdir_available(agent_session=member, uid=scope.uid, db=db)
@@ -475,15 +477,7 @@ async def control_tree(*, db, scope: ActorScope, thread_id: str, idempotency_key
         .values(tree_root_thread_id=member.tree_root_thread_id, stopped=stopped)
         .on_conflict_do_update(index_elements=[CooperationRuntime.tree_root_thread_id], set_={"stopped": stopped})
     )
-    receipt = await repo.create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        event_type=event_type,
-        intent_hash=intent,
-    )
+    receipt = await intent.record(db, scope, thread_id)
     for target in members:
         if stopped:
             await pause_pending_queue(db, target)
@@ -495,7 +489,7 @@ async def control_tree(*, db, scope: ActorScope, thread_id: str, idempotency_key
     else:
         for target in members:
             await dispatch_next_input(uid=scope.uid, agent_slug=target.agent_id, thread_id=target.thread_id)
-    return control_accepted(receipt)
+    return accepted_input(receipt)
 
 
 async def resume_tree_for_user_input(*, db, agent_session: Session) -> bool:

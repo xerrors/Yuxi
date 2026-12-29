@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { message } from 'ant-design-vue'
+import { message, Modal } from 'ant-design-vue'
 import { createSSRApp, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { mountWorkspaceView } from '../helpers/workspaceView.js'
@@ -80,6 +80,38 @@ test('晚返回的目录请求不能覆盖当前目录', async (t) => {
   await old
   assert.equal(state.currentPath.value, '/second')
   assert.deepEqual(state.entries.value.map(entry => entry.name), ['new.md'])
+})
+
+test('换账号或卸载页面会关闭删除确认，旧回调不能删除同名文件，新确认仍可批量删除', async (t) => {
+  const { state, boundary, unmount } = await mountWorkspaceView(t)
+  const dialogs = []
+  t.mock.method(Modal, 'confirm', (options) => {
+    const dialog = { ...options, destroy: t.mock.fn() }
+    dialogs.push(dialog)
+    return dialog
+  })
+  const remove = t.mock.method(boundary, 'deleteWorkspacePath')
+  const success = t.mock.method(message, 'success', () => {})
+  const files = ['a.txt', 'b.txt'].map(name => ({ name, path: '/' + name }))
+  state.confirmDeleteEntries(files)
+  boundary.user.sessionRevision++
+  await dialogs[0].onOk()
+  assert.equal(remove.mock.callCount(), 0)
+  assert.equal(dialogs[0].destroy.mock.callCount(), 1)
+
+  state.confirmDeleteEntries(files)
+  dialogs[0].afterClose()
+  const deleting = dialogs[1].onOk()
+  dialogs[1].afterClose()
+  await deleting
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments[0]), ['/a.txt', '/b.txt'])
+  assert.deepEqual(state.deletingPaths.value, [])
+  state.confirmDeleteEntries([files[0]])
+  unmount()
+  await dialogs[2].onOk()
+  assert.equal(dialogs[2].destroy.mock.callCount(), 1)
+  assert.equal(remove.mock.callCount(), 2)
+  assert.equal(success.mock.callCount(), 1)
 })
 
 test('概览预览重新激活按原资源身份刷新，个人文件只记录主动打开，晚返回的刷新不覆盖其他文件', async (t) => {

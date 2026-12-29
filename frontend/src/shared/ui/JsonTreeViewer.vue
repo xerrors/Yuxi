@@ -1,24 +1,19 @@
 <template>
   <div class="json-tree-viewer">
     <div v-if="showToolbar" class="json-viewer-toolbar">
-      <div class="toolbar-left">
-        <span v-if="title" class="viewer-title">{{ title }}</span>
-      </div>
-      <div class="toolbar-right">
-        <button type="button" class="viewer-tool-btn" title="全部展开" @click="triggerExpandAll">
-          <UnfoldVertical :size="12" />
-          <span>展开</span>
-        </button>
-        <button type="button" class="viewer-tool-btn" title="全部折叠" @click="triggerCollapseAll">
-          <FoldVertical :size="12" />
-          <span>折叠</span>
-        </button>
-        <button type="button" class="viewer-tool-btn" title="复制全部 JSON" @click="copyAllJson">
-          <Check v-if="isCopied" :size="12" class="copied-icon" />
-          <Copy v-else :size="12" />
-          <span>{{ isCopied ? '已复制' : '复制' }}</span>
-        </button>
-      </div>
+      <button type="button" class="viewer-tool-btn" title="全部展开" @click="triggerExpandAll">
+        <UnfoldVertical :size="12" />
+        <span>展开</span>
+      </button>
+      <button type="button" class="viewer-tool-btn" title="全部折叠" @click="triggerCollapseAll">
+        <FoldVertical :size="12" />
+        <span>折叠</span>
+      </button>
+      <button type="button" class="viewer-tool-btn" title="复制全部 JSON" @click="copyAllJson">
+        <Check v-if="isCopied" :size="12" class="copied-icon" />
+        <Copy v-else :size="12" />
+        <span>{{ isCopied ? '已复制' : '复制' }}</span>
+      </button>
     </div>
 
     <div class="json-tree-content">
@@ -45,10 +40,6 @@ const props = defineProps({
   data: {
     type: [Object, Array, String, Number, Boolean, null, undefined],
     default: () => ({})
-  },
-  title: {
-    type: String,
-    default: ''
   },
   showToolbar: {
     type: Boolean,
@@ -98,20 +89,10 @@ const copyAllJson = async () => {
 .json-viewer-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
+  gap: 4px;
   padding: 4px 0;
   font-size: 12px;
-}
-
-.viewer-title {
-  font-weight: 600;
-  color: var(--gray-800);
-}
-
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 4px;
 }
 
 .viewer-tool-btn {

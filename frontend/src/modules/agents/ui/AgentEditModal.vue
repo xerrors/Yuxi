@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -17,14 +17,19 @@ import {
 import { userApi } from '@/apis/user_api'
 import { agentApi } from '@/apis/agent_api'
 import { skillApi } from '@/apis/skill_api'
-import { isAllAgentResourceSelection, normalizeAgentConfigurableItems, resolveAgentContextConfig } from '@/modules/agents/model/agentConfigUtils'
+import {
+  isAllAgentResourceSelection,
+  normalizeAgentBackendOption,
+  normalizeAgentConfigurableItems,
+  resolveAgentContextConfig
+} from '@/modules/agents/model/agentConfigUtils'
 import McpFormModal from '@/modules/extensions/ui/McpFormModal.vue'
 import SkillInstallFlowModal from '@/modules/extensions/ui/SkillInstallFlowModal.vue'
 import AgentEditorSurface from '@/modules/agents/ui/AgentEditorSurface.vue'
 import AgentBoundSkillPanel from '@/modules/agents/ui/AgentBoundSkillPanel.vue'
 import AgentRuntimeConfigForm from '@/modules/agents/ui/AgentRuntimeConfigForm.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
-import { cloneShareConfig } from '@/modules/agents/model/shareConfig'
+import { cloneShareConfig, createGlobalReadShareConfig } from '@/modules/agents/model/shareConfig'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import CollapseTransition from '@/shared/ui/CollapseTransition.vue'
 import { isBuiltinAgent, useAgentStore } from '@/modules/agents/model/agent'
@@ -32,7 +37,6 @@ import { useUserStore } from '@/modules/identity'
 import { MAX_IMAGE_UPLOAD_SIZE_BYTES, MAX_IMAGE_UPLOAD_SIZE_MB } from '@/shared/lib/upload_limits'
 
 const props = defineProps({
-  backendOptions: { type: Array, default: () => [] },
   inline: { type: Boolean, default: false }
 })
 
@@ -43,6 +47,8 @@ const agentStore = useAgentStore()
 const router = useRouter()
 
 const DEFAULT_AGENT_BACKEND_ID = 'ChatbotAgent'
+const backendOptions = ref([])
+let backendRequest = null
 
 const showAgentModal = ref(false)
 const editingAgentId = ref(null)
@@ -57,7 +63,7 @@ const boundSkillSaving = ref(false)
 const createSkillFile = ref(null)
 const createContext = ref({})
 const initialCreateDraft = ref('')
-const discardConfirmOpen = ref(false)
+let cancelDiscard = null
 const createConfigItems = ref({})
 const createConfigLoading = ref(false)
 const createConfigError = ref('')
@@ -72,13 +78,13 @@ const sharedSkillPreparing = ref(false)
 const sharedSkillOpen = ref(false)
 const sharedSkillFlow = ref(null)
 const resourceCreationOpen = computed(() => mcpCreateOpen.value || sharedSkillPreparing.value || sharedSkillOpen.value)
-const openingBlocked = computed(() => saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value
-  || (showAgentModal.value && createOutcomeUnknown.value))
+const editorBusy = computed(() =>
+  saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value
+)
+const openingBlocked = computed(() => editorBusy.value || (showAgentModal.value && createOutcomeUnknown.value))
 onBeforeRouteLeave((to) => {
   if (to?.name === 'login' && !userStore.isLoggedIn) return true
-  return props.inline
-    ? closeAgentModal()
-    : !(saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value)
+  return props.inline ? closeAgentModal() : !editorBusy.value
 })
 let createConfigRevision = 0
 // 新的打开或关闭操作使旧编辑响应失效，避免覆盖创建草稿。
@@ -133,14 +139,7 @@ const snapshotAgentForm = () => ({
 
 const snapshotShareConfig = () => {
   if (!editingAgentId.value || !isAgentShared.value) return null
-  if (isBuiltinAgent({ agent_id: editingAgentId.value })) {
-    return cloneShareConfig({
-      version: 2,
-      read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-      manage_scope: null
-    })
-  }
-  return cloneShareConfig(agentShareConfig.value)
+  return isEditingBuiltinAgent.value ? createGlobalReadShareConfig() : cloneShareConfig(agentShareConfig.value)
 }
 
 const stringifyShareConfig = (share) => {
@@ -201,27 +200,18 @@ const changedEditContext = computed(() => Object.fromEntries(
 const hasConfigChanges = computed(() => Boolean(editingAgentId.value) && Object.keys(changedEditContext.value).length > 0)
 const hasAnyUnsavedChanges = computed(() => hasConfigChanges.value || hasProfileChanges.value)
 
-const getDefaultBackendId = () =>
-  props.backendOptions.length === 1 ? props.backendOptions[0].value : DEFAULT_AGENT_BACKEND_ID
-
-const getInitialShareConfig = (accessLevel = 'user') => ({
+const getInitialShareConfig = () => ({
   version: 2,
   read_scope: {
-    access_level: accessLevel,
+    access_level: 'user',
     department_ids: [],
-    user_uids: accessLevel === 'user' && userStore.uid ? [userStore.uid] : []
+    user_uids: userStore.uid ? [userStore.uid] : []
   },
   manage_scope: null
 })
 
 const normalizeShareConfigForPayload = () => {
-  if (isBuiltinAgent({ agent_id: editingAgentId.value })) {
-    return {
-      version: 2,
-      read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-      manage_scope: null
-    }
-  }
+  if (isEditingBuiltinAgent.value) return createGlobalReadShareConfig()
   return agentShareConfig.value || getInitialShareConfig()
 }
 
@@ -255,13 +245,13 @@ const resetAgentForm = () => {
   Object.assign(agentForm, {
     slug: '',
     name: '',
-    backend_id: getDefaultBackendId(),
+    backend_id: backendOptions.value.length === 1 ? backendOptions.value[0].value : DEFAULT_AGENT_BACKEND_ID,
     visibility: 'private',
     description: '',
     icon: '',
     ...defaults
   })
-  agentShareConfig.value = getInitialShareConfig('global')
+  agentShareConfig.value = createGlobalReadShareConfig()
 }
 
 const focusAgentNameInput = async () => {
@@ -289,9 +279,22 @@ const snapshotCreateDraft = () => JSON.stringify({
   skill: createSkillFile.value ? [createSkillFile.value.name, createSkillFile.value.size] : null
 })
 
-const openCreate = () => {
+/** 仅新建需要选择后端。两个入口共用此逻辑，同一身份下复用成功结果，失败可重试。 */
+const openCreate = async () => {
   if (openingBlocked.value) return
-  modalOpenRevision += 1
+  const revision = ++modalOpenRevision
+  const request = backendRequest ??= agentApi.getAgentBackends().then(({ backends = [] }) =>
+    backends.filter((backend) => backend.can_create).map(normalizeAgentBackendOption)
+  )
+  try {
+    const options = await request
+    if (revision !== modalOpenRevision || openingBlocked.value) return
+    backendOptions.value = options
+  } catch (error) {
+    if (request === backendRequest) backendRequest = null
+    if (revision === modalOpenRevision) message.error(error.message || '加载智能体后端失败')
+    return
+  }
   editingAgentId.value = null
   resetAgentForm()
   createSkillFile.value = null
@@ -327,7 +330,7 @@ const loadCreateConfig = async () => {
   }
 }
 const toggleCreateAdvanced = async () => {
-  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || createOutcomeUnknown.value) return
+  if (openingBlocked.value) return
   createAdvancedOpen.value = !createAdvancedOpen.value
   await nextTick()
   if (createAdvancedOpen.value) createConfigSectionRef.value?.focus()
@@ -444,11 +447,7 @@ const openEdit = async (agent) => {
   })
   shareConfigNeedsRepair.value = Boolean(detail.share_config_invalid)
   agentShareConfig.value = isBuiltinAgent(detail)
-    ? {
-        version: 2,
-        read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-        manage_scope: null
-      }
+    ? createGlobalReadShareConfig()
     : detail.visibility === 'private'
       ? getInitialShareConfig()
       : cloneShareConfig(detail.share_config, shareConfigNeedsRepair.value) ||
@@ -463,7 +462,7 @@ const openEdit = async (agent) => {
 
 /** 更换内嵌编辑对象前保护草稿，同时保留弹窗创建的放弃确认。 */
 const canDismiss = async () => {
-  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || discardConfirmOpen.value) return false
+  if (editorBusy.value || cancelDiscard) return false
   if (!showAgentModal.value) return true
 
   const needsConfirmation = editingAgentId.value
@@ -471,17 +470,22 @@ const canDismiss = async () => {
     : snapshotCreateDraft() !== initialCreateDraft.value
   if (!needsConfirmation) return true
 
-  discardConfirmOpen.value = true
-  const discard = await new Promise((resolve) => Modal.confirm({
-    title: editingAgentId.value ? '放弃智能体修改？' : '放弃创建智能体？',
-    content: '已填写的内容尚未保存。',
-    okText: editingAgentId.value ? '放弃修改' : '放弃创建',
-    cancelText: '继续编辑',
-    afterClose: () => { if (showAgentModal.value) agentModalContentRef.value?.focus({ preventScroll: true }) },
-    onOk: () => resolve(true),
-    onCancel: () => resolve(false)
-  }))
-  discardConfirmOpen.value = false
+  const discard = await new Promise((resolve) => {
+    const dialog = Modal.confirm({
+      title: editingAgentId.value ? '放弃智能体修改？' : '放弃创建智能体？',
+      content: '已填写的内容尚未保存。',
+      okText: editingAgentId.value ? '放弃修改' : '放弃创建',
+      cancelText: '继续编辑',
+      afterClose: () => { if (showAgentModal.value) agentModalContentRef.value?.focus({ preventScroll: true }) },
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false)
+    })
+    cancelDiscard = () => {
+      resolve(false)
+      dialog.destroy()
+    }
+  })
+  cancelDiscard = null
   return discard
 }
 
@@ -489,6 +493,8 @@ const canDismiss = async () => {
 function hideAgentEditor() {
   modalOpenRevision += 1
   showAgentModal.value = false
+  cancelDiscard?.()
+  cancelDiscard = null
   originalEditContext.value = {}
   editContext.value = {}
   createConfigRevision += 1
@@ -496,13 +502,20 @@ function hideAgentEditor() {
 }
 
 const closeAgentModal = async () => {
-  if (!await canDismiss()) return false
+  const revision = modalOpenRevision
+  if (showAgentModal.value) {
+    if (!await canDismiss() || revision !== modalOpenRevision) return false
+  } else if (editorBusy.value) return false
   hideAgentEditor()
   return true
 }
 
-watch(() => userStore.sessionRevision, () => {
+// 角色或部门变化也会撤回智能体和专属 Skill 的权限。旧请求完成前仍保留写锁。
+onBeforeUnmount(hideAgentEditor)
+watch(() => userStore.accessIdentity, () => {
   hideAgentEditor()
+  backendRequest = null
+  backendOptions.value = []
   editingAgentId.value = null
   createContext.value = {}
   createSkillFile.value = null
@@ -511,7 +524,6 @@ watch(() => userStore.sessionRevision, () => {
   mcpCreateOpen.value = false
   sharedSkillOpen.value = false
   sharedSkillFlow.value = null
-  boundSkillSaving.value = false
 }, { flush: 'sync' })
 
 /** 关闭详情后将焦点交还给管理列表。 */
@@ -522,7 +534,7 @@ const closeInlineEditor = async () => {
 
 /** 保留未保存的 Agent 配置，由父级统一执行 Skill 编辑跳转。 */
 const navigateToSkill = async (route) => {
-  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value) return
+  if (editorBusy.value) return
   if (hasAnyUnsavedChanges.value) {
     message.warning('请先保存智能体配置，再编辑专属 Skill')
     return
@@ -582,7 +594,7 @@ const buildAgentPayload = () => {
 }
 
 const saveAgent = async () => {
-  if (saving.value || boundSkillSaving.value || agentIconUploading.value || resourceCreationOpen.value || createOutcomeUnknown.value || createConfigLoading.value) return
+  if (!showAgentModal.value || openingBlocked.value || createConfigLoading.value) return
   if (!agentForm.name.trim()) {
     if (!editingAgentId.value) {
       createAdvancedOpen.value = false
@@ -609,7 +621,7 @@ const saveAgent = async () => {
 
   saving.value = true
   createError.value = ''
-  const sessionRevision = userStore.sessionRevision
+  const revision = modalOpenRevision
   let creatingRequest = false
   try {
     const payload = buildAgentPayload()
@@ -618,7 +630,7 @@ const saveAgent = async () => {
         payload.config_json = { context: changedEditContext.value }
       }
       const updated = await agentStore.updateAgentProfile(editingAgentId.value, payload)
-      if (sessionRevision !== userStore.sessionRevision) return
+      if (revision !== modalOpenRevision) return
       shareConfigNeedsRepair.value = false
       loadSavedEditContext(updated)
       captureProfileBaseline()
@@ -626,13 +638,13 @@ const saveAgent = async () => {
     } else {
       creatingRequest = true
       const created = await agentStore.createAgent(payload, createSkillFile.value)
-      if (sessionRevision !== userStore.sessionRevision) return
+      if (revision !== modalOpenRevision) return
       emit('created', created)
       message.success('智能体已创建')
     }
     if (!inlineEdit.value) showAgentModal.value = false
   } catch (error) {
-    if (sessionRevision !== userStore.sessionRevision) return
+    if (revision !== modalOpenRevision) return
     if (creatingRequest && (!error.status || error.status >= 500)) {
       createOutcomeUnknown.value = true
       message.warning('创建结果尚未确认，请取消并刷新智能体列表核对')
@@ -907,8 +919,8 @@ defineExpose({
             :key="editingAgentId"
             :agent-slug="editingAgentId"
             :disabled="openingBlocked"
+            :set-busy="(busy) => boundSkillSaving = busy"
             @navigate="navigateToSkill"
-            @busy="boundSkillSaving = $event"
           />
         </section>
       </div>

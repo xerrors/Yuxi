@@ -1,6 +1,5 @@
 @import './base.css';
 @import './base.dark.css';
-@import './shorts.css';
 @import './dashboard.css';
 @import './code-highlight.less';
 @import './extensions.less';
@@ -190,8 +189,7 @@ body {
 }
 
 .config-dropdown-overlay .config-dropdown-item-icon,
-.config-dropdown-overlay .config-dropdown-item-icon-image,
-.config-dropdown-overlay .config-dropdown-item-icon-empty {
+.config-dropdown-overlay .config-dropdown-item-icon-image {
   flex-shrink: 0;
 }
 
@@ -199,14 +197,10 @@ body {
   color: var(--gray-700);
 }
 
-.config-dropdown-overlay .config-dropdown-item-icon-image,
-.config-dropdown-overlay .config-dropdown-item-icon-empty {
+.config-dropdown-overlay .config-dropdown-item-icon-image {
   width: 24px;
   height: 24px;
   border-radius: 4px;
-}
-
-.config-dropdown-overlay .config-dropdown-item-icon-image {
   object-fit: cover;
 }
 

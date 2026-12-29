@@ -14,7 +14,7 @@
             <div class="settings-form-control">
               <ModelSelectorComponent
                 display-name="mini"
-                @select-model="handleChatModelSelect"
+                @select-model="handleRequiredModelSelect('default_model', $event)"
                 :model_spec="configStore.config?.default_model"
                 placeholder="请选择默认模型"
               />
@@ -28,7 +28,7 @@
             <div class="settings-form-control">
               <ModelSelectorComponent
                 display-name="mini"
-                @select-model="handleFastModelSelect"
+                @select-model="handleRequiredModelSelect('fast_model', $event)"
                 :model_spec="configStore.config?.fast_model"
                 placeholder="请选择模型"
               />
@@ -61,7 +61,8 @@
               <p class="settings-form-description">将文本转为向量，用于知识库索引与检索。</p>
             </div>
             <div class="settings-form-control is-compact">
-              <EmbeddingModelSelector
+              <FormModelSelector
+                model-type="embedding"
                 display-name="mini"
                 :value="configStore.config?.embed_model"
                 @change="handleChange('embed_model', $event)"
@@ -76,7 +77,8 @@
               <p class="settings-form-description">对检索结果重排序，优先呈现更相关的内容。</p>
             </div>
             <div class="settings-form-control is-compact">
-              <RerankModelSelector
+              <FormModelSelector
+                model-type="rerank"
                 display-name="mini"
                 :value="configStore.config?.reranker"
                 @change="handleChange('reranker', $event)"
@@ -149,8 +151,7 @@ import {
 } from '@/modules/settings/model/cooperationDepth'
 import { useUserStore } from '@/modules/identity'
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
-import EmbeddingModelSelector from '@/modules/settings/ui/EmbeddingModelSelector.vue'
-import RerankModelSelector from '@/modules/settings/ui/RerankModelSelector.vue'
+import FormModelSelector from '@/modules/settings/ui/FormModelSelector.vue'
 
 const DEFAULT_COOPERATION_DEPTH = 1
 const DEFAULT_COOPERATION_CONCURRENCY = 12
@@ -181,15 +182,7 @@ const handleCooperationConcurrencyChange = (value) => {
   applyCooperationConcurrency(value, (limit) => handleChange(COOPERATION_CONCURRENCY_KEY, limit))
 }
 
-const handleChatModelSelect = (spec) => {
-  if (typeof spec === 'string' && spec) {
-    handleChange('default_model', spec)
-  }
-}
-
-const handleFastModelSelect = (spec) => {
-  if (typeof spec === 'string' && spec) {
-    handleChange('fast_model', spec)
-  }
+const handleRequiredModelSelect = (key, spec) => {
+  if (typeof spec === 'string' && spec) handleChange(key, spec)
 }
 </script>

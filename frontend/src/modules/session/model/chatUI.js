@@ -7,7 +7,7 @@ export const useChatUIStore = defineStore(
   () => {
     // ==================== 聊天界面 UI 状态 ====================
     // 应用侧边栏折叠态
-    const sidebarCollapsed = ref(true)
+    const sidebarCollapsed = ref(false)
     const navigationByUser = ref({})
     const userStore = useUserStore()
     const navigation = computed(() => navigationByUser.value?.[String(userStore.userId)] || {})

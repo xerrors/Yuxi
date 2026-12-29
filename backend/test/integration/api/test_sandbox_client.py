@@ -248,6 +248,7 @@ async def test_skill_actions_use_fixed_arguments_and_keep_partial_batches(monkey
         targets = {f"s{i}": tmp_path / f"draft{i}" for i in range(101)}
         failures = await client.download_skills("owner", source, targets)
         assert set(failures) == {f"s{i}" for i in range(1, 100)}
+        assert set(failures.values()) == {"CLI 安装失败"}
         for name in ("s0", "s100"):
             assert (targets[name] / "SKILL.md").read_text() == name
         assert not list((root / ".remote-skills").iterdir())

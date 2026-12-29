@@ -8,7 +8,8 @@ from io import BytesIO
 import pytest
 from sqlalchemy import func, select
 
-from test.integration.services.agent_input_fixtures import SCOPE
+from test.support.storage import object_metadata
+from test.integration.services.agent_input_fixtures import SCOPE, settle_run
 from test.integration.services.agent_input_fixtures import send_input as _send
 from test.integration.services.agent_input_fixtures import start_input_run as _start
 from yuxi.infrastructure.minio import get_minio_client
@@ -21,7 +22,6 @@ from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.services import attachments, inputs, runs, scheduler, threads
-from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.modules.workspace.filesystem import Workspace
 from yuxi.modules.workspace.models import Project
 from yuxi.modules.workspace.paths import create_managed_workdir, user_workspace_dir
@@ -120,8 +120,50 @@ async def test_session_connectors_persist_without_inheriting_input_attachments_o
         assert attachment.input_id == initial.id and attachment.message_id is None
 
 
+async def test_input_snapshot_and_queue_share_attachment_status(sessions):
+    """无附件的输入就绪。准备中的非空错误按文件 ID 取末条，不受插入顺序影响。"""
+    empty = await _send(sessions, "empty")
+    pending = await _send(sessions, "pending")
+    async with sessions() as db:
+        for file_id, error in [("b", "第二个错误"), ("a", "第一个错误"), ("c", None)]:
+            await AttachmentRepository(db).create(
+                id=file_id,
+                uid=SCOPE.uid,
+                filename=file_id,
+                mime_type="text/plain",
+                size_bytes=1,
+                expires_at=utc_now(),
+                status="preparing",
+                input_id=pending["input_id"],
+                object_name=file_id,
+                error=error,
+            )
+        queue = await threads.get_queue_snapshot(db=db, scope=SCOPE, thread_id="input-thread")
+        queued = {item["input_id"]: item for item in queue["inputs"]}
+        for receipt, status, error in [(empty, "ready", None), (pending, "preparing", "第二个错误")]:
+            input_id = receipt["input_id"]
+            snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=input_id)
+            assert snapshot["attachment_status"] == queued[input_id]["attachment_status"] == status
+            assert snapshot["attachment_error"] == queued[input_id]["attachment_error"] == error
+            assert snapshot["items"] == []
+        await db.commit()
+        cached = await db.get(AgentAttachment, "b")
+        async with sessions() as worker:
+            finished = await worker.get(AgentAttachment, "b")
+            finished.status = "ready"
+            finished.error = None
+            finished.path = finished.original_path = "/uploads/b"
+            await worker.commit()
+        assert cached.status == "preparing"
+        snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=pending["input_id"])
+        assert snapshot["attachments"][1]["status"] == "uploaded"
+        assert snapshot["attachment_status"] == "preparing" and snapshot["attachment_error"] == "第一个错误"
+
+
 async def test_multi_message_files_bind_last_projection_and_receipt_stays_unchanged(files_env):
     """提交级附件只挂末条消息，消费不修改接收回执。"""
+    from unittest.mock import patch
+
     from sqlalchemy.exc import IntegrityError
 
     from yuxi.modules.agents.models.messages import Message
@@ -155,6 +197,23 @@ async def test_multi_message_files_bind_last_projection_and_receipt_stays_unchan
         by_message = await AttachmentRepository(db).for_messages([item.id for item in projected])
         assert by_message[projected[0].id] == []
         assert {a.id for a in by_message[projected[1].id]} == {first["id"], second["id"]}
+        # 令 ID 顺序与上传顺序相反，验证输入和消息各自的展示顺序。
+        low, high = sorted(by_message[projected[1].id], key=lambda item: item.id)
+        high.created_at = low.created_at - timedelta(seconds=1)
+        await db.flush()
+        with (
+            patch.object(AttachmentRepository, "for_messages", wraps=AttachmentRepository(db).for_messages) as read_by_message,
+            patch.object(AttachmentRepository, "statuses_for_inputs", wraps=AttachmentRepository(db).statuses_for_inputs) as read_status,
+            patch.object(inputs, "serialize_attachment", wraps=inputs.serialize_attachment) as serialize,
+        ):
+            snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=accepted["input_id"])
+        assert snapshot["attachment_status"] == "ready" and snapshot["attachment_error"] is None
+        assert [item["file_id"] for item in snapshot["attachments"]] == [low.id, high.id]
+        assert snapshot["items"][0]["yuxi"]["attachments"] == []
+        assert snapshot["items"][1]["yuxi"]["attachments"] == list(reversed(snapshot["attachments"]))
+        read_by_message.assert_not_awaited()
+        read_status.assert_not_awaited()
+        assert serialize.call_count == 2
         after = dict(
             (await db.execute(select(AgentInputReceipt.__table__).where(AgentInputReceipt.id == accepted["event_id"]))).mappings().one()
         )
@@ -257,6 +316,9 @@ async def test_steer_batch_anchors_each_input_and_rolls_back_all_projections(fil
             assert len(projected) == 2
             run_ids.add(projected[-1].run_id)
             assert (await db.get(AgentAttachment, file["id"])).message_id == projected[-1].id
+            snapshot = await inputs.get_input_snapshot(db=db, scope=SCOPE, thread_id="input-thread", input_id=receipt["input_id"])
+            assert [item["file_id"] for item in snapshot["attachments"]] == [file["id"]]
+            assert snapshot["items"][1]["yuxi"]["attachments"] == snapshot["attachments"]
             assert (
                 await inputs.get_receipt_snapshot(db=db, scope=SCOPE, thread_id="input-thread", idempotency_key=projected[0].content[0])
                 == receipt
@@ -574,7 +636,7 @@ async def test_claim_keeps_ready_source_when_formal_file_has_disappeared(files_e
                 assert not await runs.should_yield_for_steer(run.id)
                 with monkeypatch.context() as scoped:
                     scoped.setattr(client, "astat_file", lambda *_args: pytest.fail("当前 Run 结算不应探测对象来源"))
-                    settlement = await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+                    settlement = await settle_run(db=db, run=run, worker_id="owner", status="completed")
                 assert settlement.status == "completed" and settlement.next_run_id is None
                 run.runtime_cleanup_pending = False
             else:
@@ -816,7 +878,7 @@ async def test_ready_steer_append_preserves_expired_source_and_committed_files(f
     workdir.write_file(original_path, b"user modified original")
     workdir.write_file(f"{parsed_path}/document.md", b"user modified markdown")
     second = await upload("second.txt")
-    assert await client.alist_object_metadata(bucket, f"{prefix}/") == []
+    assert await object_metadata(client, bucket, f"{prefix}/") == []
     with pytest.raises(FileNotFoundError):
         source.read_file("/images/page.png", 1024)
     write = attachments._write_workdir_file

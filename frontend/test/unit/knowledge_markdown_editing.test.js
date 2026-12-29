@@ -43,7 +43,9 @@ async function editorLogic(overrides = {}) {
   const oldSuccess = message.success
   message.success = (text) => feedback.push(text)
   documentApi.getDocumentContent = async () => ({ content: '', lines: [] })
-  documentApi.getDocumentBasicInfo = async () => ({ file_id: 'file-a', status: 'parsed' })
+  documentApi.getDocumentBasicInfo = async (kbId, fileId) => ({
+    meta: { file_id: fileId, kb_id: kbId, status: 'parsed', ...overrides.file?.value }
+  })
   documentApi.getDocumentMarkdown = overrides.documentApi?.getDocumentMarkdown || (async () => ({ content: '# 原文', revision: 'rev-a', has_parsed_markdown: true }))
   const save = overrides.documentApi?.saveDocumentMarkdown || (async () => ({ job_id: 'job-a', status: 'queued' }))
   documentApi.saveDocumentMarkdown = async (...args) => {
@@ -76,7 +78,6 @@ async function editorLogic(overrides = {}) {
   app.provide(matchedRouteKey, ref({ leaveGuards: new Set(), updateGuards: new Set() }))
   app.mount({ children: [] })
   await new Promise((resolve) => setImmediate(resolve))
-  editor.file.value = overrides.file?.value || { file_id: 'file-a', status: 'parsed' }
   cleanups.push(() => {
     app.unmount()
     disposePinia(pinia)

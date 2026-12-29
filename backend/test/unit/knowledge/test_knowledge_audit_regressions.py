@@ -13,7 +13,19 @@ from yuxi.modules.knowledge.evaluation.metrics import EvaluationMetricsCalculato
 from yuxi.modules.knowledge.evaluation.service import EvaluationService
 from yuxi.modules.knowledge.graphs import service as graph_module
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
+from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.shared.datetime import utc_now
+
+
+@pytest.mark.parametrize("data", [{}, {"kb_id": "other", "active_generation": 2, "processing_params": {"ocr_engine": "other"}}])
+async def test_empty_processing_update_cannot_return_another_library_file(monkeypatch, data):
+    """没有可写处理字段时，不能只凭文件编号返回其他知识库的记录。"""
+    repo = KnowledgeFileRepository()
+    lookup = AsyncMock(return_value=SimpleNamespace(kb_id="other"))
+    monkeypatch.setattr(repo, "get_by_file_id", lookup)
+    result = await repo.update_fields_if_status(kb_id="kb", file_id="foreign", allowed_statuses={"parsing"}, data=data)
+    assert result is None
+    lookup.assert_not_awaited()
 
 
 @pytest.mark.parametrize("miss_first", [True, False])

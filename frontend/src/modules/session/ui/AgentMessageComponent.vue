@@ -103,6 +103,7 @@ import ChatImageViewer from '@/shared/ui/ChatImageViewer.vue'
 import ReferenceAnnotatedAnswer from '@/modules/session/ui/ReferenceAnnotatedAnswer.vue'
 import UserMessageText from './UserMessageText.vue'
 import { MessageProcessor } from '@/modules/session/model/messageProcessor'
+import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import { normalizeAttachmentPreviews } from '@/shared/lib/file_utils'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 
@@ -144,22 +145,7 @@ const isCopied = ref(false)
 
 const copyToClipboard = async (text) => {
   try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text)
-    } else {
-      // 降级处理：使用传统的 execCommand 方法
-      const textArea = document.createElement('textarea')
-      textArea.value = text
-      textArea.style.position = 'fixed'
-      textArea.style.left = '-999999px'
-      textArea.style.top = '-999999px'
-      document.body.appendChild(textArea)
-      textArea.focus()
-      textArea.select()
-      const successful = document.execCommand('copy')
-      document.body.removeChild(textArea)
-      if (!successful) throw new Error('execCommand failed')
-    }
+    await copyTextToClipboard(text)
     isCopied.value = true
     setTimeout(() => {
       isCopied.value = false

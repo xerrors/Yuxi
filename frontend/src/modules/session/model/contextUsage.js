@@ -51,17 +51,9 @@ export function calculateContextRatio(usedTokens, limitTokens, explicitRatio = n
  * @param {number|null} [options.usedTokens]
  * @param {number|null} [options.limitTokens]
  * @param {number|null} [options.ratio]
- * @param {string} [options.customTitle]
  * @returns {string}
  */
-export function formatContextUsageTooltip({
-  usedTokens = 0,
-  limitTokens = null,
-  ratio = null,
-  customTitle = ''
-} = {}) {
-  if (customTitle) return customTitle
-
+export function formatContextUsageTooltip({ usedTokens = 0, limitTokens = null, ratio = null } = {}) {
   const computedRatio = calculateContextRatio(usedTokens, limitTokens, ratio)
   const percentText = `${(computedRatio * 100).toFixed(1)}%`
   const usedText = formatContextToken(usedTokens || 0)

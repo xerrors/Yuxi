@@ -45,7 +45,7 @@
               <td v-else :title="entry.thread_title">{{ entry.thread_title || '未命名会话' }}</td>
               <td>
                 <time :datetime="entry[section.timeKey]">{{
-                  formatRelativeTime(entry[section.timeKey])
+                  formatRelative(entry[section.timeKey])
                 }}</time>
               </td>
             </tr>
@@ -60,7 +60,7 @@
 import { onMounted, reactive } from 'vue'
 import { threadApi } from '@/apis/agent_api'
 import { getRecentWorkspaceFiles } from '@/apis/workspace_api'
-import { formatRelativeTime } from '@/shared/lib/file_utils'
+import { formatRelative } from '@/shared/lib/time'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import PageHeader from '@/shared/ui/PageHeader.vue'
 

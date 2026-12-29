@@ -15,7 +15,12 @@ from yuxi.modules.identity.repositories.users import UserRepository
 from yuxi.modules.identity.models import APIKey, User
 from yuxi.modules.identity.security import AuthUtils
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.integration,
+    pytest.mark.self_managed_resources,
+    pytest.mark.usefixtures("api_key_derivation_secret"),
+]
 
 
 async def _create_user(factory: async_sessionmaker) -> int:
@@ -46,7 +51,7 @@ async def _cleanup_user(factory: async_sessionmaker, user_id: int) -> None:
 def _api_key_args(user_id: int, request_id: str) -> dict:
     """生成一次 repository 创建调用的稳定参数。"""
 
-    _secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    _secret, key_hash, key_prefix = AuthUtils.derive_api_key(request_id, user_id)
     return {
         "key_hash": key_hash,
         "key_prefix": key_prefix,
