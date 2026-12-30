@@ -132,7 +132,8 @@ jobs:
       - name: Verify document rollback projections and recovery
         run: |
           docker compose exec -T api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-05.xml --durations=20 \
-            test/integration/graphs/test_file_graph_clear.py -q
+            test/integration/graphs/test_file_graph_clear.py \
+            test/integration/services/test_knowledge_document_protection.py -q
       - name: Make container test reports readable
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" backend/test/ci-reports

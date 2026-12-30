@@ -555,6 +555,8 @@ class KnowledgeFileRepository:
             )
             if record.building_generation != generation:
                 raise ValueError(f"File {file_id} generation {generation} is not the current build")
+            if chunk_count <= 0:
+                raise ValueError("不能发布没有分块的索引")
             self._enqueue_generation_cleanup(session, record, int(record.active_generation))
             record.active_generation = generation
             record.building_generation = None

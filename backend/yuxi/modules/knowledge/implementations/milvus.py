@@ -23,7 +23,7 @@ from pymilvus import (
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.knowledge.base import FileStatus, KBEmbeddingModelMissingError, KnowledgeExecutor
+from yuxi.modules.knowledge.base import FileStatus, KBEmbeddingModelMissingError, KBEmptyChunksError, KnowledgeExecutor
 from yuxi.modules.knowledge.chunking.dispatcher import IngestionChunk, calculate_chunk_stats, chunk_markdown
 from yuxi.modules.knowledge.file_status import INDEX_CLAIM_STATUSES
 from yuxi.modules.knowledge.read_models import KnowledgeBaseConfig
@@ -706,6 +706,9 @@ class MilvusKB(KnowledgeExecutor):
         # 删除、缺正文和文件夹都在创建外部集合与领取之前拒绝。
         if await self._file_deleted(kb_id, file_id):
             raise ValueError(f"File {file_id} was deleted before indexing")
+        # 历史库可能缺少模型配置。已缓存的集合会跳过创建检查，不能先改写文件状态和分块参数。
+        if not embedding_model_spec:
+            raise KBEmbeddingModelMissingError()
         collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
         if not collection:
             raise ValueError(f"Failed to get Milvus collection for {kb_id}")
@@ -746,7 +749,7 @@ class MilvusKB(KnowledgeExecutor):
 
         file_meta = documents.file_record_to_meta(claimed_record)
         params = dict(file_meta.get("processing_params") or {})
-        generation = await file_repo.begin_index_generation(kb_id=kb_id, file_id=file_id, **owner_filter)
+        generation = None
         try:
             chunk_parser_config = dict(params.get("chunk_parser_config") or {})
             chunk_parser_config.setdefault("embed_model_id", (await system_options.get())["embed_model"])
@@ -755,6 +758,9 @@ class MilvusKB(KnowledgeExecutor):
             filename = file_meta.get("filename")
 
             chunks = chunk_markdown(markdown_content, file_id, filename, params)
+            if not chunks:
+                raise KBEmptyChunksError()
+            generation = await file_repo.begin_index_generation(kb_id=kb_id, file_id=file_id, **owner_filter)
             for chunk in chunks:
                 chunk["generation"] = generation
                 chunk["chunk_id"] = f"{chunk['chunk_id'][:80]}-g{generation}"[:100]
@@ -780,7 +786,8 @@ class MilvusKB(KnowledgeExecutor):
 
         except (Exception, asyncio.CancelledError) as e:
             if await self._file_deleted(kb_id, file_id):
-                await self._discard_deleted_file_generation(kb_id, file_id, generation)
+                if generation is not None:
+                    await self._discard_deleted_file_generation(kb_id, file_id, generation)
                 raise
             if isinstance(e, asyncio.CancelledError):
                 current_task = asyncio.current_task()

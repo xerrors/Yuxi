@@ -581,19 +581,26 @@ def test_document_job_result_keeps_bounded_references_and_counts():
 
 
 @pytest.mark.parametrize("scope", ["files", "pending", "ingest"])
-async def test_missing_embedding_reason_survives_job_result_projection(monkeypatch, scope):
-    """缺少模型的固定业务提示穿过任务执行与观察投影，其他异常仍不公开。"""
+@pytest.mark.parametrize("failure_at", [1, 201])
+async def test_document_failure_reason_survives_job_result_projection(monkeypatch, scope, failure_at):
+    """首项缺少模型、样本以外出现空分块时，摘要都要展示固定业务提示。"""
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
-    from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError
+    from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError, KBEmptyChunksError
 
-    async def index(*_args, **_kwargs):
-        raise KBEmbeddingModelMissingError()
+    files = [f"file-{i + 1}" for i in range(failure_at)]
+
+    async def index(_kb_id, file_id, **_kwargs):
+        if failure_at == 1:
+            raise KBEmbeddingModelMissingError()
+        if file_id == files[-1]:
+            raise KBEmptyChunksError()
+        return {"file_id": file_id, "status": "indexed"}
 
     async def parse(_kb_id, file_id, **_kwargs):
         return {"file_id": file_id, "status": "parsed"}
 
     async def pending(_kb_id, *, after_file_id, **_kwargs):
-        return [] if after_file_id else ["file-1"]
+        return [] if after_file_id else files
 
     monkeypatch.setattr(knowledge_job_service.document_actions, "index_file", index)
     monkeypatch.setattr(knowledge_job_service.document_actions, "parse_file", parse)
@@ -603,10 +610,10 @@ async def test_missing_embedding_reason_survives_job_result_projection(monkeypat
         payload={
             "kb_id": "kb-1",
             "operator_id": "user-1",
-            "file_ids": ["file-1"],
+            "file_ids": files,
             "scope": scope,
             "statuses": ["parsed"],
-            "count": 1,
+            "count": len(files),
             "params": {"auto_index": True},
         },
     )
@@ -619,10 +626,15 @@ async def test_missing_embedding_reason_survives_job_result_projection(monkeypat
 
     observation = BackgroundJobRecord(**vars(record)).to_observation_dict()
     assert observation["status"] == "failed"
-    assert "未配置 Embedding 模型" in observation["error"]
     assert observation["message"] == observation["error"]
-    assert "未配置 Embedding 模型" in observation["result"]["items"][0]["error"]
     assert observation["result"]["failed"] == 1
+    if failure_at == 1:
+        assert "未配置 Embedding 模型" in observation["error"]
+        assert "未配置 Embedding 模型" in observation["result"]["items"][0]["error"]
+    else:
+        assert "分块规则" in observation["error"]
+        assert observation["result"]["result_truncated"]
+        assert [item["file_id"] for item in observation["result"]["items"]] == files[:200]
 
 
 def test_raw_job_errors_stay_private():

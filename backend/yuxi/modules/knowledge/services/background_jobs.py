@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError
+from yuxi.modules.knowledge.base import KBIndexingError
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.modules.knowledge.services import document_actions
@@ -100,7 +100,7 @@ async def run_knowledge_ingest(context: BackgroundJobContext) -> dict:
                     "error": f"入库失败: {exc}",
                     "error_type": "index_failed",
                 }
-                if isinstance(exc, KBEmbeddingModelMissingError):
+                if isinstance(exc, KBIndexingError):
                     processed_items[result_index]["public_error"] = exc.public_message
     except asyncio.CancelledError:
         # 取消只发生在安全点：保留最终提示后把取消信号原样交还给 worker。
@@ -242,6 +242,7 @@ async def _run_pending_files(context: BackgroundJobContext, *, action: str) -> d
     processed_count = 0
     failed_count = 0
     result_items: list[dict] = []
+    first_public_error = None
     after_file_id = None
     while True:
         file_ids = await knowledge_documents.list_document_file_ids_by_statuses(
@@ -272,10 +273,11 @@ async def _run_pending_files(context: BackgroundJobContext, *, action: str) -> d
             )
             if _is_failed_item(result):
                 failed_count += 1
+                first_public_error = first_public_error or result.get("public_error")
             _append_result_sample(result_items, result)
 
     await context.raise_if_cancelled()
-    result = _document_result(result_items, processed=processed_count, failed=failed_count)
+    result = _document_result(result_items, processed=processed_count, failed=failed_count, public_error=first_public_error)
     await context.set_result(result)
     await context.set_progress(
         100.0,
@@ -307,7 +309,7 @@ async def _process_document_file(
     except Exception as exc:
         _log_document_failure(context, kb_id=kb_id, action=action, exc=exc, file_id=file_id)
         result = {"file_id": file_id, "status": "failed", "error": str(exc)}
-        if isinstance(exc, KBEmbeddingModelMissingError):
+        if isinstance(exc, KBIndexingError):
             result["public_error"] = exc.public_message
         return result
 
@@ -345,7 +347,7 @@ def _append_result_sample(items: list[dict], item: dict) -> None:
         items.append(item)
 
 
-def _document_result(items: list[dict], *, processed: int, failed: int) -> dict:
+def _document_result(items: list[dict], *, processed: int, failed: int, public_error: str | None = None) -> dict:
     """任务结果保留计数和有限文件引用，文件详情由知识库拥有。"""
     samples = []
     for item in items[:DOCUMENT_ACTION_RESULT_ITEM_LIMIT]:
@@ -361,8 +363,8 @@ def _document_result(items: list[dict], *, processed: int, failed: int) -> dict:
         "outcome": "partial" if failed else "completed",
         "result_truncated": processed > len(samples),
     }
-    # 只公开领域明确生成的业务提示；原始异常不进入公开字段。
-    public_error = next((item["public_error"] for item in samples if item.get("public_error")), None)
+    # 首条可公开的业务提示可能在明细上限之外。分批处理时由调用方保留它，原始异常不进入摘要。
+    public_error = public_error or next((item["public_error"] for item in items if item.get("public_error")), None)
     if public_error:
         result["public_error"] = f"文件处理失败（{failed} 个）：{public_error}"
     return result
