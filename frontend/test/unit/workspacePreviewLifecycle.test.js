@@ -5,6 +5,25 @@ import { message, Modal } from 'ant-design-vue'
 import { createSSRApp, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { mountWorkspaceView } from '../helpers/workspaceView.js'
+import { normalizePreviewResponse } from '../../src/shared/lib/file_preview.js'
+
+test('截断的个人文件只读', async (t) => {
+  const { state, boundary } = await mountWorkspaceView(t)
+  t.mock.method(message, 'warning', () => {})
+  boundary.normalizePreviewResponse = normalizePreviewResponse
+  const save = t.mock.method(boundary, 'saveWorkspaceFileContent', async () => ({}))
+  const entry = { path: '/报告.md', name: '报告.md' }
+  const content = '文'.repeat(249998) + '\r\n'
+  const open = async (params) => {
+    boundary.openWorkspaceFile = async () => Response.json({ content, preview_type: 'markdown', ...params })
+    await state.loadWorkspacePreview(entry)
+    return state.previewEditable.value
+  }
+  assert.equal(await open({ truncated: true }), false)
+  await state.handleSavePreviewFile('不完整的正文')
+  assert.equal(save.mock.callCount(), 0)
+  assert.equal(await open({ truncated: false }), true)
+})
 
 /** 通过真实页面模板读取主区域，子组件只标记页面放置的位置。 */
 async function mainRegion(component, state) {

@@ -37,6 +37,7 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
     getWorkspaceKnowledgeFileContent: async () => ({}),
     getWorkspaceFileContent: async () => ({}),
     openWorkspaceFile: async () => ({}),
+    saveWorkspaceFileContent: async () => ({}),
     previewThreadArtifact: async () => ({}),
     normalizePreviewResponse: async () => ({ path, content: '# MEMORY', previewType: 'text' })
   }
@@ -52,7 +53,8 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
       export const downloadWorkspaceFile = () => {}; export const downloadWorkspaceKnowledgeFile = () => {};
       export const getWorkspaceKnowledgeFileContent = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceKnowledgeFileContent(...args);
       export const getWorkspaceKnowledgeTree = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceKnowledgeTree(...args);
-      export const saveWorkspaceFileContent = () => {}; export const searchWorkspaceFiles = () => {};
+      export const saveWorkspaceFileContent = (...args) => globalThis.__workspaceViewBoundary.saveWorkspaceFileContent(...args);
+      export const searchWorkspaceFiles = () => {};
       export const uploadWorkspaceFiles = (...args) => globalThis.__workspaceViewBoundary.uploadWorkspaceFiles(...args)`,
     preview: 'export const normalizePreviewResponse = (...args) => globalThis.__workspaceViewBoundary.normalizePreviewResponse(...args)'
   }

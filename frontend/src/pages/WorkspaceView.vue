@@ -296,7 +296,16 @@ const isAgentsWorkspacePath = computed(
     comparablePath(currentPath.value) === AGENTS_WORKSPACE_PATH
 )
 const personalUploadEnabled = computed(() => activeSourceKey.value === 'personal')
-const previewEditable = computed(() => !isKnowledgeSource.value && selectedEntry.value?.source !== 'artifact' && !selectedEntry.value?.readonly)
+const previewEditable = computed(() => {
+  const file = previewFile.value
+  return (
+    !isKnowledgeSource.value &&
+    selectedEntry.value?.source !== 'artifact' &&
+    !selectedEntry.value?.readonly &&
+    file?.status === 'ready' &&
+    !file.truncated
+  )
+})
 const uploadTarget = computed(() => activeSourceKey.value === 'overview' ? '/' : currentPath.value)
 const selectedPreviewPath = computed(() =>
   selectedEntry.value?.source === 'knowledge' || selectedEntry.value?.source === 'artifact'

@@ -136,6 +136,9 @@
       </template>
     </div>
 
+    <div v-if="file?.truncated" class="preview-limit" role="status">
+      文件较长，仅显示部分内容。请下载完整文件查看或编辑。
+    </div>
     <div v-if="showEditActions && canEdit && editMode === 'edit'" class="edit-floating-actions">
       <span v-if="draftChanged" class="edit-status-badge">未保存</span>
       <button
@@ -413,6 +416,8 @@ const canEdit = computed(() => {
   const previewType = props.file?.previewType
   return (
     props.editable &&
+    currentStatus.value === 'ready' &&
+    !props.file?.truncated &&
     props.file?.supported !== false &&
     typeof props.file?.content === 'string' &&
     (previewType === 'text' || previewType === 'markdown') &&
@@ -661,6 +666,13 @@ watch([() => props.filePath, () => props.file?.previewType, () => props.file?.co
 
 .agent-file-preview.is-borderless {
   border-radius: 0;
+}
+
+.preview-limit {
+  padding: 8px var(--page-padding);
+  background: var(--gray-50);
+  color: var(--gray-700);
+  font-size: 13px;
 }
 
 .preview-header {
