@@ -52,6 +52,8 @@ Context 准备阶段把 `"all"` 展开为当前执行用户可用的资源列表
 
 长期记忆默认关闭，用户已保存的开关选择继续生效。启用 `enable_memory` 后，Memory 中间件读取 `agents/MEMORY.md` 并提供 `remember_memory`：注入模型的记忆最多 24 KiB，文件上限 128 KiB，单次写入或替换的文本最多 4 KiB。文件不存在或内容为空时仍可写入第一条记忆。用户可在账户设置中切换开关，或点击“查看 Memory”进入个人空间并打开该文件。它是用户主动维护的参考资料，不是系统指令。写入要求当前用户、顶层 Run 和有效租约同时成立，并在用户级事务锁内原子更新文件。
 
+写入内容超限或纠正时旧文本没有唯一匹配，`remember_memory` 会拒绝写入并保留原文件。工具审计和公开 API 都将这次调用标为 `failed`，模型仍可继续回答。重复添加已有内容时，工具返回 `unchanged`，本次调用成功。
+
 Viewer、正式附件和 artifact API 通过持久化 Workspace/Workdir 读取文件，不连接 Agent execution runtime。上传建立隔离的 draft，接收事务通过附件行锁绑定 Input，统一准备函数写入 Workdir 并提交 ready 后清理临时来源；恢复循环调用同一准备与调度流程，回执读取或重放只读事实。Message 通过归属关系读取附件，不复制记录，取消排队保留正式文件。OCR 预解析与图片辅助处理只在产品 JWT 私有入口开放，Agent 的 OCR 工具继续按需读取 Workdir。图片与文件提交契约见[公开 API](../advanced/agents-public-api.md#图片与文件附件)。沙盒虚拟路径、Viewer scope、对象 URL 和宿主机路径在各自边界中转换，不能互相替代。
 
 ### 运行期间写文件 {#运行期间写文件}

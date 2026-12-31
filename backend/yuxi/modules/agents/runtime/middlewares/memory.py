@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from langchain.agents.middleware.types import AgentMiddleware, ContextT, ModelRequest, ModelResponse, ResponseT
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.prebuilt.tool_node import ToolRuntime
 
 from yuxi.modules.agents.services.memory import load_memory_prompt, remember_memory
@@ -79,10 +80,11 @@ class YuxiMemoryMiddleware(AgentMiddleware[Any, ContextT, ResponseT]):
                     replaces=replaces,
                 )
             except ValueError as exc:
-                return {"status": "error", "error": str(exc)}
+                raise ToolException(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)) from exc
 
         return StructuredTool.from_function(
             name="remember_memory",
             coroutine=aremember_memory,
+            handle_tool_error=True,
             description="在用户明确要求时新增或精确纠正用户级长期记忆；不能选择文件路径。",
         )
