@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import dataclasses
@@ -12,6 +11,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
+from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     ToolCallRequest,
@@ -19,9 +19,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.agents.tool_results import MEDIA_NOTE_PREFIX, SAVED_MEDIA_KEY, media_blob_path, tool_image_data
-from yuxi.modules.workspace.runtime_files import RuntimeFiles
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path, workdir_tool_media_dir
 from yuxi.shared.files import RASTER_IMAGE_EXTENSIONS
 
@@ -35,9 +33,9 @@ class ToolMediaPersistMiddleware(AgentMiddleware):
     带 SAVED_MEDIA_KEY 的结果，模型上下文与前端回看共享同一份路径事实。
     """
 
-    def __init__(self, *, uid: str, workdir_path: str):
-        """身份与目录由运行上下文提供，写失败只降级不阻塞工具链路。"""
-        self._files = RuntimeFiles(uid, workdir_path=workdir_path)
+    def __init__(self, *, workdir_path: str, backend: BackendProtocol):
+        """工具图片沿用当前执行图的文件写入权限。"""
+        self._files = backend
         workdir = runtime_workdir_path(workdir_path)
         self._media_dir = workdir_tool_media_dir(workdir)
         self._artifacts_root = f"{workdir}/outputs"
@@ -55,7 +53,9 @@ class ToolMediaPersistMiddleware(AgentMiddleware):
             saved = []
             for record, payload in self._media_records(message, request.tool_call.get("name")):
                 if payload is not None:
-                    self._files.write(record["path"], payload, overwrite=True)
+                    (uploaded,) = self._files.upload_files([(record["path"], payload)])
+                    if uploaded.error:
+                        return result
                 saved.append(record)
         except Exception as exc:
             # 异常类型不含凭据；失败时保持原结果，公开投影退回既有行为。
@@ -76,7 +76,9 @@ class ToolMediaPersistMiddleware(AgentMiddleware):
             saved = []
             for record, payload in self._media_records(message, request.tool_call.get("name")):
                 if payload is not None:
-                    await await_io(asyncio.to_thread(self._files.write, record["path"], payload, overwrite=True))
+                    (uploaded,) = await self._files.aupload_files([(record["path"], payload)])
+                    if uploaded.error:
+                        return result
                 saved.append(record)
         except Exception as exc:
             # 异常类型不含凭据；失败时保持原结果，公开投影退回既有行为。
@@ -146,12 +148,3 @@ def _result_message(result: Any, tool_call_id: Any) -> tuple[ToolMessage | None,
                     update={**_update, "messages": [*_update["messages"][:_position], updated, *_update["messages"][_position + 1 :]]},
                 )
     return None, result
-
-
-def create_tool_media_middleware(context) -> ToolMediaPersistMiddleware | None:
-    """没有用户或 Workdir 时不装配。不读取沙盒 backend。"""
-    uid = str(getattr(context, "uid", "") or "").strip()
-    workdir = str(getattr(context, "workdir_relative_path", "") or "").strip()
-    if not uid or not workdir:
-        return None
-    return ToolMediaPersistMiddleware(uid=uid, workdir_path=workdir)

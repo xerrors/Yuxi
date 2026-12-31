@@ -2,8 +2,7 @@
 
 import asyncio
 import os
-from contextlib import AsyncExitStack
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -58,7 +57,10 @@ async def test_file_subgraph_scopes_mentions_before_limit_and_rejects_other_file
             await create_knowledge_tables(manager)
             async with engine.begin() as conn:
                 await conn.execute(
-                    text("INSERT INTO knowledge_bases (kb_id,name,kb_type) VALUES (:kb,:kb,'milvus'),('other','other','milvus')"),
+                    text(
+                        "INSERT INTO knowledge_bases (kb_id,name,kb_type,graph_status) "
+                        "VALUES (:kb,:kb,'milvus','ready'),('other','other','milvus','empty')"
+                    ),
                     {"kb": kb_id},
                 )
                 await conn.execute(
@@ -117,8 +119,11 @@ async def test_file_subgraph_scopes_mentions_before_limit_and_rejects_other_file
                     "llm",
                 )
                 entities, triples = await asyncio.to_thread(service.write_chunk_graph, kb_id, chunk, payload)
+                if chunk_id == "solo-pending":
+                    # Neo4j 已写入，尚未提交结构标记。
+                    return
                 await service.graph_repo.upsert_chunk_graph(
-                    kb_id=kb_id, file_id=file_id, chunk_id=chunk_id, entities=entities, triples=triples
+                    kb_id=kb_id, file_id=file_id, chunk_id=chunk_id, entities=entities, triples=triples, check_access=AsyncMock()
                 )
 
             await seed("ca", "a", ["Alpha", "Beta", "Isolated", "Alpha Beta"], [], "visible")
@@ -138,13 +143,6 @@ async def test_file_subgraph_scopes_mentions_before_limit_and_rejects_other_file
                 ("mix-entity", "mix", ["Mix entity"]),
             ):
                 await seed(chunk_id, file_id, names, [], "visible")
-            async with engine.begin() as conn:
-                await conn.execute(
-                    text(
-                        "UPDATE knowledge_chunks SET graph_structure_indexed = true WHERE chunk_id IN "
-                        "('solo-current', 'solo-old', 'mix-empty', 'mix-entity')"
-                    )
-                )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 response = await client.get("/api/graph/subgraph", params={"kb_id": kb_id, "file_id": "solo"})
                 assert response.status_code == 200, response.text

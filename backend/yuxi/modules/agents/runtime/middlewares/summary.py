@@ -186,10 +186,13 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         history = [_archive_media(msg, originals.get(msg.id, msg), root) for msg in effective_messages[:cutoff_index]]
         archived, failed_media = await self._aoffload_inline_media(self._backend, history)
         if failed_media:
+            # SDK 会将归档期间的权限错误转成失败标志。复查授权，保留撤权原因。
+            await self._authorize_summary_request()
             raise RuntimeError("对话媒体归档失败")
         session_id, create = self._resolve_session_id(state)
         file_path = await self._aoffload_to_backend(self._backend, archived, session_id, create=create)
         if file_path is None:
+            await self._authorize_summary_request()
             raise RuntimeError("无法保存可恢复的对话历史")
         # 用户图片没有工具的路径注记，摘要模型也需要看到归档中的引用。
         selected = [
@@ -212,6 +215,8 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         self, messages: list[AnyMessage], *, overflow: bool = False, history: list[AnyMessage] | None = None
     ) -> list[AnyMessage]:
         """压缩过大的工具结果及文件写入参数，保持消息顺序和标识不变。"""
+        # 上次模型请求期间可能已经撤权，转存工具结果前须核对调用者。
+        await self._authorize_summary_request()
         limit = self.tool_result_offload_token_limit
         # 模型已明确超限时，大预览也可能占满保留的最近几条消息。
         if overflow and limit is not None:
@@ -331,7 +336,7 @@ class YuxiSummarizationMiddleware(SummarizationMiddleware):
         return summary
 
     async def _authorize_summary_request(self) -> None:
-        """摘要模型同样使用实际调用者的当前账号和 Agent 授权。"""
+        """转存文件和请求摘要模型都要核对调用者的当前账号和 Agent 授权。"""
         if self.authorization_context is not None:
             from yuxi.modules.agents.runtime.middlewares.authorization import refresh_execution_authorization
 

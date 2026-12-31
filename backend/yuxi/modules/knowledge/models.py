@@ -17,6 +17,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.orm import query_expression
 
 from yuxi.infrastructure.postgres.base import JSON_VALUE
 from yuxi.infrastructure.postgres.base import KnowledgeBase as Base
@@ -39,6 +40,8 @@ class KnowledgeBase(Base):
     additional_params = Column(JSON_VALUE)
     share_config = Column(JSON_VALUE)
     sample_questions = Column(JSON_VALUE)
+    # 图谱属于整库。只有 ready 允许读取外部图，stale 等待管理员重建。
+    graph_status = Column(String(16), nullable=False, default="empty", server_default=text("'empty'"))
     deleted_at = Column(DateTime(timezone=True), index=True)
     created_by = Column(String(128))
     created_at = Column(DateTime(timezone=True), default=utc_now)
@@ -102,10 +105,14 @@ class KnowledgeFile(Base):
     path = Column(String(1024))
     minio_url = Column(String(1024))
     markdown_file = Column(String(1024))
+    # 手动编辑只替换正文，图片继续归属于上一次成功的解析。
+    image_attempt = Column(String(32))
     status = Column(String(32), default="uploaded", index=True)
     content_hash = Column(String(128), index=True)
     file_size = Column(BigInteger)
     chunk_count = Column(Integer, default=0)
+    # 列表和详情读取时查询当前代次，不把分块可见性另存为状态。
+    has_active_chunks = query_expression()
     token_count = Column(BigInteger, default=0)
     content_type = Column(String(64))
     processing_params = Column(JSON_VALUE)
@@ -158,6 +165,8 @@ class KnowledgeProjectionOutbox(Base):
     aggregate_id = Column(String(128), nullable=False)
     generation = Column(Integer, nullable=False)
     operation = Column(String(32), nullable=False)
+    # 只记录已退役的正文和图片版本，不为暂存对象建账。
+    retired_parse = Column(JSON_VALUE)
     status = Column(String(16), nullable=False, default="pending", server_default=text("'pending'"))
     last_error = Column(Text)
     applied_at = Column(DateTime(timezone=True))

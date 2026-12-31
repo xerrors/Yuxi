@@ -1,7 +1,8 @@
-"""知识库导入：原件校验、真实目录、持久回执和提交后投递。"""
+"""校验并转存原件，登记文件和导入回执，事务提交后投递作业。"""
 
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -16,8 +17,8 @@ from yuxi.modules.knowledge.file_status import PARSE_CLAIM_STATUSES, FileStatus
 from yuxi.modules.knowledge.models import KnowledgeFile, KnowledgeImport
 from yuxi.modules.knowledge.names import MAX_IMPORT_ITEMS, normalize_name, source_segments
 from yuxi.modules.knowledge.repositories.directories import DirectoryRepository
-from yuxi.modules.knowledge.repositories.document_resets import DocumentResetRepository
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+from yuxi.modules.knowledge.repositories.job_access import lock_managed_library, require_idle_library
 from yuxi.modules.knowledge.services.documents import file_record_to_meta
 from yuxi.modules.knowledge.utils.kb_utils import (
     PREPROCESSED_UPLOADS_KEY,
@@ -38,7 +39,7 @@ async def register_import(
     process: bool = False,
     additional_params: dict | None = None,
 ) -> dict:
-    """发布完整文件归属及作业；相同意图只登记一次。"""
+    """登记本次导入的文件和作业。重复提交相同请求时返回已有回执。"""
     if not items or len(items) > MAX_IMPORT_ITEMS or len(set(items)) != len(items):
         raise InvalidInputError(f"每次导入需要 1 至 {MAX_IMPORT_ITEMS} 个不同的暂存对象")
     identity = import_id if import_id is not None else hashlib.sha256(json.dumps(items, ensure_ascii=False).encode()).hexdigest()
@@ -51,52 +52,12 @@ async def register_import(
         previous = await repo.import_response(session, operator_id, identity, fingerprint)
         if previous is not None:
             return previous
+        await require_idle_library(session, kb_id)
 
-    # 对象读取在目录事务之外；重放回执不依赖仍然存在的原件。
-    source_map = params.get("source_paths", {})
-    if not isinstance(source_map, dict) or set(source_map) - set(items):
-        raise InvalidInputError("来源清单只能引用本次导入对象")
-    prepared = []
-    copies = {}
     client = get_minio_client()
-
-    async def discard_copies():
-        """只清理本批新建且未被登记的副本，保留上传的暂存对象。"""
-        for bucket, key in copies.values():
-            try:
-                await client.adelete_file(bucket, key)
-            except Exception:
-                logger.exception("未能清理未登记的知识库副本 {}", key)
-
+    unregistered_copies: dict[str, str] = {}
     try:
-        # 逐项校验暂存原件归属与指纹，转存 original 并推导目录段。
-        for item in items:
-            record = _prepare_file(item, kb_id, params)
-            bucket, object_name = parse_minio_url(record.path)
-            if bucket != MinIOClient.KB_BUCKETS["documents"] or not object_name.startswith((f"{kb_id}/upload/", "unknown/upload/")):
-                raise InvalidInputError("原件不属于目标知识库的暂存区")
-            stored_metadata = await client.object_metadata(bucket, object_name)
-            original_name = stored_metadata.get("content-disposition")
-            if original_name is not None and item not in (params.get(PREPROCESSED_UPLOADS_KEY) or {}):
-                record.original_filename = normalize_name(unquote(original_name.removeprefix("attachment; filename*=UTF-8''")))
-            source = source_map.get(item, params.get("source_path"))
-            has_source = item in source_map or "source_path" in params
-            segments = source_segments(source) if has_source else [record.original_filename]
-            content = await client.adownload_file(bucket, object_name)
-            digest = hashlib.sha256(content).hexdigest()
-            if record.content_hash != digest:
-                raise InvalidInputError("原件内容与上传指纹不一致")
-            # 取消不会停止上传线程。先记下独占路径，等写入结束再回收。
-            key = f"{kb_id}/original/{record.file_id}/source.{record.file_type}"
-            copies[record.file_id] = (bucket, key)
-            original = await await_io(client.aupload_file(bucket_name=bucket, object_name=key, data=content))
-            record.path = original.url
-            record.file_size = len(content)
-            record.processing_params = resolve_processing_params(additional_params, record.processing_params)
-            if has_source:
-                record.processing_params["original_source_path"] = source
-            prepared.append((item, record, segments, has_source))
-
+        prepared = await _copy_originals(client, kb_id, items, params, additional_params, unregistered_copies)
         async with pg_manager.get_async_session_context() as session:
             response = await _register_prepared(
                 session=session,
@@ -109,16 +70,71 @@ async def register_import(
                 fingerprint=fingerprint,
                 process=process,
             )
-            # 退出事务时才提交。此后即使收不到提交结果，也要保留回执引用的原件。
+            # 退出事务时才提交。先保留回执引用的原件，以免提交确认丢失时误删。
             for entry in response["items"]:
-                copies.pop(entry["file_id"], None)
+                unregistered_copies.pop(entry["file_id"], None)
     finally:
-        # 登记前取消、重复上传、部分失败都只回收本次新建且未被引用的副本。
-        if copies:
-            await await_io(discard_copies())
+        for key in unregistered_copies.values():
+            try:
+                await await_io(client.adelete_file(client.KB_BUCKETS["documents"], key))
+            except Exception as exc:
+                logger.warning("知识库未登记的副本需离线清理 kb_id={} error={}", kb_id, type(exc).__name__)
     if response.get("job_id"):
         await dispatch_job(response["job_id"])
     return response
+
+
+@dataclass(kw_only=True)
+class _PreparedImportFile:
+    """原件已转存。登记时才知道要新建文件还是复用同内容的文件。"""
+
+    item: str
+    record: KnowledgeFile
+    segments: list[str]
+    has_source_path: bool
+
+
+async def _copy_originals(
+    client: MinIOClient,
+    kb_id: str,
+    items: list[str],
+    params: dict,
+    additional_params: dict | None,
+    unregistered_copies: dict[str, str],
+) -> list[_PreparedImportFile]:
+    """转存不占用数据库连接。上传前记下本次独占的路径，响应丢失时也能尝试回收。"""
+    source_map = params.get("source_paths", {})
+    if not isinstance(source_map, dict) or set(source_map) - set(items):
+        raise InvalidInputError("来源清单只能引用本次导入对象")
+    prepared = []
+    for item in items:
+        record = _prepare_file(item, kb_id, params)
+        bucket, object_name = parse_minio_url(record.path)
+        if bucket != client.KB_BUCKETS["documents"] or not object_name.startswith((f"{kb_id}/upload/", "unknown/upload/")):
+            raise InvalidInputError("原件不属于目标知识库的暂存区")
+        stored_metadata = await client.object_metadata(bucket, object_name)
+        original_name = stored_metadata.get("content-disposition")
+        if original_name is not None and item not in (params.get(PREPROCESSED_UPLOADS_KEY) or {}):
+            record.original_filename = normalize_name(unquote(original_name.removeprefix("attachment; filename*=UTF-8''")))
+        source = source_map.get(item, params.get("source_path"))
+        has_source = item in source_map or "source_path" in params
+        segments = source_segments(source) if has_source else [record.original_filename]
+        content = await client.adownload_file(bucket, object_name)
+        digest = hashlib.sha256(content).hexdigest()
+        if record.content_hash != digest:
+            raise InvalidInputError("原件内容与上传指纹不一致")
+        key = f"{kb_id}/original/{record.file_id}/source.{record.file_type}"
+        unregistered_copies[record.file_id] = key
+        original = await await_io(client.aupload_file(bucket_name=bucket, object_name=key, data=content))
+        if parse_minio_url(original.url) != (bucket, key):
+            raise InvalidInputError("原件转存位置与本次登记不符")
+        record.path = original.url
+        record.file_size = len(content)
+        record.processing_params = resolve_processing_params(additional_params, record.processing_params)
+        if has_source:
+            record.processing_params["original_source_path"] = source
+        prepared.append(_PreparedImportFile(item=item, record=record, segments=segments, has_source_path=has_source))
+    return prepared
 
 
 def _prepare_file(item: str, kb_id: str, params: dict) -> KnowledgeFile:
@@ -167,18 +183,16 @@ async def _register_prepared(*, session, repo, kb_id, prepared, params, operator
     """在调用方事务中登记目录、文件、回执及作业。"""
     files = KnowledgeFileRepository()
     # 回执先于目录树加锁，跨知识库复用同一标识也不能同时登记。
-    await repo.lock_import(session, operator_id, identity)
     previous = await repo.import_response(session, operator_id, identity, fingerprint)
     if previous is not None:
         return previous
-    kb = await repo.lock(session, kb_id)
-    if process:
-        await DocumentResetRepository.require_submission(session, kb_id)
+    kb = await lock_managed_library(session, kb_id, operator_id, lock_directory=True)
+    await require_idle_library(session, kb_id)
     parent_id = params.get("parent_id")
     await repo.parent(session, kb_id, parent_id)
 
     # 使用数据库自身的名称表达式检查整个 manifest，写入前拒绝重复及类型矛盾。
-    source_paths = ["/".join(segments) for _item, _record, segments, has_source in prepared if has_source]
+    source_paths = ["/".join(file.segments) for file in prepared if file.has_source_path]
     keys = await repo.manifest_keys(session, source_paths) if source_paths else []
     paths, directory_paths = set(), set()
     for key in keys:
@@ -190,7 +204,8 @@ async def _register_prepared(*, session, repo, kb_id, prepared, params, operator
         raise InvalidInputError("来源清单中的文件同时被用作目录")
 
     added, failed = [], []
-    for index, (item, candidate, segments, _has_source) in enumerate(prepared):
+    for index, file in enumerate(prepared):
+        candidate = file.record
         record = await files.find_live_file_by_fingerprint(
             session,
             kb_id=kb_id,
@@ -203,20 +218,20 @@ async def _register_prepared(*, session, repo, kb_id, prepared, params, operator
             try:
                 async with session.begin_nested():
                     target = parent_id
-                    for segment in segments[:-1]:
+                    for segment in file.segments[:-1]:
                         folder = await repo.folder(session, kb_id, target, segment, operator_id, reuse=True)
                         target = folder.file_id
-                    record.filename = await repo.available_name(session, kb_id, target, segments[-1])
+                    record.filename = await repo.available_name(session, kb_id, target, file.segments[-1])
                     record.parent_id = target
                     record.status = FileStatus.UPLOADED
                     record.created_by = operator_id
                     session.add(record)
                     await repo.flush(session)
             except DomainError as exc:
-                failed.append({"index": index, "item": item, "status": "failed", "error": exc.message, "code": exc.code})
+                failed.append({"index": index, "item": file.item, "status": "failed", "error": exc.message, "code": exc.code})
                 continue
         meta = file_record_to_meta(record)
-        added.append({"index": index, "item": item, "file_id": record.file_id, "status": record.status, "file_meta": meta})
+        added.append({"index": index, "item": file.item, "file_id": record.file_id, "status": record.status, "file_meta": meta})
 
     response = {
         "import_id": identity,
@@ -242,8 +257,7 @@ async def _register_prepared(*, session, repo, kb_id, prepared, params, operator
             },
         )
         response.update(job_id=job.id, status="queued")
-    stats = await files.query_kb_file_stats(kb_id, session=session)
-    kb.additional_params = {**(kb.additional_params or {}), "stats": stats}
+    await files.refresh_locked_stats(session, kb)
     session.add(
         KnowledgeImport(
             operator_id=operator_id,

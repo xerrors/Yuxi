@@ -22,7 +22,7 @@ before(async () => {
     } }]
   })
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-  useUserStore(pinia).userRole = 'admin'
+  useUserStore(pinia).applySession({ access_token: 'test-token', role: 'admin' })
 })
 after(async () => {
   await server?.close()

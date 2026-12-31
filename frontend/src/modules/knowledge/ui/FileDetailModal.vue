@@ -249,7 +249,7 @@
     cancel-text="取消"
     @ok="submitMarkdownSave"
   >
-    保存将撤销此文件的分块、普通检索和图谱，保留原件及解析图片。保存完成后需要重新入库并构建图谱。
+    保存会移除此文件的分块和检索索引，保留原件和解析图片。已有的全库图谱会暂停。保存后请重新入库并重建全库图谱。
   </a-modal>
   <a-modal
     v-model:open="latestMarkdown.open"
@@ -293,7 +293,9 @@ import {
   canPreviewChunks,
   canPreviewOriginal,
   canPreviewParsed,
-  getDefaultDetailView
+  getDefaultDetailView,
+  isStableDocument,
+  shouldConfirmIndexRemoval
 } from '@/modules/knowledge/model/knowledge_file_policy'
 import MarkdownDocumentPreview from '@/modules/workspace/ui/MarkdownDocumentPreview.vue'
 import ChunkBrowser from './ChunkBrowser.vue'
@@ -361,33 +363,84 @@ const markdownEditorView = ref('edit')
 const markdownExitOpen = ref(false)
 let markdownExitAction = null
 const latestMarkdown = ref({ open: false, loading: false, data: null })
-const latestMatchesDraft = computed(() => latestMarkdown.value.data?.has_parsed_markdown && latestMarkdown.value.data.content === markdownEditor.value.draft)
-const markdownEditor = ref({ active: false, loading: false, loaded: false, content: '', draft: '', revision: '', hasParsed: false, error: '', conflict: false, saving: false })
+const markdownEditor = ref(createMarkdownEditor())
 let markdownRequestSeq = 0
-const markdownStableStatuses = new Set(['uploaded', 'parsed', 'done', 'indexed', 'error_parsing', 'error_indexing', 'failed'])
-const canEditMarkdown = computed(() => props.editable && file.value && !file.value.is_folder && markdownStableStatuses.has(file.value.status))
-const markdownDirty = computed(() => markdownEditor.value.loaded && markdownEditor.value.draft !== markdownEditor.value.content)
-const markdownExitRequired = computed(() => markdownEditor.value.active && (markdownDirty.value || markdownEditor.value.saving || markdownEditor.value.conflict))
-const canSaveMarkdown = computed(() => canEditMarkdown.value && markdownEditor.value.loaded && !markdownEditor.value.loading && !markdownEditor.value.saving && !markdownEditor.value.conflict && (!markdownEditor.value.hasParsed || markdownEditor.value.draft !== markdownEditor.value.content))
 
-/** 严格读取完整解析对象，任何读取失败都不能替换为空稿或分块。 */
+function createMarkdownEditor() {
+  return {
+    active: false,
+    loading: false,
+    loaded: false,
+    saving: false,
+    conflict: false,
+    content: '',
+    draft: '',
+    revision: '',
+    hasParsed: false,
+    hasActiveChunks: null,
+    error: ''
+  }
+}
+
+const latestMatchesDraft = computed(() => {
+  const latest = latestMarkdown.value.data
+  return latest?.hasParsed && latest.content === markdownEditor.value.draft
+})
+const canEditMarkdown = computed(() => props.editable && isStableDocument(file.value))
+const markdownDirty = computed(() => {
+  const editor = markdownEditor.value
+  return editor.loaded && editor.draft !== editor.content
+})
+const markdownExitRequired = computed(() => {
+  const editor = markdownEditor.value
+  return editor.active && (markdownDirty.value || editor.saving || editor.conflict)
+})
+const canSaveMarkdown = computed(() => {
+  const editor = markdownEditor.value
+  if (!canEditMarkdown.value || !editor.active || !editor.loaded) return false
+  if (editor.loading || editor.saving || editor.conflict) return false
+  // 尚无解析结果时，用户可以明确保存一份空文档。
+  return !editor.hasParsed || markdownDirty.value
+})
+
+/** 关闭、重开或切换文件和登录会话后，旧请求不得修改当前草稿。 */
+const captureMarkdownRequest = () => {
+  const requestId = markdownRequestSeq
+  const session = userStore.sessionRevision
+  const { kbId, fileId } = props
+  return () =>
+    requestId === markdownRequestSeq &&
+    session === userStore.sessionRevision &&
+    props.open && props.editable &&
+    props.kbId === kbId && props.fileId === fileId
+}
+
+/** 编辑和冲突核对都需要完整正文与修订，读取失败不能用空串或分块代替。 */
+const readMarkdownVersion = async () => {
+  const data = await documentApi.getDocumentMarkdown(props.kbId, props.fileId)
+  const { content, revision, has_parsed_markdown: hasParsed } = data || {}
+  if (typeof content !== 'string' || typeof revision !== 'string' || typeof hasParsed !== 'boolean') {
+    throw new Error('Markdown 响应不完整，请重试读取')
+  }
+  return { content, revision, hasParsed, hasActiveChunks: data.has_active_chunks }
+}
+
 const startMarkdownEdit = async (startLine = 1) => {
   if (!canEditMarkdown.value || markdownEditor.value.saving) return
   markdownEditorView.value = 'edit'
-  const requestId = ++markdownRequestSeq
-  const token = userStore.token
-  markdownEditor.value = { active: true, loading: true, loaded: false, content: '', draft: '', revision: '', hasParsed: false, error: '', conflict: false, saving: false }
+  markdownRequestSeq++
+  const isCurrent = captureMarkdownRequest()
+  markdownEditor.value = { ...createMarkdownEditor(), active: true, loading: true }
   try {
-    const data = await documentApi.getDocumentMarkdown(props.kbId, props.fileId)
-    if (requestId !== markdownRequestSeq || userStore.token !== token || !props.open || !props.editable) return
-    if (typeof data.content !== 'string' || typeof data.revision !== 'string' || typeof data.has_parsed_markdown !== 'boolean') throw new Error('Markdown 响应不完整，请重试读取')
-    Object.assign(markdownEditor.value, { loading: false, loaded: true, content: data.content, draft: data.content, revision: data.revision, hasParsed: data.has_parsed_markdown })
+    const version = await readMarkdownVersion()
+    if (!isCurrent()) return
+    Object.assign(markdownEditor.value, version, { draft: version.content, loaded: true, loading: false })
     await nextTick()
-    markdownPreview.value?.startEditing(startLine)
+    if (isCurrent()) markdownPreview.value?.startEditing(startLine)
   } catch (error) {
-    if (requestId === markdownRequestSeq && userStore.token === token) markdownEditor.value.error = error.message || '读取 Markdown 失败'
-  } finally {
-    if (requestId === markdownRequestSeq) markdownEditor.value.loading = false
+    if (!isCurrent()) return
+    markdownEditor.value.loading = false
+    markdownEditor.value.error = error.message || '读取 Markdown 失败'
   }
 }
 
@@ -401,13 +454,18 @@ const requestMarkdownExit = (closePreview) => {
   finishMarkdownExit(closePreview)
 }
 
-/** 仅在明确确认后丢弃本地编辑态。 */
-const finishMarkdownExit = (closePreview) => {
+/** 放弃编辑和关闭详情都应结束冲突核对，让下次编辑可以重新读取。 */
+const resetMarkdownEditor = () => {
   markdownRequestSeq += 1
-  markdownEditor.value.active = false
-  markdownEditor.value.error = ''
+  markdownEditor.value = createMarkdownEditor()
   markdownSaveConfirmOpen.value = false
-  latestMarkdown.value.open = false
+  markdownExitOpen.value = false
+  markdownExitAction = null
+  latestMarkdown.value = { open: false, loading: false, data: null }
+}
+
+const finishMarkdownExit = (closePreview) => {
+  resetMarkdownEditor()
   if (closePreview) emit('update:open', false)
 }
 
@@ -431,18 +489,15 @@ const downloadMarkdownDraft = () => {
 /** 冲突后读取最新版本供核对，读取过程不改变草稿或原修订。 */
 const readLatestMarkdown = async () => {
   if (latestMarkdown.value.loading || markdownEditor.value.saving) return
-  const requestId = markdownRequestSeq
+  const isCurrent = captureMarkdownRequest()
   latestMarkdown.value = { open: false, loading: true, data: null }
   try {
-    const data = await documentApi.getDocumentMarkdown(props.kbId, props.fileId)
-    if (requestId !== markdownRequestSeq) return
-    if (typeof data.content !== 'string' || typeof data.revision !== 'string' || typeof data.has_parsed_markdown !== 'boolean') throw new Error('Markdown 响应不完整，请重试读取')
-    latestMarkdown.value = { open: true, loading: false, data }
+    const data = await readMarkdownVersion()
+    if (isCurrent()) latestMarkdown.value = { open: true, loading: false, data }
   } catch (error) {
-    if (requestId === markdownRequestSeq) {
-      latestMarkdown.value.loading = false
-      markdownEditor.value.error = error.message || '读取最新版本失败，请重试'
-    }
+    if (!isCurrent()) return
+    latestMarkdown.value.loading = false
+    markdownEditor.value.error = error.message || '读取最新版本失败，请重试'
   }
 }
 
@@ -450,9 +505,9 @@ const readLatestMarkdown = async () => {
 const acceptLatestMarkdown = async () => {
   const data = latestMarkdown.value.data
   if (!data || latestMarkdown.value.loading) return
-  Object.assign(markdownEditor.value, { content: data.content, revision: data.revision, hasParsed: data.has_parsed_markdown, conflict: false, error: '' })
+  Object.assign(markdownEditor.value, data, { conflict: false, error: '' })
   latestMarkdown.value.open = false
-  if (data.has_parsed_markdown && data.content === markdownEditor.value.draft) {
+  if (latestMatchesDraft.value) {
     message.success('文件已包含当前草稿')
     markdownEditor.value.active = false
     emit('saved')
@@ -466,7 +521,8 @@ const acceptLatestMarkdown = async () => {
 /** 已入库文件在提交前明确说明需要重新入库和构图。 */
 const requestMarkdownSave = () => {
   if (!canSaveMarkdown.value) return
-  if (Number(file.value.chunk_count) > 0 || ['indexed', 'done', 'error_indexing', 'failed'].includes(file.value.status)) {
+  // 打开详情后可能又完成了入库。只有旧版接口缺少索引状态时才使用详情。
+  if (markdownEditor.value.hasActiveChunks ?? shouldConfirmIndexRemoval(file.value)) {
     markdownSaveConfirmOpen.value = true
   } else {
     void submitMarkdownSave()
@@ -479,18 +535,14 @@ const submitMarkdownSave = async () => {
   markdownSaveConfirmOpen.value = false
   markdownEditor.value.saving = true
   markdownEditor.value.error = ''
-  const requestId = markdownRequestSeq
-  const token = userStore.token
-  const kbId = props.kbId
-  const fileId = props.fileId
-  const isCurrent = () => requestId === markdownRequestSeq && props.open && props.editable && userStore.token === token && props.kbId === kbId && props.fileId === fileId
+  const isCurrent = captureMarkdownRequest()
   let jobId
   const registerJob = jobsStore.createJobRegistration(() => {
     if (!isCurrent()) return
     const job = jobsStore.jobs.find((item) => item.id === jobId)
     markdownEditor.value.saving = false
     if (job?.status === 'success') {
-      message.success('Markdown 已保存，请按需重新入库并构建图谱')
+      message.success('Markdown 已保存，请重新入库并重建全库图谱')
       markdownEditor.value.active = false
       markdownExitOpen.value = false
       emit('saved')
@@ -502,7 +554,8 @@ const submitMarkdownSave = async () => {
     }
   })
   try {
-    const result = await documentApi.saveDocumentMarkdown(kbId, fileId, markdownEditor.value.revision, markdownEditor.value.draft)
+    const { revision, draft } = markdownEditor.value
+    const result = await documentApi.saveDocumentMarkdown(props.kbId, props.fileId, revision, draft)
     if (!isCurrent()) return
     if (!result?.job_id) throw new Error('保存任务缺少作业回执，请重试')
     jobId = result.job_id
@@ -598,13 +651,7 @@ const resetSourcePreview = () => {
 const resetLocalState = () => {
   basicRequestSeq += 1
   contentRequestSeq += 1
-  markdownRequestSeq += 1
-  markdownEditor.value.active = false
-  markdownEditor.value.saving = false
-  markdownSaveConfirmOpen.value = false
-  markdownExitOpen.value = false
-  markdownExitAction = null
-  latestMarkdown.value = { open: false, loading: false, data: null }
+  resetMarkdownEditor()
   file.value = null
   basicLoading.value = false
   detailError.value = ''
@@ -713,11 +760,11 @@ const currentViewOption = computed(() => viewModeOptions.value.find((option) => 
 const loadBasicInfo = async () => {
   const kbId = String(props.kbId || '')
   const fileId = String(props.fileId || '')
+  resetLocalState()
   if (!kbId || !fileId) return
 
   const editRequested = props.editRequested
   if (editRequested) emit('update:editRequested', false)
-  resetLocalState()
   const requestId = ++basicRequestSeq
   basicLoading.value = true
 
@@ -787,7 +834,7 @@ const loadParsedContent = async () => {
 }
 
 watch(
-  () => [props.open, props.kbId, props.fileId, userStore.token, props.editable],
+  () => [props.open, props.kbId, props.fileId, userStore.sessionRevision, props.editable],
   ([open]) => {
     fileActionsOpen.value = false
     compactActionsOpen.value = false

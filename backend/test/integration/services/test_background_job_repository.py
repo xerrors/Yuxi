@@ -19,10 +19,12 @@ from yuxi.modules.background_jobs.models import BackgroundJobRecord
 from yuxi.modules.background_jobs.registry import JOB_DEFINITIONS, get_job_definition
 from yuxi.modules.background_jobs.repository import BackgroundJobRepository
 from yuxi.modules.background_jobs.service import JobTracker
+from yuxi.modules.identity.models import Department, User
 from yuxi.modules.knowledge.evaluation.service import EvaluationService, finish_dataset_generation_job
 from yuxi.modules.knowledge.models import EvaluationDataset, EvaluationRun, KnowledgeBase, KnowledgeFile
 from yuxi.modules.knowledge.repositories.evaluation import EvaluationRepository
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+from yuxi.modules.knowledge.repositories.job_access import DocumentTask
 from yuxi.shared.datetime import utc_now
 from yuxi.workers import background_jobs as job_worker
 from yuxi.workers.background_job_context import BackgroundJobContext
@@ -193,6 +195,31 @@ async def test_unknown_expired_job_does_not_rollback_other_reconciliation(backgr
     assert (await repo.get_by_id(known_id)).status == "failed"
 
 
+@pytest.mark.parametrize("reason", ["cancelled", "lease_lost"])
+async def test_job_control_sees_committed_changes_in_write_transaction(background_job_schema, reason) -> None:
+    """复用写入连接时，控制检查不可使用会话缓存的作业或事务开始时的租约。"""
+    job_id = uuid.uuid4().hex
+    await _create_job(job_id)
+    jobs = BackgroundJobRepository()
+    _, claimed = await jobs.claim(job_id, worker_id="writer", lease_seconds=60)
+    assert claimed
+    context = BackgroundJobContext(job_id, "writer")
+    async with background_job_schema.get_async_session_context() as writer:
+        original = await writer.get(BackgroundJobRecord, job_id)
+        assert original.status == "running"
+        await context.raise_if_cancelled(session=writer)
+        if reason == "cancelled":
+            await jobs.request_cancel(job_id)
+        else:
+            async with background_job_schema.get_async_session_context() as admin:
+                await admin.execute(
+                    text("UPDATE background_jobs SET lease_expires_at=clock_timestamp() WHERE id=:job_id"), {"job_id": job_id}
+                )
+        with pytest.raises(asyncio.CancelledError):
+            await context.raise_if_cancelled(session=writer)
+        assert context.cancellation_reason == reason
+
+
 async def test_lock_wait_cannot_reuse_time_from_before_lease_expiry(background_job_schema) -> None:
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()
@@ -290,7 +317,11 @@ async def test_knowledge_job_failure_fences_file_intermediate_state(background_j
     file_id = f"file_{uuid.uuid4().hex[:8]}"
     job_id = uuid.uuid4().hex
     owner = "owner-a"
+    async with background_job_schema.async_engine.begin() as connection:
+        await connection.run_sync(Department.__table__.create)
+        await connection.run_sync(User.__table__.create)
     async with background_job_schema.get_async_session_context() as session:
+        session.add(User(uid="editor", username="editor", role="superadmin", password_hash="fixture"))
         await _seed_knowledge_base(session, kb_id)
         session.add(
             KnowledgeFile(
@@ -303,39 +334,29 @@ async def test_knowledge_job_failure_fences_file_intermediate_state(background_j
         )
 
     repo = BackgroundJobRepository()
-    await _create_job(job_id, type="knowledge_parse", payload={"kb_id": kb_id, "scope": "files", "file_ids": [file_id]})
+    await _create_job(
+        job_id, type="knowledge_parse", payload={"kb_id": kb_id, "scope": "files", "file_ids": [file_id], "operator_id": "editor"}
+    )
     _record, claimed = await repo.claim(job_id, worker_id=owner, lease_seconds=0.5)
     assert claimed is True
-    claimed_file = await KnowledgeFileRepository().update_fields_if_status(
-        kb_id=kb_id,
-        file_id=file_id,
-        allowed_statuses={"uploaded"},
-        data={
-            "status": "parsing",
-            "processing_job_id": job_id,
-            "processing_owner": owner,
-        },
-    )
-    assert claimed_file is not None
+    files = KnowledgeFileRepository()
+    task = DocumentTask(kb_id=kb_id, file_id=file_id, job_id=job_id, worker_id=owner)
+    other = DocumentTask(kb_id=kb_id, file_id=file_id, job_id=job_id, worker_id="other")
+    with pytest.raises(asyncio.CancelledError):
+        await files.claim_processing(other, action="parse", additional_params={})
+    assert (await files.get_by_file_id(file_id)).status == "uploaded"
+    await files.claim_processing(task, action="parse", additional_params={})
 
     async with background_job_schema.get_async_session_context() as blocker:
         await blocker.execute(
             text("SELECT id FROM knowledge_files WHERE file_id = :file_id FOR UPDATE"),
             {"file_id": file_id},
         )
-        late_write = asyncio.create_task(
-            KnowledgeFileRepository().update_fields_if_status(
-                kb_id=kb_id,
-                file_id=file_id,
-                allowed_statuses={"parsing"},
-                data={"status": "parsed", "processing_job_id": None, "processing_owner": None},
-                processing_job_id=job_id,
-                processing_owner=owner,
-            )
-        )
+        late_write = asyncio.create_task(files.publish_markdown(task, path="never-visible", attempt="late", retired=None))
         await asyncio.sleep(0.6)
 
-    assert await late_write is None
+    with pytest.raises(asyncio.CancelledError):
+        await late_write
     assert (await KnowledgeFileRepository().get_by_file_id(file_id)).status == "parsing"
 
     reconciled = await repo.reconcile_expired_leases(
@@ -741,7 +762,8 @@ async def test_document_partial_failure_persists_failed_job_and_details(backgrou
     import yuxi.modules.knowledge.services.background_jobs as knowledge_jobs
     from yuxi.workers.background_jobs import process_background_job
 
-    async def process(_kb_id, file_id, **_kwargs):
+    async def process(task, **_kwargs):
+        file_id = task.file_id
         if file_id == "bad":
             raise RuntimeError("确定性的文件处理失败")
         return {"file_id": file_id, "status": "parsed" if action == "parse" else "indexed"}
@@ -749,7 +771,7 @@ async def test_document_partial_failure_persists_failed_job_and_details(backgrou
     async def pending(_kb_id, *, after_file_id, **_kwargs):
         return [] if after_file_id else ["ok", "bad"]
 
-    monkeypatch.setattr(knowledge_jobs.document_actions, f"{action}_file", process)
+    monkeypatch.setattr(knowledge_jobs.document_actions, "process_file", process)
     monkeypatch.setattr(knowledge_jobs.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     job_id = uuid.uuid4().hex
     repo = BackgroundJobRepository()

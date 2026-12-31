@@ -5,7 +5,6 @@ import {
   apiAdminPost,
   apiAdminPut,
   apiAdminDelete,
-  apiRequest,
   buildQuery
 } from './base'
 
@@ -188,35 +187,11 @@ export const documentApi = {
     return apiAdminGet(`/api/knowledge/knowledge-bases/${kbId}/documents/${docId}/content`)
   },
 
-  /**
-   * 删除文档
-   * @param {string} kbId - 知识库ID
-   * @param {string} docId - 文档ID
-   * @returns {Promise} - 删除结果
-   */
-  deleteDocument: async (kbId, docId) => {
-    return apiAdminDelete(`/api/knowledge/knowledge-bases/${kbId}/documents/${docId}`)
-  },
-
-  /**
-   * 批量删除文档
-   * @param {string} kbId - 知识库ID
-   * @param {Array} fileIds - 文件ID列表
-   * @returns {Promise} - 批量删除结果
-   */
-  batchDeleteDocuments: async (kbId, fileIds) => {
-    return apiRequest(
-      `/api/knowledge/knowledge-bases/${kbId}/documents/batch`,
-      {
-        method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(fileIds)
-      },
-      true,
-      'json'
-    )
+  /** 单个目标与当前页多选都提交已确认的名称和位置。 */
+  deleteSelection(kbId, selection) {
+    return apiAdminDelete(`/api/knowledge/knowledge-bases/${kbId}/documents/batch`, {
+      body: JSON.stringify(selection)
+    })
   },
 
   /**
@@ -310,11 +285,7 @@ function graphBuildUrl(kbId, action) {
 
 export const graphBuildApi = {
   getStatus: async (kbId) => {
-    return apiAdminGet(graphBuildUrl(kbId, 'status'))
-  },
-
-  getFileStatus: async (kbId, fileId) => {
-    return apiGet(`${graphBuildUrl(kbId, 'files')}/${encodeURIComponent(fileId)}/status`)
+    return apiGet(graphBuildUrl(kbId, 'status'))
   },
 
   getFailedChunks: async (kbId, limit = 10) => {
@@ -325,8 +296,9 @@ export const graphBuildApi = {
     return apiAdminPost(graphBuildUrl(kbId, 'config'), data)
   },
 
-  startIndex: async (kbId, fileId = null) => {
-    return apiAdminPost(graphBuildUrl(kbId, 'index'), fileId ? { file_id: fileId } : {})
+  /** 文件筛选只影响查看，构建始终覆盖整库待处理分块。 */
+  buildLibrary: async (kbId) => {
+    return apiAdminPost(graphBuildUrl(kbId, 'index'))
   },
 
   /** 提交单个文件的图谱清除任务。 */
@@ -343,7 +315,6 @@ export const graphBuildApi = {
   }
 }
 
-// =============================================================================
 // =============================================================================
 // === 查询分组 ===
 // =============================================================================

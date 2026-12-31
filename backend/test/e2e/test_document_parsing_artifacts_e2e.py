@@ -21,9 +21,9 @@ from PIL import Image
 from pypdf import PdfWriter
 from sqlalchemy import update
 
-from test.support.storage import object_metadata
 from test.e2e.e2e_helpers import archive_public_thread, cleanup_uploaded_chat_attachment, wait_for_consumed_input
 from test.live_api_cleanup import make_test_session_title
+from test.support.storage import object_metadata
 from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.redis import close_async_redis_client
@@ -450,6 +450,7 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
         # 上传已完成但 owning PG 更新失去 owner 时，只回收本次 attempt。
         from yuxi.modules.documents import service as document_service
         from yuxi.modules.knowledge.implementations.milvus import MilvusKB
+        from yuxi.modules.knowledge.repositories.job_access import DocumentTask
 
         change_file = update(KnowledgeFile).where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id)
         async with pg_manager.get_async_session_context() as session:
@@ -472,7 +473,8 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
             patch.setattr(document_service, "parse_to_hosted_markdown", lose_owner_after_upload)
             with pytest.raises(asyncio.CancelledError):
                 await MilvusKB.__new__(MilvusKB).parse_file(
-                    kb_id, file_id, additional_params={"ocr_engine": "mineru_ocr"}, processing_job_id=job_id, processing_owner="test-owner"
+                    DocumentTask(kb_id=kb_id, file_id=file_id, job_id=job_id, worker_id="test-owner"),
+                    additional_params={"ocr_engine": "mineru_ocr"},
                 )
         assert await client.adownload_file(bucket, markdown_name)
         assert await client.adownload_file(client.KB_BUCKETS["images"], image_name) == image
@@ -506,13 +508,20 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
         replacement = await repository.get_by_file_id(file_id)
         assert replacement.status == "parsed"
         assert replacement.markdown_file != record.markdown_file
+        # 旧产物与索引在同一事务登记回收。等待 worker 完成这一轮清理。
+        async with asyncio.timeout(40):
+            while await client.astat_file(bucket, markdown_name) or await client.astat_file(client.KB_BUCKETS["images"], image_name):
+                await asyncio.sleep(0.2)
         assert await object_metadata(client, bucket, markdown_name) == []
         assert await object_metadata(client, client.KB_BUCKETS["images"], image_name) == []
         assert len(await object_metadata(client, client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")) == 1
         # 单文件清理的负控：其他文件的对象不能被知识库级前缀误删。
         other_name = f"{kb_id}/kb-images/other-file/attempt/images/chart.png"
         await client.aupload_file(bucket_name=client.KB_BUCKETS["images"], object_name=other_name, data=image)
-        deleted = await e2e_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}/documents/{file_id}", headers=e2e_headers)
+        target = dict(file_id=file_id, filename=replacement.filename, parent_id=None, is_folder=False)
+        deleted = await e2e_client.request(
+            "DELETE", f"/api/knowledge/knowledge-bases/{kb_id}/documents/batch", json={"targets": [target]}, headers=e2e_headers
+        )
         assert deleted.status_code == 200, deleted.text
         assert await KnowledgeFileRepository().get_by_file_id(file_id) is None
         # 删除先提交 tombstone；真实 worker 异步回收对象，读取最终产物确认完成。

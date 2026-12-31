@@ -4,11 +4,14 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import delete
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
 from yuxi.modules.extensions.mcp.repository import get_mcp_server
 from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools
+from yuxi.modules.knowledge.cache import delete_cached_kb_config
+from yuxi.modules.knowledge.models import KnowledgeBase
 from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -70,5 +73,7 @@ async def test_knowledge_tools_reject_access_after_http_revocation(test_client, 
         )
         assert denied.status_code == 404, denied.text
     finally:
-        await repository.purge(kb_id)
+        async with pg_manager.get_async_session_context() as db:
+            await db.execute(delete(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
+        await delete_cached_kb_config(kb_id)
         await pg_manager.close()

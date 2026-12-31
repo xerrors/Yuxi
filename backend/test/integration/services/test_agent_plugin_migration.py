@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from test.integration.support.postgres_schema import create_legacy_sandbox_commands, isolated_schema
-from yuxi.infrastructure.postgres.schema import require_current_schema
+from yuxi.infrastructure.postgres.schema import BUSINESS_SCHEMA_VERSION, KNOWLEDGE_SCHEMA_VERSION, require_current_schema
 from yuxi.migrations.agent_plugins import apply_plugin_migration, export_plugin_migration
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables, create_schema_version_table, record_schema_version
 
@@ -26,6 +26,10 @@ async def create_legacy_schema(manager):
     await create_knowledge_tables(manager)
     await create_schema_version_table(manager)
     async with manager.async_engine.begin() as conn:
+        await conn.execute(text("DROP TABLE agent_run_dispatches"))
+        await conn.execute(text("ALTER TABLE knowledge_bases DROP COLUMN graph_status"))
+        await conn.execute(text("ALTER TABLE knowledge_files DROP COLUMN image_attempt"))
+        await conn.execute(text("ALTER TABLE knowledge_projection_outbox DROP COLUMN retired_parse"))
         await conn.execute(text("ALTER TABLE user_sandboxes DROP COLUMN pause_check_required"))
         await conn.execute(
             text("""
@@ -96,9 +100,15 @@ async def assert_legacy_schema(conn):
 @pytest.mark.parametrize(
     "versions,apply_error,apply_message",
     [
-        pytest.param({"business": 4, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="future-business"),
+        pytest.param({"business": 4, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="mixed-versions"),
         pytest.param({"business": 1, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="older-business"),
-        pytest.param({"business": 3, "knowledge": 2}, RuntimeError, "workspace_recent_files is missing", id="incomplete-target"),
+        pytest.param({"business": 3, "knowledge": 2}, ValueError, r"插件迁移仅支持 v0\.8\.0", id="different-source"),
+        pytest.param(
+            {"business": BUSINESS_SCHEMA_VERSION, "knowledge": KNOWLEDGE_SCHEMA_VERSION},
+            RuntimeError,
+            "workspace_recent_files is missing",
+            id="incomplete-target",
+        ),
     ],
 )
 async def test_plugin_migration_rejects_unsupported_schema_versions(tmp_path, versions, apply_error, apply_message):
@@ -171,7 +181,7 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
             "YUXI_SKILL_DATA_DIR": str(tmp_path / "skills"),
         }
         await create_legacy_schema(manager)
-        with pytest.raises(RuntimeError, match=r"business=2 \(required 3\)"):
+        with pytest.raises(RuntimeError, match=rf"business=2 \(required {BUSINESS_SCHEMA_VERSION}\)"):
             await require_current_schema(manager)
         snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
         async with engine.begin() as conn:
@@ -230,8 +240,8 @@ async def test_plugin_migration_cli_registers_models_in_a_cold_process(tmp_path)
                 }
             async with engine.connect() as conn:
                 assert dict((await conn.execute(text("SELECT domain,version FROM yuxi_schema_migrations"))).all()) == {
-                    "business": 3 if action == "apply" else 2,
-                    "knowledge": 2,
+                    "business": BUSINESS_SCHEMA_VERSION if action == "apply" else 2,
+                    "knowledge": KNOWLEDGE_SCHEMA_VERSION if action == "apply" else 2,
                 }
         await require_current_schema(manager)
         async with engine.begin() as conn:

@@ -1,4 +1,4 @@
-import { reactive, ref, computed, watch, onScopeDispose } from 'vue'
+import { reactive, ref, computed, onScopeDispose } from 'vue'
 import { defineStore } from 'pinia'
 import { agentApi } from '@/apis'
 import { useUserStore } from '@/modules/identity'
@@ -67,8 +67,9 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
   /** 同一类在途读取共用 Promise，释放视图后旧结果不能写回新状态。 */
   const once = (key, action) => {
     if (requests.has(key)) return requests.get(key)
+    // 执行前视图可能已经关闭或换号。同名会话的新观察者不能接管旧任务。
     const request = Promise.resolve()
-      .then(action)
+      .then(() => requests.get(key) === request ? action() : false)
       .finally(() => {
         if (requests.get(key) === request) requests.delete(key)
       })
@@ -140,6 +141,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
       try {
         return await read(state)
       } catch (error) {
+        if (error?.name === 'AbortError' && !isCurrentThreadState(threadId, state)) return
         if (isCurrentThreadState(threadId, state)) handleChatError(error, 'load')
         throw error
       }
@@ -513,7 +515,8 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
         try {
           const opening = !state.readingReady && requests.get(`reading:${threadId}`)
           // 首次历史后还会读队列。其余摘要即使执行没变，也要发现新排队的 Input。
-          if (!opening || !(await opening.catch(() => false))) await resumeQueuedInputs(threadId)
+          const opened = opening && await opening.catch(() => false)
+          if (!opened && isCurrentThreadState(threadId, state)) await resumeQueuedInputs(threadId)
           if (!isCurrentThreadState(threadId, state)) return
           const applied = cooperationSnapshots.get(threadId)
           if (applied?.snapshot === snapshot) return
@@ -560,7 +563,7 @@ export const useSessionRuntimeStore = defineStore('sessionRuntime', () => {
     historyReads.clear()
     requests.clear()
   }
-  watch(() => user.token, clearRuntime, { flush: 'sync' })
+  user.onSessionChange(clearRuntime)
   onScopeDispose(clearRuntime)
   return {
     threadMessages,

@@ -70,12 +70,27 @@ def merge_processing_params(metadata_params: dict | None, request_params: dict |
     return merged_params
 
 
+def markdown_prefix(kb_id: str, file_id: str) -> str:
+    """同一文件的所有正文版本。"""
+    return f"{kb_id}/parsed/{file_id}/"
+
+
+def markdown_object_key(kb_id: str, file_id: str, attempt: str) -> str:
+    """一次解析或编辑生成的正文对象。"""
+    return f"{markdown_prefix(kb_id, file_id)}{attempt}/document.md"
+
+
+def image_prefix(kb_id: str, file_id: str, attempt: str | None = None) -> str:
+    """省略版本时包含本文件的全部图片。编辑正文可以沿用原图片版本。"""
+    prefix = f"{kb_id}/kb-images/{file_id}/"
+    return prefix if attempt is None else f"{prefix}{attempt}/"
+
+
 def build_kb_image_proxy_url(object_name: str) -> str:
     """构建知识库图片的后端鉴权代理 URL。
 
-    图片存放在私有 bucket，前端通过该 URL 请求后端鉴权后读取图片。
-    对象名格式为 ``{kb_id}/kb-images/{timestamp}_{filename}``，kb_id 即首段；
-    路径参数只保留 ``kb-images/...`` 部分（保留斜杠、编码其余字符）。
+    私有图片按文件和解析版本分目录，旧版图片直接位于 kb-images 下。
+    路径参数只保留 ``kb-images/...`` 部分，保留斜杠并编码其余字符。
     """
     kb_id, separator, relative_path = object_name.partition("/")
     if not kb_id or not separator or not relative_path.startswith("kb-images/"):

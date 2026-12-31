@@ -30,6 +30,7 @@ from yuxi.modules.knowledge.storage.milvus import (
     create_collection,
     embedding_field,
     get_embedding_function,
+    upsert_vectors,
 )
 from yuxi.modules.knowledge.storage.offload import run_milvus_query_io
 from yuxi.modules.models.providers.cache import ModelInfo, model_cache
@@ -67,6 +68,7 @@ class MilvusGraphVectorStore:
         embedding_model_spec: str,
         record_type: str,
         records: list[dict[str, Any]],
+        check_access: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """批量嵌入记录内容并幂等 upsert 到对应类型的集合。"""
         if not records:
@@ -75,18 +77,25 @@ class MilvusGraphVectorStore:
         if not embedding_info or embedding_info.model_type != "embedding":
             raise ValueError(f"Unsupported embedding model: {embedding_model_spec}")
 
-        # 一次解析记录类型的写路径；集合装配字段与列式 upsert 顺序互相对应。
+        # 字段顺序须与集合定义一致，最后一列是向量。
         if record_type == "entity":
-            ensure_collection, write_records = self._get_or_create_entity_collection, self._upsert_entities
+            ensure_collection = self._get_or_create_entity_collection
+            fields = ("id", "content")
         elif record_type == "triple":
-            ensure_collection, write_records = self._get_or_create_triple_collection, self._upsert_triples
+            ensure_collection = self._get_or_create_triple_collection
+            fields = ("id", "content", "source_id", "target_id")
         else:
             raise ValueError(f"Unsupported graph vector record type: {record_type}")
 
         collection = await await_io(asyncio.to_thread(ensure_collection, kb_id, embedding_info))
         embed = get_embedding_function(embedding_model_spec)
-        embeddings = await embed([record["content"] for record in records])
-        await await_io(asyncio.to_thread(write_records, collection, records, embeddings))
+        if check_access:
+            await check_access()
+        columns = [[record[field] for record in records] for field in fields]
+        embeddings = await embed(columns[1])
+        if check_access:
+            await check_access()
+        await upsert_vectors(collection, [*columns, embeddings])
 
     # ─── 检索：实体与三元组相似度查询 ─────────────────────────────
 
@@ -121,22 +130,7 @@ class MilvusGraphVectorStore:
         )
         return entities, triples
 
-    # ─── 删除：向量记录与集合清理 ─────────────────────────────────
-
-    async def delete_graph_records(self, kb_id: str, *, entity_ids: list[str], triple_ids: list[str]) -> None:
-        """并发删除实体与三元组向量记录。"""
-        tasks = []
-        if entity_ids:
-            tasks.append(asyncio.to_thread(self._delete_ids, graph_entity_collection_name(kb_id), entity_ids))
-        if triple_ids:
-            tasks.append(asyncio.to_thread(self._delete_ids, graph_triple_collection_name(kb_id), triple_ids))
-        if tasks:
-            # return_exceptions 等两侧 SDK 线程全部结束后才抛首个失败；
-            # 先抛会让调用方提前释放投影锁，另一侧仍在晚删。
-            results = await await_io(asyncio.gather(*tasks, return_exceptions=True))
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+    # ─── 删除：整库图向量清理 ─────────────────────────────────
 
     def drop_graph_collections(self, kb_id: str) -> None:
         """删除库级实体与三元组集合；失败记录日志后向上传播。"""
@@ -210,39 +204,3 @@ class MilvusGraphVectorStore:
             description=f"Knowledge graph collection {collection_name} using {embedding_info.model_id}",
             using=self.connection_alias,
         )
-
-    # ─── 内部辅助：线程内写入与删除 ───────────────────────────────
-
-    def _upsert_entities(self, collection: Collection, records: list[dict[str, Any]], embeddings: list[list[float]]) -> None:
-        """按实体集合字段顺序列式幂等写入。"""
-        collection.upsert(
-            [
-                [record["id"] for record in records],
-                [record["content"] for record in records],
-                embeddings,
-            ]
-        )
-
-    def _upsert_triples(self, collection: Collection, records: list[dict[str, Any]], embeddings: list[list[float]]) -> None:
-        """按三元组集合字段顺序列式幂等写入。"""
-        collection.upsert(
-            [
-                [record["id"] for record in records],
-                [record["content"] for record in records],
-                [record["source_id"] for record in records],
-                [record["target_id"] for record in records],
-                embeddings,
-            ]
-        )
-
-    def _delete_ids(self, collection_name: str, ids: list[str]) -> None:
-        """分批删除集合中的记录；集合不存在视为已清理，直接跳过。"""
-        if not utility.has_collection(collection_name, using=self.connection_alias):
-            return
-        collection = Collection(name=collection_name, using=self.connection_alias)
-        # 删除表达式按固定 ID 数量分批下发，控制单条表达式长度。
-        batch_size = 1000
-        for start in range(0, len(ids), batch_size):
-            batch = ids[start : start + batch_size]
-            quoted_ids = ", ".join(f'"{item}"' for item in batch)
-            collection.delete(expr=f"id in [{quoted_ids}]")

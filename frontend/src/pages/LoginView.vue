@@ -519,10 +519,11 @@ const handleLogin = async () => {
     loading.value = true
     clearLockCountdown()
 
-    await userStore.login({
+    const loggedIn = await userStore.login({
       loginId: loginForm.loginId,
       password: loginForm.password
     })
+    if (!loggedIn) return
 
     message.success('登录成功')
 
@@ -628,11 +629,12 @@ const handleInitialize = async () => {
       return
     }
 
-    await userStore.initialize({
+    const initialized = await userStore.initialize({
       uid: adminForm.uid,
       password: adminForm.password,
       phone_number: adminForm.phone_number || null // 空字符串转为null
     })
+    if (!initialized) return
 
     message.success('管理员账户创建成功')
     router.push('/')

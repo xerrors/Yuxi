@@ -14,7 +14,7 @@
       @ok="submitClearFileGraph"
       @cancel="fileGraphClearTarget = null"
     >
-      确定清除“{{ fileGraphClearTarget?.row.filename }}”的图谱吗？将移除此文件的图谱抽取结果、图谱关联和图谱检索索引，保留原件、Markdown、分块和普通检索。之后可重新构建图谱。
+      将清除“{{ fileGraphClearTarget?.row.filename }}”的抽取结果。全库图谱和图增强检索会暂停，需要重建全库图谱。原件、Markdown、分块和普通检索不受影响。
     </a-modal>
     <a-modal
       :open="Boolean(configTarget)"
@@ -36,15 +36,21 @@
           :disabled="lock || readonly || !configTarget"
           @click="handleConfigConfirm"
         >
-          {{ isIndexConfig ? '确定' : configTarget?.kind === 'reparse' ? '重新解析' : '开始解析' }}
+          {{ isIndexConfig ? '开始入库' : configTarget?.kind === 'reparse' ? '重新解析' : '开始解析' }}
         </a-button>
       </template>
       <div v-if="configTarget" :class="isIndexConfig ? 'index-params' : 'parse-params'">
         <a-alert
+          v-if="isIndexConfig"
+          type="warning"
+          show-icon
+          message="若替换已有分块，全库图谱和图增强检索将暂停，需管理员重建。"
+        />
+        <a-alert
           v-if="configTarget.kind === 'reparse'"
           type="warning"
           show-icon
-          message="将从原件重新解析，撤销现有 Markdown、解析图片及分块、普通检索和图谱。完成后为待入库，需要重新入库并构建图谱。"
+          message="重新解析失败时，原版本仍可用。新正文发布后，旧正文、解析图片、分块和检索索引将被移除，全库图谱会暂停。请重新入库并重建全库图谱。"
           class="parse-pending-alert"
         />
         <a-alert
@@ -103,7 +109,7 @@
       :pagination="tablePagination"
       :selection="tableSelection"
       :scroll="{ x: 868 }"
-      empty-text="暂无文件"
+      :empty-text="store.fileBrowser.error || '暂无文件'"
       refreshable
       :refreshing="refreshing"
       :breadcrumb-droppable="canUseFileMutations"
@@ -252,10 +258,10 @@
               danger
               @click="handleBatchDelete"
               :loading="batchDeleting"
-              :disabled="lock || !selectedFiles.length"
+              :disabled="!canBatchDelete"
               :icon="h(Trash2, { size: 16 })"
             >
-              批量删除
+              {{ isFilteredView ? '请到文件所在目录删除' : '批量删除' }}
             </a-button>
           </div>
         </div>
@@ -301,8 +307,11 @@
       <template #status="{ row, text }">
         <div class="file-status-cell">
           <template v-if="!row.is_folder">
+            <span v-if="row.has_active_chunks && !isIndexedStatus(row.status)" class="published-index">
+              已入库
+            </span>
             <a-popover
-              v-if="['error_parsing', 'error_indexing', 'failed'].includes(row.status)"
+              v-if="isTerminalFileFailure(row)"
               :open="Boolean(failurePopoverVisibleMap[row.file_id])"
               @open-change="setFailureDetailOpen(row.file_id, $event)"
               :trigger="['hover', 'click']"
@@ -314,7 +323,7 @@
                 :id="`file-failure-trigger-${row.file_id}`"
                 type="button"
                 class="file-status-pill file-status-failure"
-                :aria-label="`${getStatusText(text)}，查看失败原因`"
+                :aria-label="`${getFileStatusLabel(row)}，查看失败原因`"
                 :aria-expanded="Boolean(failurePopoverVisibleMap[row.file_id])"
                 :aria-describedby="`file-failure-reason-${row.file_id}`"
                 @click.stop
@@ -324,7 +333,7 @@
                 <span class="file-status-icon" aria-hidden="true">
                   <component :is="getStatusIcon(text)" />
                 </span>
-                <span>{{ getStatusText(text) }}</span>
+                <span>{{ getFileStatusLabel(row) }}</span>
               </button>
               <template #content>
                 <div
@@ -364,13 +373,13 @@
               <span v-if="getStatusIcon(text)" class="file-status-icon">
                 <component :is="getStatusIcon(text)" />
               </span>
-              <span>{{ getStatusText(text) }}</span>
+              <span>{{ getFileStatusLabel(row) }}</span>
             </button>
             <span v-else :class="['file-status-pill', getStatusTone(text)]">
               <span v-if="getStatusIcon(text)" class="file-status-icon">
                 <component :is="getStatusIcon(text)" />
               </span>
-              <span>{{ getStatusText(text) }}</span>
+              <span>{{ getFileStatusLabel(row) }}</span>
             </span>
           </template>
         </div>
@@ -440,6 +449,7 @@
                     type="text"
                     block
                     danger
+                    :disabled="!canUseFileMutations"
                     @click="handleDeleteFile(row)"
                   >
                     <template #icon><Trash2 size="14" /></template>
@@ -528,10 +538,10 @@
                     block
                     danger
                     @click="handleDeleteFile(row)"
-                    :disabled="!canDeleteFile(row, lock)"
+                    :disabled="!canUseFileMutations || !canDeleteFile(row)"
                   >
                     <template #icon><Trash2 size="14" /></template>
-                    删除文件
+                    {{ isFilteredView ? '请到文件所在目录删除' : '删除文件' }}
                   </a-button>
                 </template>
               </div>
@@ -552,6 +562,7 @@ import OCRSelector from '@/modules/settings/ui/OCRSelector.vue'
 import { message } from 'ant-design-vue'
 import { documentApi, graphBuildApi } from '@/apis/knowledge_api'
 import { fileFailureReason } from '../model/fileSummary'
+import { confirmFileDeletion } from './confirmFileDeletion'
 import {
   FILE_ACTIONS,
   FILE_STATUS_FILTER_OPTIONS,
@@ -559,13 +570,16 @@ import {
   canDownloadFile,
   canIndexFile,
   canOpenFileDetail,
-  isTerminalFileFailure,
   canParseFile,
   canReindexFile,
   canSelectFile,
   getBatchIndexButtonLabel,
   getFilePrimaryAction,
-  getFileStatusView
+  getFileStatusLabel,
+  getFileStatusView,
+  isIndexedStatus,
+  isStableDocument,
+  isTerminalFileFailure
 } from '@/modules/knowledge/model/knowledge_file_policy'
 import { normalizeDocumentSort } from '@/modules/knowledge/model/document_list_params'
 import {
@@ -667,7 +681,7 @@ const fileBreadcrumbItems = computed(() =>
 const isFilteredView = computed(() => Boolean(store.fileBrowser.recursive))
 const manualRefreshPending = ref(false)
 const refreshing = computed(() => manualRefreshPending.value || store.state.knowledgeBaseLoading || store.fileBrowser.loading)
-const lock = computed(() => store.state.lock)
+const lock = computed(() => store.state.lock || store.state.batchDeleting || store.fileBrowser.loading || Boolean(store.fileBrowser.error))
 const batchDeleting = computed(() => store.state.batchDeleting)
 const chunkLoading = computed(() => store.state.chunkLoading)
 const selectedRowKeys = computed({
@@ -699,6 +713,10 @@ const selectedIndexIds = computed(() =>
 )
 const canBatchParse = computed(() => !lock.value && selectedParseIds.value.length > 0)
 const canBatchIndex = computed(() => !lock.value && selectedIndexIds.value.length > 0)
+const canBatchDelete = computed(() =>
+  canUseFileMutations.value && selectedFiles.value.length > 0 &&
+  selectedFiles.value.length === selectedRowKeys.value.length && selectedFiles.value.every(file => canDeleteFile(file))
+)
 const batchIndexButtonLabel = computed(() => getBatchIndexButtonLabel(selectedFiles.value))
 const isAllSelected = computed(() =>
   selectedFiles.value.length > 0 && selectedFiles.value.length === selectableFiles.value.size
@@ -771,14 +789,10 @@ const canManageMilvus = computed(() => !readonly.value && store.knowledgeBase.kb
 const canModifyContent = computed(() =>
   canManageMilvus.value && !lock.value && !documentReparseSubmitting.value && !clearingGraphFileId.value
 )
-const stableStatuses = new Set([
-  'uploaded', 'parsed', 'done', 'indexed', 'error_parsing', 'error_indexing', 'failed'
-])
 
-const canModifyStableFile = (row) =>
-  Boolean(canModifyContent.value && row && !row.is_folder && stableStatuses.has(row.status))
+const canModifyStableFile = (row) => canModifyContent.value && isStableDocument(row)
 
-/** 单独打开编辑入口，不复用解析物料的阅读准入条件。 */
+/** 尚无解析正文的文件也可以从空稿开始编辑。 */
 const editFileMarkdown = (row) => {
   if (!canModifyStableFile(row)) return
   closePopover(row.file_id)
@@ -788,7 +802,7 @@ const editFileMarkdown = (row) => {
 /** 有原件的稳定文件可重新解析，失败后仍保留恢复入口。 */
 const canReparseDocument = (row) => canModifyStableFile(row) && row.has_original_file === true
 
-/** 重新解析会撤销已有产物，必须保留独立的操作类型和确认提示。 */
+/** 重新解析成功后才会替换旧版。配置框需要区分首次解析和重新解析。 */
 const handleReparseDocument = (row) => {
   if (canReparseDocument(row)) {
     return openFileConfig(row, FILE_ACTIONS.PARSE, `重新解析：${row.filename}`, 'reparse')
@@ -803,14 +817,14 @@ const submitReparseDocument = async ({ row, isCurrent }, params) => {
   const data = await documentApi.reparseDocument(store.kbId, row.file_id, params)
   if (data.job_id) registerJob({ job_id: data.job_id })
   if (!isCurrent()) return false
-  message.success(data.message || '重新解析任务已提交，完成后需重新入库和构建图谱')
+  message.success(data.message || '重新解析任务已提交，完成后请重新入库并重建全库图谱')
   await store.refreshFilesAndInfo()
   return true
 }
 
 /** 仅允许清除已有分块的稳定文件，后端最终执行权限与并发检查。 */
 const canClearFileGraph = (row) =>
-  canModifyContent.value && canIndexFile(row) && Number(row.chunk_count) > 0
+  canModifyContent.value && canIndexFile(row) && (row.has_active_chunks ?? Number(row.chunk_count) > 0)
 
 /** 展示清除范围，并绑定确认时所属的知识库。 */
 const handleClearFileGraph = (row) => {
@@ -1025,7 +1039,10 @@ watch(
   },
   { flush: 'sync' }
 )
-onBeforeUnmount(closeConfig)
+onBeforeUnmount(() => {
+  closeConfig()
+  store.closeDeletionConfirmation(store.pendingDeletion)
+})
 
 const processingParams = (action, params) => {
   if (action === FILE_ACTIONS.PARSE) return { ocr_engine: params?.ocr_engine || '' }
@@ -1176,15 +1193,32 @@ const tableSelection = computed(() => {
   }
 })
 
+// 每次确认绑定打开时的目标。关闭旧弹窗不能取消新的确认。
+watch(
+  () => store.pendingDeletion,
+  (request, _, onCleanup) => {
+    if (!request) return
+    const dialog = confirmFileDeletion({
+      breadcrumbs: folderBreadcrumbs.value,
+      targets: request.targets,
+      batch: request.batch,
+      afterClose: () => store.closeDeletionConfirmation(request),
+      onOk: () => store.submitDeletion(request)
+    })
+    onCleanup(() => dialog.destroy())
+  },
+  { flush: 'sync' }
+)
+
 const handleDeleteFile = (record) => {
-  if (readonly.value) return
+  if (!canUseFileMutations.value) return
   closePopover(record.file_id)
-  store.handleDeleteFile(record)
+  store.requestFileDeletion(record)
 }
 
 const handleBatchDelete = () => {
-  if (readonly.value) return
-  store.handleBatchDelete()
+  if (!canBatchDelete.value) return
+  store.requestBatchDeletion()
 }
 
 const openBatchConfig = (action, ids, label) => {
@@ -1613,9 +1647,16 @@ import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 
 .file-status-cell {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   color: var(--gray-700);
   white-space: nowrap;
+}
+
+.published-index {
+  color: var(--gray-700);
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .file-status-pill {

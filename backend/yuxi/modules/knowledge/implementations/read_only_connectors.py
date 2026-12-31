@@ -1,6 +1,5 @@
-from typing import Any
-
 from yuxi.modules.knowledge.base import KnowledgeExecutor
+from yuxi.modules.knowledge.repositories.job_access import DocumentTask
 
 
 class ReadOnlyConnectors(KnowledgeExecutor):
@@ -19,41 +18,19 @@ class ReadOnlyConnectors(KnowledgeExecutor):
     def _readonly_error() -> ValueError:
         return ValueError("只读检索连接器不支持该操作")
 
-    async def parse_file(
-        self,
-        kb_id: str,
-        file_id: str,
-        operator_id: str | None = None,
-        *,
-        params: dict | None = None,
-        additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
-        recover_missing_markdown: bool = False,
-    ) -> dict:
-        del kb_id, file_id, operator_id, additional_params, processing_job_id, processing_owner, params, recover_missing_markdown
+    async def parse_file(self, task: DocumentTask, **kwargs) -> dict:
+        """只读连接器拒绝文件解析。"""
         raise self._readonly_error()
 
-    async def index_file(
+    async def index_file(self, task: DocumentTask, **kwargs) -> dict:
+        """只读连接器拒绝文件入库。"""
+        raise self._readonly_error()
+
+    async def delete_file_chunks_only(
         self,
         kb_id: str,
         file_id: str,
-        operator_id: str | None = None,
-        params: dict | None = None,
-        *,
-        embedding_model_spec: str | None,
-        additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
-    ) -> dict:
-        del (
-            kb_id,
-            file_id,
-            operator_id,
-            params,
-            embedding_model_spec,
-            additional_params,
-            processing_job_id,
-            processing_owner,
-        )
+        generation: int | None = None,
+    ) -> None:
+        """只读连接器没有本地文档投影。"""
         raise self._readonly_error()

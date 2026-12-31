@@ -63,6 +63,8 @@ export function createSessionInput({ runtime, onPrepared, onAccepted, onRejected
         } catch (error) {
           if (error.status !== 404) throw error
         }
+        // 旧回执不存在时，补发请求会使用当前凭据，必须先核对提交者。
+        if (!runtime.isCurrentThreadState(threadId, state)) return false
       }
       receipt ||= await agentApi.sendThreadMessage(threadId, data)
       if (!receipt.input_id) throw new Error('Public API 未返回 input_id')

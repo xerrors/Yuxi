@@ -18,8 +18,9 @@ from yuxi.api.routers.workspace.workspace import workspace_knowledge
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.migrations.schema import create_business_tables, create_knowledge_tables
+from yuxi.modules.background_jobs.models import BackgroundJobRecord
 from yuxi.modules.identity.models import User
-from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeFile, KnowledgeProjectionOutbox
+from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeChunk, KnowledgeFile, KnowledgeProjectionOutbox
 from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.modules.knowledge.services import statistics
@@ -113,6 +114,8 @@ async def test_management_metadata_create_update_visible_list_and_delete(managem
     denied = await client.put(f"/api/knowledge/knowledge-bases/{created_id}", json={"name": "Stolen", "description": "x"})
     assert denied.status_code == 403
     user.uid = "owner"
+    async with sessions.begin() as session:
+        session.add_all(KnowledgeFile(kb_id=created_id, file_id=f"f{i}", filename=f"{i}.md") for i in range(5))
     deleted = await client.delete(f"/api/knowledge/knowledge-bases/{created_id}")
     assert deleted.status_code == 200, deleted.text
     missing = await client.get(f"/api/knowledge/knowledge-bases/{created_id}")
@@ -122,6 +125,8 @@ async def test_management_metadata_create_update_visible_list_and_delete(managem
         assert record.name == "Renamed" and record.deleted_at is not None
         events = list(await session.scalars(select(KnowledgeProjectionOutbox).where(KnowledgeProjectionOutbox.kb_id == created_id)))
         assert len(events) == 1 and events[0].operation == "knowledge_base_deleted" and events[0].status == "pending"
+        rows = list(await session.scalars(select(KnowledgeFile).where(KnowledgeFile.kb_id == created_id)))
+        assert len(rows) == 5 and all(row.deleted_at is not None and row.status == "deleted" for row in rows)
 
 
 async def test_deleted_owner_loses_knowledge_access_after_authentication(management_http):
@@ -207,6 +212,30 @@ async def test_directory_list_search_and_cross_library_rejection(management_http
         assert kb.additional_params["stats"]["folder_count"] == 1
 
 
+async def test_markdown_revision_includes_published_index_state(management_http, monkeypatch):
+    """入库发布前后正文不变，修订号和清除索引提示须一起更新。"""
+    client, sessions, _, kb_id = management_http
+    url = f"/api/knowledge/knowledge-bases/{kb_id}/documents/report/markdown"
+    monkeypatch.setattr("yuxi.modules.knowledge.services.documents.read_markdown_from_minio", AsyncMock(return_value="周报"))
+    async with sessions.begin() as session:
+        session.add(KnowledgeFile(file_id="report", kb_id=kb_id, filename="周报.md", status="parsed", markdown_file="report.md"))
+        await session.flush()
+        session.add(KnowledgeChunk(kb_id=kb_id, file_id="report", chunk_id="new", chunk_index=0, generation=2, content="周报"))
+
+    before = await client.get(url)
+    assert before.status_code == 200, before.text
+    assert before.json()["has_active_chunks"] is False
+    async with sessions.begin() as session:
+        file = await session.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == "report"))
+        file.generation = file.active_generation = 2
+        file.status = "indexed"
+
+    after = await client.get(url)
+    assert after.status_code == 200, after.text
+    assert after.json()["has_active_chunks"] is True
+    assert after.json()["revision"] != before.json()["revision"]
+
+
 async def test_document_reads_recheck_sharing_before_disclosing_capabilities(management_http):
     """撤权后立即拒绝读者，只有获授权者能看到不支持文档的原因。"""
     client, sessions, user, kb_id = management_http
@@ -264,3 +293,105 @@ async def test_workspace_download_keeps_read_only_type_boundary(management_http,
         response = await client.get(f"/api/workspace/knowledge/{action}", params={"kb_id": kb_id, "file_id": "remote-document"})
         assert response.status_code == 501
         assert response.json()["detail"] == "Original 不支持文件浏览"
+
+
+async def test_confirmed_selection_requires_one_directory_and_deletes_all_or_none(management_http):
+    """两层目录有同名文件。目标移动或忙碌会阻止整批删除，祖先改名不影响确认。"""
+    client, sessions, user, kb_id = management_http
+    base = f"/api/knowledge/knowledge-bases/{kb_id}/documents"
+    async with sessions.begin() as session:
+        session.add(KnowledgeBase(kb_id="other", name="Other", kb_type="milvus"))
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="top", filename="上级", is_folder=True))
+        await session.flush()
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="inner", filename="子目录", is_folder=True, parent_id="top"))
+        await session.flush()
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="root", filename="同名.md"))
+        session.add(KnowledgeFile(kb_id="other", file_id="foreign", filename="其他.md"))
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="a", filename="报告.md", parent_id="inner"))
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="b", filename="同名.md", parent_id="inner"))
+    first = dict(file_id="a", filename="报告.md", parent_id="inner", is_folder=False)
+    second = dict(file_id="b", filename="同名.md", parent_id="inner", is_folder=False)
+    root = dict(second, file_id="root", parent_id=None)
+    body = {"targets": [first, second]}
+    # 旧客户端不能绕过目标核对，或用半成功语义删掉一批中的部分文件。
+    assert (await client.request("DELETE", base + "/batch", json=["a", "missing"])).status_code == 422
+    assert (await client.delete(base + "/a")).status_code == 405
+    for invalid in ([root, second], [first, first]):
+        assert (await client.request("DELETE", base + "/batch", json={"targets": invalid})).status_code == 422
+    foreign = dict(root, file_id="foreign", filename="其他.md")
+    for invalid in ([root, foreign], [dict(root, file_id="missing")]):
+        assert (await client.request("DELETE", base + "/batch", json={"targets": invalid})).status_code == 409
+    user.uid = "reader"
+    assert (await client.request("DELETE", base + "/batch", json=body)).status_code == 403
+    user.uid = "owner"
+
+    async def change(key, **changes):
+        async with sessions.begin() as session:
+            node = await session.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == key))
+            for field, value in changes.items():
+                setattr(node, field, value)
+
+    await change("b", parent_id="top")
+    assert (await client.request("DELETE", base + "/batch", json=body)).status_code == 409
+    await change("b", parent_id="inner", status="indexing")
+    assert (await client.request("DELETE", base + "/batch", json=body)).status_code == 409
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(KnowledgeProjectionOutbox)) == 0
+        assert await session.scalar(select(func.count()).select_from(KnowledgeFile).where(KnowledgeFile.deleted_at.is_not(None))) == 0
+    await change("b", status="indexed")
+    await change("top", filename="新名")
+    result = await client.request("DELETE", base + "/batch", json=body)
+    assert result.status_code == 200 and result.json()["deleted_count"] == 2
+    assert (await client.request("DELETE", base + "/batch", json=body)).status_code == 409
+    async with sessions() as session:
+        assert set(await session.scalars(select(KnowledgeProjectionOutbox.aggregate_id))) == {"a", "b"}
+        stats = (await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))).additional_params["stats"]
+        assert stats["file_count"] == 1 and stats["folder_count"] == 2
+        assert result.json()["stats"] == stats
+
+
+async def test_confirmed_folder_deletes_subtree_only_when_idle(management_http):
+    """目录的全部后代共用一次删除，活动文件和确认标签错误都要阻止提交。"""
+    client, sessions, _, kb_id = management_http
+    base = f"/api/knowledge/knowledge-bases/{kb_id}/documents"
+    target = dict(file_id="dir", filename="资料", parent_id=None, is_folder=True)
+    async with sessions.begin() as session:
+        session.add(KnowledgeFile(kb_id=kb_id, **target))
+        await session.flush()
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="child", filename="a", parent_id="dir", status="parsing"))
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="outside", filename="a"))
+    body = {"targets": [target]}
+    assert (await client.request("DELETE", base + "/batch", json=body)).status_code == 409
+    async with sessions.begin() as session:
+        (await session.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == "child"))).status = "parsed"
+    for invalid in [dict(target, filename="其他"), dict(target, is_folder=False), dict(target, file_id="missing")]:
+        assert (await client.request("DELETE", base + "/batch", json={"targets": [invalid]})).status_code == 409
+    result = await client.request("DELETE", base + "/batch", json=body)
+    assert result.status_code == 200 and result.json()["deleted_count"] == 1
+    async with sessions() as session:
+        assert set(await session.scalars(select(KnowledgeProjectionOutbox.aggregate_id))) == {"dir", "child"}
+        assert list(await session.scalars(select(KnowledgeFile.file_id).where(KnowledgeFile.deleted_at.is_(None)))) == ["outside"]
+
+
+async def test_pending_library_job_blocks_file_and_folder_deletion(management_http):
+    """同库作业排队期间禁删文件及目录，其他库的作业不影响删除。"""
+    client, sessions, _, kb_id = management_http
+    base = f"/api/knowledge/knowledge-bases/{kb_id}/documents"
+    target = dict(file_id="report", filename="报告.md", parent_id=None, is_folder=False)
+    async with sessions.begin() as session:
+        session.add(KnowledgeFile(kb_id=kb_id, **target))
+        session.add(KnowledgeFile(kb_id=kb_id, file_id="folder", filename="资料", is_folder=True))
+        session.add(BackgroundJobRecord(id="busy", name="graph", type="knowledge_graph_index", payload={"kb_id": kb_id}))
+
+    assert (await client.request("DELETE", base + "/batch", json={"targets": [target]})).status_code == 409
+    folder = dict(file_id="folder", filename="资料", parent_id=None, is_folder=True)
+    assert (await client.request("DELETE", base + "/batch", json={"targets": [folder]})).status_code == 409
+    async with sessions.begin() as session:
+        assert await session.scalar(select(KnowledgeProjectionOutbox)) is None
+        (await session.get(BackgroundJobRecord, "busy")).status = "success"
+        session.add(BackgroundJobRecord(id="other", name="parse", type="knowledge_parse", payload={"kb_id": "other"}))
+
+    for item in (target, folder):
+        assert (await client.request("DELETE", base + "/batch", json={"targets": [item]})).status_code == 200
+    async with sessions() as session:
+        assert set(await session.scalars(select(KnowledgeProjectionOutbox.aggregate_id))) == {"report", "folder"}

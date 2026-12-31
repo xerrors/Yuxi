@@ -172,7 +172,7 @@ async function setupShareForm(t) {
     else delete globalThis.localStorage
   })
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
-  useUserStore(pinia).userRole = 'admin'
+  useUserStore(pinia).applySession({ access_token: 'test-token', role: 'admin' })
   const { authApi } = await server.ssrLoadModule('/src/apis/auth_api.js')
   t.mock.method(authApi, 'getUserAccessOptions', async () => [row('candidate', 'admin')])
   const { default: ShareConfigForm } = await server.ssrLoadModule(

@@ -8,8 +8,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import select
-from test.integration.support.postgres_schema import isolated_schema
 
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.knowledge import management
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -144,19 +144,3 @@ async def test_original_download_invalid_sources_keep_http_400(boundary, file_id
     response = await client.get(f"{BASE}/documents/{file_id}/download")
     assert response.status_code == 400
     assert isinstance(response.json()["detail"], str)
-
-
-@pytest.mark.parametrize("batch", [False, True])
-async def test_missing_document_deletion_keeps_http_400_and_existing_data(boundary, batch):
-    """单项缺失与批量全失败保留 400，且没有删除副作用。"""
-    client, _, sessions = boundary
-    if batch:
-        response = await client.request("DELETE", f"{BASE}/documents/batch", json=["missing", "file-other"])
-        assert "所有 2 个文件均未删除" in response.json()["detail"]
-    else:
-        response = await client.delete(f"{BASE}/documents/missing")
-    assert response.status_code == 400
-    async with sessions() as session:
-        files = list((await session.scalars(select(KnowledgeFile))).all())
-        assert len(files) == 5
-        assert all(file.deleted_at is None for file in files)

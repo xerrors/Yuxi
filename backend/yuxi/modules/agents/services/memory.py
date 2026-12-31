@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import io
+from datetime import datetime
 
 from sqlalchemy import text
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.identity.preferences import UserConfig
 from yuxi.modules.workspace.filesystem import Workspace
+from yuxi.shared.datetime import utc_now
+from yuxi.shared.errors import StateConflictError
 
 MEMORY_PATH = "/agents/MEMORY.md"
 MEMORY_PROMPT_MAX_BYTES = 24 * 1024
@@ -54,6 +57,8 @@ async def remember_memory(
     replaces: str | None = None,
 ) -> dict:
     """由当前有效顶层 Run 原子更新固定用户 Memory 文件。"""
+    from yuxi.modules.agents.services.turns import lock_file_writer
+
     normalized_uid = str(uid or "").strip()
     normalized_thread_id = str(thread_id or "").strip()
     normalized_run_id = str(run_id or "").strip()
@@ -69,25 +74,26 @@ async def remember_memory(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
             {"lock_key": f"user-memory:{normalized_uid}"},
         )
-        run = await AgentRunRepository(db).lock_memory_write(
-            normalized_run_id,
+        run = await lock_file_writer(
+            db,
+            run_id=normalized_run_id,
+            memory=True,
             uid=normalized_uid,
             worker_id=normalized_worker_id,
             thread_id=normalized_thread_id,
         )
-        if run is None:
-            raise ValueError("Memory 写入对应的 AgentRun 不存在")
 
-        config = await UserConfig.load(db, normalized_uid)
+        config = await UserConfig.load(db, normalized_uid, for_share=True)
         if not config.schema.enable_memory:
             raise ValueError("Memory 已关闭")
 
-        current = await asyncio.to_thread(_read_memory_file, normalized_uid)
+        previous = await asyncio.to_thread(_read_memory_file, normalized_uid)
+        current = previous or ""
         updated, status, start_line, end_line = _build_memory_update(current, normalized_content, normalized_replaces)
         if status == "unchanged":
             size = len(current.encode("utf-8"))
         else:
-            metadata = await await_io(asyncio.to_thread(_replace_memory_file, normalized_uid, updated))
+            metadata = await await_io(asyncio.to_thread(_replace_memory_file, normalized_uid, updated, previous, run.lease_expires_at))
             size = metadata["size"]
 
         return {
@@ -108,12 +114,12 @@ def _validate_argument(value: str, *, name: str) -> str:
     return raw
 
 
-def _read_memory_file(uid: str) -> str:
+def _read_memory_file(uid: str) -> str | None:
     try:
         content, truncated = Workspace(uid).read_authorized_file_prefix(MEMORY_PATH, MEMORY_FILE_MAX_BYTES)
     except FileNotFoundError:
-        # 文件被用户删除时按空记忆处理，写入路径会重建
-        return ""
+        # 不存在与空文件的写入条件不同。
+        return None
     if truncated:
         raise ValueError("memory_too_large: 请先在 Workspace 中整理 MEMORY.md")
     try:
@@ -154,11 +160,31 @@ def _build_memory_update(current: str, content: str, replaces: str | None) -> tu
     return updated, "updated", start_line, end_line
 
 
-def _replace_memory_file(uid: str, content: str) -> dict:
+def _replace_memory_file(uid: str, content: str, previous: str | None, deadline: datetime) -> dict:
     encoded = content.encode("utf-8")
     if len(encoded) > MEMORY_FILE_MAX_BYTES:
         raise ValueError("memory_too_large: 更新后的 MEMORY.md 超过大小上限")
-    return Workspace(uid).replace_authorized_file(MEMORY_PATH, encoded)
+
+    def check_lease() -> None:
+        if deadline <= utc_now():
+            raise ValueError("Memory 写入的执行租约已过期")
+
+    workspace = Workspace(uid)
+    try:
+        if previous is None:
+            return workspace.upload_authorized_file_from_stream(
+                MEMORY_PATH,
+                io.BytesIO(encoded),
+                max_bytes=MEMORY_FILE_MAX_BYTES,
+                overwrite=False,
+                create_parents=False,
+                before_publish=check_lease,
+            )
+        return workspace.replace_authorized_file(
+            MEMORY_PATH, encoded, expected_content=previous.encode("utf-8"), before_publish=check_lease
+        )
+    except (StateConflictError, FileExistsError, FileNotFoundError) as exc:
+        raise ValueError("memory_conflict: MEMORY.md 已更改，请重新读取") from exc
 
 
 def _normalize_for_duplicate_check(value: str) -> str:

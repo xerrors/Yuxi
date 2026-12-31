@@ -26,7 +26,7 @@ test('导航偏好跨刷新保留，按认证账号隔离，临时展示和消�
       createApp({}).use(pinia)
       setActivePinia(pinia)
       const user = useUserStore()
-      user.userId = userId
+      if (userId != null) user.applySession({ user_id: userId, access_token: 'test-session' })
       return { ui: useChatUIStore(), threads: useChatThreadsStore(), user }
     }
     const { ui } = reload(1)
@@ -46,7 +46,7 @@ test('导航偏好跨刷新保留，按认证账号隔离，临时展示和消�
     assert.equal(state.ui.sessionsAutoPin, true)
     state.ui.lastThreadId = 'unauthenticated-write'
     state.ui.sessionsAutoPin = false
-    state.user.userId = 1
+    state.user.applySession({ user_id: 1, access_token: 'test-session' })
     assert.equal(state.ui.lastThreadId, 'thread-a')
     assert.equal(state.ui.sessionsAutoPin, true)
     assert.equal(state.ui.sidebarCollapsed, true, '手动折叠主导航后刷新仍保持折叠')
@@ -56,7 +56,7 @@ test('导航偏好跨刷新保留，按认证账号隔离，临时展示和消�
     state.ui.lastThreadId = 'thread-a'
     state.ui.sessionPeekOpen = true
     state.ui.projectPendingId = 'old-account-pending'
-    state.user.userId = 2
+    state.user.applySession({ user_id: 2, access_token: 'test-session' })
     assert.equal(state.ui.projectPendingId, null, '账号切换不能继承旧项目请求的禁用状态')
     assert.equal(state.ui.sessionPeekOpen, false, '账号切换不能继承临时浮层')
     assert.equal(state.ui.lastThreadId, null, '不能从上一账号残留的当前线程复制目标')
@@ -86,7 +86,7 @@ test('导航偏好跨刷新保留，按认证账号隔离，临时展示和消�
     const archiving = state.threads.archiveThread('shared-thread')
     await Promise.resolve()
     await Promise.resolve()
-    state.user.userId = 1
+    state.user.applySession({ user_id: 1, access_token: 'test-session' })
     state.ui.lastThreadId = 'shared-thread'
     finishArchive()
     await archiving
@@ -96,7 +96,7 @@ test('导航偏好跨刷新保留，按认证账号隔离，临时展示和消�
     await Promise.resolve()
     await Promise.resolve()
     const queuedArchive = state.threads.archiveThread('shared-thread')
-    state.user.userId = 2
+    state.user.applySession({ user_id: 2, access_token: 'test-session' })
     state.ui.lastThreadId = 'shared-thread'
     finishQueue()
     await blockingOperation

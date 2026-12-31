@@ -1,12 +1,12 @@
 import { defineStore } from 'pinia'
-import { ref, reactive, watch } from 'vue'
-import { message, Modal } from 'ant-design-vue'
+import { computed, ref, reactive, shallowRef, watch } from 'vue'
+import { message } from 'ant-design-vue'
 import { knowledgeBaseApi, documentApi } from '@/apis/knowledge_api'
 import { useBackgroundJobsStore } from '@/modules/background-jobs'
 import { useUserStore } from '@/modules/identity'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import { compareCreatedAtDesc } from '@/shared/lib/time'
-import { canSelectFile, isProcessingFile } from '@/modules/knowledge/model/knowledge_file_policy'
+import { canDeleteFile, deletionTarget, isProcessingFile, matchesDeletionTarget } from './knowledge_file_policy'
 import { buildDocumentListParams } from '@/modules/knowledge/model/document_list_params'
 
 /** 目录和详情页共用复制结果，浏览器拒绝写入时提示失败。 */
@@ -42,6 +42,7 @@ export function consumeSubmissionGrace({ hasWaitingFiles, gracePolls }) {
 function createFileBrowser() {
   return {
     loading: false,
+    error: '',
     parentId: null,
     page: 1,
     pageSize: 100,
@@ -63,6 +64,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   const kbId = ref(null)
   const fileDetailFileId = ref(null)
   const documentFiles = ref([])
+  const filesOnPage = computed(() => new Map(documentFiles.value.map(file => [file.file_id, file])))
   const folderBreadcrumbs = ref([{ file_id: null, filename: '全部文件' }])
 
   const selectedRowKeys = ref([])
@@ -87,25 +89,38 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   let refreshIntervalMs = AUTO_REFRESH_POLL_INTERVAL_MS
   let refreshSubmissionGracePolls = 0
   let refreshLastProcessingCount = null
-  let fileBrowserContextId = 0
   const visitId = ref(0)
   let infoRequestId = 0
   let fileRequestId = 0
   let fileSnapshotRevision = 0
+  const pendingDeletion = shallowRef(null)
 
-  function setCurrentFileMap(items = []) {
+  /** 只关闭对应的确认框，已经提交的删除仍按回执处理。 */
+  function closeDeletionConfirmation(request) {
+    if (request === pendingDeletion.value) pendingDeletion.value = null
+  }
+
+  function setCurrentFiles(items) {
+    fileSnapshotRevision++
+    documentFiles.value = items
     knowledgeBase.value = {
       ...knowledgeBase.value,
       files: Object.fromEntries(items.map((item) => [item.file_id, item]))
     }
   }
 
+  function clearFilePage() {
+    pendingDeletion.value = null
+    setCurrentFiles([])
+    selectedRowKeys.value = []
+    fileBrowser.total = 0
+  }
+
   function resetFileBrowser() {
-    fileBrowserContextId += 1
-    documentFiles.value = []
+    fileRequestId++
+    setCurrentFiles([])
     folderBreadcrumbs.value = [{ file_id: null, filename: '全部文件' }]
     Object.assign(fileBrowser, createFileBrowser())
-    setCurrentFileMap([])
   }
 
   let listRequest = null
@@ -182,6 +197,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
   }
 
   function invalidateFileOperations() {
+    pendingDeletion.value = null
     visitId.value++
     state.chunkLoading = false
     state.batchDeleting = false
@@ -280,103 +296,114 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     }
   }
 
-  /** 文件和目录共用确认及刷新逻辑。确认期间切库就作废旧操作。 */
-  function handleDeleteFile(record) {
-    const isCurrent = captureKnowledgeBaseVisit()
-    const { file_id, is_folder, filename } = record
-    Modal.confirm({
-      title: is_folder ? '删除文件夹' : '删除文件',
-      content: is_folder
-        ? `确定要删除文件夹 "${filename}" 及其包含的所有内容吗？`
-        : '确定要删除该文件吗？',
-      okText: '确认',
-      cancelText: '取消',
-      onOk: async () => {
-        if (!isCurrent()) return
-        state.lock = true
-        try {
-          await documentApi.deleteDocument(kbId.value, file_id)
-          if (!isCurrent()) return
-          await refreshFilesAndInfo()
-          if (is_folder && isCurrent()) message.success('删除成功')
-        } catch (error) {
-          if (!isCurrent()) return
-          message.error(error.message || '删除失败')
-          throw error
-        } finally {
-          if (isCurrent()) state.lock = false
-        }
+  function matchesDeletion(targets) {
+    const { parentId, recursive } = fileBrowser
+    if (recursive || folderBreadcrumbs.value.at(-1)?.file_id !== parentId) return false
+    return targets.every(target => matchesDeletionTarget(filesOnPage.value.get(target.file_id), target, parentId))
+  }
+
+  function canSubmitDeletion(targets) {
+    if (state.lock || state.batchDeleting || fileBrowser.loading || fileBrowser.error) return false
+    return knowledgeBase.value.can_manage !== false && matchesDeletion(targets)
+  }
+
+  /** 单项删除允许选择文件或文件夹。 */
+  function requestFileDeletion(record) {
+    if (!record) return
+    const targets = [deletionTarget(record)]
+    if (canSubmitDeletion(targets)) pendingDeletion.value = { targets, batch: false }
+  }
+
+  /** 只确认当前页选中的文件，不能批量删除文件夹。 */
+  function requestBatchDeletion() {
+    const files = selectedRowKeys.value.map(id => filesOnPage.value.get(id))
+    if (!files.length || !files.every(file => canDeleteFile(file))) return
+    const targets = files.map(deletionTarget)
+    if (canSubmitDeletion(targets)) pendingDeletion.value = { targets, batch: true }
+  }
+
+  function applyFileStats(stats) {
+    fileSnapshotRevision++
+    knowledgeBase.value = { ...knowledgeBase.value, stats, row_count: stats.row_count }
+  }
+
+  /** 列表可能已刷新或翻页，只扣减当前页仍显示的条目。 */
+  function removeDeletedRows(targets) {
+    const removed = new Set(targets.map(target => target.file_id))
+    const remaining = documentFiles.value.filter(file => !removed.has(file.file_id))
+    const removedCount = documentFiles.value.length - remaining.length
+    if (!removedCount) return
+    setCurrentFiles(remaining)
+    selectedRowKeys.value = selectedRowKeys.value.filter(id => !removed.has(id))
+    fileBrowser.total = Math.max(0, fileBrowser.total - removedCount)
+  }
+
+  // 改排序、翻页和跨目录筛选后，当前列表仍可能包含删除目标。
+  function canListDeletionTarget(target) {
+    return fileBrowser.recursive || fileBrowser.parentId === target.parent_id
+  }
+
+  /** 批量删除只含同目录文件。删除单个文件夹时，用户可能已经进入它的子目录。 */
+  async function refreshAfterDeletion(targets, stats) {
+    const [target] = targets
+    const deletedFolderIndex = target.is_folder
+      ? folderBreadcrumbs.value.findIndex(folder => folder.file_id === target.file_id)
+      : -1
+    if (deletedFolderIndex > 0) {
+      if (!fileBrowser.recursive) {
+        closeFileDetail()
+        return goToFolder(deletedFolderIndex - 1)
       }
+      // 跨目录筛选继续生效，退出筛选时回到仍存在的父目录。
+      folderBreadcrumbs.value = folderBreadcrumbs.value.slice(0, deletedFolderIndex)
+    } else if (targets.some(item => item.file_id === fileDetailFileId.value)) {
+      closeFileDetail()
+    }
+
+    if (!canListDeletionTarget(target)) {
+      if (stats) ensureAutoRefreshForProcessing(documentFiles.value, stats)
+      return
+    }
+    removeDeletedRows(targets)
+    const lastPage = Math.max(1, Math.ceil(fileBrowser.total / fileBrowser.pageSize))
+    await loadDocumentFiles({
+      page: fileBrowser.loading ? fileBrowser.page : Math.min(fileBrowser.page, lastPage),
+      isBackground: true,
+      includeStats: !stats
     })
   }
 
-  function handleBatchDelete() {
-    const files = knowledgeBase.value.files || {}
-    const validFileIds = selectedRowKeys.value.filter((fileId) => {
-      const file = files[fileId]
-      return canSelectFile(file)
-    })
-
-    if (validFileIds.length === 0) {
-      message.info('没有可删除的文件')
+  /** 确认只能用一次。提交后，回执归本次知识库访问，关闭弹窗不撤销请求。 */
+  async function submitDeletion(request) {
+    if (!request || pendingDeletion.value !== request || request.submitted) return
+    const { targets, batch } = request
+    if (!canSubmitDeletion(targets)) {
+      closeDeletionConfirmation(request)
+      message.warning('文件列表已变化，请重新确认')
       return
     }
 
+    request.submitted = true
     const isCurrent = captureKnowledgeBaseVisit()
-    Modal.confirm({
-      title: '批量删除文件',
-      content: `确定要删除选中的 ${validFileIds.length} 个文件吗？`,
-      okText: '确认',
-      cancelText: '取消',
-      onOk: async () => {
-        if (!isCurrent()) return
-        state.batchDeleting = true
-        let successCount = 0
-        let failureCount = 0
-        const totalCount = validFileIds.length
-        const progressKey = `batch-delete-${Date.now()}`
-        message.loading({ content: `正在删除文件 0/${totalCount}`, key: progressKey, duration: 0 })
-
-        try {
-          const CHUNK_SIZE = 50
-          for (let i = 0; i < totalCount; i += CHUNK_SIZE) {
-            const chunk = validFileIds.slice(i, i + CHUNK_SIZE)
-
-            try {
-              const res = await documentApi.batchDeleteDocuments(kbId.value, chunk)
-              successCount += res.deleted_count || 0
-              failureCount += res.failed_items?.length || 0
-            } catch (err) {
-              if (!isCurrent()) return
-              console.error(`删除批次 ${i / CHUNK_SIZE + 1} 失败`, err)
-              failureCount += chunk.length
-            }
-            if (!isCurrent()) return
-            message.loading({
-              content: `正在删除文件 ${i + chunk.length}/${totalCount}`,
-              key: progressKey,
-              duration: 0
-            })
-          }
-
-          if (successCount > 0 && failureCount === 0) {
-            message.success(`成功删除 ${successCount} 个文件`)
-          } else if (successCount > 0 && failureCount > 0) {
-            message.warning(`成功删除 ${successCount} 个文件，${failureCount} 个文件删除失败`)
-          } else if (failureCount > 0) {
-            message.error(`${failureCount} 个文件删除失败`)
-          }
-
-          selectedRowKeys.value = []
-          await refreshFilesAndInfo()
-        } catch (error) {
-          if (isCurrent()) message.error(error.message || '批量删除过程中发生错误')
-        } finally {
-          message.destroy(progressKey)
-          if (isCurrent()) state.batchDeleting = false
-        }
+    if (batch) state.batchDeleting = true
+    else state.lock = true
+    try {
+      const result = await documentApi.deleteSelection(kbId.value, { targets })
+      if (!isCurrent()) return
+      if (result.stats) applyFileStats(result.stats)
+      message.success(batch ? `成功删除 ${result.deleted_count} 个文件` : '删除成功')
+      await refreshAfterDeletion(targets, result.stats)
+    } catch (error) {
+      if (!isCurrent()) return
+      if (error.status === 409) message.warning(error.message || '文件已变化，请重新确认')
+      else message.error(error.message || '删除结果未确认，请刷新后核对')
+      if (canListDeletionTarget(targets[0])) await loadDocumentFiles({ isBackground: true, reset: true })
+    } finally {
+      if (isCurrent()) {
+        if (batch) state.batchDeleting = false
+        else state.lock = false
       }
-    })
+    }
   }
 
   function ensureAutoRefreshForProcessing(filesMap, stats = null, hasFileSignal = true) {
@@ -403,9 +430,9 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
 
   async function loadDocumentFiles(options = {}) {
     const kbIdValue = options.kbId || kbId.value
-    const token = userStore.token
-    if (!kbIdValue) return
+    if (!kbIdValue || kbIdValue !== kbId.value) return
     const requestId = ++fileRequestId
+    const isCurrent = () => requestId === fileRequestId && kbIdValue === kbId.value
 
     const nextStatus = options.status ?? fileBrowser.status
     const nextRecursive = options.recursive ?? nextStatus !== 'all'
@@ -427,8 +454,11 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
       fileBrowser.recursive !== nextRecursive ||
       (fileBrowser.sortBy || null) !== nextSortBy ||
       (fileBrowser.sortOrder || null) !== nextSortOrder
-    if (contextChanged) fileBrowserContextId += 1
-    const contextId = fileBrowserContextId
+    if (contextChanged || options.reset) {
+      // 面包屑和分页切到目标位置时，旧列表、勾选项及删除确认同时失效。
+      clearFilePage()
+      fileBrowser.error = ''
+    }
 
     Object.assign(fileBrowser, {
       parentId: nextParentId,
@@ -444,6 +474,7 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
       fileBrowser.loading = true
     }
 
+    const filesRevision = fileSnapshotRevision
     try {
       const params = buildDocumentListParams({
         page: nextPage,
@@ -455,19 +486,17 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
         sortOrder: nextSortOrder
       })
 
+      if (options.includeStats === false) params.include_stats = false
       const data = await documentApi.listDocuments(kbIdValue, params)
-      if (
-        requestId !== fileRequestId ||
-        contextId !== fileBrowserContextId ||
-        kbIdValue !== kbId.value ||
-        token !== userStore.token
-      )
-        return
+      if (!isCurrent()) return
 
+      // 新目录的行仍然有效，随请求返回的统计可能早于删除回执。
+      const keepStats = options.includeStats === false || filesRevision !== fileSnapshotRevision
       const items = data?.items || []
-      fileSnapshotRevision += 1
-      documentFiles.value = items
-      setCurrentFileMap(items)
+      fileBrowser.error = ''
+      setCurrentFiles(items)
+      const deletion = pendingDeletion.value
+      if (deletion && !deletion.submitted && !matchesDeletion(deletion.targets)) closeDeletionConfirmation(deletion)
       Object.assign(fileBrowser, {
         parentId: nextParentId,
         page: data?.page || nextPage,
@@ -477,35 +506,35 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
         recursive: nextRecursive
       })
 
-      if (data?.stats) {
-        knowledgeBase.value = {
-          ...knowledgeBase.value,
-          stats: data.stats,
-          row_count: data.stats.row_count
-        }
-      }
-      ensureAutoRefreshForProcessing(items, data?.stats)
+      if (!keepStats && data?.stats) applyFileStats(data.stats)
+      ensureAutoRefreshForProcessing(items, keepStats ? knowledgeBase.value.stats : data?.stats)
+      return true
     } catch (error) {
-      if (contextId !== fileBrowserContextId || requestId !== fileRequestId) return
+      if (!isCurrent()) return
       console.error(error)
+      clearFilePage()
+      fileBrowser.error = '文件列表加载失败，请刷新重试'
       if (!options.isBackground) {
         message.error(error.message || '加载文件列表失败')
       }
     } finally {
-      if (contextId === fileBrowserContextId && requestId === fileRequestId) {
-        fileBrowser.loading = false
-      }
+      if (requestId === fileRequestId) fileBrowser.loading = false
     }
   }
 
   async function enterFolder(folder) {
     if (!folder?.is_folder || folderBreadcrumbs.value.at(-1)?.file_id === folder.file_id) return
+    // 连点两个同级目录时，第二次点击仍来自原列表，不能接到第一个目录下面。
+    const parent = folder.parent_id === undefined
+      ? folderBreadcrumbs.value.length - 1
+      : folderBreadcrumbs.value.findIndex(item => item.file_id === folder.parent_id)
+    if (parent < 0) return
     folderBreadcrumbs.value = [
-      ...folderBreadcrumbs.value,
+      ...folderBreadcrumbs.value.slice(0, parent + 1),
       {
         file_id: folder.file_id,
         filename: folder.filename,
-        parent_id: folder.file_id
+        parent_id: folderBreadcrumbs.value[parent].file_id
       }
     ]
     selectedRowKeys.value = []
@@ -742,8 +771,11 @@ export const useKnowledgeBaseStore = defineStore('knowledgeBase', () => {
     closeKnowledgeBase,
     getKnowledgeBaseInfo,
     updateKnowledgeBaseInfo,
-    handleDeleteFile,
-    handleBatchDelete,
+    pendingDeletion,
+    requestFileDeletion,
+    requestBatchDeletion,
+    submitDeletion,
+    closeDeletionConfirmation,
     addFiles,
     parseFiles,
     parsePendingFiles,

@@ -417,13 +417,14 @@ const load = (fresh = false) => {
 }
 const retry = () => { void load(true).catch(() => {}) }
 
+// 新登录需要重新订阅，补齐账号资料和隐藏保活视图都保留原订阅。
 watch(
-  [currentChatId, () => user.token, workspaceActive, pageVisible],
-  ([threadId, token, active, visible], [previousId, previousToken, wasActive] = []) => {
+  [currentChatId, () => user.loginSession, workspaceActive, pageVisible],
+  ([threadId, session, active, visible], [previousId, previousSession, wasActive] = []) => {
     // 快速隐藏可先于 scroll 事件，停用前直接保存真实位置。
     if (wasActive && chatMainRef.value) retainedScrollTop = chatMainRef.value.scrollTop
     stopLayout()
-    const changed = threadId !== previousId || token !== previousToken
+    const changed = threadId !== previousId || session !== previousSession
     if (changed) {
       threadGeneration++
       loadingPromise = null

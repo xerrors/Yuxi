@@ -3,6 +3,7 @@ import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { message } from 'ant-design-vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 async function setupAgentServer(t, { storage = false } = {}) {
@@ -56,14 +57,13 @@ test('替换认证会话立即清空账号数据，旧 Agent 更新不能写回�
 
   const directory = []
   t.mock.method(agentApi, 'getAgents', () => new Promise((resolve) => directory.push(resolve)))
-  user.userRole = 'admin'
-  user.departmentId = 1
+  await refreshProfile(server, user, { role: 'admin', department_id: 1 })
   assert.deepEqual(store.agents, [])
   assert.deepEqual(store.agentDetails, {})
   assert.equal(store.selectedAgentId, 'account-b')
   await setImmediate()
   assert.equal(directory.length, 1)
-  user.userRole = 'user'
+  await refreshProfile(server, user, { role: 'user' })
   await setImmediate()
   assert.equal(directory.length, 2, '未完成的初始化也必须重新核对权限')
   directory[1]({ agents: [

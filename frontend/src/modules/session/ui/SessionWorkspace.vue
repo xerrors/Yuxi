@@ -602,6 +602,7 @@ const {
 } = useSessionCooperation({
   threadId: computed(() => (userStore.isLoggedIn ? currentChatId.value : '')),
   enabled: cooperationObservationEnabled,
+  watchSources: [accountVersion],
   onSnapshot: sessionRuntime.reconcileCooperationSessions
 })
 
@@ -728,7 +729,7 @@ const sessionLinkNavigator = createSessionLinkNavigator({
   onError: (error) => handleChatError(error, 'load')
 })
 watch(
-  [workspaceActive, currentChatId, () => router.currentRoute.value],
+  [workspaceActive, currentChatId, accountVersion, () => router.currentRoute.value],
   () => sessionLinkNavigator.invalidate(),
   { flush: 'sync' }
 )

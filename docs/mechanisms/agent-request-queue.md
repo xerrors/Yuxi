@@ -62,7 +62,19 @@
 
 附件先持久接收，提交后由调度入口写入 Workdir 并提交就绪事实，再在同一事务尝试领取。队头未就绪时不创建 Turn 和 Run，也不跳过它；pending steer 未就绪时不能安全接管。准备失败与状态回读见[公开 API](../advanced/agents-public-api.md#图片与文件附件)。
 
-ARQ 投递只发生在 owning transaction 提交后，恢复扫描补投仍为 `pending` 的同一个 Run。Worker 取得 Run 时记录唯一 attempt token、heartbeat 和 lease；已领取的 Run 不回到 `pending`。过期的 `running` 或 `cancel_requested` 由恢复扫描结算为 `worker_lease_expired` 失败；它仍是所在 Turn 的当前 Run 时，该 Turn 结束为失败并暂停队列。单次执行超过 `YUXI_JOB_TIMEOUT_SECONDS` 时结算为 `failed / execution_timeout`；Worker 中断时若能提交则结算为 `failed / worker_interrupted`，否则由租约恢复扫描收尾。
+Run 的创建事务提交后，调度器把投递编号和下次检查时间写入 PostgreSQL 的 `agent_run_dispatches` 表。登记事务提交后，ARQ 接收通知。每个 Run 只保留一条投递记录。首次投递沿用 `run:{run_id}`，补发编号从 `:1` 起算。投递编号不代表执行次数，只有取得执行权才会创建 `agent_run_attempts` 记录。
+
+Worker 启动时检查待办，每轮结束后等 30 秒再查。恢复范围是活跃会话当前 Turn 下没有投递记录或已到检查时间的 `pending` Run。多个 worker 竞争同一条记录，只有一个能登记本轮检查。调度器释放数据库锁后才访问 Redis。
+
+- 通知仍在排队或等待 ARQ 延时重试时，保留原编号和排队位置。
+- 通知丢失、任务结束或 ARQ 显示执行中，Run 却仍未领取时，调度器复查 Run 状态，换编号补发。首投后最多连续补发 3 次，每次投递后至少等 30 秒再查。扫描耗时和排队时间另计。
+- Worker 已收到通知，但协作名额已满、协作树已停止或上次清理尚未完成时，Run 保持 `pending`。下轮重新投递，等待不计入补发次数。
+- 最后一次检查确认没有通知在排队、当前 Run 仍未领取时，Run 以 `dispatch_exhausted` 失败。当前 Turn 和正式消息标记失败，已有待办暂停。用户可重新提交消息或继续队列。
+- 传输报错时，`last_error_type` 记录异常类型。恢复扫描复用原编号，避免 ARQ 已接收通知却丢失响应时重复入队。旧检查的迟到结果不能改写新的投递记录。
+
+队首一整页任务都在执行时，worker 下一轮读取后续一页。遇到可领取的任务或到达末页，下一轮回到队首。新旧通知共用原 Run、Turn 和正式消息，只有一个执行者能取得 Run，取消后的 Run 不能领取。
+
+Worker 取得 Run 时记录唯一的执行标识、心跳和租约。已领取的 Run 不回到 `pending`。租约过期后，恢复扫描把 `running` 或 `cancel_requested` 的 Run 标为 `failed / worker_lease_expired`。它仍是所在 Turn 的当前 Run 时，Turn 结束为失败，有待办的队列暂停。单次执行超过 `YUXI_JOB_TIMEOUT_SECONDS` 时，Run 结束为 `failed / execution_timeout`。Worker 中断时若能提交，Run 结束为 `failed / worker_interrupted`，否则由租约恢复扫描收尾。
 
 ## 事务与消息归属
 

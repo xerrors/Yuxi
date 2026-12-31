@@ -180,10 +180,10 @@ async def test_network_retry_rechecks_before_each_model_request(monkeypatch, con
 
 
 @pytest.mark.asyncio
-async def test_context_overflow_does_not_send_summary_after_revocation(monkeypatch, context):
-    """上下文溢出期间撤权后，独立摘要模型也不能发送新请求。"""
+@pytest.mark.parametrize("revoke_at", ["response", "archive"])
+async def test_context_overflow_does_not_send_summary_after_revocation(monkeypatch, context, revoke_at):
+    """模型响应或归档期间撤权，保留撤权原因，禁止再次请求模型。"""
     from deepagents.backends import CompositeBackend
-    from deepagents.backends.protocol import WriteResult
     from langchain.agents import create_agent
     from langchain_core.exceptions import ContextOverflowError
     from langchain_core.language_models import BaseChatModel
@@ -193,7 +193,7 @@ async def test_context_overflow_does_not_send_summary_after_revocation(monkeypat
     from yuxi.modules.agents.runtime.middlewares import authorization
     from yuxi.modules.agents.runtime.middlewares import summary as summary_module
 
-    requests, summaries = [], []
+    requests, summaries, writes = [], [], []
     revoked = False
 
     class ReplayModel(BaseChatModel):
@@ -209,11 +209,11 @@ async def test_context_overflow_does_not_send_summary_after_revocation(monkeypat
             raise NotImplementedError
 
         async def _agenerate(self, *args, **kwargs):
-            """首个请求失败并撤销权限。"""
+            """模拟模型返回上下文溢出的时点。"""
             nonlocal revoked
             requests.append(revoked)
             if len(requests) == 1:
-                revoked = True
+                revoked = revoke_at == "response"
                 raise ContextOverflowError("context overflow after revocation")
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="forbidden"))])
 
@@ -237,11 +237,14 @@ async def test_context_overflow_does_not_send_summary_after_revocation(monkeypat
             return AIMessage(content="forbidden summary")
 
     class MemoryBackend:
-        """提供摘要文件协议，隔离模型调用 oracle。"""
+        """模拟文件后端在归档时检查写入权限。"""
 
         async def awrite(self, path, content):
-            """返回已写入协议结果。"""
-            return WriteResult(path=path, error=None)
+            """归档开始时，权限已撤销。"""
+            nonlocal revoked
+            writes.append(path)
+            revoked = True
+            raise PermissionError("revoked")
 
         async def adownload_files(self, paths):
             """测试历史不含已存在媒体。"""
@@ -269,6 +272,7 @@ async def test_context_overflow_does_not_send_summary_after_revocation(monkeypat
             {"messages": [HumanMessage(content="old"), AIMessage(content="old answer"), HumanMessage(content="now")]},
             context=context,
         )
+    assert len(writes) == int(revoke_at == "archive")
     assert summaries == []
     assert requests == [False]
 

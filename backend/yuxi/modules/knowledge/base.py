@@ -11,51 +11,32 @@ from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.minio.object_urls import is_minio_url, parse_minio_url
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.knowledge.chunking.presets import ensure_chunk_defaults_in_additional_params
-from yuxi.modules.knowledge.file_status import INDEX_CLAIM_STATUSES, PARSE_CLAIM_STATUSES, FileStatus
+from yuxi.modules.knowledge.errors import (
+    KBEmbeddingModelMissingError,
+    KBEmptyChunksError,
+    KBIndexingError,
+    KBNameConflictError,
+    KBNotFoundError,
+    KnowledgeBaseException,
+)
 from yuxi.modules.knowledge.read_models import KnowledgeBaseConfig
+from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+from yuxi.modules.knowledge.repositories.job_access import DocumentTask, FileLeaseLost
 from yuxi.modules.knowledge.schemas import SearchOutputSchema, SearchResultSchema
 from yuxi.modules.knowledge.services import documents
-from yuxi.modules.knowledge.utils.kb_utils import build_kb_image_proxy_url
+from yuxi.modules.knowledge.utils.kb_utils import build_kb_image_proxy_url, image_prefix, markdown_object_key, markdown_prefix
+from yuxi.shared.errors import DomainError
 
-
-class KnowledgeBaseException(Exception):
-    """知识库统一异常基类"""
-
-    pass
-
-
-class KBNotFoundError(KnowledgeBaseException):
-    """知识库不存在错误"""
-
-    pass
-
-
-class KBNameConflictError(KnowledgeBaseException):
-    """知识库名称冲突错误。"""
-
-    pass
-
-
-class KBIndexingError(KnowledgeBaseException):
-    """入库失败的固定提示可供后台作业展示，不包含底层异常。"""
-
-    public_message: str
-
-    def __init__(self):
-        """使用固定的可公开消息。"""
-        super().__init__(self.public_message)
-
-
-class KBEmbeddingModelMissingError(KBIndexingError):
-    """知识库缺少向量模型。"""
-
-    public_message = "知识库未配置 Embedding 模型，无法入库。请联系管理员修复模型配置后重试。"
-
-
-class KBEmptyChunksError(KBIndexingError):
-    """分块规则未产生可供检索的内容。"""
-
-    public_message = "未生成任何分块，请检查正文和分块规则后重新入库。"
+# 执行器和已有适配器共用此入口。只处理业务错误的调用方从 errors 导入。
+__all__ = [
+    "KBEmbeddingModelMissingError",
+    "KBEmptyChunksError",
+    "KBIndexingError",
+    "KBNameConflictError",
+    "KBNotFoundError",
+    "KnowledgeBaseException",
+    "KnowledgeExecutor",
+]
 
 
 class KnowledgeExecutor(ABC):
@@ -94,188 +75,75 @@ class KnowledgeExecutor(ABC):
             return ensure_chunk_defaults_in_additional_params(params)
         return params
 
-    # ==== 文件写入流程：登记 → 解析 → 索引 ====
+    # ==== 文件解析与入库 ====
 
     async def parse_file(
         self,
-        kb_id: str,
-        file_id: str,
-        operator_id: str | None = None,
+        task: DocumentTask,
         *,
         params: dict | None = None,
         additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
         recover_missing_markdown: bool = False,
     ) -> dict:
-        """解析全过程持有共享投影锁，撤销必须等待全部产物写入结束。"""
-        from yuxi.modules.knowledge.repositories.projections import knowledge_projection_lock
-
-        async with knowledge_projection_lock(kb_id, shared=True):
-            return await self._parse_file(
-                kb_id,
-                file_id,
-                operator_id,
-                additional_params=additional_params,
-                params=params,
-                processing_job_id=processing_job_id,
-                processing_owner=processing_owner,
-                recover_missing_markdown=recover_missing_markdown,
-            )
-
-    async def _parse_file(
-        self,
-        kb_id: str,
-        file_id: str,
-        operator_id: str | None = None,
-        *,
-        params: dict | None = None,
-        additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
-        recover_missing_markdown: bool = False,
-    ) -> dict:
-        """解析原件生成 Markdown 并写入 MinIO（状态 PARSING → PARSED/ERROR_PARSING）。"""
-        allowed_statuses = set(PARSE_CLAIM_STATUSES)
-        claim_kwargs = {}
-        if recover_missing_markdown:
-            claim_kwargs["missing_markdown_statuses"] = set(INDEX_CLAIM_STATUSES)
-
-        from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
-        file_repo = KnowledgeFileRepository()
-        # 条件更新同时匹配执行权；接管发生后更新落空，据此按取消让位。
-        owner_filter = (
-            {"processing_job_id": processing_job_id, "processing_owner": processing_owner}
-            if processing_job_id is not None and processing_owner is not None
-            else {}
+        """领取文档后生成独立产物，发布时复核作业、权限和文件归属。"""
+        files = KnowledgeFileRepository()
+        claimed = await files.claim_processing(
+            task, action="parse", params=params, additional_params=additional_params, recover_missing_markdown=recover_missing_markdown
         )
-
-        async def mark_parse_failed(error_message: str) -> None:
-            """把 PARSING 文件落盘为 ERROR_PARSING；执行权被接管时以取消让位。"""
-            update_data = {
-                "status": FileStatus.ERROR_PARSING,
-                "error_message": error_message,
-                "processing_job_id": None,
-                "processing_owner": None,
-            }
-            if operator_id:
-                update_data["updated_by"] = operator_id
-            updated_record = await file_repo.update_fields_if_status(
-                file_id=file_id,
-                kb_id=kb_id,
-                allowed_statuses={FileStatus.PARSING},
-                data=update_data,
-                **owner_filter,
-            )
-            if updated_record is None and processing_owner is not None:
-                raise asyncio.CancelledError("File processing owner was lost")
-
-        claim_data = {
-            "status": FileStatus.PARSING,
-            "error_message": None,
-            "processing_job_id": processing_job_id,
-            "processing_owner": processing_owner,
-        }
-        if operator_id:
-            claim_data["updated_by"] = operator_id
-        claimed_record = await file_repo.update_fields_if_status(
-            kb_id=kb_id,
-            file_id=file_id,
-            allowed_statuses=allowed_statuses,
-            data=claim_data,
-            processing_params=params,
-            kb_additional_params=additional_params,
-            **claim_kwargs,
-        )
-        if claimed_record is None:
-            current_meta = await documents.load_file_meta(kb_id, file_id)
-            current_status = current_meta.get("status")
-            raise ValueError(
-                f"Cannot parse file with status '{current_status}'. File must be in one of these states: {', '.join(allowed_statuses)}"
-            )
-
-        file_meta = documents.file_record_to_meta(claimed_record)
-        file_path = documents.original_file_path(file_meta)
-        if not file_path:
-            message = f"File {file_id} has no valid path in metadata"
-            await mark_parse_failed(message)
-            raise ValueError(message)
-
-        attempt_id = uuid4().hex
-        previous_markdown = file_meta.get("markdown_file")
+        attempt = uuid4().hex
+        publishing = False
         try:
-            from yuxi.modules.documents.service import parse_to_hosted_markdown
-
-            params = dict(file_meta.get("processing_params") or {})
-
-            markdown_content = await parse_to_hosted_markdown(
-                source=file_path,
-                params=params,
-                image_bucket=get_minio_client().KB_BUCKETS["images"],
-                image_prefix=f"{kb_id}/kb-images/{file_id}/{attempt_id}/",
-                url_builder=build_kb_image_proxy_url,
-            )
-
-            markdown_file_path = await self.save_markdown_artifact(kb_id, file_id, attempt_id, markdown_content)
-
-            # 发布解析结果仍走 PARSING 条件更新；失败说明执行权被接管，按取消让位。
-            update_data = {
-                "status": FileStatus.PARSED,
-                "markdown_file": markdown_file_path,
-                "error_message": None,
-                "processing_job_id": None,
-                "processing_owner": None,
-            }
-            if operator_id:
-                update_data["updated_by"] = operator_id
-            updated_record = await file_repo.update_fields_if_status(
-                file_id=file_id,
-                kb_id=kb_id,
-                allowed_statuses={FileStatus.PARSING},
-                data=update_data,
-                **owner_filter,
-            )
-            if updated_record is None:
-                raise asyncio.CancelledError("File processing owner was lost")
-
-        except (Exception, asyncio.CancelledError) as e:
-            if isinstance(e, asyncio.CancelledError):
-                # 先摘除取消标记，让 ERROR_PARSING 有机会落盘，随后仍重新抛出取消。
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    current_task.uncancel()
-            try:
-                if not await self.markdown_attempt_is_referenced(kb_id, file_id, attempt_id):
-                    await self._cleanup_parse_attempt(kb_id, file_id, attempt_id)
-            except Exception as cleanup_error:
-                logger.warning("无法确认解析发布事实，保留本次产物: kb={} file={} error={}", kb_id, file_id, cleanup_error)
-            error_msg = "File parsing was cancelled" if isinstance(e, asyncio.CancelledError) else str(e)
-            logger.error(f"Failed to parse file {file_id}: {error_msg}")
-            await mark_parse_failed(error_msg)
+            retired = await documents.parse_versions(claimed)
+            path = await self.prepare_markdown(task.kb_id, task.file_id, attempt, documents.file_record_to_meta(claimed))
+            publishing = True
+            published = await files.publish_markdown(task, path=path, attempt=attempt, retired=retired or None)
+        except (Exception, asyncio.CancelledError) as error:
+            # 提交回执可能丢失。只回收确定没有发布的尝试，未知结果留给离线核对。
+            if not publishing or isinstance(error, (DomainError, FileLeaseLost)):
+                await self.discard_attempt(task.kb_id, task.file_id, attempt)
+            message = "File parsing was cancelled" if isinstance(error, asyncio.CancelledError) else str(error)
+            await files.fail_processing(task, error=message)
             raise
+        return documents.file_record_to_meta(published)
 
-        # 发布成功后回收上一次尝试的产物；此处的取消不回滚已发布结果。
-        if previous_markdown:
-            _, previous_object = parse_minio_url(previous_markdown)
-            previous_attempt = Path(previous_object).parent.name
-            await self._cleanup_parse_attempt(kb_id, file_id, previous_attempt)
-        return documents.file_record_to_meta(updated_record)
+    async def prepare_markdown(self, kb_id: str, file_id: str, attempt_id: str, file_meta: dict) -> str:
+        """首次解析和重新解析共用独立目录。调用方负责发布正文和图片版本。"""
+        from yuxi.modules.documents.service import parse_to_hosted_markdown
+
+        source = documents.original_file_path(file_meta)
+        if not source:
+            raise ValueError(f"File {file_id} has no valid path in metadata")
+        content = await parse_to_hosted_markdown(
+            source=source,
+            params=dict(file_meta.get("processing_params") or {}),
+            image_bucket=get_minio_client().KB_BUCKETS["images"],
+            image_prefix=image_prefix(kb_id, file_id, attempt_id),
+            url_builder=build_kb_image_proxy_url,
+        )
+        return await self.save_markdown_artifact(kb_id, file_id, attempt_id, content)
+
+    async def save_markdown_artifact(self, kb_id: str, file_id: str, attempt_id: str, content: str) -> str:
+        """将本次尝试的正文写到独立路径，返回对象 URL。"""
+        client = get_minio_client()
+        key = markdown_object_key(kb_id, file_id, attempt_id)
+        result = await await_io(client.aupload_file(bucket_name=client.KB_BUCKETS["parsed"], object_name=key, data=content.encode("utf-8")))
+        return result.url
+
+    @staticmethod
+    async def discard_attempt(kb_id: str, file_id: str, attempt_id: str) -> None:
+        """仅用于明确未发布的本次尝试。异常退出允许留下孤立对象。"""
+        client = get_minio_client()
+        try:
+            await await_io(client.adelete_file(client.KB_BUCKETS["parsed"], markdown_object_key(kb_id, file_id, attempt_id)))
+            await await_io(client.adelete_objects_by_prefix(client.KB_BUCKETS["images"], image_prefix(kb_id, file_id, attempt_id)))
+        except Exception as exc:
+            logger.warning("未发布的解析产物回收失败: kb={} file={} error={}", kb_id, file_id, type(exc).__name__)
 
     @abstractmethod
     async def index_file(
-        self,
-        kb_id: str,
-        file_id: str,
-        operator_id: str | None = None,
-        *,
-        embedding_model_spec: str | None,
-        additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
+        self, task: DocumentTask, *, params: dict | None = None, embedding_model_spec: str | None, additional_params: dict[str, Any]
     ) -> dict:
-        """索引已解析文件（状态 INDEXING → INDEXED/ERROR_INDEXING）。"""
-        pass
+        """由领取作业的执行者发布新索引。"""
 
     # ==== 文件读取 ====
 
@@ -359,14 +227,19 @@ class KnowledgeExecutor(ABC):
 
         return SearchOutputSchema(kb_id=str(kb_id), results=results).model_dump()
 
-    # ==== 目录与文件节点操作 ====
+    # ==== 文件与知识库清理 ====
 
-    # ==== 知识库级清理与运维 ====
+    @abstractmethod
+    async def delete_file_chunks_only(
+        self,
+        kb_id: str,
+        file_id: str,
+        generation: int | None = None,
+    ) -> None:
+        """只回收指定代次的分块和向量。删除整份文件时省略代次。"""
 
     async def cleanup_file_resources(self, kb_id: str, file_id: str) -> None:
         """删除单个文档拥有的全部解析产物。"""
-        from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
         client = get_minio_client()
         record = await KnowledgeFileRepository().get_by_file_id(file_id, include_deleted=True)
         if record is not None:
@@ -379,20 +252,17 @@ class KnowledgeExecutor(ABC):
                     raise ValueError("File source is outside the owning knowledge base")
                 await client.adelete_file(bucket, key)
         await asyncio.gather(
-            client.adelete_objects_by_prefix(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/"),
-            client.adelete_objects_by_prefix(client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/"),
+            client.adelete_objects_by_prefix(client.KB_BUCKETS["images"], image_prefix(kb_id, file_id)),
+            client.adelete_objects_by_prefix(client.KB_BUCKETS["parsed"], markdown_prefix(kb_id, file_id)),
             # 旧版预览生成的 PDF 仍随其所属文件清理。
             client.adelete_file(client.KB_BUCKETS["parsed"], f"{kb_id}/preview/{file_id}.pdf"),
         )
 
     async def cleanup_knowledge_base_resources(self, kb_id: str) -> dict:
-        """清理知识库关联的文件与存储资源。"""
-        from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
+        """清除库独占的对象和工作目录。失败时由清理事件保留库和文件墓碑。"""
+        if not kb_id or kb_id == ".." or Path(kb_id).name != kb_id or "\\" in kb_id:
+            raise ValueError("无效的知识库工作目录")
         minio_client = get_minio_client()
-        file_repo = KnowledgeFileRepository()
-
-        # 调用方已经提交 KB/File tombstone；失败必须阻止 PG 硬删除。
         prefix = f"{kb_id}/"
         cleanup_buckets = {
             minio_client.KB_BUCKETS["parsed"],
@@ -400,68 +270,14 @@ class KnowledgeExecutor(ABC):
             minio_client.KB_BUCKETS["images"],
         }
         cleanup_tasks = [minio_client.adelete_objects_by_prefix(bucket_name, prefix) for bucket_name in cleanup_buckets]
-        await asyncio.gather(*cleanup_tasks)
-
-        # 删除知识库的文件记录；知识库主记录由 Manager 统一删除。
-        await file_repo.delete_by_kb_id(kb_id)
-
-        # 删除工作目录
-        working_dir = os.path.join(self.work_dir, kb_id)
-        if os.path.exists(working_dir):
-            try:
-                shutil.rmtree(working_dir)
-            except Exception as e:
-                logger.error(f"Error deleting working directory {working_dir}: {e}")
+        # 单桶失败或任务取消时，等所有对象删除线程退出再释放投影锁。
+        results = await await_io(asyncio.gather(*cleanup_tasks, return_exceptions=True))
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        try:
+            await await_io(asyncio.to_thread(shutil.rmtree, Path(self.work_dir) / kb_id))
+        except FileNotFoundError:
+            pass
 
         return {"message": "删除成功"}
-
-    # ==== 内部辅助：记录与元数据映射 ====
-
-    # ==== 内部辅助：内容读取与窗口构建 ====
-
-    # ==== 内部辅助：解析产物写入与回收 ====
-
-    @staticmethod
-    async def markdown_attempt_is_referenced(kb_id: str, file_id: str, attempt_id: str) -> bool:
-        """回收前从持久正文指针确认本次产物是否已发布，查询失败交由调用方保留对象。"""
-        from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
-        current = await KnowledgeFileRepository().get_by_file_id(file_id, include_deleted=True)
-        return bool(
-            current is not None
-            and current.kb_id == kb_id
-            and current.markdown_file
-            and parse_minio_url(current.markdown_file)
-            == (get_minio_client().KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/{attempt_id}/document.md")
-        )
-
-    async def save_markdown_artifact(self, kb_id: str, file_id: str, attempt_id: str, content: str) -> str:
-        """将 Markdown 写入 MinIO 并返回对象 URL。"""
-        minio_client = get_minio_client()
-        bucket_name = minio_client.KB_BUCKETS["parsed"]
-        await asyncio.to_thread(minio_client.ensure_bucket_exists, bucket_name)
-
-        object_name = f"{kb_id}/parsed/{file_id}/{attempt_id}/document.md"
-        data = content.encode("utf-8")
-
-        upload_result = await await_io(
-            minio_client.aupload_file(
-                bucket_name=bucket_name,
-                object_name=object_name,
-                data=data,
-            )
-        )
-
-        return upload_result.url
-
-    async def _cleanup_parse_attempt(self, kb_id: str, file_id: str, attempt_id: str) -> None:
-        """尽力回收指定解析尝试，清理失败形成可观察日志。"""
-        client = get_minio_client()
-        results = await asyncio.gather(
-            client.adelete_objects_by_prefix(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/{attempt_id}/"),
-            client.adelete_objects_by_prefix(client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/{attempt_id}/"),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, Exception):
-                logger.warning("解析产物清理失败: kb={} file={} attempt={} error={}", kb_id, file_id, attempt_id, result)

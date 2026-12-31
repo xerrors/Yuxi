@@ -12,7 +12,7 @@ from arq.worker import Retry, Worker
 from yuxi.infrastructure.redis import get_arq_redis_settings
 from yuxi.workers.arq import YuxiWorker
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
 async def record_result(ctx, label):
@@ -134,6 +134,73 @@ async def test_two_workers_still_have_one_winner(isolated_queue):
     winner.ctx["release"].set()
     assert await job.result(timeout=3, poll_delay=0.01) == "slow"
     assert await redis.lrange(winner.ctx["results_key"], 0, -1) == [b"slow"]
+
+
+async def test_small_connection_pool_can_pass_blocked_jobs(isolated_queue, monkeypatch):
+    """Redis 连接数低于一页任务数时，worker 仍能领取后续任务。"""
+    redis, namespace, queue_name, workers = isolated_queue
+    monkeypatch.setenv("REDIS_MAX_CONNECTIONS", "2")
+    async with await create_pool(get_arq_redis_settings()) as small_pool:
+        worker = make_worker((small_pool, namespace, queue_name, workers))
+        worker.queue_read_limit = 8
+        blocked = [f"{namespace}-busy-{i}" for i in range(8)]
+        async with redis.pipeline() as pipe:
+            pipe.zadd(queue_name, dict.fromkeys(blocked, 1))
+            for job_id in blocked:
+                pipe.set(in_progress_key_prefix + job_id, "1", ex=86440)
+            await pipe.execute()
+        ready = await redis.enqueue_job("record_result", "ready", _queue_name=queue_name, _job_id=f"{namespace}-ready")
+        await worker._poll_iteration()
+        await worker._poll_iteration()
+        assert await ready.result(timeout=3, poll_delay=0.01) == "ready"
+        assert await redis.lrange(worker.ctx["results_key"], 0, -1) == [b"ready"]
+
+
+async def test_blocked_pages_do_not_hide_ready_jobs_or_start_deferred_jobs(isolated_queue, monkeypatch):
+    """每轮只读一页，不争抢已有执行标志的任务，也不提前领取延时任务。"""
+    redis, namespace, queue_name, _ = isolated_queue
+    worker = make_worker(isolated_queue)
+    worker.queue_read_limit = 2
+    blocked = [f"{namespace}-busy-{i}" for i in range(6)]
+    async with redis.pipeline() as pipe:
+        pipe.zadd(queue_name, dict.fromkeys(blocked, 1))
+        for job_id in blocked:
+            pipe.set(in_progress_key_prefix + job_id, "1", ex=86440)
+        await pipe.execute()
+    ready = await redis.enqueue_job("record_result", "ready", _queue_name=queue_name, _job_id=f"{namespace}-ready")
+    later = await redis.enqueue_job("record_result", "later", _queue_name=queue_name, _job_id=f"{namespace}-later", _defer_by=3600)
+    original_pipeline = redis.pipeline
+
+    def guarded_pipeline(*args, **kwargs):
+        pipeline = original_pipeline(*args, **kwargs)
+        original_watch = pipeline.watch
+
+        async def watch(*names):
+            assert names == (in_progress_key_prefix + ready.job_id,)
+            return await original_watch(*names)
+
+        pipeline.watch = watch
+        return pipeline
+
+    original_read = redis.zrangebyscore
+    pages = []
+
+    async def read_page(*args, **kwargs):
+        pages.append((kwargs["start"], kwargs["num"]))
+        return await original_read(*args, **kwargs)
+
+    monkeypatch.setattr(redis, "pipeline", guarded_pipeline)
+    monkeypatch.setattr(redis, "zrangebyscore", read_page)
+    for _ in range(3):
+        await worker._poll_iteration()
+        assert not worker.tasks
+    await worker._poll_iteration()
+    assert pages == [(0, 2), (2, 2), (4, 2), (6, 2)]
+    assert await ready.result(timeout=3, poll_delay=0.01) == "ready"
+    assert await redis.lrange(worker.ctx["results_key"], 0, -1) == [b"ready"]
+    assert await redis.zrange(queue_name, 0, -1) == [*(job_id.encode() for job_id in blocked), later.job_id.encode()]
+    await worker._poll_iteration()
+    assert pages[-1] == (0, 2)
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])

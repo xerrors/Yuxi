@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises'
 import { createRenderer, h, nextTick, ref, ssrContextKey, toRaw } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 /** 加载完整 SFC 与实际 Pinia store；轻量渲染宿主只替代 DOM。 */
@@ -63,7 +64,7 @@ async function setupEditPage(t) {
   const store = useKnowledgeBaseStore(pinia)
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
   const user = useUserStore(pinia)
-  user.$patch({ userRole: 'admin', token: 'fixture' })
+  user.applySession({ role: 'admin', access_token: 'fixture' })
   router.addRoute({ path: '/knowledge/:kbId', component: { render: () => h('div') } })
   await router.push('/knowledge/A')
   const { state, app } = await mount('/src/pages/KnowledgeBaseInfoView.vue')
@@ -85,14 +86,14 @@ test('知识库配置打开基础信息时不读取用户和部门目录', async
 })
 
 test('知识库配置切换部门后读取失败不能沿用旧权限，普通用户不请求管理接口', async (t) => {
-  const { state, store, user } = await setupEditPage(t)
+  const { server, state, store, user } = await setupEditPage(t)
   const read = t.mock.method(store, 'openKnowledgeBase', async () => false)
-  user.departmentId = 7
+  await refreshProfile(server, user, { department_id: 7 })
   await setImmediate()
   assert.equal(read.mock.callCount(), 1)
   assert.equal(state.editModalVisible.value, false)
   assert.equal(state.canManageKnowledgeBase.value, false)
-  user.userRole = 'user'
+  await refreshProfile(server, user, { role: 'user' })
   await setImmediate()
   assert.equal(read.mock.callCount(), 1)
 })
@@ -354,9 +355,9 @@ test('多库同名片段打开各自原文，能力不足或缺少身份时保�
   async function checkReaderByRole(document, id) {
     const { state } = await mount('/src/modules/knowledge/ui/KbDocumentModal.vue', { document })
     assert.equal(state.useFileDetail.value, false, '普通用户使用只读原文接口')
-    user.userRole = 'admin'
+    await refreshProfile(server, user, { role: 'admin' })
     assert.equal(state.useFileDetail.value, id === 'A', '管理员仅在本地库保留完整文件详情')
-    user.userRole = 'user'
+    await refreshProfile(server, user, { role: 'user' })
   }
 
   const { state } = await mount('/src/modules/knowledge/ui/KbResultGroupedList.vue', {
@@ -452,7 +453,7 @@ test('可见回答和侧栏只读取一次来源，权限变化后隐藏页等�
   assert.equal(answer.state.sourceCount.value, 2)
   assert.equal(panel.state.displayedSources.value.knowledgeChunks.length, 1)
   answer.props.active = panel.props.active = false
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   assert.deepEqual(annotation.state.citations.value, [])
   assert.equal(annotation.state.snippetOpen.value, false)
   assert.equal(annotation.state.selected.value, null)
@@ -473,7 +474,7 @@ test('可见回答和侧栏只读取一次来源，权限变化后隐藏页等�
   assert.equal(answer.state.sourceCount.value, 1)
   assert.deepEqual(panel.state.displayedSources.value.knowledgeChunks, [])
   panel.props.active = false
-  user.userRole = 'admin'
+  await refreshProfile(server, user, { role: 'admin' })
   await nextTick()
   assert.equal(reads.length, 3)
   reads[2].reject(new Error('来源不可用'))
@@ -625,7 +626,7 @@ test('没有轮次的旧来源按当前可见库名更新，保留网页和历�
   assert.deepEqual(state.displayedSources.value, sources)
   assert.deepEqual(answer.state.displayedSources.value, sources)
   assert.equal(reads, 1)
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   assert.deepEqual(state.displayedSources.value.knowledgeChunks, [])
   assert.deepEqual(answer.state.displayedSources.value.knowledgeChunks, [])
   agents.availableKnowledgeBases = [{ name: '公开库' }]

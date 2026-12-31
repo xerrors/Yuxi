@@ -104,7 +104,6 @@
 <script setup>
 import { inject, ref, useSlots } from 'vue'
 import { useRouter } from 'vue-router'
-import { authApi } from '@/apis/auth_api'
 import { useUserStore } from '@/modules/identity'
 import { useInfoStore } from '@/modules/settings/model/info'
 import DebugComponent from '@/modules/settings/ui/DebugComponent.vue'
@@ -136,19 +135,11 @@ defineProps({
 
 // 退出登录
 const logout = async () => {
-  const requestToken = userStore.token
   try {
-    await authApi.logout()
+    if (await userStore.requestLogout()) await router.replace('/login')
   } catch (error) {
-    if (error.status !== 401) {
-      if (userStore.token === requestToken) message.error(error.message || '退出未完成，请重试')
-      return
-    }
+    message.error(error.message || '退出未完成，请重试')
   }
-  // 当前会话的 401 可能已由请求层清理，仍可以进入登录页。
-  if (userStore.token && userStore.token !== requestToken) return
-  if (userStore.token) userStore.logout()
-  await router.replace('/login')
 }
 
 const openDocs = () => {

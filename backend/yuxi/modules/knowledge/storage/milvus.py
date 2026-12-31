@@ -1,9 +1,11 @@
 """文档与图谱的 Milvus 公共装配契约。"""
 
+import asyncio
 from functools import partial
 
 from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, Function, FunctionType
 
+from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.models.embed import select_embedding_model
 
 CONTENT_SPARSE_FIELD = "content_sparse"
@@ -56,6 +58,13 @@ def create_collection(name: str, *, fields: list, description: str, using: str):
         },
     )
     return collection
+
+
+async def upsert_vectors(collection: Collection, columns: list[list]) -> None:
+    """文档和图谱都按列写入。回执条数必须与首列主键数一致。"""
+    receipt = await await_io(asyncio.to_thread(collection.upsert, columns))
+    if receipt.upsert_count != len(columns[0]):
+        raise RuntimeError("向量写入数量与提交数量不符")
 
 
 def get_embedding_function(embedding_model_spec: str, *, sync: bool = False):

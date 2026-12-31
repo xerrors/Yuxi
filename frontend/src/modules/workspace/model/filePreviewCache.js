@@ -1,85 +1,72 @@
-/** 文件缓存键显式区分个人空间与 Thread。 */
+const MAX_READY_PREVIEWS = 12
+
+/** 个人空间与不同会话中的同名文件各用一个缓存键。 */
 export const filePreviewCacheKey = (path, threadId) => `${threadId}:${path}`
 
-/** 缓存条目是对象 URL 的唯一所有者；删除先于重载发布。 */
-export const releaseFilePreviewCacheEntry = (
-  previewCache,
-  cacheKey,
-  revokeObjectURL = (url) => window.URL.revokeObjectURL(url)
-) => {
-  const cachedEntry = previewCache.get(cacheKey)
-  if (!cachedEntry) return false
-
-  previewCache.delete(cacheKey)
-  if (cachedEntry.status === 'ready' && cachedEntry.file?.previewUrl) {
-    revokeObjectURL(cachedEntry.file.previewUrl)
+/** 同一文件共享一次读取。等待期间文件被关闭或刷新时，旧请求返回 null。 */
+export async function readFilePreview(cache, key, load, getActiveKey) {
+  const entry = cache.get(key) ?? startPreviewLoad(cache, key, load, getActiveKey)
+  if (entry.status === 'ready') {
+    entry.lastAccessed = Date.now()
+    return entry.file
   }
-  return true
+
+  await entry.promise
+  return cache.get(key) === entry ? entry.file : null
 }
 
-export const reloadPreviewAfterOrderedCacheEntryInvalidation = async ({
-  previewCache,
-  cacheKey,
-  revokeObjectURL,
-  notifyPreviewChanged,
-  reloadPreview
-}) => {
-  releaseFilePreviewCacheEntry(previewCache, cacheKey, revokeObjectURL)
-  notifyPreviewChanged()
-  await reloadPreview()
-}
-
-const entriesMatch = (a, b) => {
-  if (a === b) return true
-  if (!a || !b) return false
-  if (a.promise && b.promise) return a.promise === b.promise
-  if (a.file && b.file) return a.file === b.file
-  return false
-}
-
-export const replacePreviewCacheEntryIfCurrent = (
-  previewCache,
-  cacheKey,
-  currentEntry,
-  nextEntry
-) => {
-  const existing = previewCache.get(cacheKey)
-  if (!entriesMatch(existing, currentEntry)) return false
-  if (nextEntry) previewCache.set(cacheKey, nextEntry)
-  else releaseFilePreviewCacheEntry(previewCache, cacheKey)
-  return true
-}
-
-export const settlePreviewCacheLoad = ({
-  previewCache,
-  cacheKey,
-  loadingEntry,
-  nextFile,
-  lastAccessed,
-  revokeObjectURL
-}) => {
-  const published = replacePreviewCacheEntryIfCurrent(previewCache, cacheKey, loadingEntry, {
-    status: 'ready',
-    file: nextFile,
-    lastAccessed
-  })
-  if (!published && nextFile?.previewUrl) revokeObjectURL(nextFile.previewUrl)
-  return published
-}
-
-/** 显式刷新只释放对应空间；全部重置由会话资源生命周期调用。 */
-export const releaseFilePreviewCache = (cache, scope = null) => {
+/** 刷新时只清理指定空间，结束会话时清空全部预览。 */
+export function releaseFilePreviewCache(cache, scope = null) {
   for (const key of cache.keys()) {
     if (scope === null || key.startsWith(`${scope}:`)) releaseFilePreviewCacheEntry(cache, key)
   }
 }
 
-/** 预览缓存保持原有 12 个就绪条目上限，不淘汰正在阅读的条目。 */
-export const pruneFilePreviewCache = (cache, activeKey) => {
-  const entries = [...cache.entries()].filter(([, entry]) => entry.status === 'ready')
-    .sort(([, left], [, right]) => (left.lastAccessed || 0) - (right.lastAccessed || 0))
-  while (entries.length > 12) {
-    const [key] = entries.shift()
-    if (key !== activeKey) releaseFilePreviewCacheEntry(cache, key)
+/** 就绪文件的 URL 由缓存释放，读取中的文件由原请求负责释放。 */
+export function releaseFilePreviewCacheEntry(cache, key, revokeObjectURL = url => window.URL.revokeObjectURL(url)) {
+  const entry = cache.get(key)
+  if (!entry) return false
+
+  cache.delete(key)
+  if (entry.status === 'ready' && entry.file?.previewUrl) {
+    revokeObjectURL(entry.file.previewUrl)
   }
+  return true
+}
+
+function startPreviewLoad(cache, key, load, getActiveKey) {
+  const promise = load().then(publish, handleFailure)
+  cache.set(key, { status: 'loading', promise })
+  // Vue 会包装 Map 里的对象。发起者和等待者都用 Map 返回的条目判断请求是否过期。
+  const entry = cache.get(key)
+  return entry
+
+  function publish(file) {
+    if (cache.get(key) !== entry) {
+      if (file.previewUrl) window.URL.revokeObjectURL(file.previewUrl)
+      return
+    }
+
+    Object.assign(entry, { status: 'ready', file, lastAccessed: Date.now() })
+    delete entry.promise
+    // 读取期间用户可能已切换文件，淘汰时才查询当前标签。
+    pruneFilePreviewCache(cache, getActiveKey())
+  }
+
+  function handleFailure(error) {
+    if (cache.get(key) !== entry) return
+    cache.delete(key)
+    throw error
+  }
+}
+
+function pruneFilePreviewCache(cache, activeKey) {
+  const ready = [...cache].filter(([, entry]) => entry.status === 'ready')
+  const excess = ready.length - MAX_READY_PREVIEWS
+  if (excess <= 0) return
+
+  const inactive = ready
+    .filter(([key]) => key !== activeKey)
+    .sort(([, left], [, right]) => left.lastAccessed - right.lastAccessed)
+  for (const [key] of inactive.slice(0, excess)) releaseFilePreviewCacheEntry(cache, key)
 }

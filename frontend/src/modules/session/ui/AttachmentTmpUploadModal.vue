@@ -87,6 +87,7 @@ import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { X } from '@lucide/vue'
 import { threadApi } from '@/apis'
+import { useUserStore } from '@/modules/identity'
 import { useConfigStore } from '@/modules/settings'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import OCRSelector from '@/modules/settings/ui/OCRSelector.vue'
@@ -101,6 +102,8 @@ const emit = defineEmits(['update:open', 'added'])
 
 const DEFAULT_OCR_ENGINE = 'rapid_ocr'
 const configStore = useConfigStore()
+// 对话按登录重建弹窗，旧弹窗的上传和解析不能接手新登录。
+const session = useUserStore().loginSession
 const fileItems = ref([])
 let localIdSeed = 0
 let consumedInitialFilesKey = 0
@@ -166,21 +169,22 @@ const uploadFile = async (file) => {
   }
   fileItems.value.push(item)
 
-  try {
-    const uploaded = await threadApi.uploadDraftFile(file)
+  const loadInfo = session.guard((uploaded) => {
     updateItem(localId, { file: uploaded, fileName: uploaded.filename, fileSize: uploaded.bytes, status: 'uploaded' })
-    const info = await threadApi.getDraftFile(uploaded.id)
-    updateItem(localId, {
+    return threadApi.getDraftFile(uploaded.id)
+  })
+  return session.run(
+    () => threadApi.uploadDraftFile(file).then(loadInfo),
+    (info) => updateItem(localId, {
       parseSupported: info.parse_methods.length > 0,
       parseMethods: info.parse_methods,
       selectedParseMethod: getDefaultParseMethod(info.parse_methods)
-    })
-  } catch (error) {
-    updateItem(localId, {
+    }),
+    (error) => updateItem(localId, {
       status: 'error',
       error: getErrorMessage(error, '上传失败')
     })
-  }
+  )
 }
 
 const handleBeforeUpload = (file) => {
@@ -233,40 +237,38 @@ const handleParse = async (item) => {
     status: 'parsing',
     parseError: null
   })
-  try {
-    const response = await threadApi.parseDraftFile(item.file.id, item.selectedParseMethod)
-    updateItem(item.localId, {
-      status: 'parsed',
-      file: response
-    })
-    message.success('附件解析完成')
-  } catch (error) {
-    updateItem(item.localId, {
+  return session.run(
+    () => threadApi.parseDraftFile(item.file.id, item.selectedParseMethod),
+    (file) => {
+      updateItem(item.localId, { status: 'parsed', file })
+      message.success('附件解析完成')
+    },
+    (error) => updateItem(item.localId, {
       status: item.file.status === 'parsed' ? 'parsed' : 'uploaded',
       parseError: getErrorMessage(error, '解析失败')
     })
-  }
+  )
 }
 
-const removeItem = (localId) => {
+const removeItem = session.guard((localId) => {
   const item = fileItems.value.find((entry) => entry.localId === localId)
   if (item?.file?.id) void threadApi.deleteDraftFile(item.file.id).catch(() => {})
   fileItems.value = fileItems.value.filter((item) => item.localId !== localId)
-}
+})
 
-const handleConfirm = () => {
+const handleConfirm = session.guard(() => {
   if (confirmDisabled.value) return
   const files = confirmableItems.value.map((item) => item.file)
   emit('added', files)
   emit('update:open', false)
-}
+})
 
-const handleCancel = () => {
+const handleCancel = session.guard(() => {
   for (const item of fileItems.value) {
     if (item.file?.id) void threadApi.deleteDraftFile(item.file.id).catch(() => {})
   }
   emit('update:open', false)
-}
+})
 
 const getStatusColor = (status) => {
   const colorMap = {

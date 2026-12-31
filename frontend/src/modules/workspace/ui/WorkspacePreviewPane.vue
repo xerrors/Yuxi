@@ -1,13 +1,16 @@
 <template>
   <section ref="reader" class="workspace-preview-pane" aria-label="文件预览" tabindex="-1">
+    <!-- 切到设备页时文件面板仍在。关闭编辑权限让编辑器清空已放弃的修改。 -->
     <AgentFilePreview
+      ref="editor"
+      :before-cancel="confirmLeave"
       :file="file"
       :file-path="filePath"
       :active="active"
       :show-download="true"
       :show-close="true"
       :full-height="true"
-      :editable="editable"
+      :editable="editable && active"
       :saving="saving"
       container-class="workspace-preview-container"
       content-class="workspace-preview-content"
@@ -15,14 +18,26 @@
       @close="$emit('close')"
       @save="$emit('save', $event)"
     />
+    <a-modal
+      :open="Boolean(pendingConfirmation)"
+      :title="`放弃对「${filePath}」的修改？`"
+      ok-text="放弃并离开"
+      ok-type="danger"
+      cancel-text="继续编辑"
+      @ok="resolveLeaveConfirmation(true)"
+      @cancel="resolveLeaveConfirmation(false)"
+    >
+      文件尚未保存，离开后无法恢复本次修改。
+    </a-modal>
   </section>
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import AgentFilePreview from '@/modules/session/ui/workspace/AgentFilePreview.vue'
 
-defineProps({
+const props = defineProps({
   file: { type: Object, required: true },
   filePath: { type: String, default: '' },
   active: { type: Boolean, default: true },
@@ -33,7 +48,43 @@ defineProps({
 defineEmits(['close', 'download', 'save'])
 
 const reader = ref(null)
-onMounted(() => reader.value?.focus({ preventScroll: true }))
+const editor = ref(null)
+const pendingConfirmation = shallowRef(null)
+
+defineExpose({ confirmLeave })
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate(to => {
+  if (to.query.open || to.query.tab === 'devices') return confirmLeave()
+  return true
+})
+onMounted(() => {
+  reader.value?.focus({ preventScroll: true })
+  window.addEventListener('beforeunload', warnBeforeUnload)
+})
+onBeforeUnmount(() => {
+  resolveLeaveConfirmation(false)
+  window.removeEventListener('beforeunload', warnBeforeUnload)
+})
+
+/** 正文只留在当前编辑框。取消离开或保存失败时，用户可以继续修改。 */
+function confirmLeave() {
+  if (pendingConfirmation.value || props.saving) return false
+  if (!editor.value?.draftChanged) return true
+  return new Promise(resolve => {
+    pendingConfirmation.value = resolve
+  })
+}
+
+function resolveLeaveConfirmation(allowLeave) {
+  pendingConfirmation.value?.(allowLeave)
+  pendingConfirmation.value = null
+}
+
+function warnBeforeUnload(event) {
+  if (!editor.value?.draftChanged) return
+  event.preventDefault()
+  event.returnValue = ''
+}
 </script>
 
 <style scoped lang="less">

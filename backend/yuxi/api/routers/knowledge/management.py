@@ -3,9 +3,10 @@
 import asyncio
 import os
 import traceback
+from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
@@ -19,13 +20,13 @@ from yuxi.api.dependencies.knowledge import (
 from yuxi.api.responses.knowledge import serialize_knowledge_base, serialize_knowledge_base_list, serialize_staged_file
 from yuxi.api.uploads import read_upload_with_limit
 from yuxi.infrastructure.document_parsing import SUPPORTED_FILE_EXTENSIONS, is_supported_file_extension
-from yuxi.infrastructure.minio.client import MinIOClient, StorageError, get_minio_client
+from yuxi.infrastructure.minio.client import StorageError, get_minio_client
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.background_jobs.service import job_tracker
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions import ResourcePermission, resolve_knowledge_base_permission
-from yuxi.modules.knowledge.base import KBNameConflictError, KBNotFoundError
 from yuxi.modules.knowledge.chunking.presets import get_chunk_preset_options, normalize_chunk_preset_id
+from yuxi.modules.knowledge.errors import KBNameConflictError, KBNotFoundError
 from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
 from yuxi.modules.knowledge.models import KnowledgeBase
@@ -79,6 +80,24 @@ class AddUploadedDocumentsRequest(BaseModel):
 
 class MoveDocumentRequest(BaseModel):
     new_parent_id: str | None
+
+
+DocumentId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\x00]+$")]
+
+
+class DeletionTarget(BaseModel, extra="forbid"):
+    """确认框展示的节点，根目录的 parent_id 须显式传 null。"""
+
+    file_id: DocumentId
+    filename: str = Field(min_length=1, max_length=512)
+    parent_id: DocumentId | None
+    is_folder: bool = Field(strict=True)
+
+
+class ConfirmedDeletion(BaseModel, extra="forbid"):
+    """同目录文件或单个文件夹，整批确认和提交。"""
+
+    targets: list[DeletionTarget] = Field(min_length=1, max_length=500)
 
 
 class ParseDocumentsRequest(BaseModel):
@@ -229,10 +248,8 @@ async def delete_knowledge_base(kb_id: str, current_user: User = Depends(require
     """删除知识库"""
     logger.debug("Delete knowledge_base {}", kb_id)
     try:
-        await knowledge_bases.delete_knowledge_base(kb_id)
-
-        return {"message": "删除成功"}
-    except HTTPException:
+        return await knowledge_bases.delete_knowledge_base(kb_id, operator_id=current_user.uid)
+    except (HTTPException, DomainError):
         raise
     except Exception as e:
         logger.error(f"删除知识库失败 {e}, {traceback.format_exc()}")
@@ -251,12 +268,6 @@ async def get_graph_build_status(kb_id: str, current_user: User = Depends(requir
     except Exception as e:
         logger.error(f"获取图谱构建状态失败 {e}, {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"获取图谱构建状态失败: {e}")
-
-
-@knowledge.get("/knowledge-bases/{kb_id}/graph-build/files/{file_id}/status")
-async def get_file_graph_build_status(kb_id: str, file_id: str, current_user: User = Depends(require_knowledge_base_read)):
-    """读取单文件待构建图谱的分块数。"""
-    return await graph_build.get_file_graph_build_status(kb_id, file_id)
 
 
 @knowledge.post("/knowledge-bases/{kb_id}/graph-build/config")
@@ -284,35 +295,31 @@ async def configure_graph_build(
         raise HTTPException(status_code=500, detail=f"配置图谱构建失败: {e}")
 
 
+async def _library_graph_options(request: Request, data: dict | None = Body(default=None)) -> dict:
+    """构建、重置和修复都影响全库，拒绝将旧版文件请求扩大到全库。"""
+    options = data or {}
+    if "file_id" in options or request.query_params:
+        raise HTTPException(status_code=400, detail="此操作影响全库图谱，不接受文件范围或查询参数。")
+    return options
+
+
 @knowledge.post("/knowledge-bases/{kb_id}/graph-build/index")
 async def index_graph_build(
     kb_id: str,
-    data: dict | None = Body(default=None),
     current_user: User = Depends(require_knowledge_base_manage),
+    data: dict = Depends(_library_graph_options),
 ):
-    """提交图谱向量索引构建任务。"""
-    try:
-        if data is not None and "file_id" in data:
-            file_id = data["file_id"]
-            if not isinstance(file_id, str) or not file_id.strip():
-                raise ValueError("file_id 必须是非空字符串")
-            job = await graph_build.start_graph_build(kb_id, file_id=file_id)
-        else:
-            job = await graph_build.start_graph_build(kb_id)
-        return {"message": "图谱构建任务已提交", "status": "queued", "job_id": job.id}
-    except (HTTPException, DomainError):
-        raise
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error(f"提交图谱构建任务失败 {e}, {traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"提交图谱构建任务失败: {e}")
+    """提交全库构建任务，无需参数。"""
+    if data:
+        raise HTTPException(status_code=400, detail="构建全库图谱请提交空请求。")
+    job = await graph_build.start_graph_build(kb_id, operator_id=current_user.uid)
+    return {"message": "图谱构建任务已提交", "status": "queued", "job_id": job.id}
 
 
 @knowledge.post("/knowledge-bases/{kb_id}/graph-build/files/{file_id}/clear")
 async def clear_file_graph(kb_id: str, file_id: str, current_user: User = Depends(require_knowledge_base_manage)):
-    """登记单文件图谱撤销，后台任务拥有外部清理与最终结果。"""
-    job = await graph_build.clear_file_graph(kb_id, file_id)
+    """清除本文件的抽取结果并暂停图谱。"""
+    job = await graph_build.clear_file_graph(kb_id, file_id, operator_id=current_user.uid)
     return {"message": "清除图谱任务已提交", "status": "queued", "job_id": job.id}
 
 
@@ -337,16 +344,18 @@ async def get_graph_build_failed_chunks(
 @knowledge.post("/knowledge-bases/{kb_id}/graph-build/reset")
 async def reset_graph_build(
     kb_id: str,
-    data: dict | None = Body(default=None),
     current_user: User = Depends(require_knowledge_base_manage),
+    data: dict = Depends(_library_graph_options),
 ):
     """重置图谱构建状态，可选择性清空抽取结果或配置。"""
-    data = data or {}
+    if data.keys() - {"clear_extraction_result", "clear_config"} or not all(isinstance(value, bool) for value in data.values()):
+        raise HTTPException(status_code=400, detail="重置仅接受布尔参数 clear_extraction_result 和 clear_config。")
     try:
-        return await graph_build.reset_graph_build(
+        return await KnowledgeGraphService().reset(
             kb_id,
-            clear_extraction_result=bool(data.get("clear_extraction_result", True)),
-            clear_config=bool(data.get("clear_config", False)),
+            operator_id=current_user.uid,
+            clear_extraction_result=data.get("clear_extraction_result", True),
+            clear_config=data.get("clear_config", False),
         )
     except (HTTPException, DomainError):
         raise
@@ -360,14 +369,15 @@ async def reset_graph_build(
 @knowledge.post("/knowledge-bases/{kb_id}/graph-build/reconcile")
 async def reconcile_graph_build(
     kb_id: str,
-    data: dict | None = Body(default=None),
     current_user: User = Depends(require_knowledge_base_manage),
+    data: dict = Depends(_library_graph_options),
 ):
     """提交失败 Chunk 的向量索引修复任务。"""
-    data = data or {}
-    mode = data.get("mode") or "failed"
+    mode = data.get("mode", "failed")
+    if data.keys() - {"mode"} or not isinstance(mode, str):
+        raise HTTPException(status_code=400, detail="向量修复仅接受字符串参数 mode。")
     try:
-        job = await graph_build.reconcile_graph_build(kb_id, mode=mode)
+        job = await graph_build.reconcile_graph_build(kb_id, mode=mode, operator_id=current_user.uid)
         return {
             "message": "图谱向量索引修复任务已提交",
             "status": "queued",
@@ -405,6 +415,7 @@ async def list_documents(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(100, ge=1, le=500, description="每页数量"),
     recursive: bool = Query(False, description="是否跨目录筛选"),
+    include_stats: bool = Query(True, description="删除回执已包含最新统计时可跳过聚合"),
     sort_by: str | None = Query(None, description="排序字段：filename、content_amount、status、created_at"),
     sort_order: str | None = Query(None, description="排序方向：ascend 或 descend"),
     knowledge_base: KnowledgeBase = Depends(readable_knowledge_base),
@@ -419,6 +430,7 @@ async def list_documents(
             page=page,
             page_size=page_size,
             recursive=recursive,
+            include_stats=include_stats,
             sort_by=sort_by,
             sort_order=sort_order,
         )
@@ -689,23 +701,9 @@ async def get_document_content(kb_id: str, doc_id: str, knowledge_base: Knowledg
 
 
 @knowledge.delete("/knowledge-bases/{kb_id}/documents/batch")
-async def batch_delete_documents(kb_id: str, file_ids: list[str] = Body(...), current_user: User = Depends(require_knowledge_base_manage)):
-    """批量删除文档或文件夹"""
-    try:
-        return await administration.batch_delete_documents(kb_id, file_ids)
-    except documents.UnsupportedDocumentOperation as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-
-@knowledge.delete("/knowledge-bases/{kb_id}/documents/{doc_id}")
-async def delete_document(kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_manage)):
-    """删除文档或文件夹"""
-    try:
-        return await administration.delete_document(kb_id, doc_id)
-    except documents.UnsupportedDocumentOperation as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=f"删除文档失败: {error}") from error
+async def batch_delete_documents(kb_id: str, request: ConfirmedDeletion, current_user: User = Depends(require_knowledge_base_manage)):
+    """单删和批删共用同一份确认条件。"""
+    return await knowledge_directories.delete_confirmed(kb_id, [item.model_dump() for item in request.targets], current_user.uid)
 
 
 @knowledge.get("/knowledge-bases/{kb_id}/documents/{doc_id}/download")
@@ -732,11 +730,13 @@ async def get_kb_image(kb_id: str, object_path: str, current_user: User = Depend
     if not object_path.startswith("kb-images/") or ".." in object_path or "\\" in object_path:
         raise HTTPException(status_code=400, detail="非法的知识库图片路径")
 
+    if not await documents.is_published_image(kb_id, object_path):
+        raise HTTPException(status_code=404, detail="图片不存在")
     object_name = f"{kb_id}/{object_path}"
     minio_client = get_minio_client()
     try:
         minio_response = await minio_client.adownload_response(
-            bucket_name=MinIOClient.KB_BUCKETS["images"],
+            bucket_name=minio_client.KB_BUCKETS["images"],
             object_name=object_name,
         )
     except StorageError as error:
@@ -749,7 +749,7 @@ async def get_kb_image(kb_id: str, object_path: str, current_user: User = Depend
     return _minio_streaming_response(
         minio_response,
         media_type=content_type,
-        headers={"Cache-Control": "private, max-age=3600"},
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

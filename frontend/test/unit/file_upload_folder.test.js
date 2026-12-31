@@ -126,8 +126,7 @@ test('documentApi.addDocuments 能够将 source_paths 正确打包发送给知�
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const userStore = useUserStore()
-    userStore.userRole = 'admin'
-    userStore.token = 'test-token'
+    userStore.applySession({ role: 'admin', access_token: 'test-token' })
 
     const { documentApi } = await server.ssrLoadModule('/src/apis/knowledge_api.js')
 

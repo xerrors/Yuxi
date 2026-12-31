@@ -37,8 +37,11 @@ class CreateWorkspaceDirectoryRequest(BaseModel):
 
 
 class UpdateWorkspaceFileContentRequest(BaseModel):
+    """必须基于同一文件的完整预览保存，旧页面需重新打开文件。"""
+
     path: str
     content: str
+    expected_revision: str
 
 
 @workspace.get("/usage")
@@ -179,6 +182,7 @@ async def update_workspace_file(
     return await write_workspace_file_content(
         path=payload.path,
         content=payload.content,
+        expected_revision=payload.expected_revision,
         current_user=current_user,
     )
 

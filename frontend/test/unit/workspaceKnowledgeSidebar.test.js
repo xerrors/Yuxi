@@ -103,6 +103,23 @@ test('从设备页返回文件区时，导航期间撤销的知识库不能再�
   assert.equal(state.activeSourceKey.value, 'overview')
 })
 
+test('从设备页返回时重新登录，旧导航不再读取个人目录', async (t) => {
+  const { state, route, boundary } = await mountWorkspaceView(t)
+  route.query = { tab: 'devices' }
+  const navigation = Promise.withResolvers()
+  boundary.router.push = async ({ query }) => {
+    await navigation.promise
+    route.query = query
+  }
+  const read = t.mock.method(boundary, 'getWorkspaceTree')
+  const opening = state.returnToFiles(state.selectWorkspacePath, '/agents')
+  boundary.user.sessionRevision++
+  navigation.resolve()
+  await opening
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(state.activeSourceKey.value, 'overview')
+})
+
 test('切部门时保留个人文件预览，授权读取失败也不重建编辑器', async (t) => {
   const { state, boundary } = await mountWorkspaceView(t)
   await state.loadWorkspacePreview({ name: 'draft.md', path: '/draft.md' })
@@ -113,4 +130,25 @@ test('切部门时保留个人文件预览，授权读取失败也不重建编�
   assert.equal(state.knowledgeListStatus.value, 'error')
   assert.equal(state.previewFile.value, personal)
   assert.equal(state.selectedPreviewPath.value, '/draft.md')
+})
+
+test('重新登录清空个人文件和选择，旧目录回执不能恢复上个账号的内容', async (t) => {
+  const { state, boundary } = await mountWorkspaceView(t)
+  await state.selectWorkspacePath('/agents')
+  const entry = state.entries.value[0]
+  await state.loadWorkspacePreview(entry)
+  state.selectedPaths.value = [entry.path]
+  const old = Promise.withResolvers()
+  boundary.getWorkspaceTree = () => old.promise
+  const loading = state.loadWorkspaceEntries('/agents')
+
+  boundary.user.sessionRevision++
+  assert.equal(state.previewFile.value, null)
+  assert.deepEqual(state.selectedPaths.value, [])
+  assert.deepEqual(state.entries.value, [])
+  old.resolve({ entries: [entry] })
+  await loading
+  assert.deepEqual(state.entries.value, [])
+  assert.equal(state.activeSourceKey.value, 'overview')
+  assert.equal(state.loadingTree.value, false)
 })

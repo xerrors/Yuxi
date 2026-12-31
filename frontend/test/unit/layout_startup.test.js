@@ -71,8 +71,7 @@ async function mountLayout(t, discovery = async () => ({ capabilities: { feature
     const integration = view === 'integration'
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const user = useUserStore(pinia)
-    user.userRole = integration ? 'superadmin' : 'admin'
-    if (integration) user.token = 'test-session'
+    user.applySession({ role: integration ? 'superadmin' : 'admin', access_token: 'test-session' })
     const { useBackgroundJobsStore } = await server.ssrLoadModule('/src/modules/background-jobs/model/jobs.js')
     t.mock.method(useBackgroundJobsStore(pinia), 'loadJobs', async () => {})
     const { default: Page } = await server.ssrLoadModule(

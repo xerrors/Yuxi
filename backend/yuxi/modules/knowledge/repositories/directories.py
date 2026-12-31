@@ -24,10 +24,6 @@ class DirectoryRepository:
             raise ResourceNotFoundError("知识库不存在")
         return kb
 
-    async def lock_import(self, session: AsyncSession, operator_id: str, identity: str) -> None:
-        """跨知识库串行化同一操作者的导入身份。"""
-        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"knowledge-import:{operator_id}:{identity}"))))
-
     async def manifest_keys(self, session: AsyncSession, paths: list[str]) -> list[str]:
         """在写入前批量生成与名称索引同规则的清单键。"""
         return list(
@@ -134,39 +130,28 @@ class DirectoryRepository:
             raise InvalidInputError("扩展名过长，无法分配冲突后缀")
         return candidate
 
-    async def subtree(self, session: AsyncSession, kb_id: str, file_id: str) -> list[KnowledgeFile]:
-        """在持有树锁时锁定整个有效子树，删除期间不接受新后代。"""
-        tree = (
-            select(KnowledgeFile.file_id)
-            .where(
-                KnowledgeFile.kb_id == kb_id,
-                KnowledgeFile.file_id == file_id,
-                KnowledgeFile.deleted_at.is_(None),
-            )
-            .cte("directory_subtree", recursive=True)
+    @staticmethod
+    def subtree_ids(kb_id: str, folder_id: str):
+        """调用方持有目录树锁。用数据库子查询限定有效子树，不把所有文件加载到进程。"""
+        live = KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)
+        tree = select(KnowledgeFile.file_id).where(*live, KnowledgeFile.file_id == folder_id).cte("directory_subtree", recursive=True)
+        tree = tree.union(select(KnowledgeFile.file_id).where(*live, KnowledgeFile.parent_id == tree.c.file_id))
+        return select(tree.c.file_id)
+
+    @staticmethod
+    async def lock_targets(session: AsyncSession, kb_id: str, file_ids: list[str]) -> dict[str, dict]:
+        """锁定本库有效节点，按文件 ID 返回删除确认所需的字段。"""
+        rows = await session.execute(
+            select(KnowledgeFile.file_id, KnowledgeFile.filename, KnowledgeFile.parent_id, KnowledgeFile.is_folder)
+            .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id.in_(file_ids), KnowledgeFile.deleted_at.is_(None))
+            .order_by(KnowledgeFile.file_id)
+            .with_for_update()
         )
-        tree = tree.union_all(
-            select(KnowledgeFile.file_id).where(
-                KnowledgeFile.kb_id == kb_id,
-                KnowledgeFile.parent_id == tree.c.file_id,
-                KnowledgeFile.deleted_at.is_(None),
-            )
-        )
-        return list(
-            (
-                await session.scalars(
-                    select(KnowledgeFile)
-                    .where(
-                        KnowledgeFile.file_id.in_(select(tree.c.file_id)),
-                    )
-                    .order_by(KnowledgeFile.file_id)
-                    .with_for_update()
-                )
-            ).all()
-        )
+        return {row["file_id"]: dict(row) for row in rows.mappings()}
 
     async def import_response(self, session: AsyncSession, operator_id: str, import_id: str, fingerprint: str) -> dict | None:
-        """重放已提交的同一请求，文件删除后仍保留回执。"""
+        """预检和登记先锁同一导入标识，避免读到作业却错过它的回执。"""
+        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"knowledge-import:{operator_id}:{import_id}"))))
         receipt = await session.scalar(
             select(KnowledgeImport).where(
                 KnowledgeImport.operator_id == operator_id,

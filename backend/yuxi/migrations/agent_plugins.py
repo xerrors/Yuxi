@@ -15,9 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.infrastructure.filesystem import open_regular_file_fd
 from yuxi.infrastructure.postgres.manager import PostgresManager
 from yuxi.infrastructure.postgres.models import load_models
-from yuxi.infrastructure.postgres.schema import get_schema_versions, require_workspace_schema
+from yuxi.infrastructure.postgres.schema import get_schema_versions, require_current_layout
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.migrations.business_v3 import upgrade_business_schema
+from yuxi.migrations.dispatch_and_cleanup import TARGET as TARGET_SCHEMA_VERSIONS
+from yuxi.migrations.dispatch_and_cleanup import install_delivery_tables
 from yuxi.migrations.schema import schema_migration_lock
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES
 from yuxi.modules.extensions.plugins.base import YuxiPlugin
@@ -39,7 +41,6 @@ from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.paths import user_workspace_dir
 
 SOURCE_SCHEMA_VERSIONS = {"business": 2, "knowledge": 2}
-TARGET_SCHEMA_VERSIONS = {"business": 3, "knowledge": 2}
 DEPENDENCY_FIELDS = ("tool_dependencies", "mcp_dependencies", "skill_dependencies")
 BUILTIN_DEPENDENT_SKILLS = {"image-gen", "deep-research", "knowledge-base"}
 
@@ -70,7 +71,8 @@ async def apply_plugin_migration(manager: PostgresManager, source: Path) -> None
     async with schema_migration_lock(manager):
         versions = await get_schema_versions(manager)
         if versions == TARGET_SCHEMA_VERSIONS:
-            await require_workspace_schema(manager)
+            async with manager.async_engine.connect() as conn:
+                await require_current_layout(conn)
             return
         _require_source_schema(versions)
         reviewed = json.loads((source / "plan.json").read_text(encoding="utf-8"))
@@ -128,10 +130,7 @@ async def apply_plugin_migration(manager: PostgresManager, source: Path) -> None
                     {"ids": list(current["legacy_builtin_mcps"].values())},
                 )
                 await upgrade_business_schema(conn)
-                await conn.execute(
-                    text("UPDATE yuxi_schema_migrations SET version=:version, applied_at=CURRENT_TIMESTAMP WHERE domain='business'"),
-                    {"version": TARGET_SCHEMA_VERSIONS["business"]},
-                )
+                await install_delivery_tables(conn)
                 # 提交响应可能丢失；进入提交阶段后保留新包，避免删除数据库已经引用的文件。
                 commit_started = True
         finally:

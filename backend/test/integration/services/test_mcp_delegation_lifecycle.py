@@ -375,11 +375,12 @@ async def test_mcp_document_pages_use_current_permission_and_bounded_wire_payloa
     from yuxi.infrastructure.minio import get_minio_client
     from yuxi.infrastructure.minio.client import MinIOClient
     from yuxi.modules.knowledge.mcp.auth import create_knowledge_token
-    from yuxi.modules.knowledge.models import KnowledgeFile
+    from yuxi.modules.knowledge.models import KnowledgeChunk, KnowledgeFile
 
     context = isolated_mcp
     async with context.engine.begin() as connection:
         await connection.run_sync(KnowledgeFile.__table__.create)
+        await connection.run_sync(KnowledgeChunk.__table__.create)
     lines = [f"line-{index} " + "多字节正文" * 500 for index in range(8)]
     store = get_minio_client()
     bucket = MinIOClient.KB_BUCKETS["parsed"]

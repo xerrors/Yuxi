@@ -20,7 +20,7 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
   const chatContentContainerRef = ref(null)
   const panelWrapperRef = ref(null)
   const filePreviews = useFilePreviewSession(threadId)
-  const accountVersion = ref(0)
+  const accountVersion = computed(() => user.sessionRevision)
   const filesystemRefreshVersions = shallowRef(new Map())
   const agentPanelSections = ref([START_SECTION])
   const agentPanelActiveSectionKey = ref(START_SECTION.key)
@@ -122,8 +122,7 @@ export function useSessionPanel({ threadId, statePanelOpen, containerWidth }) {
     restorePanelSelection()
     resetDrag()
   }
-  watch([threadId, () => user.token], ([, token], [, previousToken]) => {
-    if (token !== previousToken) accountVersion.value += 1
+  watch([threadId, accountVersion], () => {
     // 文件资源层已释放预览缓存，停靠层同步撤掉同一视图的标签与选中态。
     hideFilePanel()
     statePanelOpen.value = false

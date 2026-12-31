@@ -181,6 +181,7 @@
               该对话已归档，只能查看历史记录，不能继续发送消息。
             </p>
             <AgentInputArea
+              :key="userStore.sessionRevision"
               ref="agentInputAreaRef"
               v-model="userInput"
               :is-loading="shouldShowStopButton"
@@ -243,6 +244,7 @@
         </div>
 
         <AttachmentTmpUploadModal
+          :key="userStore.sessionRevision"
           v-model:open="attachmentUploadModalOpen"
           :initial-files="attachmentInitialFiles"
           :initial-files-key="attachmentInitialFilesKey"
@@ -273,12 +275,8 @@ import { useConfigStore } from '@/modules/settings'
 import { handleChatError, handleValidationError } from '@/shared/lib/errorHandler'
 import { createSingleFlight } from '@/shared/lib/singleFlight'
 import { useSessionAgentAvailability } from '../model/sessionAgentAvailability'
-import {
-  DRAFT_THREAD_ID,
-  threadDraftStore,
-  createThreadDraftSession,
-  entryDraftHandoff
-} from '../model/thread_draft'
+import { createThreadDraftStore, createThreadDraftSession } from '../model/thread_draft'
+import { useChatUIStore } from '../model/chatUI'
 import { useChatThreadsStore } from '../model/chatThreads'
 import { IDLE_QUEUE_SNAPSHOT } from '../model/useAgentThreadState'
 import { createSessionInput, createInputRequestId } from '../model/sessionInput'
@@ -335,6 +333,7 @@ const showStartScreen = computed(
 )
 const workspaceActive = computed(() => props.active && userStore.isLoggedIn)
 const isLoadingMessages = computed(() => Boolean(currentThreadState.value?.readingLoading))
+const chatUI = useChatUIStore()
 const sessionRuntime = useSessionRuntimeStore()
 const {
   getThreadState,
@@ -353,9 +352,15 @@ const { threadMessages, pendingSends } = storeToRefs(sessionRuntime)
 const currentThreadState = computed(() => peekThreadState(currentChatId.value))
 const currentThread = computed(() => currentThreadState.value?.detail || null)
 
-const threadDraftSession = createThreadDraftSession(threadDraftStore, currentChatId.value)
-const userInput = ref(threadDraftStore.read(currentChatId.value || DRAFT_THREAD_ID))
-watch(userInput, (text) => threadDraftSession.saveInput(text))
+const userInput = ref('')
+let threadDraftSession
+/** 每次登录都使用新的内存草稿，保留该账号上次编辑的文字。 */
+userStore.onAccountChange((userId) => {
+  const drafts = createThreadDraftStore(userId)
+  threadDraftSession = createThreadDraftSession(drafts, currentChatId.value)
+  userInput.value = threadDraftSession.text
+})
+watch(userInput, (text) => threadDraftSession.saveInput(text), { flush: 'sync' })
 const agentInputAreaRef = ref(null)
 
 /** 保留用户已输入内容，追加首页移交的草稿。 */
@@ -376,10 +381,10 @@ function handleWidgetAction(action) {
 }
 
 watch(
-  [workspaceActive, () => props.isNewSession, currentChatId],
-  ([active, isNewSession, threadId]) => {
-    if (!active || !isNewSession || threadId) return
-    const text = entryDraftHandoff.take()
+  [workspaceActive, () => props.isNewSession, currentChatId, () => userStore.userId],
+  ([active, isNewSession, threadId, userId]) => {
+    if (!active || !isNewSession || threadId || !userId) return
+    const text = chatUI.takeEntryDraft()
     if (text) appendEntryDraft(text)
   },
   { immediate: true, flush: 'post' }
@@ -744,6 +749,7 @@ const handleArtifactSaved = async () => {
 const createActiveThread = async (text) => {
   if (currentChatId.value) return currentChatId.value
   if (!props.isNewSession) return null
+  const session = userStore.loginSession
   const selectedAgent = currentAgentId.value
   const selectedProject = selectedProjectId.value
   const startingThreadId = currentChatId.value
@@ -763,23 +769,23 @@ const createActiveThread = async (text) => {
     threadCreationRequest.value = request
   }
   const finishCreation = chatThreadsStore.beginThreadCreation()
-  try {
-    const projectId = selectedProject === AUTO_PROJECT_ID ? '' : selectedProject
-    const { thread, accepted } = await createThreadForContext({
-      context: creationContext,
-      getCurrentContext: () => ({
-        agentId: currentAgentId.value,
-        projectId: selectedProjectId.value,
-        threadId: currentChatId.value
-      }),
-      requestId: request.id,
-      create: (stableRequestId) =>
-        chatThreadsStore.createThread(selectedAgent, null, request.metadata, {
-          requestId: stableRequestId,
-          projectId: projectId || undefined,
-          workdirNamingText: request.workdirNamingText
-        })
-    })
+  const projectId = selectedProject === AUTO_PROJECT_ID ? '' : selectedProject
+  const create = () => createThreadForContext({
+    context: creationContext,
+    getCurrentContext: () => ({
+      agentId: currentAgentId.value,
+      projectId: selectedProjectId.value,
+      threadId: currentChatId.value
+    }),
+    requestId: request.id,
+    create: (stableRequestId) =>
+      chatThreadsStore.createThread(selectedAgent, null, request.metadata, {
+        requestId: stableRequestId,
+        projectId: projectId || undefined,
+        workdirNamingText: request.workdirNamingText
+      })
+  })
+  const activate = async ({ thread, accepted }) => {
     if (!thread) throw new Error('创建对话失败')
     if (!accepted) throw new Error('新对话上下文已变化，请重新发送或添加附件')
 
@@ -794,16 +800,35 @@ const createActiveThread = async (text) => {
     currentChatId.value = thread.id
     await refreshSessionAgent(thread.id, selectedAgent)
     return thread.id
-  } catch (error) {
+  }
+  const reject = (error) => {
     if (error.status >= 400 && error.status < 500 && error.status !== 429)
       threadCreationRequest.value = null
     throw error
-  } finally {
-    finishCreation()
   }
+  return session.run(create, activate, reject).finally(finishCreation)
 }
 
-const ensureActiveThread = createSingleFlight(createActiveThread)
+// 新建操作排到下一次微任务才执行，排队期间可能已经切换账号。
+const ensureActiveThread = createSingleFlight((create) => create())
+
+// 保活页面也要立即放下旧账号的输入、图片、附件和创建请求。
+userStore.onSessionChange(() => {
+  ensureActiveThread.reset()
+  threadCreationRequest.value = null
+  selectedProjectId.value = AUTO_PROJECT_ID
+  for (const key of Object.keys(selectedModelByThread)) delete selectedModelByThread[key]
+  threadAttachmentsMap.value = {}
+  draftFilesByThread.value = {}
+  attachmentUploadModalOpen.value = false
+  attachmentUploadThreadKey.value = null
+  attachmentInitialFiles.value = []
+  cancellingInputIds.clear()
+  promotingInputIds.clear()
+  pendingActionFocusTurnId.value = null
+  clearTimeout(sendCooldownTimer)
+  sendCooldownActive.value = false
+})
 
 const handleAttachmentUpload = async (files = []) => {
   if (
@@ -829,19 +854,21 @@ const handleAttachmentUpload = async (files = []) => {
 
 const handleTmpAttachmentsAdded = (files) => {
   const key = attachmentUploadThreadKey.value
+  if (!key) return
   draftFilesByThread.value[key] = [...(draftFilesByThread.value[key] || []), ...files]
 }
 
-const handleAttachmentRemove = async (file) => {
+const handleAttachmentRemove = (file) => {
   const key = currentChatId.value || DRAFT_MODEL_KEY
-  try {
-    await threadApi.deleteDraftFile(file.id)
-    draftFilesByThread.value[key] = (draftFilesByThread.value[key] || []).filter(
-      (item) => item.id !== file.id
-    )
-  } catch (error) {
-    handleChatError(error, 'delete')
-  }
+  return userStore.loginSession.run(
+    () => threadApi.deleteDraftFile(file.id),
+    () => {
+      draftFilesByThread.value[key] = (draftFilesByThread.value[key] || []).filter(
+        (item) => item.id !== file.id
+      )
+    },
+    (error) => handleChatError(error, 'delete')
+  )
 }
 
 provide('sessionAgentConfigurableItems', configurableItems)
@@ -881,48 +908,57 @@ async function initializeThreadInput({ threadId }) {
   }
 }
 
-const handlePromoteQueuedInput = async (inputId) => {
+/** 同一条输入的重复点击共用等待状态，重新登录后允许用户操作恢复的队列。 */
+const runQueueAction = (pending, inputId, request, onAccepted) => {
+  if (!inputId || pending.has(inputId)) return
+  const session = userStore.loginSession
+  pending.add(inputId)
+  return session.run(request, (accepted) => {
+    if (accepted) return onAccepted(session)
+  }).finally(session.guard(() => pending.delete(inputId)))
+}
+
+const handlePromoteQueuedInput = (inputId) => {
   const threadId = currentChatId.value
   const input = visibleQueuedInputs.value.find((item) => item.input_id === inputId)
-  if (!canPromoteQueuedInput(input) || promotingInputIds.has(inputId) || cancellingInputIds.has(inputId)) return
-  promotingInputIds.add(inputId)
-  try {
-    if (await promoteInput(threadId, inputId, handleExecutionError)) message.success('已转为引导')
-  } finally {
-    promotingInputIds.delete(inputId)
-  }
+  if (!canPromoteQueuedInput(input) || cancellingInputIds.has(inputId)) return
+  return runQueueAction(
+    promotingInputIds, inputId,
+    () => promoteInput(threadId, inputId, handleExecutionError),
+    () => { message.success('已转为引导') }
+  )
 }
 
-const handleCancelQueuedInput = async (inputId) => {
+const handleCancelQueuedInput = (inputId) => {
   const threadId = currentChatId.value
-  if (!threadId || !inputId || cancellingInputIds.has(inputId)) return
-
-  cancellingInputIds.add(inputId)
-  const cancelled = await cancelInput(threadId, inputId)
-  cancellingInputIds.delete(inputId)
-  if (cancelled) {
-    await resumeQueuedInputs(threadId)
-    message.success('已取消排队输入')
-  }
+  if (!threadId) return
+  return runQueueAction(
+    cancellingInputIds, inputId,
+    () => cancelInput(threadId, inputId),
+    (session) => session.run(
+      () => resumeQueuedInputs(threadId),
+      () => { message.success('已取消排队输入') }
+    )
+  )
 }
 
-const handleContinueQueue = async () => {
+const handleContinueQueue = () => {
   if (!agentExecutionAvailable.value) return
   const threadId = currentChatId.value
   if (!threadId || currentThreadState.value?.continueQueueInFlight) return
-
-  if (await continueQueue(threadId, handleExecutionError)) {
-    message.success('队列已继续')
-  }
+  return userStore.loginSession.run(
+    () => continueQueue(threadId, handleExecutionError),
+    (accepted) => { if (accepted) message.success('队列已继续') }
+  )
 }
 
 watch(
-  [workspaceActive, accessIdentity],
-  async ([active, account], [wasActive, previous], onCleanup) => {
+  [workspaceActive, () => userStore.loginSession, accessIdentity],
+  async ([active, session], [wasActive, previous], onCleanup) => {
     if (!active) return agentInputAreaRef.value?.closeOptions()
     if (!currentThread.value) return
     if (!wasActive) return markViewed(currentChatId.value)
-    if (!props.pageVisible || account.token !== previous.token) return
+    if (!props.pageVisible || session !== previous) return
 
     // 新目录可能已加载当前智能体，发送权限仍需与工作目录一起复核。
     const context = inputContext.value
@@ -1021,6 +1057,7 @@ const handleSendMessage = async ({
   fromWidget = false,
   onWidgetAccepted
 } = {}) => {
+  if (!userStore.isLoggedIn) return false
   const original = pendingSends.value[currentChatId.value]
   if ((original && !retry) || (retry && !original)) return false
   const text = original?.text ?? submittedText ?? userInput.value.trim()
@@ -1035,7 +1072,7 @@ const handleSendMessage = async ({
   )
     return false
   startSendCooldown()
-  let threadId = currentChatId.value
+  const threadId = currentChatId.value
   const createdFromDraft = !threadId
   const draft = {
     text,
@@ -1051,23 +1088,28 @@ const handleSendMessage = async ({
     toolApprovalMode: currentToolApprovalMode.value,
     mode
   }
-  if (!threadId) {
-    const consumeDraft = !fromWidget && userInput.value.trim() === text
-    if (consumeDraft) userInput.value = ''
-    try {
-      threadId = await ensureActiveThread(draft.text)
-      if (!threadId) throw new Error('创建对话未返回线程')
-    } catch (error) {
+  if (threadId) return sessionInput.send(threadId, draft, { retry })
+
+  const session = userStore.loginSession
+  const consumeDraft = !fromWidget && userInput.value.trim() === text
+  if (consumeDraft) userInput.value = ''
+  const create = session.guard(() => createActiveThread(draft.text))
+  const submitted = await session.run(
+    () => ensureActiveThread(create),
+    (createdId) => {
+      if (!createdId) throw new Error('创建对话未返回线程')
+      promoteDraftSelection(selectedModelByThread, createdId)
+      return sessionInput.send(createdId, draft, { retry })
+    },
+    (error) => {
       if (consumeDraft) {
         userInput.value = [draft.text, userInput.value].filter(Boolean).join('\n')
         agentInputAreaRef.value?.restoreImages?.(draft.images)
       }
       message.error(resolveApiErrorMessage(error, '创建对话失败，请重试'))
-      return
     }
-    promoteDraftSelection(selectedModelByThread, threadId)
-  }
-  return sessionInput.send(threadId, draft, { retry })
+  )
+  return submitted ?? false
 }
 
 const handleAlternativeSend = () => {
@@ -1089,20 +1131,22 @@ const handleContextCompression = async () => {
   )
     return
 
+  const isCurrent = () => sessionRuntime.isCurrentThreadState(threadId, threadState)
   threadState.contextCompressing = true
   try {
     const response = await agentApi.compressThreadContext(threadId)
+    if (!isCurrent()) return
     await fetchAgentState(threadId)
+    if (!isCurrent()) return
     if (response?.status === 'completed') message.success('上下文压缩完成')
     else message.info('当前没有足够的历史消息可压缩')
   } catch (error) {
-    if (sessionRuntime.isCurrentThreadState(threadId, threadState)) {
+    if (isCurrent()) {
       handleExecutionError(threadId, error)
       handleChatError(error, 'compress_context')
     }
   } finally {
-    if (sessionRuntime.isCurrentThreadState(threadId, threadState))
-      threadState.contextCompressing = false
+    if (isCurrent()) threadState.contextCompressing = false
   }
 }
 
@@ -1111,13 +1155,11 @@ const handleSendOrStop = async (payload) => {
   const threadId = currentChatId.value
   if (shouldStopInsteadOfSend(hasDraftContent.value || Boolean(payload?.images?.length))) {
     if (stopBlocked.value) return
-    try {
-      if (!(await requestTurnCancellation(threadId))) return
-      message.info('已发送取消请求')
-    } catch (error) {
-      handleChatError(error, 'stop')
-    }
-    return
+    return userStore.loginSession.run(
+      () => requestTurnCancellation(threadId),
+      (accepted) => { if (accepted) message.info('已发送取消请求') },
+      (error) => handleChatError(error, 'stop')
+    )
   }
   await handleSendMessage({
     ...payload,

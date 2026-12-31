@@ -41,7 +41,7 @@ export async function mountThreadTimeline(t, loadOlderHistory = async () => {}, 
   )
   const runtime = useSessionRuntimeStore()
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
-  useUserStore().token = 'test-reader'
+  useUserStore().applySession({ access_token: 'test-reader' })
   t.mock.method(runtime, 'loadThread', async () => false)
   t.mock.method(runtime, 'loadOlderHistory', loadOlderHistory)
   for (const [name, replacement] of Object.entries(options.runtime || {}))

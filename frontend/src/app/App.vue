@@ -5,11 +5,18 @@ import { setLucideProps } from '@lucide/vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { useThemeStore } from '@/shared/model/theme'
 import { renderEmpty } from '@/shared/ui/AntEmpty'
+import { observeBrowserLogin, useUserStore } from '@/modules/identity'
 
 // 迁移后的行内图标沿用文字字号，显式 size 与组件样式仍可覆盖。
 setLucideProps({ size: '1em' })
 const themeStore = useThemeStore()
+const userStore = useUserStore()
 const router = useRouter()
+observeBrowserLogin(userStore, () => {
+  if (router.currentRoute.value.matched.some(record => record.meta?.requiresAuth)) {
+    void router.replace('/login')
+  }
+})
 const failedRoute = ref(null)
 const loadingTooLong = ref(false)
 let latestNavigation = null

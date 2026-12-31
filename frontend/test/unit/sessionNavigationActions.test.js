@@ -29,7 +29,7 @@ async function setup(t, activeRouter) {
   const { useProjectsStore } = await server.ssrLoadModule('/src/modules/projects/model/projects.js')
   const { projectApi } = await server.ssrLoadModule('/src/apis/project_api.js')
   const userStore = useUserStore(pinia), chatThreadsStore = useChatThreadsStore(pinia), projectsStore = useProjectsStore(pinia)
-  userStore.userId = 'a'
+  userStore.applySession({ user_id: 'a', access_token: 'test-session' })
   const route = reactive({ params: { thread_id: 'shared' } })
   const router = activeRouter || { push() {}, replace() {} }
   const { default: component } = await server.ssrLoadModule('/src/modules/session/ui/SessionNavigation.vue')
@@ -51,7 +51,7 @@ test('旧账号归档响应不能将新账号的同名线程导航到空白页',
   t.mock.method(h.chatThreadsStore, 'archiveThread', () => new Promise(resolve => { finish = resolve }))
   t.mock.method(h.router, 'replace', () => { navigations++ })
   const pending = h.state.handleArchiveChat('shared')
-  h.userStore.userId = 'b'
+  h.userStore.applySession({ user_id: 'b', access_token: 'test-session' })
   finish()
   await pending
   assert.equal(navigations, 0)
@@ -64,7 +64,7 @@ test('旧账号重命名响应不能改写新账号项目或解除其等待状�
   t.mock.method(h.projectApi, 'renameProject', () => new Promise(resolve => { finish = resolve }))
   t.mock.method(h.projectsStore, 'replaceProject', () => { replacements++ })
   const pending = h.state.handleRenameProject({ projectId: 'a-project', name: '新名称' })
-  h.userStore.userId = 'b'
+  h.userStore.applySession({ user_id: 'b', access_token: 'test-session' })
   h.state.projectPendingId.value = 'b-project'
   finish({ id: 'a-project' })
   await pending
@@ -72,22 +72,41 @@ test('旧账号重命名响应不能改写新账号项目或解除其等待状�
   assert.equal(h.state.projectPendingId.value, 'b-project')
 })
 
+test('同一账号重登后旧项目操作失败，不能通知当前用户或解除新操作的等待状态', async (t) => {
+  const h = await setup(t)
+  const response = Promise.withResolvers()
+  const notify = t.mock.method(message, 'error', () => {})
+  t.mock.method(h.projectApi, 'renameProject', () => response.promise)
+  const login = () => h.userStore.applySession({ user_id: 'a', access_token: 'same', role: 'user' })
+  login()
+  const pending = h.state.handleRenameProject({ projectId: 'project', name: '旧标题' })
+  login()
+  h.state.projectPendingId.value = 'new-request'
+  response.reject(new Error('上一次保存失败'))
+  await pending
+  assert.equal(notify.mock.callCount(), 0)
+  assert.equal(h.state.projectPendingId.value, 'new-request')
+})
+
 test('删除项目排队期间切账号不能以新身份请求或解除新操作的等待状态', async (t) => {
-  let queuedOperation, finishQueue, deletes = 0
+  let deletes = 0
   const h = await setup(t)
   t.mock.method(message, 'success', () => assert.fail('过期动作不应通知新账号成功'))
   t.mock.method(h.projectApi, 'deleteProject', async () => { deletes++ })
-  t.mock.method(h.chatThreadsStore, 'withThreadListUpdate', operation => {
-    queuedOperation = operation
-    return new Promise(resolve => { finishQueue = resolve })
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const ahead = h.chatThreadsStore.withThreadListUpdate(() => {
+    started.resolve()
+    return gate.promise
   })
+  await started.promise
   t.mock.method(h.chatThreadsStore, 'removeThreadsByProject', () => assert.fail('过期动作不能清理当前账号线程'))
   t.mock.method(h.projectsStore, 'removeProject', () => assert.fail('过期动作不能清理当前账号项目'))
   const pending = h.state.handleDeleteProject('a-project')
-  h.userStore.userId = 'b'
+  h.userStore.applySession({ user_id: 'b', access_token: 'test-session' })
   h.state.projectPendingId.value = 'b-project'
-  finishQueue(await queuedOperation())
-  await pending
+  gate.resolve()
+  await Promise.all([ahead, pending])
   assert.equal(deletes, 0)
   assert.equal(h.state.projectPendingId.value, 'b-project')
 })
@@ -142,7 +161,7 @@ test('项目删除响应晚于账号切换时不能清除新账号线程或等�
   t.mock.method(h.chatThreadsStore, 'removeThreadsByProject', () => assert.fail('旧响应不能清理新账号线程'))
   t.mock.method(h.projectsStore, 'removeProject', () => assert.fail('旧响应不能清理新账号项目'))
   const pending = h.state.handleDeleteProject('a-project')
-  h.userStore.userId = 'b'
+  h.userStore.applySession({ user_id: 'b', access_token: 'test-session' })
   h.state.projectPendingId.value = 'b-project'
   finish()
   await pending

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 
 import { createPinia, disposePinia } from 'pinia'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
-import { Modal, message } from 'ant-design-vue'
+import { message } from 'ant-design-vue'
 
 let server, documentApi, knowledgeBaseApi, backgroundJobsApi
 let useKnowledgeBaseStore, useBackgroundJobsStore, useUserStore
 before(async () => {
-  globalThis.localStorage = { getItem: () => null, removeItem() {} }
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   server = await createTestServer({ server: { middlewareMode: true }, appType: 'custom' })
   ;({ documentApi, knowledgeBaseApi } = await server.ssrLoadModule('/src/apis/knowledge_api.js'))
   ;({ backgroundJobsApi } = await server.ssrLoadModule('/src/apis/background_jobs.js'))
@@ -52,7 +53,7 @@ function holdRequest(t, api, method) {
 test('知识库目录共用首读，写入后刷新和身份切换不复用旧请求', async (t) => {
   const store = setup(t)
   const user = useUserStore()
-  user.userRole = 'admin'
+  user.applySession({ access_token: 'test-session', role: 'admin' })
   const reads = []
   t.mock.method(knowledgeBaseApi, 'getKnowledgeBases', () => {
     const read = Promise.withResolvers()
@@ -75,14 +76,14 @@ test('知识库目录共用首读，写入后刷新和身份切换不复用旧�
   assert.deepEqual(store.knowledgeBases, [{ kb_id: 'new' }])
 
   const previous = store.loadKnowledgeBases()
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   assert.deepEqual(store.knowledgeBases, [])
   const current = store.loadKnowledgeBases()
   reads[2].resolve({ knowledge_bases: [{ kb_id: 'old' }] })
   await previous
   assert.equal(store.state.listLoading, true)
   assert.deepEqual(store.knowledgeBases, [])
-  user.userRole = 'user'
+  await refreshProfile(server, user, { role: 'user' })
   const accessible = holdRequest(t, knowledgeBaseApi, 'getAccessibleKnowledgeBases')
   const personal = store.loadKnowledgeBases()
   accessible.respond({ knowledge_bases: [{ kb_id: 'shared' }] })
@@ -96,8 +97,7 @@ test('知识库目录共用首读，写入后刷新和身份切换不复用旧�
 test('普通用户的导航和对话共用在途目录请求，切部门和后续重查各自读取', async (t) => {
   const store = setup(t)
   const user = useUserStore()
-  user.token = 'test-session'
-  user.userRole = 'user'
+  user.applySession({ access_token: 'test-session', role: 'user' })
   const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
   const { agentApi, toolApi } = await server.ssrLoadModule('/src/apis/index.js')
   const agents = useAgentStore()
@@ -114,7 +114,7 @@ test('普通用户的导航和对话共用在途目录请求，切部门和后�
   const old = store.loadKnowledgeBases()
   await agents.initialize()
   assert.equal(reads.length, 1)
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   const current = store.loadKnowledgeBases()
   await agents.initialize()
   assert.equal(reads.length, 2)
@@ -237,6 +237,45 @@ test('从二级目录点击全部文件会清空 parent_id 并返回根目录', 
   assert.deepEqual(warnings, [])
 })
 
+test('相邻目录请求乱序返回，面包屑和文件列表只保留最后打开的目录', async (t) => {
+  const store = setup(t)
+  store.kbId = 'test'
+  const older = holdRequest(t, documentApi, 'listDocuments')
+  const first = store.enterFolder({ file_id: 'left', parent_id: null, filename: '左', is_folder: true })
+  older.mock.mockImplementation(async () => ({
+    items: [{ file_id: 'newer', parent_id: 'right', filename: '同名.md' }]
+  }))
+  await store.enterFolder({ file_id: 'right', parent_id: null, filename: '右', is_folder: true })
+  older.respond({ items: [{ file_id: 'older', parent_id: 'left', filename: '同名.md' }] })
+  await first
+  assert.deepEqual(store.folderBreadcrumbs.map(item => item.file_id), [null, 'right'])
+  assert.equal(store.fileBrowser.parentId, 'right')
+  assert.deepEqual(store.documentFiles.map(item => item.file_id), ['newer'])
+})
+
+test('同一目录刷新失败会作废确认，恢复后也不能沿用旧确认', async (t) => {
+  const store = setup(t)
+  store.kbId = 'test'
+  const file = { file_id: 'doc', parent_id: null, filename: '同名.md', status: 'indexed' }
+  const list = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [file] }))
+  const remove = t.mock.method(documentApi, 'deleteSelection', async () => ({ deleted_count: 1 }))
+  t.mock.method(console, 'error', () => {})
+  await store.loadDocumentFiles()
+  store.selectedRowKeys = [file.file_id]
+  store.requestBatchDeletion()
+  const confirmation = store.pendingDeletion
+  assert.ok(confirmation)
+  list.mock.mockImplementationOnce(async () => { throw new Error('offline') })
+  await store.loadDocumentFiles({ isBackground: true })
+  assert.ok(store.fileBrowser.error)
+  assert.deepEqual(store.selectedRowKeys, [])
+  store.requestFileDeletion(file)
+  assert.equal(store.pendingDeletion, null)
+  await store.loadDocumentFiles()
+  await store.submitDeletion(confirmation)
+  assert.equal(remove.mock.callCount(), 0)
+})
+
 test('知识库提交跨账号返回时，不把旧入队任务登记给新账号', async (t) => {
   const knowledgeBase = setup(t)
   const refresh = mockRefreshClock(t)
@@ -264,13 +303,11 @@ test('知识库提交跨账号返回时，不把旧入队任务登记给新账�
   ]) {
     await t.test(action, async () => {
       knowledgeBase.kbId = 'test-kb'
-      user.token = `old-${action}`
-      user.userRole = 'admin'
+      user.applySession({ access_token: `old-${action}`, role: 'admin' })
       const request = holdRequest(t, documentApi, apiMethod)
       const pending = knowledgeBase[action](...args)
       user.logout()
-      user.token = `new-${action}`
-      user.userRole = 'admin'
+      user.applySession({ access_token: `new-${action}`, role: 'admin' })
       request.respond({ status: 'queued', job_id: 'old-job' })
       await refresh()
       assert.equal(await pending, true)
@@ -293,8 +330,7 @@ test('自动入库中间状态停止轮询后，作业终态仍回读正确文�
   const refresh = mockRefreshClock(t)
   const user = useUserStore(),
     jobs = useBackgroundJobsStore()
-  user.token = 'file-session'
-  user.userRole = 'admin'
+  user.applySession({ access_token: 'file-session', role: 'admin' })
   store.kbId = 'auto-kb'
   let status = 'parsed',
     jobStatus = 'running'
@@ -342,7 +378,7 @@ test('切库或切账号后，旧文件与统计响应不能覆盖新页面', as
   for (const change of ['knowledge-base', 'account']) {
     await t.test(change, async (t) => {
       store.kbId = 'old-kb'
-      user.token = 'old-account'
+      user.applySession({ access_token: 'old-account' })
       const info = holdRequest(t, knowledgeBaseApi, 'getKnowledgeBaseInfo')
       const files = holdRequest(t, documentApi, 'listDocuments')
       const pending = Promise.all([
@@ -350,7 +386,7 @@ test('切库或切账号后，旧文件与统计响应不能覆盖新页面', as
         store.loadDocumentFiles()
       ])
       if (change === 'knowledge-base') store.kbId = 'new-kb'
-      else user.token = 'new-account'
+      else user.applySession({ access_token: 'new-account' })
       store.knowledgeBase = { kb_id: 'current', stats: { token_count: 99 } }
       store.documentFiles = [{ file_id: 'current' }]
       info.respond({ kb_id: 'old-kb', stats: { token_count: 1 } })
@@ -424,7 +460,7 @@ test('重新打开同库失败或切换部门时清除旧管理权限、文件�
   const late = Promise.withResolvers()
   read.mock.mockImplementationOnce(() => late.promise)
   const refresh = store.getKnowledgeBaseInfo(undefined, true)
-  user.departmentId = 'new-department'
+  await refreshProfile(server, user, { department_id: 'new-department' })
   late.resolve(detail)
   await refresh
   assert.equal(store.knowledgeBase.can_manage, undefined)
@@ -467,39 +503,198 @@ test('前一库的入库延时刷新不能顶掉正在打开的知识库，旧�
   assert.equal(store.state.chunkLoading, false)
 })
 
-test('批量删除只处理确认时的知识库，切换后不发送下一批也不清空新选择', async (t) => {
+test('批量删除只处理确认时的知识库，切换后不清空新选择', async (t) => {
   const store = setup(t)
-  const confirm = t.mock.method(Modal, 'confirm', () => {})
   for (const key of ['loading', 'destroy', 'success']) t.mock.method(message, key, () => {})
-  const batch = holdRequest(t, documentApi, 'batchDeleteDocuments')
+  const batch = holdRequest(t, documentApi, 'deleteSelection')
   t.mock.method(knowledgeBaseApi, 'getKnowledgeBaseInfo', async (id) => ({ kb_id: id }))
-  t.mock.method(documentApi, 'listDocuments', async () => ({ items: [] }))
   store.kbId = 'A'
   const ids = Array.from({ length: 51 }, (_, i) => String(i))
-  store.knowledgeBase = { files: Object.fromEntries(ids.map(id => [id, { file_id: id, status: 'indexed' }])) }
+  t.mock.method(documentApi, 'listDocuments', async () => ({
+    items: ids.map(file_id => ({ file_id, filename: file_id + '.md', status: 'indexed' }))
+  }))
+  await store.loadDocumentFiles()
   store.selectedRowKeys = ids
-  store.handleBatchDelete()
-  const pending = confirm.mock.calls[0].arguments[0].onOk()
+  store.requestBatchDeletion()
+  const pending = store.submitDeletion(store.pendingDeletion)
+  await setImmediate()
   await store.openKnowledgeBase('B')
   store.selectedRowKeys = ['current']
-  batch.mock.mockImplementation(async () => ({ deleted_count: 1 }))
-  batch.respond({ deleted_count: 50 })
+  batch.respond({ deleted_count: ids.length })
   await pending
   assert.deepEqual(batch.mock.calls.map(call => call.arguments[0]), ['A'])
   assert.deepEqual(store.selectedRowKeys, ['current'])
   assert.equal(store.state.batchDeleting, false)
 })
 
+for (const first of ['新目录', '删除']) {
+  test(`删除期间切换目录，${first}先返回也保留新目录和删除后的全库统计`, async (t) => {
+    const store = setup(t)
+    store.kbId = 'A'
+    t.mock.method(message, 'success', () => {})
+    const batch = holdRequest(t, documentApi, 'deleteSelection')
+    const folder = Promise.withResolvers()
+    const listing = t.mock.method(documentApi, 'listDocuments', async (_, params) => {
+      if (params.parent_id) return folder.promise
+      return { items: [{ file_id: 'file', filename: 'note.md', status: 'indexed' }], total: 1 }
+    })
+    await store.loadDocumentFiles()
+    store.selectedRowKeys = ['file']
+    store.requestBatchDeletion()
+    const deletion = store.submitDeletion(store.pendingDeletion)
+    const opening = store.enterFolder({ file_id: 'folder', filename: '资料', parent_id: null, is_folder: true })
+    const showFolder = async () => {
+      folder.resolve({
+        items: [{ file_id: 'other', filename: 'other.md', status: 'indexed' }],
+        total: 1,
+        stats: { row_count: 2, processing_count: 1 }
+      })
+      await opening
+      store.selectedRowKeys = ['other']
+    }
+    if (first === '新目录') await showFolder()
+    batch.respond({ deleted_count: 1, stats: { row_count: 1, processing_count: 0 } })
+    await deletion
+    if (first === '删除') await showFolder()
+    assert.equal(listing.mock.callCount(), 2)
+    assert.deepEqual(store.selectedRowKeys, ['other'])
+    assert.equal(store.documentFiles[0].file_id, 'other')
+    assert.equal(store.knowledgeBase.row_count, 1)
+    assert.equal(store.knowledgeBase.stats.processing_count, 0)
+    assert.equal(store.state.autoRefresh, false)
+    assert.equal(store.state.batchDeleting, false)
+  })
+}
+
+test('删除文件夹期间进入它的子目录，成功后回到原父目录', async (t) => {
+  const store = setup(t)
+  store.kbId = 'A'
+  t.mock.method(message, 'success', () => {})
+  const deletion = holdRequest(t, documentApi, 'deleteSelection')
+  const parent = { file_id: 'parent', filename: '资料', parent_id: null, is_folder: true }
+  const folder = { file_id: 'folder', filename: '旧版', parent_id: 'parent', is_folder: true }
+  const child = { file_id: 'child', filename: '附件', parent_id: 'folder', is_folder: true }
+  const contents = {
+    parent: [folder],
+    folder: [child],
+    child: [{ file_id: 'file', filename: 'note.md', parent_id: 'child' }]
+  }
+  t.mock.method(documentApi, 'listDocuments', async (_, params) => {
+    const items = contents[params.parent_id]
+    return { items, total: items.length }
+  })
+
+  await store.enterFolder(parent)
+  store.requestFileDeletion(folder)
+  const deleting = store.submitDeletion(store.pendingDeletion)
+  await store.enterFolder(folder)
+  await store.enterFolder(child)
+  store.openFileDetail('file')
+  store.selectedRowKeys = ['file']
+  contents.parent = []
+  deletion.respond({ deleted_count: 1, stats: { row_count: 1 } })
+  await deleting
+
+  assert.deepEqual(store.folderBreadcrumbs.map(item => item.file_id), [null, 'parent'])
+  assert.equal(store.fileBrowser.parentId, 'parent')
+  assert.equal(store.fileDetailFileId, null)
+  assert.deepEqual(store.documentFiles, [])
+  assert.deepEqual(store.selectedRowKeys, [])
+})
+
+test('删除期间改排序，迟到的排序结果不能恢复已删文件', async (t) => {
+  const store = setup(t)
+  store.kbId = 'A'
+  t.mock.method(message, 'success', () => {})
+  const batch = holdRequest(t, documentApi, 'deleteSelection')
+  const file = { file_id: 'file', filename: 'note.md', status: 'indexed' }
+  const delayedSort = Promise.withResolvers()
+  const listing = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [], total: 0 }))
+  listing.mock.mockImplementationOnce(async () => ({ items: [file], total: 1 }), 0)
+  listing.mock.mockImplementationOnce(() => delayedSort.promise, 1)
+  await store.loadDocumentFiles()
+  store.requestFileDeletion(file)
+  const deletion = store.submitDeletion(store.pendingDeletion)
+  const sorting = store.loadDocumentFiles({ sortBy: 'filename', sortOrder: 'ascend' })
+  batch.respond({ deleted_count: 1, stats: { row_count: 0 } })
+  await deletion
+  delayedSort.resolve({ items: [file], total: 1, stats: { row_count: 1 } })
+  await sorting
+  assert.deepEqual(store.documentFiles, [])
+  assert.equal(store.fileBrowser.total, 0)
+  assert.equal(store.knowledgeBase.row_count, 0)
+  assert.equal(store.fileBrowser.sortBy, 'filename')
+  assert.equal(store.fileBrowser.loading, false)
+})
+
+test('子目录整页删除不预读路径，一次提交全部目标，冲突后重读列表', async (t) => {
+  const store = setup(t)
+  const user = useUserStore()
+  user.applySession({ access_token: 'test-session', role: 'admin' })
+  store.kbId = 'test'
+  store.fileBrowser.pageSize = 500
+  t.mock.method(console, 'error', () => {})
+  for (const key of ['warning', 'error']) t.mock.method(message, key, () => {})
+  const targets = Array.from({ length: 500 }, (_, i) => ({
+    file_id: String(i), parent_id: 'folder', filename: i + '.md', is_folder: false
+  }))
+  const files = targets.map(row => ({ ...row, status: 'indexed' }))
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, method: options.method, body: options.body })
+    if (options.method === 'DELETE') {
+      files[499].status = 'indexing'
+      return Response.json({ detail: 'conflict' }, { status: 409 })
+    }
+    return Response.json({ items: files, total: files.length })
+  })
+  await store.enterFolder({ file_id: 'folder', filename: '资料', parent_id: null, is_folder: true })
+  store.selectedRowKeys = files.map(file => file.file_id)
+  store.requestBatchDeletion()
+  assert.equal(requests.length, 1)
+  await store.submitDeletion(store.pendingDeletion)
+  assert.deepEqual(requests.map(req => req.method), ['GET', 'DELETE', 'GET'])
+  assert.equal(requests[1].url, '/api/knowledge/knowledge-bases/test/documents/batch')
+  assert.deepEqual(JSON.parse(requests[1].body), { targets })
+  assert.deepEqual(store.documentFiles, files)
+  assert.equal(store.state.batchDeleting, false)
+  assert.deepEqual(store.selectedRowKeys, [])
+})
+
+test('删除回执显示其他页仍在处理时，首屏回读省略统计也继续轮询', async (t) => {
+  const store = setup(t)
+  store.kbId = 'test'
+  t.mock.method(message, 'success', () => {})
+  const file = { file_id: 'doc', filename: '甲.md', status: 'indexed', parent_id: null }
+  const list = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [] }))
+  list.mock.mockImplementationOnce(async () => ({ items: [file] }))
+  t.mock.method(documentApi, 'deleteSelection', async () => ({ deleted_count: 1, stats: { processing_count: 1 } }))
+  await store.loadDocumentFiles()
+  store.requestFileDeletion(file)
+  await store.submitDeletion(store.pendingDeletion)
+  assert.equal(list.mock.callCount(), 2)
+  assert.equal(list.mock.calls[1].arguments[1].include_stats, false)
+  assert.equal(store.state.autoRefresh, true)
+  list.mock.mockImplementationOnce(async () => ({ items: [], stats: { processing_count: 0 } }))
+  await store.loadDocumentFiles({ isBackground: true })
+  assert.equal(store.state.autoRefresh, false)
+})
+
 test('删除确认期间管理权限被收回，即使恢复也不能执行先前的确认', async (t) => {
   const store = setup(t)
-  const confirm = t.mock.method(Modal, 'confirm', () => {})
-  const remove = t.mock.method(documentApi, 'deleteDocument', async () => ({}))
+  const remove = t.mock.method(documentApi, 'deleteSelection', async () => ({}))
   t.mock.method(knowledgeBaseApi, 'getKnowledgeBaseInfo', async () => ({ kb_id: 'A', can_manage: true }))
-  t.mock.method(documentApi, 'listDocuments', async () => ({ items: [] }))
+  t.mock.method(documentApi, 'listDocuments', async () => ({
+    items: [{ file_id: 'selected', filename: '报告.md', status: 'indexed' }]
+  }))
   await store.openKnowledgeBase('A')
-  store.handleDeleteFile({ file_id: 'selected' })
+  await store.loadDocumentFiles()
+  store.requestFileDeletion(store.documentFiles[0])
+  const confirmation = store.pendingDeletion
+  assert.ok(confirmation)
   store.knowledgeBase.can_manage = false
   store.knowledgeBase.can_manage = true
-  await confirm.mock.calls[0].arguments[0].onOk()
+  assert.equal(store.pendingDeletion, null)
+  await store.submitDeletion(confirmation)
   assert.equal(remove.mock.callCount(), 0)
 })

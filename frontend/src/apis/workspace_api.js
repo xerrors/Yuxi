@@ -44,8 +44,9 @@ export const downloadWorkspaceKnowledgeFile = (kbId, fileId, variant = 'original
   return apiGet(`/api/workspace/knowledge/download?${query}`, {}, true, 'blob')
 }
 
-export const saveWorkspaceFileContent = (path, content) => {
-  return apiPut('/api/workspace/file', { path, content })
+/** 只覆盖本次编辑所读的文件版本。 */
+export const saveWorkspaceFileContent = (path, content, expectedRevision) => {
+  return apiPut('/api/workspace/file', { path, content, expected_revision: expectedRevision })
 }
 
 export const deleteWorkspacePath = (path) => {

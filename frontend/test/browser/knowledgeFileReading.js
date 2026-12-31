@@ -17,6 +17,7 @@ async page => {
   let revoked = false
   const replay = route => {
     const path = new URL(route.request().url()).pathname
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 1, department_id: 2, role: 'user' } })
     if (path.endsWith('/sessions/a')) return route.fulfill({ json: { id: 'a', status: 'completed', agent: { id: 'reader' }, yuxi: {} } })
     if (path.endsWith('/items')) return route.fulfill({ json: {
       data: items, has_more: false, yuxi: { runs: [{ id: 'run', turn_id: 'turn', status: 'completed', artifacts: [] }] }
@@ -42,9 +43,7 @@ async page => {
       const { views, user } = window.readingFixture
       views.pop()
       // 搜索结果不含文档能力。即使目录尚未加载，也应允许打开只读原文。
-      user.userRole = 'user'
-      user.token = 'reading-fixture'
-      user.departmentId = 1
+      user.applySession({ role: 'user', access_token: 'reading-fixture', user_id: 1, department_id: 1 })
     })
     await page.getByRole('button', { name: /manual/ }).click()
     const hit = page.getByRole('button', { name: file.filename, exact: true })
@@ -53,7 +52,7 @@ async page => {
     await hit.click()
     await content.waitFor()
     revoked = true
-    await page.evaluate(() => { window.readingFixture.user.departmentId = 2 })
+    await page.evaluate(() => window.readingFixture.user.getCurrentUser())
     await reader.waitFor({ state: 'detached' })
     await hit.press('Enter')
     await reader.getByRole('alert').waitFor()

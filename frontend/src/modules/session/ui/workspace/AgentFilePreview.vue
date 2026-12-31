@@ -139,6 +139,12 @@
     <div v-if="file?.truncated" class="preview-limit" role="status">
       文件较长，仅显示部分内容。请下载完整文件查看或编辑。
     </div>
+    <div v-else-if="file?.status === 'ready' && !file.revision && file.message" class="preview-limit" role="status">
+      {{ file.message }}
+    </div>
+    <div v-else-if="file?.editLimitReached" class="preview-limit" role="status">
+      全文已保存。文件已超过在线编辑上限，请下载后继续编辑。
+    </div>
     <div v-if="showEditActions && canEdit && editMode === 'edit'" class="edit-floating-actions">
       <span v-if="draftChanged" class="edit-status-badge">未保存</span>
       <button
@@ -165,7 +171,7 @@
         class="edit-floating-btn"
         :class="{ 'edit-floating-btn-danger': draftChanged }"
         :disabled="saving"
-        @click="cancelEdit"
+        @click="requestCancel"
         title="取消"
         aria-label="取消"
       >
@@ -308,6 +314,7 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   showSaveAction: { type: Boolean, default: true },
   showEditActions: { type: Boolean, default: true },
+  beforeCancel: { type: Function, default: null },
   draft: { type: String, default: null },
   file: {
     type: Object,
@@ -601,14 +608,15 @@ const startEditing = async (startLine = 1) => {
   textarea.focus()
 }
 
-defineExpose({ startEditing })
+defineExpose({ startEditing, draftChanged })
 
 const requestSave = () => {
   if (!canEdit.value || props.saving) return
   emit('save', draftContent.value)
 }
 
-const cancelEdit = () => {
+const requestCancel = async () => {
+  if (props.beforeCancel && !(await props.beforeCancel())) return
   draftContent.value = savedContent.value
   emit('draft-change', savedContent.value)
   editMode.value = 'preview'

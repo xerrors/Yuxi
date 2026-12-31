@@ -54,7 +54,7 @@ test('超级管理员 API 无权限时 fail-closed 且不发起请求', async ()
   try {
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const { apiSuperAdminGet } = await server.ssrLoadModule('/src/apis/base.js')
-    useUserStore().userRole = 'admin'
+    useUserStore().applySession({ access_token: 'test-token', role: 'admin' })
 
     assert.throws(() => apiSuperAdminGet('/api/super-admin-only'), {
       message: '需要超级管理员权限'

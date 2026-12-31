@@ -19,6 +19,15 @@ class FileStatus:
     FOLDER_READY = "done"
 
 
+# 包含旧版本的排队和处理状态。
+BUSY_FILE_STATUSES = frozenset({FileStatus.PARSING, FileStatus.INDEXING, "processing", "waiting"})
+
+# 全量待办的统计、登记和领取共用此范围。手动选择文件时还允许重试和重建。
+PENDING_STATUSES = {
+    "parse": [FileStatus.UPLOADED],
+    "index": [FileStatus.PARSED, FileStatus.ERROR_INDEXING],
+}
+
 # parse_file 可以领取的状态。
 PARSE_CLAIM_STATUSES = frozenset({FileStatus.UPLOADED, FileStatus.ERROR_PARSING})
 

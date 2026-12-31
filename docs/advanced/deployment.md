@@ -1,6 +1,6 @@
 # 生产部署
 
-用仓库根目录的 `docker-compose.prod.yml` 和 `.env.prod` 部署一套生产实例。全新部署按「1. 准备生产配置 → 2. 首次启动 → 4. 验证部署」执行；已有正式 `v0.8.0` 部署先读[数据库与文件目录](#_3-数据库与文件目录)，升级需要短暂停机和成套备份。完成标准是 `/api/system/ready` 返回 `ready`，并且用浏览器完成一次真实登录和对话。
+用仓库根目录的 `docker-compose.prod.yml` 和 `.env.prod` 部署一套生产实例。全新部署按「1. 准备生产配置 → 2. 首次启动 → 4. 验证部署」执行；已有部署先读[数据库与文件目录](#_3-数据库与文件目录)，升级需要短暂停机和成套备份。完成标准是 `/api/system/ready` 返回 `ready`，并且用浏览器完成一次真实登录和对话。
 
 本页适用于当前源码。部署稳定版时，按[对应版本指南](https://github.com/xerrors/Yuxi/blob/v0.8.0/docs/advanced/deployment.md)使用配套的 Compose 和镜像，0.8 的功能与不兼容范围见[0.8.0 更新说明](../develop-guides/releases/0.8.0.md)。试用环境使用独立的 PostgreSQL、对象存储、向量索引和用户文件目录，并保留旧部署及其整套备份；重要数据上线前先在备份环境演练[恢复](#停机备份与恢复演练)。后续命令都在仓库根目录执行。
 
@@ -26,7 +26,14 @@ Web 容器只监听 HTTP 80，不负责证书。
 
 ### 用初始化脚本生成
 
-Linux/macOS 可以用 `scripts/init.sh` 准备 `.env.prod`。脚本把环境变量里的同名配置写进环境文件并把权限设为 `600`，补齐缺失的 PostgreSQL、Neo4j、MinIO 凭据、两个应用安全密钥和 runner 认证密钥，最后拉取基础镜像。首次部署使用空状态目录和独立项目名。默认使用 Container 沙盒，先构建镜像并固定 digest，镜像标签与当前源码版本一致：
+Linux 和 macOS 用 `scripts/init.sh`，Windows PowerShell 用 `scripts/init.ps1`。初始化主机需安装 Python 3.9 或更新版本和 Docker Compose。两个入口都调用 `scripts/init.py`，只用 Python 标准库。单独复制脚本时，请带上 `init.py` 和同平台的 `pull_image.sh` 或 `pull_image.ps1`。
+
+`YUXI_ENV_FILE` 指定配置文件，默认是当前目录的 `.env`。生产部署请指定 `.env.prod` 和 `YUXI_ENV=production`。
+
+- **首次安装**。请使用尚不存在的文件名。脚本生成 PostgreSQL、Neo4j 和 MinIO 凭据、应用安全密钥、加密密钥和 Runner 令牌。Compose 校验和镜像准备都成功后，脚本才创建文件。Linux 和 macOS 的新文件权限为 `600`。
+- **已有文件**。脚本只检查配置，不下载镜像，不修改文件或权限。请先备份原件，手工补齐缺项，再重跑检查。即使只有空文件或模板，脚本也不会填入新密钥。配置与所传环境变量冲突时，脚本会指出变量名并退出。
+
+首次部署使用空状态目录和独立项目名。默认沙盒为 Container。下面的 Bash 示例构建沙盒镜像并固定 digest。镜像标签与当前源码版本一致。
 
 ```bash
 export YUXI_ENV_FILE=.env.prod
@@ -44,17 +51,27 @@ export SANDBOX_CONTAINER_IMAGE_DIGEST="$(docker image inspect "$SANDBOX_CONTAINE
 YUXI_INIT_NON_INTERACTIVE=1 ./scripts/init.sh
 ```
 
-脚本当前无条件要求 `SILICONFLOW_API_KEY`：即使生产使用其他供应商，也要提供该变量完成初始化，其他供应商在启动后于「系统管理 → 模型供应商」接入；基础镜像已经就绪时，设置 `YUXI_INIT_SKIP_IMAGES=1` 跳过拉取。重建时脚本保留环境文件里的原有密钥，环境变量优先于文件，用临时环境变量会覆盖已有的生产凭据。无人值守运行时，已有的安全密钥无效会让脚本直接失败，不自动轮换：两个应用安全密钥至少 32 个字符、没有首尾空白和引号，并且不能相同。开关、优先级和模型 Key 的输入方式见[常见配置](../intro/quick-start.md#常见配置)。
+两个入口都支持 `YUXI_INIT_NON_INTERACTIVE=1`。该模式不提问，缺少必填项就会报错。使用其他供应商也要提供 `SILICONFLOW_API_KEY` 才能完成初始化。启动后到「系统管理 → 模型供应商」接入其他供应商。常用配置见[快速开始](../intro/quick-start.md#常见配置)。
+
+**离线准备配置。** 设置 `YUXI_INIT_SKIP_IMAGES=1` 可跳过镜像准备。离线主机仍需安装 Python 和 Docker Compose。只检查已有密钥可执行 `./scripts/init.sh --validate-security-env` 或 `.\scripts\init.ps1 -ValidateSecurityEnv`。该命令允许旧文件缺少加密密钥和 Runner 令牌。请再运行一次不带校验参数的脚本，核对必填项，按下文步骤启动并验证服务。
+
+**保留原密钥。** API 和 worker 必须用原 `YUXI_ENCRYPTION_KEY` 解密已有 OAuth 凭据。升级时如有密钥丢失、留空或损坏，请从同一部署的备份恢复原值。首次安装未指定此变量时，脚本生成 Fernet 密钥。显式空值会报错。取消设置可用 `unset YUXI_ENCRYPTION_KEY`，PowerShell 用 `Remove-Item Env:YUXI_ENCRYPTION_KEY`。
+
+持久凭据不能留空、只写空白或包含制表符、换行等控制字符。内置 PostgreSQL 的密码会拼入连接地址，请保留脚本生成的十六进制密码，避免 `@`、`/`、`%` 或空格等字符改变地址含义。`JWT_SECRET_KEY`、`API_KEY_DERIVATION_SECRET` 和 `SANDBOX_RUNNER_TOKEN` 三者不能重复。每个值至少包含 32 个可打印的 ASCII 字符，首尾不能有空白或引号。
+
+**检查失败。** 请核对脚本提示的配置项、重复定义和未闭合的引号。Compose 校验只读取目标文件。变量引用的值也要写在同一文件中。脚本拒绝符号链接。请勿在初始化期间修改配置。目标名称被另一进程占用时，脚本会停止，保留先创建的文件。
+
+首次创建需要文件系统支持硬链接。若不支持，请使用[手动配置](#手动配置)。强制终止进程可能留下含有配置副本的 `.env.init.*` 私有临时目录。确认初始化进程已退出后再清理。
 
 ### 手动配置
 
-复制模板并收紧权限：`cp .env.template .env.prod && chmod 600 .env.prod`。
+新部署可用 `cp .env.template .env.prod && chmod 600 .env.prod` 复制模板并收紧权限。将 `YUXI_ENV` 改成 `production`，手工填写各项。已有配置请先备份，切勿用模板覆盖。初始化脚本只校验已有文件，不补写凭据。未使用的可选持久凭据请省略整行，留空会报错。
 
-至少填写 `POSTGRES_PASSWORD`、`NEO4J_PASSWORD`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`JWT_SECRET_KEY`、`API_KEY_DERIVATION_SECRET`。
+存储凭据填写 `POSTGRES_PASSWORD`、`NEO4J_PASSWORD`、`MINIO_ACCESS_KEY` 和 `MINIO_SECRET_KEY`。应用和沙盒还需填写 `JWT_SECRET_KEY`、`API_KEY_DERIVATION_SECRET`、`YUXI_ENCRYPTION_KEY`、`SANDBOX_BACKEND` 和 `SANDBOX_RUNNER_TOKEN`。
 
-以及 `SANDBOX_BACKEND`、`SANDBOX_RUNNER_TOKEN`、`YUXI_ENCRYPTION_KEY`、`SANDBOX_POSTGRES_PASSWORD`。
+沙盒数据库连接二选一。使用内置 PostgreSQL 时填写 `SANDBOX_POSTGRES_PASSWORD`。使用外部 PostgreSQL 时填写 `SANDBOX_POSTGRES_URL`，省略 `SANDBOX_POSTGRES_PASSWORD` 整行，并按[外部库授权要求](#迁移后恢复服务)配置角色。
 
-`SANDBOX_CONTAINER_IMAGE`、`SANDBOX_CONTAINER_IMAGE_DIGEST`、`YUXI_INSTANCE_ID`、`YUXI_PUBLIC_URL`、`ABRIDGE_PUBLIC_ORIGIN`。
+填写实例标识 `YUXI_INSTANCE_ID` 和公开地址 `YUXI_PUBLIC_URL`、`ABRIDGE_PUBLIC_ORIGIN`。使用 Container 时还要填写 `SANDBOX_CONTAINER_IMAGE` 和 `SANDBOX_CONTAINER_IMAGE_DIGEST`。
 
 模型 API Key 按实际供应商填写，沙盒镜像见[Container 沙盒](./container-sandbox.md#配置)。
 
@@ -94,7 +111,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build
 
 `storage-init` 以 root 在无网络、无平台凭据的轻量容器里设置挂载根的权限，API、worker、app-init、sandbox-runner 和 Milvus 都要等它以退出码 0 结束。初始化失败时，先检查目录是否只读、宿主文件系统是否允许修改属主，以及部署使用的 UID 映射。
 
-`app-init` 以 `1000:1000` 运行，在 PostgreSQL 健康且 `storage-init` 成功后，于数据库锁内初始化空库或核对版本。当前基线是 business 3 / knowledge 2，正式 `v0.8.0` 的基线是 business 2 / knowledge 2；已有库与镜像版本一致时跳过建表，版本不匹配时初始化器拒绝启动。它随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，全部步骤成功后 API、worker 和 sandbox-runner 才启动。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。
+`app-init` 以 `1000:1000` 运行，在 PostgreSQL 健康且 `storage-init` 成功后，于数据库锁内初始化空库或核对版本。已有库与镜像版本一致时跳过建表，版本或关键表结构不匹配时初始化器拒绝启动。它随后同步系统配置定义、内置模型供应商、Agent、MCP 和 Skill 来源文件，全部步骤成功后 API、worker 和 sandbox-runner 才启动。已有数据按[数据库与文件目录](#_3-数据库与文件目录)的规程离线升级。
 
 ### 可选关闭知识库
 
@@ -132,15 +149,33 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build
 
 ## 3. 数据库与文件目录
 
-这一节是已有正式 `v0.8.0` 部署的升级路径，全新部署不需要。当前基线是 business 3 / knowledge 2，升级需要短暂停机；空库直接运行目标版本的 `app-init`。
+当前版本是 **business 4 / knowledge 3**。业务库新增 Run 投递表，知识库新增图谱状态、图片版本和旧解析产物的回收信息。空库运行目标版本的 `app-init`。已有库升级需要停机。
 
-先在旧部署核对发行标签和 PostgreSQL 里的域版本：
+请核对旧部署的发行标签，并在 PostgreSQL 查询两个域的版本。
 
 ```sql
 SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 ```
 
-然后按顺序执行：
+两条升级路径都要检查知识库写任务。同一库有多个排队或运行中的处理任务时，升级会中止。请用旧版完成或取消这些任务，确认作业已经结束，再停机备份。升级会保留已有清理记录。旧图谱涉及未完成的清理或撤销时，升级后会显示“图谱已暂停”。请管理员核对文件，按[构建知识图谱](./knowledge-base-graph.md#构建知识图谱)重建全库图谱。普通检索仍可用。
+
+### 从 business 3 / knowledge 2 升级
+
+先按[冷备规程](#停机备份与恢复演练)完成第 1 至 3 步。保持服务停机，使用原配置、原项目名和目标版本的 API 镜像。
+
+```bash
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps \
+  api uv run --no-sync --no-dev python -m yuxi.migrations.dispatch_and_cleanup
+```
+
+命令核对两个域的版本和知识库写任务，表结构、图谱清理记录和版本号在同一事务内提交。重复执行时只检查结构。查询版本，确认结果为 business 4 / knowledge 3 后，按[迁移后恢复服务](#迁移后恢复服务)启动服务。不要混用新旧 API 和 worker。
+
+版本或结构检查失败时，请保留备份，按对应版本的升级规程处理。不要手工改版本号。
+
+### 从正式 v0.8.0 升级
+
+起点为 business 2 / knowledge 2。插件迁移会一并完成投递表和知识库的升级，无需另跑上面的命令。
 
 1. **排空任务**。停止接收新请求和定时触发，用旧版完成或取消未结束的任务和[旧协作工具调用](#切换会话协作插件)，排空待消费的 Input 和沙盒命令，等待旧 Runner 完成清理。Cube 部署还须让现有 VM 休眠，Container 部署须确认旧 Run 容器已回收。
 2. **确认无残留**。在旧版数据库确认下面的计数为零，再停止旧版。`sandbox_commands` 是旧版的同步命令表，升级会删除它并新建 `session_commands`，所以这项检查只能在旧库执行，旧库里查不到 `session_commands`。离线升级会在事务内再次检查非终态 Run、待消费 Input、可恢复 Turn 和这张表。若仍有占用，请让旧版完成清理后重试，不要删除记录或手工更改状态。
@@ -155,8 +190,8 @@ SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
    docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres
    ```
 
-4. **迁移**。仅支持从正式 `v0.8.0`（business 2 / knowledge 2）直接升级。保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 在同一事务完成插件配置转换和业务表结构升级。已有 VM 保留原实例与代次；迁移不校验休眠状态，`pause_check_required` 对已有记录默认 false。新旧版本的 API、Worker 和 Runner 不能混跑。
-5. **恢复服务**。按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 3 / knowledge 2，确认原会话可访问；使用 Cube 时还要核对已有 VM 的实例标识和代次。
+4. **迁移**。保留原工作区和 Skill 挂载，用目标 API 镜像导出、审阅并应用[升级计划](../agents/skills-management.md#从运行依赖升级)。`apply` 在同一事务完成插件配置转换和业务表结构升级。已有 VM 保留原实例与代次；迁移不校验休眠状态，`pause_check_required` 对已有记录默认 false。新旧版本的 API、Worker 和 Runner 不能混跑。
+5. **恢复服务**。按[迁移后恢复服务](#迁移后恢复服务)启动目标版本。接流量前核对 business 4 / knowledge 3，确认原会话可访问。使用 Cube 时还要核对已有 VM 的实例标识和代次。
 
 其他版本按匹配标签的规程和成套备份单独处理。回退需恢复旧代码、数据库和同一停写时点的文件。
 
@@ -176,7 +211,7 @@ SELECT domain, version FROM yuxi_schema_migrations ORDER BY domain;
 
 两种后端都要独立的随机 `SANDBOX_RUNNER_TOKEN`，由 API、Worker 和 Runner 共享；Runner 只在受信内网提供服务，令牌泄露即可调用内部沙盒操作。
 
-升级时重跑初始化脚本，补齐令牌和内置 PostgreSQL 的 `SANDBOX_POSTGRES_PASSWORD`，手动配置可用 `openssl rand -hex 32` 分别生成；保留原 `YUXI_ENCRYPTION_KEY`，API 和 Worker 靠它读取已有 OAuth 凭据。
+升级时保留已有密钥和密码。旧版本尚未使用 Runner 令牌或内置 PostgreSQL 的 `SANDBOX_POSTGRES_PASSWORD` 时，用 `openssl rand -hex 32` 为每个新增项生成独立的值，写入原配置文件。重跑初始化脚本只会校验文件。
 
 内置库由 `app-init` 创建角色 `yuxi_sandbox` 并按后端更新权限；切到 Container 时撤销 Cube 专用授权，更换已有密码时同步轮换角色密码。
 
@@ -273,6 +308,22 @@ sudo tar --numeric-owner --acls --xattrs -xpf "$BACKUP_DIR/state.tar" -C "$RESTO
 ```
 
 恢复前复制出独立环境文件并把 `YUXI_STATE_DIR` 指向 `RESTORE_DIR`，使用 Cube 时同步准备节点共享路径；通过 `YUXI_ENV_FILE` 和 `--env-file` 使用该文件。已有 VM 的挂载引用不会随环境变量自动改变，换路径或换节点时必须先验证其映射与节点恢复，不用重建空 VM 冒充保留原环境。完成上述业务回读前，不切换真实入口。合成数据的小规模演练只证明该版本的恢复链路，生产数据量下的恢复时间仍需现场测量。
+
+### 核对知识库未引用对象
+
+导入或解析期间进程退出、数据库提交回执丢失，都可能在 MinIO 留下额外副本。这项检查只用于本地 Milvus 知识库。日常文件删除和旧版本回收由 worker 处理。
+
+1. 按[冷备规程](#停机备份与恢复演练)完成第 1 至 3 步。确认使用当前版本的数据库和 API 镜像。所有共享这套存储的 API、worker 和其他写入进程都要停机。命令能检测目标库排队和执行中的写任务，无法发现尚未登记的上传。
+2. 用原项目名、原配置启动 PostgreSQL 和 MinIO。把 `<kb-id>` 换成目标库 ID。每次只检查一个库。
+
+   ```bash
+   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait postgres minio
+   docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-deps \
+     api uv run --no-sync --no-dev python -m yuxi.modules.knowledge.offline_cleanup --kb-id '<kb-id>'
+   ```
+
+3. 命令只列出符合当前路径格式的未引用原件和 Markdown 对象及数量，不删除对象。它跳过待删除或处理中的文件、其他库仍引用的对象、暂存文件和图片。请对照备份核对列表。遇到活动写任务时，先恢复原服务处理任务，再从第 1 步开始。
+4. 用原项目名和配置执行 `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --no-build`。按[验证部署](#_4-验证部署)核对服务，打开原文件和正文，确认检索结果。
 
 ### Milvus 3 全新部署
 

@@ -13,6 +13,7 @@ from yuxi.modules.background_jobs.dispatch import (
     BACKGROUND_JOB_DEFAULT_TIMEOUT_SECONDS,
     publish_job,
 )
+from yuxi.modules.background_jobs.models import JobPermissionDenied
 from yuxi.modules.background_jobs.registry import JOB_DEFINITIONS, get_job_definition
 from yuxi.modules.background_jobs.repository import TERMINAL_JOB_STATUSES, BackgroundJobRepository
 from yuxi.workers.background_job_context import BackgroundJobContext
@@ -98,17 +99,29 @@ async def process_background_job(ctx: dict[str, Any], job_id: str) -> None:
             )
             return
         result = await execution
-        before_finish = partial(success_handler, result=result) if success_handler is not None else None
+
+        async def publish(session, job):
+            """发布失败仍可丢弃临时产物。发布完成后即便提交回执丢失也要保留。"""
+            if success_handler is None:
+                return None
+            summary = await success_handler(session, job, result=result)
+            context.discard_result = None
+            return summary
+
         before_cancel = partial(failure_handler, error="任务已取消") if failure_handler is not None else None
-        await repo.finish_owned(
+        discard = context.discard_result
+        committed = await repo.finish_owned(
             job_id,
             worker_id=owner,
             status="success",
             message="任务已完成",
             result=result,
-            before_finish=before_finish,
+            before_finish=publish,
             before_cancel=before_cancel,
         )
+        if not committed:
+            # 租约在成功钩子内过期，仓储已明确回滚。提交回执丢失会抛异常，不进此分支。
+            context.discard_result = discard
     except asyncio.CancelledError:
         if not execution.done():
             execution.cancel()
@@ -142,12 +155,14 @@ async def process_background_job(ctx: dict[str, Any], job_id: str) -> None:
             owner=owner,
             status="failed",
             message="任务执行失败",
-            error=str(exc),
+            error=exc,
             failure_handler=failure_handler,
         )
     finally:
         heartbeat.cancel()
         await asyncio.gather(heartbeat, return_exceptions=True)
+        if context.discard_result:
+            await context.discard_result()
         await _publish_pending_after_slot_release()
 
 
@@ -239,16 +254,21 @@ async def _finish_job_failure(
     owner: str,
     status: str,
     message: str,
-    error: str,
+    error: str | Exception,
     failure_handler,
 ) -> None:
-    before_finish = partial(failure_handler, error=error) if failure_handler is not None else None
+    async def before_finish(session, job):
+        if isinstance(error, JobPermissionDenied):
+            job.result = {"public_error": error.message}
+        if failure_handler:
+            await failure_handler(session, job, error=str(error))
+
     await repo.finish_owned(
         job_id,
         worker_id=owner,
         status=status,
         message=message,
-        error=error,
+        error=str(error),
         before_finish=before_finish,
     )
 

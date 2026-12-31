@@ -63,7 +63,7 @@ export function useFilePreviewSession(threadId) {
     releaseFilePreviewCache(cache)
     tabs.value = []
   }
-  watch([threadId, () => user.token], reset, { flush: 'sync' })
+  watch([threadId, () => user.sessionRevision], reset, { flush: 'sync' })
   onScopeDispose(reset)
   return { tabs, cache, open, close, closePath }
 }

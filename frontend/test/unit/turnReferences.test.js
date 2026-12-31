@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 
@@ -149,7 +150,7 @@ test('换部门清空旧引用，迟到的读取和标注不影响当前权限�
   t.mock.method(api, 'annotateTurnReferences', () => annotation.promise)
   const previousRead = store.load('thread', 'turn')
   const previousAnnotation = store.annotate('thread', 'turn')
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   const currentRead = store.load('thread', 'turn')
   assert.equal(reads.length, 2)
   const revoked = { kind: 'knowledge', kb_id: 'old', content: '旧库摘录' }
@@ -165,7 +166,7 @@ test('换部门清空旧引用，迟到的读取和标注不影响当前权限�
   reads[1].resolve({ sources: [web] })
   await Promise.all([currentRead, secondView])
   assert.deepEqual(current.sources, [web])
-  user.userRole = 'admin'
+  await refreshProfile(server, user, { role: 'admin' })
   assert.equal(store.getEntry('thread', 'turn').loaded, false)
 })
 

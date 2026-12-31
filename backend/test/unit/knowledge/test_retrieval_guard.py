@@ -36,8 +36,11 @@ def test_query_override_rejects_unknown_keys_and_oversized_top_k():
         normalize_query_overrides(MilvusKB, {"final_top_k": MAX_FILTER_FILE_IDS})
 
 
-@pytest.mark.parametrize("mode,has_graph", [("hybrid", True), ("keyword", True), ("keyword", False)])
-async def test_graph_search_encodes_question_once_per_request(monkeypatch, tmp_path, mode, has_graph):
+@pytest.mark.parametrize(
+    "mode,has_graph,status",
+    [("hybrid", True, "ready"), ("keyword", True, "ready"), ("keyword", False, "ready"), ("keyword", True, "stale")],
+)
+async def test_graph_search_encodes_question_once_per_request(monkeypatch, tmp_path, mode, has_graph, status):
     """正文、实体、关系共用本次查询的向量。没有图集合时，关键词检索无需请求模型。"""
     vectors = [[0.6, 0.8]]
     model = SimpleNamespace(batch_encode=Mock(return_value=vectors), abatch_encode=AsyncMock(return_value=vectors))
@@ -73,12 +76,14 @@ async def test_graph_search_encodes_question_once_per_request(monkeypatch, tmp_p
         monkeypatch.setattr(module, "Collection", Collection)
 
     kb = MilvusKB(str(tmp_path), milvus_db="yuxi")
+    monkeypatch.setattr(milvus_module, "has_published_graph", AsyncMock(return_value=status == "ready"))
     rank = AsyncMock(return_value=[])
     monkeypatch.setattr(kb.graph_service, "query_and_rank_chunks_by_ppr", rank)
     config = KnowledgeBaseConfig(kb_id="docs", kb_type="milvus", embedding_model_spec="local:embedding")
     await kb.aquery("查询词", "docs", config=config, search_mode=mode, use_graph_retrieval=True)
 
     assert "docs" in searches
+    has_graph = has_graph and status == "ready"
     assert [value for name, value in searches.items() if name != "docs"] == ([vectors, vectors] if has_graph else [])
     assert model.batch_encode.call_count + model.abatch_encode.await_count == (1 if has_graph else 0)
     if has_graph:

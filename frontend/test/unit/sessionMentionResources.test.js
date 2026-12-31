@@ -4,6 +4,7 @@ import { effectScope, ref } from 'vue'
 import { createPinia, disposePinia, storeToRefs } from 'pinia'
 import { message } from 'ant-design-vue'
 import { setImmediate } from 'node:timers/promises'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 /** 让请求和响应顺序由用例控制，验证真实组合函数的目录归属。 */
@@ -14,6 +15,8 @@ async function respond(request, data) {
 
 test('资源提及隔离会话和登录身份，草稿回退，隐藏和卸载取消请求', async (t) => {
   const server = await createTestServer({ server: { middlewareMode: true, hmr: false } })
+  globalThis.localStorage = { getItem: () => null, setItem() {} }
+  t.after(() => { delete globalThis.localStorage })
   const scope = effectScope()
   const requests = []
   const connectors = []
@@ -21,7 +24,7 @@ test('资源提及隔离会话和登录身份，草稿回退，隐藏和卸载�
   try {
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const user = useUserStore(pinia)
-    Object.assign(user, { token: 'test-token', userRole: 'admin', departmentId: 1 })
+    user.applySession({ access_token: 'test-token', role: 'admin', department_id: 1 })
     const { configureApiAuth } = await server.ssrLoadModule('/src/apis/auth_context.js')
     configureApiAuth({ getToken: () => user.token })
     t.mock.method(globalThis, 'fetch', (url, options) => new Promise((resolve) => {
@@ -58,7 +61,7 @@ test('资源提及隔离会话和登录身份，草稿回退，隐藏和卸载�
     const allowed = { data: [{ slug: 'storage', available: true }] }
     await respond(connectors[1], allowed)
     assert.deepEqual(mcpServers.value, allowed.data)
-    user.token = 'next-test-token'
+    user.applySession({ access_token: 'next-test-token', role: 'admin', department_id: 1 })
     assert.deepEqual(resources.value, {})
     assert.deepEqual(mcpServers.value, [])
     assert.equal(requests[2].signal.aborted, true)
@@ -73,14 +76,13 @@ test('资源提及隔离会话和登录身份，草稿回退，隐藏和卸载�
     assert.deepEqual(mcpServers.value, [], '旧账户连接器迟到不能覆盖新账户目录')
     await respond(requests[3], { skills: [{ key: 'admin' }] })
     assert.equal(resources.value.skills[0].key, 'admin')
-    user.userRole = 'user'
-    user.departmentId = 2
+    await refreshProfile(server, user, { role: 'user', department_id: 2 })
     assert.deepEqual(resources.value, {})
     await setImmediate()
     assert.equal(requests.length, 5, '同时更新角色和部门只刷新一次')
     assert.equal(connectors.length, 4)
     await respond(connectors[3], allowed)
-    user.departmentId = 3
+    await refreshProfile(server, user, { department_id: 3 })
     assert.deepEqual(mcpServers.value, [])
     assert.equal(requests[4].signal.aborted, true)
     await setImmediate()

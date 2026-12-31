@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { createPinia, disposePinia } from 'pinia'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 import { createRenderer, createSSRApp, h, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
@@ -165,7 +166,7 @@ test('模型弹层的加载、关闭和失败重试', async (t) => {
         await setImmediate()
       }
       await open('shared', 'previous-only')
-      component.userStore.departmentId = 2
+      await refreshProfile(server, component.userStore, { department_id: 2 })
       await setImmediate()
       assert.equal(component.dropdownOpen.value, false)
       await open('shared')
@@ -190,7 +191,7 @@ test('模型弹层的加载、关闭和失败重试', async (t) => {
       await setImmediate()
       const pending = component.refreshCache()
       refresh.resolve({ success: true })
-      component.userStore.departmentId = 2
+      component.userStore.applySession({ access_token: 'new-session', department_id: 2 })
       await pending
       assert.equal(reads.mock.callCount(), 1)
       assert.deepEqual(component.v2Models.value, {})

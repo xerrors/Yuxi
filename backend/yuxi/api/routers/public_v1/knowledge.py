@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from yuxi.api.dependencies.auth import get_required_user
 from yuxi.modules.identity.models import User
-from yuxi.modules.knowledge.base import KBNotFoundError
+from yuxi.modules.knowledge.errors import KBNotFoundError
 from yuxi.modules.knowledge.schemas import FindInputSchema, OpenInputSchema, SearchFileInput, SearchInputSchema
 from yuxi.modules.knowledge.services import tools as knowledge_tools
 from yuxi.modules.knowledge.services.access import visible_knowledge_bases

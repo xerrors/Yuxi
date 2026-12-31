@@ -8,7 +8,8 @@ from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 
 from test.integration.api.helpers import create_default_agent_thread, delete_created_threads, get_thread_workdir_path
-from yuxi.modules.agents.runtime.middlewares.tool_media import create_tool_media_middleware
+from yuxi.modules.agents.runtime.middlewares.tool_media import ToolMediaPersistMiddleware
+from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backend
 from yuxi.modules.agents.services.message_recorder import RunMessageRecorder
 from yuxi.modules.agents.tool_results import json_safe, normalize_tool_result
 
@@ -25,8 +26,8 @@ async def test_persisted_tool_image_projects_to_authorized_preview_url(test_clie
     thread_id = await create_default_agent_thread(test_client, headers, title_prefix="tool-media")
     try:
         workdir = await get_thread_workdir_path(thread_id)
-        middleware = create_tool_media_middleware(SimpleNamespace(uid=uid, workdir_relative_path=workdir))
-        assert middleware is not None
+        backend = create_agent_file_backend(uid=uid, workdir_path=workdir)
+        middleware = ToolMediaPersistMiddleware(workdir_path=workdir, backend=backend)
 
         message = ToolMessage(
             content=[

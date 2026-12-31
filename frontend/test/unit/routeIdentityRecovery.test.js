@@ -42,8 +42,7 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
   const errors = []
   router.onError((error, to) => errors.push({ error, target: to.fullPath }))
   await router.push('/')
-  user.applySession({ access_token: 'fixture-session', user_id: 1, uid: 'fixture', username: 'Fixture', role: 'superadmin' })
-  user.userId = null
+  user.applySession({ access_token: 'fixture-session' })
   for (const status of [502, undefined]) {
     const error = Object.assign(new Error('服务暂不可用'), { status })
     t.mock.method(authApi, 'getCurrentUser', async () => { throw error })
@@ -57,7 +56,7 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
   await router.push('/extensions?tab=knowledge')
   assert.equal(router.currentRoute.value.fullPath, '/extensions?tab=knowledge')
   assert.equal(user.isSuperAdmin, true)
-  user.userId = null
+  user.applySession({ access_token: 'fixture-session' })
   t.mock.method(authApi, 'getCurrentUser', async () => { throw Object.assign(new Error('认证失效'), { status: 401 }) })
   await router.push('/workspace')
   assert.equal(router.currentRoute.value.path, '/login')
@@ -100,6 +99,25 @@ test('身份校验在服务异常时保留凭据并拒绝导航，恢复后重�
       assert.equal(user.isSuperAdmin, false)
     })
   }
+
+  await t.test('同一账号重新登录，即使凭据相同，旧的身份校验也不能使本次登录失效', async (t) => {
+    const session = { access_token: 'same-token', user_id: 2, uid: 'ordinary', role: 'user' }
+    user.applySession({ access_token: session.access_token })
+    const response = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    t.mock.method(authApi, 'getCurrentUser', () => {
+      started.resolve()
+      return response.promise
+    })
+    const navigation = router.push('/workspace')
+    await started.promise
+    user.applySession(session)
+    response.reject(Object.assign(new Error('上一次身份已过期'), { status: 401 }))
+    await navigation
+    assert.equal(router.currentRoute.value.path, '/workspace')
+    assert.equal(user.userId, 2)
+    assert.equal(storage.get('user_token'), session.access_token)
+  })
 
   await t.test('登录先进入目标页，目录未返回时已清空上一账号的智能体选择', async t => {
     const { default: Login } = await server.ssrLoadModule('/src/pages/LoginView.vue')

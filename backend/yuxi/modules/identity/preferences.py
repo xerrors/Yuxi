@@ -29,8 +29,12 @@ class UserConfig:
         self.updated_at = updated_at
 
     @classmethod
-    async def load(cls, db: AsyncSession, uid: str) -> UserConfig:
-        result = await db.execute(select(UserConfigRecord).filter(UserConfigRecord.uid == uid))
+    async def load(cls, db: AsyncSession, uid: str, *, for_share: bool = False) -> UserConfig:
+        """写入记忆时持有偏好的共享锁，关闭开关须等正在发布的文件收尾。"""
+        statement = select(UserConfigRecord).where(UserConfigRecord.uid == uid)
+        if for_share:
+            statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
+        result = await db.execute(statement)
         record = result.scalar_one_or_none()
         if record is None:
             return cls(uid=uid)

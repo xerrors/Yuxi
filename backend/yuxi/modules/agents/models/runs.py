@@ -191,6 +191,19 @@ class AgentRun(Base):
         )
 
 
+class AgentRunDispatch(Base):
+    """记录一个 Run 最新的投递编号和检查时间。执行权与执行次数另由 Run 和 Attempt 保存。"""
+
+    __tablename__ = "agent_run_dispatches"
+
+    run_id = Column(String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True)
+    attempt = Column(Integer, nullable=False, comment="当前通知的投递序号，从 1 开始。重发同一编号不递增")
+    next_check_at = Column(DateTime(timezone=True), nullable=False, comment="允许再次检查待领取 Run 的时间")
+    last_error_type = Column(String(64), nullable=True, comment="最近一次传输异常类型，不记录异常正文")
+
+    __table_args__ = (CheckConstraint("attempt >= 1", name="ck_agent_run_dispatches_attempt"),)
+
+
 class AgentRunAttempt(Base):
     """AgentRunAttempt table - 单次执行占有的不可变事实记录。
 

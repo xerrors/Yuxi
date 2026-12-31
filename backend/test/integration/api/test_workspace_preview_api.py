@@ -1,11 +1,74 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+
+@pytest.mark.parametrize("truncated", [True, False], ids=["truncated", "mixed-endings"])
+async def test_read_only_preview_preserves_source(test_client, admin_headers, truncated):
+    """即使提交原件的正确修订号，截断和混合换行的预览也不能覆盖原件。"""
+    name = f"pytest-preview-{uuid4().hex}.md"
+    params = {"path": f"/{name}"}
+    source = ("甲" * 250_000 + "尾" if truncated else "相同\r\n相同\n末行").encode()
+    uploaded = await test_client.post(
+        "/api/workspace/upload", data={"parent_path": "/"}, files={"files": (name, source)}, headers=admin_headers
+    )
+    assert uploaded.status_code == 200
+    try:
+        opened = await test_client.post("/api/workspace/open-file", params=params, headers=admin_headers)
+        preview = opened.json()
+        assert preview["truncated"] is truncated and not preview.get("revision")
+        draft = {"content": "乙" + preview["content"][1:].replace("\r\n", "\n"), **params}
+        legacy = await test_client.put("/api/workspace/file", json=draft, headers=admin_headers)
+        assert legacy.status_code == 422
+        version = hashlib.sha256(source).hexdigest()
+        result = await test_client.put("/api/workspace/file", json={**draft, "expected_revision": version}, headers=admin_headers)
+        assert result.status_code == (409 if truncated else 400)
+        downloaded = await test_client.get("/api/workspace/download", params=params, headers=admin_headers)
+        assert downloaded.content == source
+    finally:
+        await test_client.delete("/api/workspace/file", params=params, headers=admin_headers)
+
+
+async def test_workspace_edit_compares_revision_at_publication(test_client, admin_headers):
+    """两页同时保存同一版，只能一页成功；胜出的页面可沿用新修订继续编辑。"""
+    name = f"pytest-revision-{uuid4().hex}.txt"
+    params = {"path": f"/{name}"}
+    suffix = "中" * 249_997 + "\r\n"
+    source = ("甲" + suffix).encode()
+    uploaded = await test_client.post(
+        "/api/workspace/upload", data={"parent_path": "/"}, files={"files": (name, source)}, headers=admin_headers
+    )
+    assert uploaded.status_code == 200
+
+    async def save(first: str, revision: str):
+        payload = {**params, "content": first + suffix, "expected_revision": revision}
+        return await test_client.put("/api/workspace/file", json=payload, headers=admin_headers)
+
+    try:
+        opened = await test_client.post("/api/workspace/open-file", params=params, headers=admin_headers)
+        preview = await test_client.get("/api/workspace/file", params=params, headers=admin_headers)
+        revision = opened.json()["revision"]
+        assert preview.json()["revision"] == revision and not preview.json()["truncated"]
+        saves = await asyncio.gather(save("乙", revision), save("丙", revision))
+        assert sorted(reply.status_code for reply in saves) == [200, 409]
+        winner = next(i for i, reply in enumerate(saves) if reply.status_code == 200)
+        downloaded = await test_client.get("/api/workspace/download", params=params, headers=admin_headers)
+        assert downloaded.content == ("乙丙"[winner] + suffix).encode()
+        assert (await save("丁", revision)).status_code == 409
+        extended = await save("戊己", saves[winner].json()["revision"])
+        assert extended.status_code == 200
+        assert extended.json()["revision"] is None
+        downloaded = await test_client.get("/api/workspace/download", params=params, headers=admin_headers)
+        assert downloaded.content == ("戊己" + suffix).encode()
+    finally:
+        await test_client.delete("/api/workspace/file", params=params, headers=admin_headers)
 
 
 async def test_office_preview_and_download_return_the_original_file(test_client, admin_headers):

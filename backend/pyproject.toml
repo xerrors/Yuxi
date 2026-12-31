@@ -50,7 +50,7 @@ dependencies = [
     "pyjwt[crypto]>=2.13.0",
     "pymilvus==3.0.5",
     "pymysql>=1.1.0",
-    "pypdf>=6.21.4",
+    "pypdf>=7.2.0",
     "pypdfium2>=5.0.0",
     "pypinyin>=0.55.0",
     "python-dotenv>=1.1.0",
@@ -92,7 +92,7 @@ constraint-dependencies = [
     "python-multipart>=0.0.31",
     "starlette>=1.3.1",
     "transformers>=5.10.0",
-    "wcmatch>=11.2",
+    "wcmatch>=13.0.0",
 ]
 
 [tool.pytest.ini_options]

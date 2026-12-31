@@ -287,7 +287,10 @@ async def test_delete_and_new_child_share_tree_lock(test_client, admin_headers, 
     parent = folder.json()["file_id"]
     async with postgres_sessions() as guard:
         await guard.execute(text("SELECT pg_advisory_xact_lock(hashtext(:kb))"), {"kb": directory_kb})
-        deleting = asyncio.create_task(test_client.delete(root + "/documents/" + parent, headers=admin_headers))
+        target = dict(file_id=parent, filename="parent", parent_id=None, is_folder=True)
+        deleting = asyncio.create_task(
+            test_client.request("DELETE", root + "/documents/batch", json={"targets": [target]}, headers=admin_headers)
+        )
         creating = asyncio.create_task(
             test_client.post(root + "/folders", json={"folder_name": "child", "parent_id": parent}, headers=admin_headers)
         )

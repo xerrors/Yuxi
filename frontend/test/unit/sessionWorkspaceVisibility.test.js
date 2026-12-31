@@ -3,6 +3,7 @@ import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { createSSRApp, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { mountSessionWorkspace } from '../helpers/sessionWorkspace.js'
 
 test('根会话进入新等待点后刷新状态面板的检查点数据', async (t) => {
@@ -89,7 +90,7 @@ test('智能体不可用时拒绝发送，恢复后可以提交', async (t) => {
 
 test('同一登录会话变更部门或角色后重新核对发送权限，旧详情不能覆盖新结果', async (t) => {
   const sent = []
-  const { state, agentStore, agentApi } = await mountSessionWorkspace(t, undefined, {
+  const { server, state, agentStore, agentApi } = await mountSessionWorkspace(t, undefined, {
     threadId: 'thread', stubChildren: true,
     send: async (id, draft) => { sent.push([id, draft.text]); return true }
   })
@@ -104,7 +105,7 @@ test('同一登录会话变更部门或角色后重新核对发送权限，旧�
   await state.refreshSessionAgent('thread', 'agent')
   assert.equal(state.sessionAgentStatus.value, 'ready')
   state.userInput.value = '保留草稿'
-  state.userStore.departmentId = 2
+  await refreshProfile(server, state.userStore, { department_id: 2 })
   assert.equal(state.sessionAgentStatus.value, 'loading')
   await setImmediate()
   assert.equal(state.sessionAgentStatus.value, 'unavailable')
@@ -114,7 +115,7 @@ test('同一登录会话变更部门或角色后重新核对发送权限，旧�
 
   detail.mock.mockImplementationOnce(() => prior.promise)
   const pending = state.refreshSessionAgent('thread', 'agent')
-  state.userStore.userRole = 'admin'
+  await refreshProfile(server, state.userStore, { role: 'admin' })
   await setImmediate()
   assert.equal(state.sessionAgentStatus.value, 'ready')
   prior.resolve({ agent: { ...agent, can_run: false } })
@@ -124,7 +125,7 @@ test('同一登录会话变更部门或角色后重新核对发送权限，旧�
 })
 
 test('隐藏会话换部门后不发起详情请求，重新打开不等旧请求结束', async (t) => {
-  const { state, agentStore, agentApi, props } = await mountSessionWorkspace(t, undefined, {
+  const { server, state, agentStore, agentApi, props } = await mountSessionWorkspace(t, undefined, {
     threadId: 'thread', stubChildren: true
   })
   agentStore.isInitialized = false
@@ -135,7 +136,7 @@ test('隐藏会话换部门后不发起详情请求，重新打开不等旧请�
   const load = () => state.initializeThreadInput({ threadId: 'thread' })
   const pending = load()
   props.active = false
-  state.userStore.departmentId = 2
+  await refreshProfile(server, state.userStore, { department_id: 2 })
   await nextTick()
   await load()
   assert.equal(detail.mock.callCount(), 1)

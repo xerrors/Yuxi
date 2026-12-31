@@ -137,7 +137,7 @@ test('慢等待点恢复后才聚焦，隐藏或轮次变化撤销聚焦', async
   const { default: Workspace } = await server.ssrLoadModule('/src/modules/session/ui/SessionThreadView.vue')
   configureApiAuth({ getToken: () => 'test-token' })
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
-  useUserStore().token = 'test-token'
+  useUserStore().applySession({ access_token: 'test-token' })
   globalThis.document = { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' }
   const renderer = createRenderer({
     createElement: () => ({ children: [] }), createText: () => ({}), createComment: () => ({}),

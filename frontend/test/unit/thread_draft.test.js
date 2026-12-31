@@ -4,8 +4,7 @@ import test from 'node:test'
 import {
   DRAFT_THREAD_ID,
   createThreadDraftStore,
-  createThreadDraftSession,
-  createEntryDraftHandoff
+  createThreadDraftSession
 } from '../../src/modules/session/model/thread_draft.js'
 
 // 构造可注入的内存存储，模拟 localStorage 行为
@@ -19,67 +18,8 @@ const createMemoryStorage = () => {
   }
 }
 
-test('首页文本经过整页登录返回后仅交接一次，不改写会话草稿', () => {
-  const storage = createMemoryStorage()
-  const store = createThreadDraftStore(storage)
-  store.write(DRAFT_THREAD_ID, '已有的新会话草稿')
-  store.write('thread-a', '已有会话草稿')
-  createEntryDraftHandoff(storage).save('第一行\n第二行：整理知识')
-  const afterLogin = createEntryDraftHandoff(storage)
-  assert.equal(afterLogin.take(), '第一行\n第二行：整理知识')
-  assert.equal(afterLogin.take(), '')
-  assert.equal(createEntryDraftHandoff(storage).take(), '')
-  assert.equal(store.read(DRAFT_THREAD_ID), '已有的新会话草稿')
-  assert.equal(store.read('thread-a'), '已有会话草稿')
-})
-
-test('保活首页再次提交相同内容仍构成新的单次草稿交接', () => {
-  const handoff = createEntryDraftHandoff(createMemoryStorage())
-  assert.equal(handoff.take(), '')
-  handoff.save('再次提问')
-  assert.equal(handoff.take(), '再次提问')
-  assert.equal(handoff.take(), '')
-  handoff.save('再次提问')
-  assert.equal(handoff.take(), '再次提问')
-  assert.equal(handoff.take(), '')
-})
-
-test('存储写入或删除失败时优先交接本次文本且不重复读取旧值', () => {
-  const handoff = createEntryDraftHandoff({
-    getItem: () => '未能删除的旧文本',
-    setItem: () => {
-      throw new Error('quota')
-    },
-    removeItem: () => {
-      throw new Error('unavailable')
-    }
-  })
-  handoff.save('本次输入')
-  assert.equal(handoff.take(), '本次输入')
-  assert.equal(handoff.take(), '')
-})
-
-test('sessionStorage 不可用时路由交接仍保留内存文本', () => {
-  const brokenStorage = {
-    getItem: () => {
-      throw new Error('unavailable')
-    },
-    setItem: () => {
-      throw new Error('unavailable')
-    },
-    removeItem: () => {
-      throw new Error('unavailable')
-    }
-  }
-  const handoff = createEntryDraftHandoff(brokenStorage)
-  assert.equal(handoff.take(), '')
-  handoff.save('问题仍保留')
-  assert.equal(handoff.take(), '问题仍保留')
-  assert.equal(handoff.take(), '')
-})
-
 test('切换线程时保存旧线程草稿并还原新线程草稿', () => {
-  const store = createThreadDraftStore(createMemoryStorage())
+  const store = createThreadDraftStore(1, createMemoryStorage())
   const session = createThreadDraftSession(store)
 
   // 在线程 A 输入后切换到线程 B：B 不显示 A 的草稿
@@ -94,7 +34,7 @@ test('切换线程时保存旧线程草稿并还原新线程草稿', () => {
 })
 
 test('新建对话草稿独立，不继承已有对话文本', () => {
-  const store = createThreadDraftStore(createMemoryStorage())
+  const store = createThreadDraftStore(1, createMemoryStorage())
   const session = createThreadDraftSession(store)
 
   session.switchThread('thread-a', '')
@@ -107,7 +47,7 @@ test('新建对话草稿独立，不继承已有对话文本', () => {
 })
 
 test('草稿发送创建线程后清理新建对话草稿，仅清空当前对话', () => {
-  const store = createThreadDraftStore(createMemoryStorage())
+  const store = createThreadDraftStore(1, createMemoryStorage())
   const session = createThreadDraftSession(store)
 
   // 新建对话中输入待发送文本
@@ -126,8 +66,19 @@ test('草稿发送创建线程后清理新建对话草稿，仅清空当前对�
   assert.equal(store.read('thread-new'), '')
 })
 
+test('创建会话后迟到的发送回执不能清掉另一页新写的草稿', () => {
+  const store = createThreadDraftStore(1, createMemoryStorage())
+  const session = createThreadDraftSession(store)
+  session.saveInput('本页的内容')
+  session.saveInput('')
+  session.switchThread('created', '')
+  store.write(DRAFT_THREAD_ID, '另一页的内容')
+  session.clearDraftThread()
+  assert.equal(store.read(DRAFT_THREAD_ID), '另一页的内容')
+})
+
 test('发送清空输入时仅清空当前线程草稿，其他线程不受影响', () => {
-  const store = createThreadDraftStore(createMemoryStorage())
+  const store = createThreadDraftStore(1, createMemoryStorage())
   const session = createThreadDraftSession(store)
 
   session.switchThread('thread-a', '')
@@ -142,7 +93,7 @@ test('发送清空输入时仅清空当前线程草稿，其他线程不受影�
 })
 
 test('异常切换回退后草稿不互相污染', () => {
-  const store = createThreadDraftStore(createMemoryStorage())
+  const store = createThreadDraftStore(1, createMemoryStorage())
   const session = createThreadDraftSession(store)
 
   session.switchThread('thread-a', '')
@@ -157,7 +108,7 @@ test('异常切换回退后草稿不互相污染', () => {
 
 test('删除当前线程后输入草稿被丢弃，不残留孤儿缓存', () => {
   const storage = createMemoryStorage()
-  const store = createThreadDraftStore(storage)
+  const store = createThreadDraftStore(1, storage)
   const session = createThreadDraftSession(store)
 
   session.switchThread('thread-a', '')
@@ -171,7 +122,7 @@ test('删除当前线程后输入草稿被丢弃，不残留孤儿缓存', () =>
 
 test('空草稿写入时清除缓存，避免无效条目累积', () => {
   const storage = createMemoryStorage()
-  const store = createThreadDraftStore(storage)
+  const store = createThreadDraftStore(1, storage)
 
   store.write('thread-a', '文本')
   assert.equal(storage._raw.size, 1)
@@ -191,7 +142,7 @@ test('localStorage 不可用时草稿功能静默降级不抛错', () => {
       throw new Error('unavailable')
     }
   }
-  const store = createThreadDraftStore(brokenStorage)
+  const store = createThreadDraftStore(1, brokenStorage)
   const session = createThreadDraftSession(store)
 
   assert.equal(store.read('thread-a'), '')

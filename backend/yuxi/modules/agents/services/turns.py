@@ -15,9 +15,11 @@ from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.receipts import ReceiptIntent, input_intent_hash, require_idempotency_key, require_receipt_replay
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
+from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
 from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
+from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.queue_control import pause_pending_queue
@@ -63,6 +65,31 @@ async def require_running_session(db: AsyncSession, *, run_id: str, uid: str, wo
     return run, caller
 
 
+async def lock_file_writer(db: AsyncSession, *, uid: str, thread_id: str, run_id: str, worker_id: str, memory: bool = False) -> AgentRun:
+    """按 Agent、执行身份、会话、Run 的顺序加锁，让撤权、取消和文件发布有确定的先后关系。"""
+    if not all((uid, thread_id, run_id, worker_id)):
+        raise ValueError("文件写入缺少执行身份")
+    runs = AgentRunRepository(db)
+    source = await runs.get_run_for_user(run_id, uid)
+    if source is None or source.thread_id != thread_id:
+        raise ValueError("文件写入的运行记录已失效")
+    slug, app_id = source.agent_slug, source.app_id
+    if await AgentRepository(db).lock_execution_access(slug=slug, uid=uid, app_id=app_id) is None:
+        raise PermissionError("执行账号或 Agent 使用权限已失效")
+    caller = await SessionRepository(db).lock_session_by_thread_id(thread_id)
+    if caller is None or caller.uid != uid or caller.app_id != app_id:
+        raise ValueError("文件写入的会话已失效")
+    current, _ = await require_running_session(db, run_id=run_id, uid=uid, worker_id=worker_id)
+    if current.agent_slug != slug:
+        raise ValueError("文件写入的 Agent 已改变")
+    if memory:
+        run = await runs.lock_memory_write(run_id, uid=uid, worker_id=worker_id, thread_id=thread_id)
+        if run is None:
+            raise ValueError("Memory 写入对应的 AgentRun 不存在")
+        return run
+    return await runs.lock_output_persistence(run_id, worker_id=worker_id, thread_id=thread_id)
+
+
 async def resume_turn(
     *,
     db: AsyncSession,
@@ -84,7 +111,6 @@ async def resume_turn(
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id)
     # 与 Agent 删除保持 Agent → Session 的锁序。
-    from yuxi.modules.agents.repositories.definitions import AgentRepository
     from yuxi.modules.identity.repositories.users import UserRepository
 
     user = await UserRepository(db).get_by_uid(scope.uid)

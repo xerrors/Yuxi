@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
 import os
 import tempfile
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from yuxi.infrastructure.file_preview import detect_preview_type, prepare_file_preview, preview_too_large
+from yuxi.infrastructure.file_preview import MAX_TEXT_PREVIEW_CHARS, prepare_file_preview, preview_too_large
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.modules.identity.models import User
 from yuxi.modules.workspace.errors import FileTransferLimitError
@@ -29,6 +31,7 @@ from yuxi.shared.errors import (
     InvalidOperationError,
     PermissionDeniedError,
     ResourceNotFoundError,
+    StateConflictError,
 )
 from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES, FileInput, PreparedFile, PreviewResult, detect_media_type
 
@@ -181,11 +184,11 @@ async def read_workspace_file_content(
     except (PermissionError, NotADirectoryError, ValueError) as exc:
         raise PermissionDeniedError("Access denied") from exc
 
-    return prepare_file_preview(path, raw_content)
+    return _workspace_preview(workspace_path, raw_content)
 
 
-async def write_workspace_file_content(*, path: str, content: str, current_user: User) -> dict:
-    """覆盖写入文本类工作区文件，内容或类型不可编辑时显式拒绝。"""
+async def write_workspace_file_content(*, path: str, content: str, expected_revision: str, current_user: User) -> dict:
+    """只允许基于完整且未过期的个人文本预览保存。"""
     backend = _workspace_backend(current_user)
     workspace_path = _workspace_path(path)
     if PurePosixPath(workspace_path).suffix.lower() not in EDITABLE_WORKSPACE_SUFFIXES:
@@ -195,25 +198,25 @@ async def write_workspace_file_content(*, path: str, content: str, current_user:
         raw_content = await asyncio.to_thread(
             backend.read_authorized_file,
             workspace_path,
-            MAX_WORKSPACE_UPLOAD_SIZE_BYTES,
+            MAX_FILE_PREVIEW_BYTES,
         )
+    except FileTransferLimitError as exc:
+        raise StateConflictError("文件过大，无法从预览保存") from exc
     except FileNotFoundError as exc:
         raise ResourceNotFoundError("文件不存在") from exc
     except IsADirectoryError as exc:
         raise InvalidOperationError("当前路径是目录") from exc
     except (PermissionError, NotADirectoryError, ValueError) as exc:
         raise PermissionDeniedError("Access denied") from exc
-    preview_type, supported, _message = detect_preview_type(path, raw_content)
-    # 后缀可编辑不代表内容可编辑：按字节识别为图片/PDF 等其他类型的文件仍拒绝覆盖。
-    if preview_type not in {"markdown", "text"} or not supported:
-        raise InvalidOperationError("当前文件类型不支持编辑")
-    try:
-        raw_content.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise InvalidOperationError("当前文件不是 UTF-8 文本") from exc
+    preview = _workspace_preview(workspace_path, raw_content)
+    if not preview.truncated and preview.revision is None:
+        raise InvalidOperationError(preview.message or "当前文件类型不支持编辑")
+    if preview.truncated or preview.revision != expected_revision:
+        raise StateConflictError("预览不完整或文件已更改，请重新打开文件")
 
+    updated = content.encode("utf-8")
     try:
-        item = await asyncio.to_thread(backend.write_authorized_file, workspace_path, content.encode("utf-8"))
+        item = await await_io(asyncio.to_thread(backend.replace_authorized_file, workspace_path, updated, expected_content=raw_content))
     except FileNotFoundError as exc:
         raise ResourceNotFoundError("文件不存在") from exc
     except IsADirectoryError as exc:
@@ -224,8 +227,28 @@ async def write_workspace_file_content(*, path: str, content: str, current_user:
     return {
         "success": True,
         "path": workspace_path,
+        "revision": _workspace_preview(workspace_path, updated).revision if len(content) <= MAX_TEXT_PREVIEW_CHARS else None,
         "entry": _entry_from_metadata(workspace_path, item),
     }
+
+
+def _workspace_preview(path: str, raw_content: bytes) -> PreviewResult:
+    """只有完整的可编辑预览才携带修订号，按原始字节区分换行和编码差异。"""
+    preview = prepare_file_preview(path, raw_content)
+    if (
+        PurePosixPath(path).suffix.lower() in EDITABLE_WORKSPACE_SUFFIXES
+        and preview.supported
+        and preview.preview_type in {"text", "markdown"}
+        and not preview.truncated
+    ):
+        # 编辑器会把换行统一成 LF。混用多种换行的原件无法按原样保存。
+        crlf_count = raw_content.count(b"\r\n")
+        has_lone_cr = raw_content.count(b"\r") > crlf_count
+        has_lone_lf = raw_content.count(b"\n") > crlf_count
+        if sum((crlf_count > 0, has_lone_cr, has_lone_lf)) > 1:
+            return replace(preview, message="文件含有多种换行格式。请下载原件后编辑。")
+        return replace(preview, revision=hashlib.sha256(raw_content).hexdigest())
+    return preview
 
 
 async def delete_workspace_path(*, path: str, current_user: User) -> dict:

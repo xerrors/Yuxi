@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock
 import pytest
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from test.integration.support.postgres_schema import isolated_schema, scoped_manager as _scoped_manager
+from test.integration.support.postgres_schema import isolated_schema
+from test.integration.support.postgres_schema import scoped_manager as _scoped_manager
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
 from yuxi.infrastructure.postgres.schema import (
     BUSINESS_SCHEMA_VERSION,
@@ -23,6 +24,7 @@ from yuxi.infrastructure.postgres.schema import (
 from yuxi.migrations import main as schema_bootstrap
 from yuxi.migrations.schema import (
     create_business_tables,
+    create_knowledge_tables,
     create_schema_version_table,
     record_schema_version,
 )
@@ -32,7 +34,7 @@ from yuxi.modules.sandbox.models import UserSandbox
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
 
 
-@pytest.mark.parametrize("business,knowledge", [(2, 1), (2, 2), (4, 2)])
+@pytest.mark.parametrize("business,knowledge", [(2, 1), (2, 2), (3, 2), (4, 2), (3, 3)])
 async def test_incompatible_schema_is_rejected_without_modifying_data(monkeypatch, business, knowledge):
     """初始化器不隐式升级旧库，业务数据与两个域的版本均须保持原值。"""
     async with isolated_schema("pytest_old_business") as (schema, engine, manager):
@@ -102,6 +104,7 @@ async def test_schema_version_is_persisted_and_runtime_validation_fails_closed()
             await require_current_schema(manager)
 
         await create_business_tables(manager)
+        await create_knowledge_tables(manager)
         async with scoped_engine.begin() as connection:
             await connection.execute(
                 text(
@@ -224,3 +227,82 @@ async def test_fresh_initializer_creates_complete_baseline_and_restarts_without_
                 assert await conn.scalar(text("SELECT count(*) FROM knowledge_bases")) == 2
         finally:
             await pool.close()
+
+
+async def test_dispatch_upgrade_preserves_pending_cleanup_and_rolls_back_on_failure():
+    """业务 3、知识 2 各升一版。升级失败保留原版本，重跑不重复登记图谱清理。"""
+    from yuxi.migrations.dispatch_and_cleanup import upgrade
+    from yuxi.modules.background_jobs.models import BackgroundJobRecord
+
+    async with isolated_schema("pytest_dispatch_upgrade") as (_, engine, manager):
+        await create_business_tables(manager)
+        await create_knowledge_tables(manager)
+        await create_schema_version_table(manager)
+        await record_schema_version(manager, "business", 3)
+        await record_schema_version(manager, "knowledge", 2)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE agent_run_dispatches"))
+            await conn.execute(text("ALTER TABLE knowledge_bases DROP COLUMN graph_status"))
+            await conn.execute(text("ALTER TABLE knowledge_files DROP COLUMN image_attempt"))
+            # 保留 retired_parse，模拟升级中途遇到同名列。
+            await conn.execute(
+                text("""
+                    INSERT INTO knowledge_projection_outbox(event_key,kb_id,aggregate_id,generation,operation,status)
+                    VALUES ('file:f:g1:deleted','kb','f',1,'file_deleted','pending')
+                """)
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO knowledge_bases(kb_id,name,kb_type,additional_params)
+                    VALUES ('kb','待清理','milvus','{"graph_build_config":{}}'),
+                           ('keep','已有图谱','milvus','{"graph_build_config":{}}'),
+                           ('empty','未建图','milvus','{}')
+                """)
+            )
+        with pytest.raises(RuntimeError, match="Unsupported Yuxi schema"):
+            await schema_bootstrap.initialize_schema(manager)
+        with pytest.raises(DBAPIError, match="retired_parse"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('agent_run_dispatches')")) is None
+            await conn.execute(text("ALTER TABLE knowledge_projection_outbox DROP COLUMN retired_parse"))
+            await conn.execute(text("ALTER TABLE workspace_usage RENAME TO missing_usage"))
+        with pytest.raises(RuntimeError, match="workspace_usage"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('agent_run_dispatches')")) is None
+            await conn.execute(text("ALTER TABLE missing_usage RENAME TO workspace_usage"))
+        async with manager.AsyncSession.begin() as session:
+            for action in ("parse", "index"):
+                session.add(BackgroundJobRecord(id=action, name=action, type=f"knowledge_{action}", payload={"kb_id": "kb"}))
+        with pytest.raises(RuntimeError, match="多个未完成"):
+            await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 3, "knowledge": 2}
+        async with engine.begin() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('agent_run_dispatches')")) is None
+            await conn.execute(text("UPDATE background_jobs SET status='cancelled' WHERE id='index'"))
+        await upgrade(manager)
+        assert await get_schema_versions(manager) == {"business": 4, "knowledge": 3}
+        await upgrade(manager)
+        await require_current_schema(manager)
+        await schema_bootstrap.initialize_schema(manager)
+        async with engine.begin() as conn:
+            assert (
+                await conn.execute(
+                    text("SELECT aggregate_id, status, retired_parse FROM knowledge_projection_outbox WHERE operation='file_deleted'")
+                )
+            ).one() == (
+                "f",
+                "pending",
+                None,
+            )
+            statuses = dict((await conn.execute(text("SELECT kb_id, graph_status FROM knowledge_bases"))).all())
+            assert statuses == {"empty": "empty", "keep": "ready", "kb": "stale"}
+            assert await conn.scalar(text("SELECT count(*) FROM knowledge_projection_outbox WHERE operation='graph_cleanup'")) == 1
+            assert await conn.scalar(text("SELECT count(*) FROM agent_run_dispatches")) == 0
+            await conn.execute(text("DROP TABLE agent_run_dispatches"))
+        for check in (require_current_schema, schema_bootstrap.initialize_schema, upgrade):
+            with pytest.raises(RuntimeError, match="agent_run_dispatches"):
+                await check(manager)

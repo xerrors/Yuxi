@@ -6,7 +6,7 @@ import math
 import uuid
 from typing import Any
 
-from yuxi.modules.background_jobs.models import BackgroundJobRecord
+from yuxi.modules.background_jobs.models import JOB_NAME_MAX_LENGTH, BackgroundJobRecord
 from yuxi.modules.background_jobs.repository import BackgroundJobRepository
 from yuxi.shared.datetime import utc_now
 
@@ -35,7 +35,7 @@ class JobTracker:
             serialized = json.dumps(payload_match, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             dedupe_key = hashlib.sha256(f"{job_type}:{serialized}".encode()).hexdigest()
         data = {
-            "name": name,
+            "name": name if len(name) <= JOB_NAME_MAX_LENGTH else name[: JOB_NAME_MAX_LENGTH - 1] + "…",
             "type": job_type,
             "status": "pending",
             "progress": 0.0,

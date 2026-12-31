@@ -233,6 +233,23 @@ test('提交期间最后阅读视图隐藏仍收敛回执，结束后释放运�
   assert.equal(h.runtime.isCurrentThreadState('child', state), false, '回执收敛后不保留后台观察')
 })
 
+test('重试等候回执期间更换身份，旧回执不存在也不补发旧草稿', async (t) => {
+  const h = setup(t)
+  const { createSessionInput } = await server.ssrLoadModule('/src/modules/session/model/sessionInput.js')
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const input = createSessionInput({ runtime: h.runtime })
+  const receipt = Promise.withResolvers()
+  api.getSessionReceipt = () => receipt.promise
+  api.sendThreadMessage = t.mock.fn(async () => { throw new Error('timeout') })
+  const draft = { text: '旧账号草稿', images: [], attachments: [], mode: 'follow_up' }
+  await input.send('child', draft)
+  const retry = input.send('child', draft, { retry: true })
+  useUserStore().applySession({ access_token: 'new-identity' })
+  receipt.reject(Object.assign(new Error('not found'), { status: 404 }))
+  assert.equal(await retry, false)
+  assert.equal(api.sendThreadMessage.mock.callCount(), 1)
+})
+
 for (const outcome of ['accepted', 'rejected']) {
   test(`身份切换后的迟到${outcome}不消费新身份草稿、覆盖pending或重复提交`, async (t) => {
     const h = setup(t)
@@ -250,7 +267,7 @@ for (const outcome of ['accepted', 'rejected']) {
     const input = createSessionInput({ runtime: h.runtime,
       onAccepted: () => callbacks.push('accepted'), onRejected: () => callbacks.push('rejected') })
     const result = input.send('child', { text: '旧身份输入', images: [], attachments: [], mode: 'follow_up' })
-    useUserStore().token = 'new-identity'
+    useUserStore().applySession({ access_token: 'new-identity' })
     const release = h.runtime.observeThread('child', {})
     t.after(release)
     const current = h.runtime.getThreadState('child')

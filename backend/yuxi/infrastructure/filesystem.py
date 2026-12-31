@@ -97,8 +97,8 @@ def open_regular_file_fd(
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise PermissionError("symlink paths are not allowed") from exc
-            if exc.errno == errno.ENXIO:
-                # Unix socket 等特殊文件无法先打开再 fstat。
+            if exc.errno in (errno.ENXIO, errno.EOPNOTSUPP):
+                # 打开 Unix socket，Linux 返回 ENXIO，macOS 返回 EOPNOTSUPP。
                 raise PermissionError("only regular files are allowed") from exc
             raise
         file_stat = os.fstat(file_fd)

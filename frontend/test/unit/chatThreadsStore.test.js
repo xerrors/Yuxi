@@ -28,15 +28,47 @@ function setup(t) {
 test('旧账号的新建请求结束时保留新账号的导航锁', (t) => {
   const store = setup(t)
   const user = useUserStore()
-  user.userId = 'first-user'
+  user.applySession({ user_id: 'first-user', access_token: 'test-session' })
   const finishFirst = store.beginThreadCreation()
-  user.userId = 'second-user'
+  user.applySession({ user_id: 'second-user', access_token: 'test-session' })
   assert.equal(store.threadCreationInFlight, false)
   const finishSecond = store.beginThreadCreation()
   finishFirst()
   assert.equal(store.threadCreationInFlight, true)
   finishSecond()
   assert.equal(store.threadCreationInFlight, false)
+})
+
+test('重新登录不排在旧请求后面，旧列表回执和未开始的归档都不能影响本次登录', async (t) => {
+  const store = setup(t)
+  const user = useUserStore()
+  const login = () => user.applySession({ user_id: 1, access_token: 'same-account', role: 'user' })
+  const started = Promise.withResolvers()
+  const held = Promise.withResolvers()
+  const archive = t.mock.method(threadApi, 'archiveThread', async () => ({}))
+  let first = true
+  t.mock.method(threadApi, 'getThreads', async (_agent, _limit, _after, { isPinned }) => {
+    if (isPinned) return { data: [], has_more: false }
+    if (first) {
+      first = false
+      started.resolve()
+      return held.promise
+    }
+    return { data: [{ id: 'current' }], has_more: false }
+  })
+  login()
+  const oldRead = store.loadThreads()
+  await started.promise
+  const queued = store.archiveThread('current')
+  login()
+  const currentRead = store.loadThreads()
+  await new Promise(setImmediate)
+  const beforeOldResponse = store.threads.map(({ id }) => id)
+  held.resolve({ data: [{ id: 'previous' }], has_more: false })
+  await Promise.all([oldRead, queued, currentRead])
+  assert.deepEqual(beforeOldResponse, ['current'])
+  assert.equal(archive.mock.callCount(), 0)
+  assert.deepEqual(store.threads.map(({ id }) => id), ['current'])
 })
 
 test('Project 删除后列表只移除对应 Session', (t) => {
@@ -230,7 +262,7 @@ test('条件刷新逐页复用置顶游标，变化页更新侧栏且换账号�
     }, { headers: { ETag: etag } })
   })
 
-  user.token = 'user-a'
+  user.applySession({ access_token: 'user-a' })
   await store.loadThreads()
   assert.deepEqual(store.threads.map(thread => thread.id), ['normal', 'pin-boundary', 'old-pin'])
   assert.ok(calls.every(call => call[2] === undefined))
@@ -265,7 +297,7 @@ test('条件刷新逐页复用置顶游标，变化页更新侧栏且换账号�
   heldNormal = { started: Promise.withResolvers(), finish: Promise.withResolvers() }
   const oldRefresh = store.syncThreadStatuses()
   await heldNormal.started.promise
-  user.token = 'user-b'
+  user.applySession({ access_token: 'user-b' })
   const newLoad = store.loadThreads()
   heldNormal.finish.resolve()
   await Promise.all([oldRefresh, newLoad])

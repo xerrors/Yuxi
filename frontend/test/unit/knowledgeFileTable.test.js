@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { message } from 'ant-design-vue'
+import { message, Modal } from 'ant-design-vue'
 import { createPinia, disposePinia } from 'pinia'
 import { createRenderer, nextTick, reactive, ssrContextKey } from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 async function setupTable(t) {
@@ -35,6 +36,182 @@ async function setupTable(t) {
   const index = t.mock.method(store, 'indexFiles', async () => true)
   return { state, store, documentApi, graphBuildApi, index, props, actions }
 }
+
+test('子目录失败或迟到时，同名文件的单删、批删和确认只作用于当前目录', async (t) => {
+  const { state, store, documentApi } = await setupTable(t)
+  for (const key of ['error', 'info', 'loading', 'success', 'destroy']) t.mock.method(message, key, () => {})
+  t.mock.method(console, 'error', () => {})
+  const dialogs = []
+  t.mock.method(Modal, 'confirm', options => {
+    dialogs.push(options)
+    return { destroy() {} }
+  })
+  let deleted = false
+  const remove = t.mock.method(documentApi, 'deleteSelection', async () => {
+    deleted = true
+    return { deleted_count: 1, stats: { file_count: 1 } }
+  })
+  remove.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('conflict'), { status: 409 }) })
+  t.mock.method(message, 'warning', () => {})
+  const folder = { file_id: 'sub', filename: '资料', is_folder: true, parent_id: null }
+  const root = { file_id: 'root-file', filename: '同名.md', parent_id: null, status: 'indexed' }
+  const child = { ...root, file_id: 'child-file', parent_id: folder.file_id }
+  const list = t.mock.method(documentApi, 'listDocuments', async (_, params) => ({
+    items: params.parent_id ? (deleted ? [] : [child]) : [folder, root]
+  }))
+  await store.loadDocumentFiles()
+  state.onSelectChange([root.file_id])
+  await state.handleDeleteFile(root)
+  await state.handleBatchDelete()
+  const failed = Promise.withResolvers()
+  list.mock.mockImplementationOnce(() => failed.promise)
+  const opening = state.openFolder(folder)
+  assert.deepEqual(state.files.value, [])
+  assert.deepEqual(store.selectedRowKeys, [])
+  failed.reject(Object.assign(new Error('offline'), { status: 503 }))
+  await opening
+  assert.deepEqual(state.files.value, [])
+  assert.deepEqual(store.knowledgeBase.files, {})
+  state.onSelectChange([root.file_id])
+  await state.handleDeleteFile(root)
+  await state.handleBatchDelete()
+  assert.equal(dialogs.length, 2)
+  await Promise.all(dialogs.map(dialog => dialog.onOk()))
+  assert.equal(remove.mock.callCount(), 0)
+
+  const late = Promise.withResolvers()
+  list.mock.mockImplementationOnce(() => late.promise)
+  const retry = store.loadDocumentFiles()
+  await state.handleBreadcrumbClick(0)
+  late.resolve({ items: [child] })
+  await retry
+  assert.equal(store.fileBrowser.parentId, null)
+  assert.deepEqual(state.files.value.map(file => file.file_id), ['sub', 'root-file'])
+  await state.openFolder(folder)
+  assert.deepEqual(store.folderBreadcrumbs.map(item => item.file_id), [null, 'sub'])
+  await state.handleDeleteFile(child)
+  const single = dialogs.at(-1)
+  assert.ok((await renderToString(single.content)).includes('/资料/同名.md'))
+  await single.onOk()
+  await single.onOk()
+  assert.equal(remove.mock.callCount(), 1)
+
+  state.onSelectChange([root.file_id, child.file_id])
+  await state.handleBatchDelete()
+  assert.ok((await renderToString(dialogs.at(-1).content)).includes('/资料/同名.md'))
+  await dialogs.at(-1).onOk()
+  const selection = {
+    targets: [{ file_id: 'child-file', filename: '同名.md', is_folder: false, parent_id: 'sub' }]
+  }
+  assert.equal(remove.mock.callCount(), 2)
+  assert.deepEqual(remove.mock.calls[0].arguments, ['test-kb', selection])
+  assert.deepEqual(remove.mock.calls[1].arguments, ['test-kb', selection])
+})
+
+test('确认删除后关闭弹窗，成功回执仍更新当前页文件和统计', async (t) => {
+  const { state, store, documentApi } = await setupTable(t)
+  const confirm = t.mock.method(Modal, 'confirm', () => ({ destroy() {} }))
+  t.mock.method(message, 'success', () => {})
+  const file = { file_id: 'doc', filename: '报告.md', parent_id: null, status: 'indexed' }
+  const list = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [], total: 0 }))
+  list.mock.mockImplementationOnce(async () => ({ items: [file], total: 1, stats: { row_count: 1 } }))
+  const removed = Promise.withResolvers()
+  t.mock.method(documentApi, 'deleteSelection', () => removed.promise)
+
+  await store.loadDocumentFiles()
+  state.handleDeleteFile(file)
+  const dialog = confirm.mock.calls[0].arguments[0]
+  const submitted = dialog.onOk()
+  dialog.afterClose()
+  removed.resolve({ deleted_count: 1, stats: { row_count: 0 } })
+  await submitted
+
+  assert.deepEqual(store.documentFiles, [])
+  assert.equal(store.knowledgeBase.stats.row_count, 0)
+  assert.equal(store.state.lock, false)
+})
+
+test('跨目录筛选保留批量入库，回到文件所在目录才能删除', async (t) => {
+  const { actions, state, store, documentApi } = await setupTable(t)
+  const confirm = t.mock.method(Modal, 'confirm', () => ({ destroy() {} }))
+  const folder = { file_id: 'folder', filename: '资料', parent_id: null, is_folder: true }
+  const file = { file_id: 'doc', filename: '报告.md', parent_id: folder.file_id, status: 'parsed' }
+  t.mock.method(documentApi, 'listDocuments', async (_, params) => ({
+    items: params.recursive || params.parent_id ? [file] : [folder]
+  }))
+  await actions.applyStatusFilter('parsed')
+  state.onSelectChange([file.file_id])
+  assert.equal(state.canBatchIndex.value, true)
+  assert.equal(state.canBatchDelete.value, false)
+  await state.handleDeleteFile(file)
+  await state.handleBatchDelete()
+  assert.equal(confirm.mock.callCount(), 0)
+  await actions.applyStatusFilter('all')
+  assert.deepEqual(store.selectedRowKeys, [])
+  await state.openFolder(store.documentFiles[0])
+  state.onSelectChange([file.file_id])
+  assert.equal(state.canBatchDelete.value, true)
+  await state.handleBatchDelete()
+  assert.equal(confirm.mock.callCount(), 1)
+})
+
+test('删除冲突后列表读取失败，旧行不能再次用于确认', async (t) => {
+  const { state, store, documentApi } = await setupTable(t)
+  t.mock.method(message, 'warning', () => {})
+  t.mock.method(console, 'error', () => {})
+  const confirm = t.mock.method(Modal, 'confirm', () => ({ destroy() {} }))
+  const row = { file_id: 'doc', filename: '原名.md', status: 'indexed', parent_id: null }
+  const list = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [row] }))
+  t.mock.method(documentApi, 'deleteSelection', async () => {
+    throw Object.assign(new Error('conflict'), { status: 409 })
+  })
+  await store.loadDocumentFiles()
+  await state.handleDeleteFile(row)
+  list.mock.mockImplementationOnce(async () => { throw new Error('offline') })
+  await confirm.mock.calls[0].arguments[0].onOk()
+  assert.deepEqual(store.documentFiles, [])
+  assert.deepEqual(store.knowledgeBase.files, {})
+  await state.handleDeleteFile(row)
+  assert.equal(confirm.mock.callCount(), 1)
+})
+
+test('选中项开始入库会作废整批确认，重新确认后一次删除，刷新失败不恢复已删行', async (t) => {
+  const { state, store, documentApi } = await setupTable(t)
+  t.after(() => store.stopAutoRefresh())
+  for (const key of ['error', 'warning', 'info', 'loading', 'destroy', 'success']) t.mock.method(message, key, () => {})
+  t.mock.method(console, 'error', () => {})
+  const confirm = t.mock.method(Modal, 'confirm', () => ({ destroy() {} }))
+  const batch = t.mock.method(documentApi, 'deleteSelection', async () => {
+    assert.equal(list.mock.callCount(), 3)
+    return { deleted_count: 2, stats: { row_count: 0 } }
+  })
+  const row = { file_id: 'doc', filename: '报告.md', parent_id: null, status: 'indexed' }
+  const other = { ...row, file_id: 'other', filename: '计划.md' }
+  const list = t.mock.method(documentApi, 'listDocuments', async () => ({ items: [{ ...row }, other] }))
+  await store.loadDocumentFiles()
+  state.onSelectChange([row.file_id, other.file_id])
+  await state.handleBatchDelete()
+  row.status = 'indexing'
+  await store.loadDocumentFiles({ isBackground: true })
+  await state.handleBatchDelete()
+  assert.equal(confirm.mock.callCount(), 1)
+  assert.equal(state.canBatchDelete.value, false)
+
+  row.status = 'indexed'
+  await store.loadDocumentFiles()
+  await confirm.mock.calls[0].arguments[0].onOk()
+  assert.equal(batch.mock.callCount(), 0)
+  await state.handleBatchDelete()
+  list.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('offline'), { status: 503 }) })
+  await confirm.mock.calls[1].arguments[0].onOk()
+  assert.equal(batch.mock.callCount(), 1)
+  assert.deepEqual(batch.mock.calls[0].arguments[1].targets.map(file => file.file_id), ['doc', 'other'])
+  assert.equal(list.mock.callCount(), 4)
+  assert.equal(list.mock.calls.at(-1).arguments[1].include_stats, false)
+  assert.equal(store.knowledgeBase.row_count, 0)
+  assert.deepEqual(store.documentFiles, [])
+  assert.deepEqual(store.selectedRowKeys, [])
+})
 
 test('详情组件尚未加载时改点其他文件，普通阅读和重开都不沿用编辑请求', async (t) => {
   const { state, store } = await setupTable(t)

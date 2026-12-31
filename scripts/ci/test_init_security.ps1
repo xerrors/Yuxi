@@ -1,10 +1,45 @@
 # Native PowerShell negative controls for scripts/init.ps1 security validation.
 
+param([switch]$Isolated)
+
 $ErrorActionPreference = "Stop"
 if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
 $PowerShellPath = (Get-Process -Id $PID).Path
+$toolEnvironment = @(
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "USERPROFILE", "SystemRoot", "SystemDrive", "ProgramData",
+    "DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT"
+)
+if (!$Isolated) {
+    # 只给子进程传递工具与系统设置。调用者的业务配置不进入测试，也无需备份和恢复。
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $PowerShellPath
+    $start.WorkingDirectory = [IO.Path]::GetTempPath()
+    $start.UseShellExecute = $false
+    foreach ($argument in @("-NoProfile", "-NonInteractive", "-File", $PSCommandPath, "-Isolated")) {
+        $start.ArgumentList.Add($argument)
+    }
+    $start.Environment.Clear()
+    foreach ($name in $toolEnvironment) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($value) { $start.Environment[$name] = $value }
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "PowerShell initialization tests failed." }
+    } finally {
+        $process.Dispose()
+    }
+    return
+}
+
+# PowerShell 与 macOS 可能补入这两个系统变量。进入任何用例前拒绝继承其他设置。
+$allowed = $toolEnvironment + @("PSModulePath", "__CF_USER_TEXT_ENCODING")
+if (Get-ChildItem Env: -Name | Where-Object { $_ -notin $allowed }) {
+    throw "PowerShell initialization tests require an isolated environment."
+}
 $InitScript = (Resolve-Path (Join-Path $PSScriptRoot "../init.ps1")).Path
 
 function Invoke-SecurityValidation([string]$EnvContent) {
@@ -49,51 +84,63 @@ Assert-SecurityValidation "short JWT secret" (New-SecurityEnv "short" $validApi)
 Assert-SecurityValidation "reused API derivation secret" (New-SecurityEnv $validJwt $validJwt) $false
 Assert-SecurityValidation "leading whitespace" (New-SecurityEnv " $validJwt" $validApi) $false
 Assert-SecurityValidation "trailing whitespace" (New-SecurityEnv $validJwt "$validApi ") $false
+Assert-SecurityValidation "whitespace inside quotes" (New-SecurityEnv " '$validJwt '" $validApi) $false
 Assert-SecurityValidation "quoted short value" (New-SecurityEnv '"123456789012345678901234567890"' $validApi) $false
+Assert-SecurityValidation "non-ASCII JWT secret" (New-SecurityEnv ("密" * 34) $validApi) $false
+Assert-SecurityValidation "non-ASCII API secret" (New-SecurityEnv $validJwt ("密" * 34)) $false
+Assert-SecurityValidation "non-ASCII runner token" ((New-SecurityEnv $validJwt $validApi) + "`nSANDBOX_RUNNER_TOKEN=$('密' * 34)") $false
+foreach ($alias in @('${JWT_SECRET_KEY}', '${API_KEY_DERIVATION_SECRET}')) {
+    Assert-SecurityValidation "reused runner token" ((New-SecurityEnv $validJwt $validApi) + "`nSANDBOX_RUNNER_TOKEN=$alias") $false
+}
+$references = New-SecurityEnv '${FIRST_APPLICATION_SECRET_FOR_TESTS}' '${SECOND_APPLICATION_SECRET_FOR_TESTS}'
+foreach ($invalid in @($validJwt, "", "short")) {
+    $values = "FIRST_APPLICATION_SECRET_FOR_TESTS=$validJwt`nSECOND_APPLICATION_SECRET_FOR_TESTS=$invalid`n"
+    Assert-SecurityValidation "reused, empty or short secret after interpolation" ($values + $references) $false
+}
 
 Write-Host "PowerShell security environment validation matrix passed."
 
-# 镜像准备不是本测试的观察边界；模拟 Docker，回读真实初始化写入的文件。
-function global:docker { $global:LASTEXITCODE = 0 }
+# 初始化只在文件不存在时生成配置。后续调用不补缺，不替换。
+$caseDirectory = Join-Path ([IO.Path]::GetTempPath()) ("yuxi-init-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $caseDirectory | Out-Null
+Push-Location $caseDirectory
+try {
+    $env:YUXI_INIT_NON_INTERACTIVE = '1'
+    $env:YUXI_INIT_SKIP_IMAGES = '1'
+    $env:SILICONFLOW_API_KEY = 'synthetic-test-key'
+    $env:JWT_SECRET_KEY = $validJwt
+    $env:API_KEY_DERIVATION_SECRET = $validApi
+    $env:SANDBOX_RUNNER_TOKEN = $validJwt
+    & $PowerShellPath -NoProfile -NonInteractive -File $InitScript *> $null
+    if ($LASTEXITCODE -eq 0 -or (Test-Path .env)) { throw 'Initialization accepted a reused runner token.' }
 
-function Invoke-SandboxInitialization([string]$ExtraEnv = "") {
-    $caseDirectory = Join-Path ([IO.Path]::GetTempPath()) ("yuxi-init-sandbox-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $caseDirectory | Out-Null
-    try {
-        $content = (New-SecurityEnv $validJwt $validApi) + "`nSILICONFLOW_API_KEY=test-key`nYUXI_INSTANCE_ID=test-instance`n" + $ExtraEnv
-        Set-Content -Path (Join-Path $caseDirectory ".env") -Value $content -Encoding utf8NoBOM
-        Push-Location $caseDirectory
-        try {
-            $output = & $InitScript *>&1
-            if (($output -join " ") -notmatch "docker compose up -d" -or ($output -join " ") -match "--profile") {
-                throw "Startup should use only SANDBOX_BACKEND"
-            }
-            $first = Get-Content .env -Raw
-            & $InitScript *> $null
-            if ((Get-Content .env -Raw) -ne $first) { throw "Repeated initialization changed existing configuration" }
-            return $first
-        } finally {
-            Pop-Location
+    Remove-Item Env:SANDBOX_RUNNER_TOKEN
+    & $PowerShellPath -NoProfile -NonInteractive -File $InitScript *> $null
+    if ($LASTEXITCODE -ne 0) { throw 'Fresh initialization failed.' }
+    $first = Get-Content .env -Raw
+    if ($first -cnotmatch '(?m)^YUXI_ENCRYPTION_KEY=[A-Za-z0-9_-]{43}=\r?$' -or
+        $first -cnotmatch '(?m)^SANDBOX_RUNNER_TOKEN=[a-f0-9]{64}\r?$' -or
+        $first -cnotmatch '(?m)^SANDBOX_BACKEND=container\r?$') {
+        throw 'Missing generated credentials or default container backend.'
+    }
+    foreach ($name in 'JWT_SECRET_KEY', 'API_KEY_DERIVATION_SECRET', 'SILICONFLOW_API_KEY') {
+        if (!$first.Contains("$name=$([Environment]::GetEnvironmentVariable($name))")) { throw "$name was not saved." }
+        Remove-Item -LiteralPath "Env:$name"
+    }
+    & $PowerShellPath -NoProfile -NonInteractive -File $InitScript *> $null
+    if ($LASTEXITCODE -ne 0 -or (Get-Content .env -Raw) -cne $first) { throw 'Recheck changed the file.' }
+
+    $env:YUXI_ENCRYPTION_KEY = [Convert]::ToBase64String([byte[]]::new(32))
+    foreach ($content in $first, "SILICONFLOW_API_KEY=synthetic-test-key`n") {
+        Set-Content -Path .env -Value $content -NoNewline -Encoding utf8NoBOM
+        & $PowerShellPath -NoProfile -NonInteractive -File $InitScript *> $null
+        if ($LASTEXITCODE -eq 0 -or (Get-Content .env -Raw) -cne $content) {
+            throw 'Existing configuration must reject key rotation and missing fields.'
         }
-    } finally {
-        Remove-Item -LiteralPath $caseDirectory -Recurse -Force
     }
+    if ((Get-ChildItem -Force).Count -ne 1) { throw 'Initialization left temporary files.' }
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $caseDirectory -Recurse -Force
 }
-
-$containerEnv = Invoke-SandboxInitialization
-if ($containerEnv -notmatch '(?m)^SANDBOX_BACKEND=container\r?$' -or $containerEnv -notmatch '(?m)^SANDBOX_RUNNER_TOKEN=[a-f0-9]{64}\r?$') {
-    throw "Default initialization must select container and persist a runner token"
-}
-$cubeEnv = Invoke-SandboxInitialization "SANDBOX_BACKEND=cube"
-if ($cubeEnv -notmatch '(?m)^SANDBOX_BACKEND=cube\r?$' -or $cubeEnv -notmatch '(?m)^SANDBOX_RUNNER_TOKEN=[a-f0-9]{64}\r?$') {
-    throw "Explicit Cube selection must persist a runner token"
-}
-foreach ($invalid in @("SANDBOX_BACKEND=invalid", "SANDBOX_BACKEND=container`nSANDBOX_RUNNER_TOKEN=short", "SANDBOX_BACKEND=cube`nSANDBOX_RUNNER_TOKEN=short")) {
-    $rejected = $false
-    try { Invoke-SandboxInitialization $invalid | Out-Null } catch {
-        if ($_.Exception.Message -notmatch 'SANDBOX_BACKEND|SANDBOX_RUNNER_TOKEN') { throw }
-        $rejected = $true
-    }
-    if (-not $rejected) { throw "Invalid sandbox configuration must fail initialization" }
-}
-Write-Host "PowerShell default container initialization and negative controls passed."
+Write-Host "PowerShell initialization and read-only rechecks passed."

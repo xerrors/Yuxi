@@ -4,9 +4,11 @@ from collections.abc import Iterator
 from typing import Any
 
 from sqlalchemy import Exists, Select, delete, exists, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.knowledge.models import KnowledgeChunk, KnowledgeFile
+from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeChunk, KnowledgeFile
+from yuxi.modules.knowledge.repositories.job_access import CheckGraphAccess
 from yuxi.shared.datetime import utc_isoformat
 
 SQL_IN_BATCH_SIZE = 10_000
@@ -16,9 +18,8 @@ class KnowledgeChunkRepository:
     """知识库 chunk 的 PG 分块投影仓储。
 
     只承载 chunk 投影的持久化查询与写入：读统一限定所属文件未删除且
-    generation 等于 active_generation 的当前代次，旧代次行由投影切换方按代次
-    删除；图谱两阶段构建状态列（graph_structure_indexed / graph_indexed /
-    graph_extraction_details）的读写入口也集中在本类。
+    generation 等于 active_generation 的当前代次，旧代次行由投影切换方按代次删除。
+    本类写入抽取结果，图谱仓储负责发布结构和向量完成标记。
     """
 
     # 抽取失败样本单次返回上限：默认值与入参 clamp 共用同一约束。
@@ -72,6 +73,20 @@ class KnowledgeChunkRepository:
     # ─── 按代次查询 ──────────────────────────────────────────────────
 
     @staticmethod
+    async def is_file_indexed(session: AsyncSession, file: KnowledgeFile) -> bool:
+        """调用方持有文件锁，编辑提示和保存操作都按已发布的分块判断。"""
+        return await session.scalar(select(KnowledgeChunkRepository.has_active_chunks(file)))
+
+    @staticmethod
+    def has_active_chunks(file) -> Exists:
+        """用实际分块判断文件是否已有索引。旧文件的统计可能为空或过期。"""
+        return exists().where(
+            KnowledgeChunk.kb_id == file.kb_id,
+            KnowledgeChunk.file_id == file.file_id,
+            KnowledgeChunk.generation == file.active_generation,
+        )
+
+    @staticmethod
     def visible_scope() -> Exists:
         """普通 Chunk 查询统一使用文件的当前可见代次；EXISTS 形式供 join 不适用的统计与子查询复用。"""
         return exists().where(
@@ -94,14 +109,6 @@ class KnowledgeChunkRepository:
                 self._visible_chunks().where(KnowledgeChunk.file_id == file_id).order_by(KnowledgeChunk.chunk_index.asc())
             )
             return list(result.scalars().all())
-
-    async def list_ids_by_file_generation(self, file_id: str, generation: int) -> list[str]:
-        """列出待清理代次的原始 ID，不套用当前可见性过滤。"""
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.scalars(
-                select(KnowledgeChunk.chunk_id).where(KnowledgeChunk.file_id == file_id, KnowledgeChunk.generation == generation)
-            )
-            return list(result)
 
     async def list_by_kb_id(self, kb_id: str) -> list[KnowledgeChunk]:
         """列出知识库当前可见代次的全部 chunk，按主键升序保证顺序稳定。"""
@@ -130,53 +137,39 @@ class KnowledgeChunkRepository:
         """统计知识库当前可见代次的 chunk 总量。"""
         return await self._count_by_kb_id(kb_id)
 
-    async def count_by_file_id(self, file_id: str) -> int:
-        """统计文件当前可见代次的分块数量。"""
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.scalar(
-                select(func.count()).select_from(KnowledgeChunk).where(KnowledgeChunk.file_id == file_id, self.visible_scope())
-            )
-            return int(result or 0)
-
     # ─── 图谱构建查询 ────────────────────────────────────────────────
 
-    async def count_graph_indexed_by_kb_id(self, kb_id: str, *, file_id: str | None = None) -> int:
-        """统计向量阶段完成的可见 chunk。"""
-        return await self._count_by_kb_id(kb_id, KnowledgeChunk.graph_indexed.is_(True), *self._file_filter(file_id))
+    async def count_graph_indexed_by_kb_id(self, kb_id: str) -> int:
+        """图增强评估只使用已发布图谱中的分块。"""
+        ready = exists().where(KnowledgeBase.kb_id == kb_id, KnowledgeBase.deleted_at.is_(None), KnowledgeBase.graph_status == "ready")
+        return await self._count_by_kb_id(kb_id, ready, KnowledgeChunk.graph_indexed.is_(True))
 
-    async def count_graph_structure_indexed_by_kb_id(self, kb_id: str) -> int:
-        """统计结构阶段完成的可见 chunk。"""
-        return await self._count_by_kb_id(kb_id, KnowledgeChunk.graph_structure_indexed.is_(True))
-
-    async def count_graph_pending_by_kb_id(self, kb_id: str, *, file_id: str | None = None) -> int:
+    async def count_graph_pending_by_kb_id(self, kb_id: str) -> int:
         """统计向量阶段未完成的可见 chunk，即图谱构建剩余量。"""
-        return await self._count_by_kb_id(kb_id, KnowledgeChunk.graph_indexed.is_not(True), *self._file_filter(file_id))
+        return await self._count_by_kb_id(kb_id, KnowledgeChunk.graph_indexed.is_not(True))
 
-    async def count_graph_extraction_statuses_by_kb_id(self, kb_id: str, *, file_id: str | None = None) -> dict[str, int]:
-        """按抽取状态统计可见 chunk 数量，键覆盖 pending/succeeded/failed。"""
+    async def graph_progress(self, session: AsyncSession, kb_id: str) -> tuple[int, int, int, dict[str, int]]:
+        """一次扫描可见分块，按抽取状态统计总数、索引数和结构完成数。"""
         counts = {"pending": 0, "succeeded": 0, "failed": 0}
-        # 缺失 status 的旧行按 pending 统计，保证三个键始终完整。
         status = func.coalesce(KnowledgeChunk.graph_extraction_details["status"].as_string(), "pending")
-        async with pg_manager.get_async_session_context() as session:
-            rows = (
-                await session.execute(
-                    select(status, func.count())
-                    .where(KnowledgeChunk.kb_id == kb_id, self.visible_scope(), *self._file_filter(file_id))
-                    .group_by(status)
-                )
-            ).all()
-        for value, count in rows:
-            counts[str(value)] = int(count or 0)
-        return counts
+        rows = await session.execute(
+            select(
+                status,
+                func.count(),
+                func.count().filter(KnowledgeChunk.graph_indexed),
+                func.count().filter(KnowledgeChunk.graph_structure_indexed),
+            )
+            .where(KnowledgeChunk.kb_id == kb_id, self.visible_scope())
+            .group_by(status)
+        )
+        indexed = structured = 0
+        for value, total, completed, built in rows:
+            counts[value] = total
+            indexed += completed
+            structured += built
+        return sum(counts.values()), indexed, structured, counts
 
-    async def list_graph_pending_by_kb_id(
-        self,
-        kb_id: str,
-        limit: int,
-        *,
-        after_id: int = 0,
-        file_id: str | None = None,
-    ) -> list[KnowledgeChunk]:
+    async def list_graph_pending_by_kb_id(self, kb_id: str, limit: int, *, after_id: int = 0) -> list[KnowledgeChunk]:
         """按主键游标分页拉取向量阶段未完成的可见 chunk。
 
         after_id 传上一页最后一条的自增 id，构建循环用它跳过已入队的 chunk。
@@ -189,7 +182,6 @@ class KnowledgeChunkRepository:
                     KnowledgeChunk.graph_indexed.is_not(True),
                     self.visible_scope(),
                     KnowledgeChunk.id > after_id,
-                    *self._file_filter(file_id),
                 )
                 .order_by(KnowledgeChunk.id.asc())
                 .limit(max(limit, 1))
@@ -220,7 +212,7 @@ class KnowledgeChunkRepository:
 
     # ─── 图谱构建状态更新 ────────────────────────────────────────────
 
-    async def mark_graph_extraction_pending(self, chunk_id: str) -> None:
+    async def mark_graph_extraction_pending(self, chunk_id: str, *, check_access: CheckGraphAccess) -> None:
         """抽取开始前把状态重置为 pending 并清零尝试计数。"""
         async with pg_manager.get_async_session_context() as session:
             await session.execute(
@@ -228,12 +220,15 @@ class KnowledgeChunkRepository:
                 .where(KnowledgeChunk.chunk_id == chunk_id)
                 .values(graph_extraction_details={"status": "pending", "attempt_count": 0})
             )
+            await check_access(session)
 
     async def update_extraction_result(
         self,
         chunk_id: str,
         extraction_result: dict[str, Any],
         attempt_count: int = 1,
+        *,
+        check_access: CheckGraphAccess,
     ) -> None:
         """写入抽取成功结果并把状态置为 succeeded。"""
         async with pg_manager.get_async_session_context() as session:
@@ -248,8 +243,9 @@ class KnowledgeChunkRepository:
                     },
                 )
             )
+            await check_access(session)
 
-    async def mark_graph_extraction_failed(self, chunk_id: str, attempt_count: int, error: str) -> None:
+    async def mark_graph_extraction_failed(self, chunk_id: str, attempt_count: int, error: str, *, check_access: CheckGraphAccess) -> None:
         """记录抽取失败状态、尝试次数与截断后的错误信息。"""
         async with pg_manager.get_async_session_context() as session:
             await session.execute(
@@ -265,34 +261,18 @@ class KnowledgeChunkRepository:
                     }
                 )
             )
+            await check_access(session)
 
-    async def mark_graph_structure_indexed(self, chunk_id: str, ent_ids: list[str]) -> None:
-        """结构写入完成后置位并记录实体 id；向量阶段完成后才置 graph_indexed。"""
-        async with pg_manager.get_async_session_context() as session:
-            await session.execute(
-                update(KnowledgeChunk).where(KnowledgeChunk.chunk_id == chunk_id).values(graph_structure_indexed=True, ent_ids=ent_ids)
-            )
-
-    async def reset_graph_state_by_kb_id(self, kb_id: str, clear_extraction_result: bool) -> int:
-        """整库重置图谱构建状态，返回受影响行数。
-
-        clear_extraction_result 为 True 时连同抽取结果与实体、标签一起清空，
-        chunk 回到全新待抽取状态；为 False 时仅清除两个索引标记，保留抽取产物。
-        """
-        values: dict[str, Any] = {"graph_structure_indexed": False, "graph_indexed": False}
+    async def reset_graph_state(self, session, kb_id: str, *, clear_extraction_result: bool, file_id: str | None = None) -> int:
+        """撤销图谱关联标志，重建时只保留可复用的分块抽取结果。"""
+        values: dict[str, Any] = {"graph_structure_indexed": False, "graph_indexed": False, "ent_ids": None, "tags": None}
         if clear_extraction_result:
-            values.update(
-                {
-                    "extraction_result": None,
-                    "graph_extraction_details": {"status": "pending", "attempt_count": 0},
-                    "ent_ids": None,
-                    "tags": None,
-                }
-            )
-
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(update(KnowledgeChunk).where(KnowledgeChunk.kb_id == kb_id).values(**values))
-            return int(result.rowcount or 0)
+            values.update(extraction_result=None, graph_extraction_details={"status": "pending", "attempt_count": 0})
+        query = update(KnowledgeChunk).where(KnowledgeChunk.kb_id == kb_id)
+        if file_id is not None:
+            query = query.where(KnowledgeChunk.file_id == file_id)
+        result = await session.execute(query.values(**values))
+        return int(result.rowcount or 0)
 
     # ─── 删除 ────────────────────────────────────────────────────────
 
@@ -324,11 +304,6 @@ class KnowledgeChunkRepository:
             )
             .where(KnowledgeFile.deleted_at.is_(None), KnowledgeChunk.generation == KnowledgeFile.active_generation)
         )
-
-    @staticmethod
-    def _file_filter(file_id: str | None) -> list:
-        """可选文件范围用于构建查询。"""
-        return [KnowledgeChunk.file_id == file_id] if file_id is not None else []
 
     async def _count_by_kb_id(self, kb_id: str, *conditions: Any) -> int:
         """按 kb_id 叠加附加条件统计可见 chunk，供各计数入口复用。"""

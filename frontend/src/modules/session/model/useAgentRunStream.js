@@ -95,7 +95,8 @@ export function useAgentRunStream({
   onTerminalDetected = null,
   onRunStarted = null
 }) {
-  const cancellationRequests = new Set()
+  // 重新登录可能恢复同一轮。旧视图未收到的停止回执只能影响原会话状态。
+  const cancellationRequests = new WeakMap()
   const stopRunStreamSubscription = (threadId) => {
     const ts = getThreadState(threadId)
     if (!ts) return
@@ -161,7 +162,7 @@ export function useAgentRunStream({
     ts.runStateVersion = (ts.runStateVersion || 0) + 1
     const currentRunId = turn.yuxi.current_run_id || fallbackRunId
     ts.cancellationPending =
-      cancellationRequests.has(turnId) || turn.yuxi.cancellation_pending === true
+      cancellationRequests.get(ts) === turnId || turn.yuxi.cancellation_pending === true
     if (
       ['requires_action', 'completed', 'failed', 'cancelled'].includes(turn.status) &&
       !(turn.status === 'requires_action' && ts.cancellationPending)
@@ -228,6 +229,8 @@ export function useAgentRunStream({
         if (data.type === 'yuxi.session.resync') {
           // 暂停消费，让 ReadableStream 缓冲新事件，快照应用后再继续合并。
           await reconcileTurnHistory(threadId, turnId)
+          // 等待历史时可能已经切换账号，旧订阅不能借用新身份继续查询。
+          if (controller.signal.aborted || ts.currentTurnId !== turnId) return
           sawTurnEnd = await reconcileTurn(threadId, turnId, ts.activeRunId)
           if (eventId) ts.threadCursor = String(eventId)
           return
@@ -361,7 +364,7 @@ export function useAgentRunStream({
     if (ts.currentTurnId !== turnId) stopRunStreamSubscription(threadId)
     ts.runStateVersion = (ts.runStateVersion || 0) + 1
     ts.cancellationPending =
-      cancellationRequests.has(turnId) || turn.yuxi.cancellation_pending === true
+      cancellationRequests.get(ts) === turnId || turn.yuxi.cancellation_pending === true
     ts.currentTurnId = turnId
     ts.activeRunId = turn.yuxi.current_run_id
     ts.turnStatus = turn.status
@@ -392,28 +395,30 @@ export function useAgentRunStream({
     if (!ts?.activeRunId || !ts.currentTurnId || ts.cancellationPending) return false
     const turnId = ts.currentTurnId
     const runId = ts.activeRunId
+    const isCurrent = () =>
+      isThreadActive(threadId) && getThreadState(threadId) === ts && ts.currentTurnId === turnId
     ts.runStateVersion = (ts.runStateVersion || 0) + 1
     ts.cancellationPending = true
     ts.activeRunSteerable = false
-    cancellationRequests.add(turnId)
+    cancellationRequests.set(ts, turnId)
     let accepted = false
     try {
       await agentApi.cancelThreadTurn(threadId, turnId, `cancel-${turnId}`, runId)
       accepted = true
     } catch (error) {
-      handleChatError(error, 'stop')
+      if (isCurrent()) handleChatError(error, 'stop')
     } finally {
-      cancellationRequests.delete(turnId)
+      if (cancellationRequests.get(ts) === turnId) cancellationRequests.delete(ts)
     }
     // 响应丢失也可能已经提交取消；只用持久快照解除本地请求等待。
+    if (!isCurrent()) return accepted
     try {
       await reconcileTurn(threadId, turnId, runId)
     } catch (error) {
       console.warn('Failed to reconcile cancellation; retaining stop feedback:', error)
     }
     if (
-      getThreadState(threadId) === ts &&
-      ts.currentTurnId === turnId &&
+      isCurrent() &&
       (ts.isStreaming || ts.cancellationPending) &&
       !ts.runStreamAbortController
     ) {

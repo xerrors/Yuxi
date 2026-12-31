@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-
 from yuxi.modules.knowledge.graphs.extractors import normalize_extraction_result
 from yuxi.modules.knowledge.graphs.extractors.base import (
     MAX_ENTITY_LABEL_LENGTH,
@@ -10,8 +9,6 @@ from yuxi.modules.knowledge.graphs.extractors.base import (
     MAX_RELATION_TYPE_LENGTH,
 )
 from yuxi.modules.knowledge.models import KnowledgeGraphEntity, KnowledgeGraphTriple
-
-pytestmark = pytest.mark.usefixtures("milvus_graph_projection_lock")
 
 # 真实案例形状：模型把摘要正文当成实体，长度超过数据库列上限。
 ABSTRACT_PARAGRAPH = (

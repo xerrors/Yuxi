@@ -41,6 +41,7 @@ async function logout() {
 /**
  * 使用一次性 code 交换 OIDC 登录结果。
  * @param {string} code - 一次性登录 code
+ * @param {AbortSignal} [signal] 回调页关闭或登录身份变化时终止等待
  * @returns {Promise<{
  *   access_token: string,
  *   token_type: string,
@@ -54,19 +55,19 @@ async function logout() {
  *   department_name: string | null
  * }>}
  */
-async function exchangeOIDCCode(code) {
-  return apiPost('/api/auth/oidc/exchange-code', { code }, {}, false)
+async function exchangeOIDCCode(code, signal) {
+  return apiPost('/api/auth/oidc/exchange-code', { code }, { signal }, false)
 }
 
-async function login(credentials) {
+async function login(credentials, signal) {
   const formData = new FormData()
   formData.append('username', credentials.loginId)
   formData.append('password', credentials.password)
-  return apiPost('/api/auth/token', formData, {}, false)
+  return apiPost('/api/auth/token', formData, { signal }, false)
 }
 
-async function initialize(admin) {
-  return apiPost('/api/auth/initialize', admin, {}, false)
+async function initialize(admin, signal) {
+  return apiPost('/api/auth/initialize', admin, { signal }, false)
 }
 
 async function checkFirstRun() {

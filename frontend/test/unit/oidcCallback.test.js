@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createPinia, disposePinia } from 'pinia'
 import { createRenderer, h, nextTick, ssrContextKey } from 'vue'
 import { routerKey, routeLocationKey } from 'vue-router'
 import { createTestServer } from '../helpers/createTestServer.js'
@@ -13,33 +14,51 @@ const renderer = createRenderer({
 })
 
 /** 驱动完整页面的挂载与卸载，控制兑换响应到达时序。 */
-async function setup({ token = '', redirect = '/workspace' } = {}) {
+async function setup({ token = '', redirect = '/workspace', redirectError } = {}) {
   const navigations = []
   const applied = []
   let resolveExchange
   const pending = new Promise((resolve) => { resolveExchange = resolve })
   let calls = 0
-  const user = { token, applySession: (response) => applied.push(response) }
   const storage = new Map([['oidc_redirect', redirect]])
   globalThis.sessionStorage = { getItem: (key) => storage.get(key), removeItem: (key) => storage.delete(key) }
-  globalThis.__oidcTest = { user, exchange: () => { calls++; return pending } }
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+  globalThis.__oidcTest = { exchange: () => { calls++; return pending } }
   const server = await createTestServer({ server: { middlewareMode: true, hmr: false }, plugins: [{
     name: 'oidc-boundaries', enforce: 'pre',
     load(id) {
-      if (id.endsWith('/src/modules/identity/model/user.js')) return 'export const useUserStore = () => globalThis.__oidcTest.user'
       if (id.endsWith('/src/apis/auth_api.js')) return 'export const authApi = { exchangeOIDCCode: (...args) => globalThis.__oidcTest.exchange(...args) }'
-      if (id.endsWith('/src/modules/identity/model/oidcAutoStart.js')) return 'export const clearAutoStartAttempt = () => {}'
     }
   }] })
   const { default: component } = await server.ssrLoadModule('/src/pages/OIDCCallbackView.vue')
-  const app = renderer.createApp({ setup() { component.setup({}, { expose() {} }); return () => h('div') } })
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const pinia = createPinia()
+  const user = useUserStore(pinia)
+  if (token) user.applySession({ access_token: token })
+  const applySession = user.applySession
+  user.applySession = (data) => { applied.push(data); applySession(data) }
+  let view
+  const app = renderer.createApp({ setup() { view = component.setup({}, { expose() {} }); return () => h('div') } })
+  app.use(pinia)
   app.provide(ssrContextKey, { modules: new Set() })
-  app.provide(routerKey, { replace: async (target) => navigations.push(target) })
+  app.provide(routerKey, {
+    async replace(target) {
+      navigations.push(target)
+      if (typeof target === 'string' && redirectError) throw redirectError
+    }
+  })
   app.provide(routeLocationKey, { path: '/auth/oidc/callback', query: { code: 'private-result' } })
   app.mount(node())
   const done = (async () => { await pending; await nextTick(); await nextTick() })()
-  return { app, done, navigations, applied, user, resolveExchange, calls: () => calls,
-    close: async () => { app.unmount(); await server.close(); delete globalThis.__oidcTest; delete globalThis.sessionStorage } }
+  return { app, view, done, navigations, applied, user, applySession, resolveExchange, calls: () => calls,
+    close: async () => {
+      app.unmount()
+      disposePinia(pinia)
+      await server.close()
+      delete globalThis.__oidcTest
+      delete globalThis.sessionStorage
+      delete globalThis.localStorage
+    } }
 }
 
 test('回调先清 URL，兑换成功后只跳站内目标', async () => {
@@ -62,18 +81,36 @@ test('回调先清 URL，兑换成功后只跳站内目标', async () => {
   }
 })
 
-test('离页或切换账号后的迟到兑换响应不能覆盖当前会话', async () => {
-  for (const change of ['unmount', 'switch']) {
-    const fixture = await setup()
-    const done = fixture.done
-    await Promise.resolve()
-    if (change === 'unmount') fixture.app.unmount()
-    else fixture.user.token = 'newer-session'
-    fixture.resolveExchange({ access_token: 'stale-session' })
-    await done
-    assert.deepEqual(fixture.applied, [])
-    assert.equal(fixture.navigations.length, 1)
+test('登录成功但跳转失败时，回调页显示错误', async () => {
+  const fixture = await setup({ redirectError: new Error('navigation failed') })
+  try {
+    fixture.resolveExchange({ access_token: 'session' })
+    await fixture.done
+    assert.equal(fixture.user.isLoggedIn, true)
+    assert.equal(fixture.view.loading.value, false)
+    assert.equal(fixture.view.error.value, true)
+  } finally {
     await fixture.close()
+  }
+})
+
+test('离页或切换账号后的迟到兑换响应不能覆盖当前会话', async () => {
+  for (const change of ['unmount', 'switch', 'logout']) {
+    const fixture = await setup()
+    try {
+      await Promise.resolve()
+      if (change === 'unmount') fixture.app.unmount()
+      else {
+        fixture.applySession({ access_token: 'newer-session' })
+        if (change === 'logout') fixture.user.logout()
+      }
+      fixture.resolveExchange({ access_token: 'stale-session' })
+      await fixture.done
+      assert.deepEqual(fixture.applied, [])
+      assert.equal(fixture.navigations.length, 1)
+    } finally {
+      await fixture.close()
+    }
   }
 })
 

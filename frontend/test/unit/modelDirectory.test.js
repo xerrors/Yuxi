@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 async function setup(t) {
@@ -16,7 +17,7 @@ async function setup(t) {
     '/src/modules/settings/model/modelDirectory.js'
   )
   return {
-    user: useUserStore(),
+    server, user: useUserStore(),
     modelProviderApi,
     invalidateModelDirectory,
     directory: useModelDirectory('chat')
@@ -90,13 +91,13 @@ test('另一选择器刷新成功后，旧请求失败不能遮住新目录', as
 })
 
 test('切换部门清除可见模型，旧请求不能替换新目录或复用新身份的结果', async (t) => {
-  const { modelProviderApi, directory, user } = await setup(t)
+  const { server, modelProviderApi, directory, user } = await setup(t)
   const reads = t.mock.method(modelProviderApi, 'getV2Models', async () => response('当前目录'))
   await directory.load()
   const pending = Promise.withResolvers()
   reads.mock.mockImplementationOnce(() => pending.promise)
   const previous = directory.load({ refresh: true })
-  user.departmentId = 2
+  await refreshProfile(server, user, { department_id: 2 })
   assert.equal(directory.resolveDisplayName({ modelId: 'chat' }), '')
   assert.deepEqual(directory.data.value, {})
   await Promise.all([directory.load(), directory.load({ refresh: true })])

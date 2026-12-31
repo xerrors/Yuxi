@@ -4,6 +4,7 @@ import { createRenderer, nextTick, ref, ssrContextKey } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { matchedRouteKey, routerKey } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 const cleanups = []
@@ -51,9 +52,7 @@ async function setupForm(detail, isAdmin = true, props = {}) {
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
   const store = useAgentStore(pinia)
   const user = useUserStore(pinia)
-  user.userRole = isAdmin ? 'superadmin' : 'user'
-  user.uid = 'admin'
-  user.departmentId = 1
+  user.applySession({ access_token: 'test', uid: 'admin', role: isAdmin ? 'superadmin' : 'user', department_id: 1 })
   const oldMessage = { error: message.error, warning: message.warning, success: message.success, info: message.info }
   Object.assign(message, { error: (value) => errors.push(value), warning: (value) => errors.push(value), success: (value) => successes.push(value), info: (value) => errors.push(value) })
   const record = { leaveGuards: new Set() }
@@ -114,7 +113,7 @@ test('身份变化撤下放弃草稿的确认框，旧确认不再影响新表�
   await form.openCreate()
   form.agentForm.name = '旧草稿'
   const closing = form.closeAgentModal()
-  user.departmentId = 2
+  await refreshProfile(currentServer, user, { department_id: 2 })
   assert.equal(destroy.mock.callCount(), 1)
   assert.equal(await closing, false)
   await form.openCreate()
@@ -143,7 +142,7 @@ test('切换部门或离开管理页后，原确认框不能删除智能体', as
   app.mount({ children: [] })
   store.agents = [agent]
   panel.deleteAgent(agent)
-  user.departmentId = 2
+  await refreshProfile(currentServer, user, { department_id: 2 })
   store.agents = [agent]
   await confirm()
   assert.equal(remove.mock.callCount(), 0)
@@ -211,9 +210,9 @@ test('只在新建时读可用后端，连点复用请求，关闭或更换部�
   assert.equal(form.showAgentModal.value, false)
   await form.openCreate()
   assert.equal(form.agentForm.backend_id, 'first')
-  user.departmentId = 2
+  await refreshProfile(currentServer, user, { department_id: 2 })
   const stale = form.openCreate()
-  user.departmentId = 3
+  await refreshProfile(currentServer, user, { department_id: 3 })
   const retryable = form.openCreate()
   reads[1].resolve({ backends: [{ backend_id: 'stale', can_create: true }] })
   reads[2].reject(new Error('请求失败'))
@@ -685,7 +684,7 @@ test('部门变化关闭旧编辑页，保存回执只解除忙碌状态，不�
   deps.agentApi.updateAgent = () => pending.promise
   const saving = form.saveAgent()
   assert.equal(form.saving.value, true)
-  user.departmentId = 2
+  await refreshProfile(currentServer, user, { department_id: 2 })
   assert.equal(form.showAgentModal.value, false)
   assert.equal(form.inlineAgentId.value, '')
   await form.openCreate()
@@ -715,7 +714,7 @@ test('专属 Skill 上传期间切换部门，关闭旧面板但保持写锁，�
   const { panel, unmount } = await setupBoundPanel(form)
   await nextTick()
   const uploading = panel.upload({ name: 'old.zip' })
-  user.departmentId = 2
+  await refreshProfile(currentServer, user, { department_id: 2 })
   unmount()
   await form.openEdit(detail)
   assert.equal(form.boundSkillSaving.value, true)

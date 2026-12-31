@@ -580,6 +580,65 @@ def test_document_job_result_keeps_bounded_references_and_counts():
     assert "private-token" not in str(result) and "private-body" not in str(result)
 
 
+@pytest.mark.parametrize("file_ids", ["abc", ["report", None], []])
+@pytest.mark.parametrize("action", ["ingest", "parse", "index"])
+async def test_jobs_reject_invalid_file_scope_before_processing(monkeypatch, file_ids, action):
+    """新任务的范围格式有误时，不处理部分文件，也不从旧字段补选。"""
+    from unittest.mock import AsyncMock
+
+    parse = AsyncMock(return_value={"status": "parsed"})
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", parse)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "file_ids": file_ids, "files": [{"file_id": "legacy"}]},
+        job_id="job-1",
+        worker_id="worker-1",
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    with pytest.raises(ValueError, match="文件范围"):
+        await getattr(knowledge_job_service, f"run_knowledge_{action}")(context)
+    parse.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["parse", "index", "ingest"])
+async def test_permission_loss_ends_entire_batch(monkeypatch, action):
+    """提交人失去管理权后，不能再尝试下一份文件。"""
+    from unittest.mock import AsyncMock
+
+    from yuxi.modules.background_jobs.models import JobPermissionDenied
+
+    denied = AsyncMock(side_effect=JobPermissionDenied("管理权已撤销"))
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", denied)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "file_ids": ["report", "next"], "operator_id": "editor"},
+        job_id="job-1",
+        worker_id="worker-1",
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    with pytest.raises(JobPermissionDenied):
+        await getattr(knowledge_job_service, f"run_knowledge_{action}")(context)
+    denied.assert_awaited_once()
+
+
+async def test_pending_index_cannot_expand_to_indexed_files(monkeypatch):
+    """旧作业保存的状态不能扩大待入库范围。"""
+    from unittest.mock import AsyncMock
+
+    pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "scope": "pending", "count": 1, "statuses": ["indexed"], "operator_id": "editor"},
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    await knowledge_job_service.run_knowledge_index(context)
+    assert pending.await_args.kwargs["statuses"] == ["parsed", "error_indexing"]
+
+
 @pytest.mark.parametrize("scope", ["files", "pending", "ingest"])
 @pytest.mark.parametrize("failure_at", [1, 201])
 async def test_document_failure_reason_survives_job_result_projection(monkeypatch, scope, failure_at):
@@ -589,21 +648,19 @@ async def test_document_failure_reason_survives_job_result_projection(monkeypatc
 
     files = [f"file-{i + 1}" for i in range(failure_at)]
 
-    async def index(_kb_id, file_id, **_kwargs):
+    async def process(task, *, action, **_kwargs):
+        if action == "parse":
+            return {"file_id": task.file_id, "status": "parsed"}
         if failure_at == 1:
             raise KBEmbeddingModelMissingError()
-        if file_id == files[-1]:
+        if task.file_id == files[-1]:
             raise KBEmptyChunksError()
-        return {"file_id": file_id, "status": "indexed"}
-
-    async def parse(_kb_id, file_id, **_kwargs):
-        return {"file_id": file_id, "status": "parsed"}
+        return {"file_id": task.file_id, "status": "indexed"}
 
     async def pending(_kb_id, *, after_file_id, **_kwargs):
         return [] if after_file_id else files
 
-    monkeypatch.setattr(knowledge_job_service.document_actions, "index_file", index)
-    monkeypatch.setattr(knowledge_job_service.document_actions, "parse_file", parse)
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", process)
     monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     record = make_record(
         type="knowledge_index",
@@ -683,11 +740,12 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
         payload["params"] = {"chunk_size": 10}
     calls = []
 
-    async def process(_kb_id, file_id, *, params, **_kwargs):
+    async def process(task, *, params, **_kwargs):
         """在动作拥有的参数领取或执行阶段注入失败。"""
         from yuxi.modules.knowledge.chunking.presets import ChunkConfigError
 
         assert params == payload.get("params", {})
+        file_id = task.file_id
         calls.append(file_id)
         if file_id == "bad" and failure == "params":
             raise ChunkConfigError("参数领取失败")
@@ -698,7 +756,7 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
     async def pending(_kb_id, *, after_file_id, **_kwargs):
         return [] if after_file_id else ["ok", "bad"]
 
-    monkeypatch.setattr(knowledge_job_service.document_actions, f"{action}_file", process)
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", process)
     monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     handler = knowledge_job_service.run_knowledge_parse if action == "parse" else knowledge_job_service.run_knowledge_index
     record = make_record(type=f"knowledge_{action}", payload=payload)

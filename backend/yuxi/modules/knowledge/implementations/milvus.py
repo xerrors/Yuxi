@@ -6,6 +6,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import MISSING, asdict, dataclass, field, fields
+from functools import partial
 from typing import Any
 
 from pymilvus import (
@@ -23,12 +24,13 @@ from pymilvus import (
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.knowledge.base import FileStatus, KBEmbeddingModelMissingError, KBEmptyChunksError, KnowledgeExecutor
+from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError, KBEmptyChunksError, KnowledgeExecutor
 from yuxi.modules.knowledge.chunking.dispatcher import IngestionChunk, calculate_chunk_stats, chunk_markdown
-from yuxi.modules.knowledge.file_status import INDEX_CLAIM_STATUSES
 from yuxi.modules.knowledge.read_models import KnowledgeBaseConfig
 from yuxi.modules.knowledge.repositories.chunks import KnowledgeChunkRepository
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+from yuxi.modules.knowledge.repositories.graphs import has_published_graph
+from yuxi.modules.knowledge.repositories.job_access import CheckJobOwner, DocumentTask
 from yuxi.modules.knowledge.services import documents
 from yuxi.modules.knowledge.storage.milvus import (
     CONTENT_SPARSE_FIELD,
@@ -37,6 +39,7 @@ from yuxi.modules.knowledge.storage.milvus import (
     create_collection,
     embedding_field,
     get_embedding_function,
+    upsert_vectors,
 )
 from yuxi.modules.knowledge.storage.offload import run_milvus_query_io
 from yuxi.modules.models.providers.cache import model_cache
@@ -310,12 +313,12 @@ class MilvusKB(KnowledgeExecutor):
 
     # ==== 文件写入：索引 ====
 
-    async def index_file(self, kb_id: str, file_id: str, *args, **kwargs) -> dict:
+    async def index_file(self, task: DocumentTask, **kwargs) -> dict:
         """持有投影写锁直到所有 I/O 完成，清理不能被旧 attempt 的晚写越过。"""
         from yuxi.modules.knowledge.repositories.projections import knowledge_projection_lock
 
-        async with knowledge_projection_lock(kb_id, shared=True):
-            return await self._index_file(kb_id, file_id, *args, **kwargs)
+        async with knowledge_projection_lock(task.kb_id, shared=True):
+            return await self._index_file(task, **kwargs)
 
     # ==== 检索 ====
 
@@ -348,7 +351,7 @@ class MilvusKB(KnowledgeExecutor):
                 raise ValueError("Unsupported Milvus search mode")
 
             use_reranker = bool(merged_kwargs["use_reranker"])
-            use_graph_retrieval = bool(merged_kwargs["use_graph_retrieval"])
+            use_graph_retrieval = bool(merged_kwargs["use_graph_retrieval"]) and await has_published_graph(kb_id)
             if use_reranker or use_graph_retrieval:
                 recall_top_k = min(
                     max(int(merged_kwargs["recall_top_k"]), final_top_k),
@@ -515,46 +518,23 @@ class MilvusKB(KnowledgeExecutor):
 
     # ==== 清理与运维 ====
 
-    async def delete_file_chunks_only(
-        self, kb_id: str, file_id: str, generation: int | None = None, *, update_file_stats: bool = True
-    ) -> None:
-        """删除指定代次的派生 Chunk；不传 generation 时删除文件全部代次。"""
-        chunk_repo = KnowledgeChunkRepository()
-        # 结构已写入但向量失败时 graph_indexed 仍为 false，也必须撤销其图谱贡献。
-        await self.graph_service.delete_file_graph(kb_id, file_id, generation=generation)
+    async def delete_file_chunks_only(self, kb_id: str, file_id: str, generation: int | None = None) -> None:
+        """回收被撤销的分块和普通向量。图谱失效与文件统计由撤销事务处理。"""
         collection = await self._get_existing_milvus_collection(kb_id)
-
         if collection:
-            try:
-                await self._delete_file_chunks_from_milvus(collection, file_id, generation)
-            except Exception as e:
-                logger.error(f"Error checking file existence in Milvus: {e}")
-                raise
-        # 外部删除成功后再移除 chunk 事实，失败时保留可重试的元数据。
-        await chunk_repo.delete_by_file_id(file_id, generation=generation)
-        if generation is None and update_file_stats:
-            await KnowledgeFileRepository().clear_chunk_stats(kb_id=kb_id, file_id=file_id)
+            await self._delete_file_chunks_from_milvus(collection, file_id, generation)
+        await KnowledgeChunkRepository().delete_by_file_id(file_id, generation=generation)
 
     async def cleanup_knowledge_base_resources(self, kb_id: str) -> dict:
-        """清理知识库资源，同时删除 Milvus 集合。"""
+        """按库清除 Neo4j、图向量与文档向量，不依赖文件清理事件的顺序。"""
+        self.collections.pop(kb_id, None)
+        await self.graph_service.delete_graph(kb_id)
 
-        vector_store = await self.graph_service.get_graph_vector_store()
+        def drop_document_collection() -> None:
+            if utility.has_collection(kb_id, using=self.connection_alias):
+                utility.drop_collection(kb_id, using=self.connection_alias)
 
-        def delete_milvus_collections() -> None:
-            try:
-                if utility.has_collection(kb_id, using=self.connection_alias):
-                    utility.drop_collection(kb_id, using=self.connection_alias)
-                    logger.info(f"Dropped Milvus collection for {kb_id}")
-                else:
-                    logger.info(f"Milvus collection {kb_id} does not exist, skipping")
-            except Exception as e:
-                logger.error(f"Failed to drop Milvus collection {kb_id}: {e}")
-                raise
-
-            vector_store.drop_graph_collections(kb_id)
-
-        await await_io(asyncio.to_thread(delete_milvus_collections))
-
+        await await_io(asyncio.to_thread(drop_document_collection))
         return await super().cleanup_knowledge_base_resources(kb_id)
 
     # ==== 内部辅助：连接与集合管理 ====
@@ -685,72 +665,22 @@ class MilvusKB(KnowledgeExecutor):
     # ==== 内部辅助：文件索引写入与删除 ====
 
     async def _index_file(
-        self,
-        kb_id: str,
-        file_id: str,
-        operator_id: str | None = None,
-        params: dict | None = None,
-        *,
-        embedding_model_spec: str | None,
-        additional_params: dict[str, Any],
-        processing_job_id: str | None = None,
-        processing_owner: str | None = None,
+        self, task: DocumentTask, *, params: dict | None = None, embedding_model_spec: str | None, additional_params: dict[str, Any]
     ) -> dict:
-        """索引文件：文件夹和没有正文的文件在领取前失败；可入库文件再声明为 INDEXING。"""
-        file_meta = await documents.load_file_meta(kb_id, file_id)
-        # done 同时是文件夹就绪值，必须在声明前拒绝，不能只靠状态集合区分。
-        if file_meta.get("is_folder"):
-            raise ValueError(f"Cannot index folder '{file_id}'")
-        if not file_meta.get("markdown_file"):
-            raise ValueError("File has not been parsed yet (no markdown_file)")
-        # 删除、缺正文和文件夹都在创建外部集合与领取之前拒绝。
-        if await self._file_deleted(kb_id, file_id):
-            raise ValueError(f"File {file_id} was deleted before indexing")
-        # 历史库可能缺少模型配置。已缓存的集合会跳过创建检查，不能先改写文件状态和分块参数。
+        """模型配置失效时不改文件。领取成功后才创建集合或调用模型。"""
+        kb_id, file_id = task.kb_id, task.file_id
         if not embedding_model_spec:
             raise KBEmbeddingModelMissingError()
-        collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
-        if not collection:
-            raise ValueError(f"Failed to get Milvus collection for {kb_id}")
-
+        # 供应商停用后库里仍可保留原模型名。这里只解析模型配置，授权领取后才建集合和请求模型。
         embedding_function = get_embedding_function(embedding_model_spec)
-        allowed_statuses = set(INDEX_CLAIM_STATUSES)
         file_repo = KnowledgeFileRepository()
-        owner_filter = (
-            {"processing_job_id": processing_job_id, "processing_owner": processing_owner}
-            if processing_job_id is not None and processing_owner is not None
-            else {}
-        )
-
-        claim_data = {
-            "status": FileStatus.INDEXING,
-            "error_message": None,
-            "processing_job_id": processing_job_id,
-            "processing_owner": processing_owner,
-        }
-        if operator_id:
-            claim_data["updated_by"] = operator_id
-
-        claimed_record = await file_repo.update_fields_if_status(
-            kb_id=kb_id,
-            file_id=file_id,
-            allowed_statuses=allowed_statuses,
-            data=claim_data,
-            processing_params=params,
-            kb_additional_params=additional_params,
-        )
-        if claimed_record is None:
-            current_meta = await documents.load_file_meta(kb_id, file_id)
-            current_status = current_meta.get("status")
-            raise ValueError(
-                f"Cannot index file with status '{current_status}'. File must be parsed first "
-                f"(status should be one of: {', '.join(allowed_statuses)})"
-            )
-
+        claimed_record = await file_repo.claim_processing(task, action="index", params=params, additional_params=additional_params)
         file_meta = documents.file_record_to_meta(claimed_record)
         params = dict(file_meta.get("processing_params") or {})
-        generation = None
         try:
+            collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
+            if not collection:
+                raise ValueError(f"Failed to get Milvus collection for {kb_id}")
             chunk_parser_config = dict(params.get("chunk_parser_config") or {})
             chunk_parser_config.setdefault("embed_model_id", (await system_options.get())["embed_model"])
             params["chunk_parser_config"] = chunk_parser_config
@@ -760,7 +690,7 @@ class MilvusKB(KnowledgeExecutor):
             chunks = chunk_markdown(markdown_content, file_id, filename, params)
             if not chunks:
                 raise KBEmptyChunksError()
-            generation = await file_repo.begin_index_generation(kb_id=kb_id, file_id=file_id, **owner_filter)
+            generation = await file_repo.begin_index_generation(task)
             for chunk in chunks:
                 chunk["generation"] = generation
                 chunk["chunk_id"] = f"{chunk['chunk_id'][:80]}-g{generation}"[:100]
@@ -771,49 +701,26 @@ class MilvusKB(KnowledgeExecutor):
             )
 
             chunk_stats = calculate_chunk_stats(chunks)
-            await self._embed_and_store_chunks(kb_id, file_id, collection, chunks, embedding_function)
+            check_write = partial(file_repo.require_index_write, task, generation)
+            await self._embed_and_store_chunks(kb_id, file_id, collection, chunks, embedding_function, check_write=check_write)
 
+            # upsert 返回时检索可能还看不到新向量。发布前只按主键强读一次，避免普通检索每次等待。
+            visible = await run_milvus_query_io(
+                collection.query,
+                expr="id == {key}",
+                expr_params={"key": chunks[-1]["chunk_id"]},
+                output_fields=["id"],
+                consistency_level="Strong",
+            )
+            if not visible:
+                raise RuntimeError("新索引尚不可读，文件版本未切换")
             logger.info(f"Indexed file {file_id} generation {generation} into Milvus")
 
-            updated_record = await file_repo.finish_index_generation(
-                kb_id=kb_id,
-                file_id=file_id,
-                generation=generation,
-                **chunk_stats,
-                **owner_filter,
-            )
+            updated_record = await file_repo.finish_index_generation(task, generation=generation, **chunk_stats)
             return documents.file_record_to_meta(updated_record)
-
-        except (Exception, asyncio.CancelledError) as e:
-            if await self._file_deleted(kb_id, file_id):
-                if generation is not None:
-                    await self._discard_deleted_file_generation(kb_id, file_id, generation)
-                raise
-            if isinstance(e, asyncio.CancelledError):
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    current_task.uncancel()
-            error_msg = "File indexing was cancelled" if isinstance(e, asyncio.CancelledError) else str(e)
-            logger.error(f"Indexing failed for {file_id}: {error_msg}")
-            update_data = {
-                "status": FileStatus.ERROR_INDEXING,
-                "error_message": error_msg,
-                "processing_job_id": None,
-                "processing_owner": None,
-                "projection_status": "failed",
-                "projection_error": error_msg,
-            }
-            if operator_id:
-                update_data["updated_by"] = operator_id
-            updated_record = await file_repo.update_fields_if_status(
-                file_id=file_id,
-                kb_id=kb_id,
-                allowed_statuses={FileStatus.INDEXING},
-                data=update_data,
-                **owner_filter,
-            )
-            if updated_record is None and processing_owner is not None:
-                raise asyncio.CancelledError("File processing owner was lost")
+        except (Exception, asyncio.CancelledError) as error:
+            message = "File indexing was cancelled" if isinstance(error, asyncio.CancelledError) else str(error)
+            await file_repo.fail_processing(task, error=message, indexing=True)
             raise
 
     async def _embed_and_store_chunks(
@@ -823,12 +730,16 @@ class MilvusKB(KnowledgeExecutor):
         collection: Collection,
         chunks: list[IngestionChunk],
         embedding_function,
+        *,
+        check_write: CheckJobOwner,
     ) -> None:
         """分批生成向量，每批写入 PostgreSQL 和 Milvus。"""
         for start in range(0, len(chunks), MILVUS_CHUNK_EMBED_BATCH_SIZE):
+            if start:
+                await check_write()
             batch = chunks[start : start + MILVUS_CHUNK_EMBED_BATCH_SIZE]
             embeddings = await embedding_function([chunk["content"] for chunk in batch])
-            await self._insert_chunks_to_stores(kb_id, file_id, collection, batch, embeddings)
+            await self._insert_chunks_to_stores(kb_id, file_id, collection, batch, embeddings, check_write=check_write)
 
     def _build_chunk_pg_records(self, kb_id: str, chunks: list[IngestionChunk]) -> list[dict[str, Any]]:
         """把 chunk 列表映射为 PG batch_upsert 记录。"""
@@ -861,6 +772,8 @@ class MilvusKB(KnowledgeExecutor):
         collection: Collection,
         chunks: list[IngestionChunk],
         embeddings: list,
+        *,
+        check_write: CheckJobOwner,
     ) -> None:
         """先落 PG 权威事实，再把派生向量 upsert 进 Milvus。"""
         entities = [
@@ -874,11 +787,14 @@ class MilvusKB(KnowledgeExecutor):
         ]
 
         # PG 为权威源，先落 chunk 事实；Milvus 只是派生索引，失败不回滚 PG。
+        await check_write()
         await KnowledgeChunkRepository().batch_upsert(self._build_chunk_pg_records(kb_id, chunks))
 
         for attempt in range(1, MILVUS_CHUNK_UPSERT_ATTEMPTS + 1):
+            # 重试等待期间可能撤权，失权不得按向量服务异常继续重试。
+            await check_write()
             try:
-                await await_io(asyncio.to_thread(collection.upsert, entities))
+                await upsert_vectors(collection, entities)
                 return
             except Exception as e:
                 logger.warning(f"Milvus chunk upsert failed for file {file_id} (attempt {attempt}/{MILVUS_CHUNK_UPSERT_ATTEMPTS}): {e}")
@@ -893,7 +809,8 @@ class MilvusKB(KnowledgeExecutor):
             expr += f" and generation == {int(generation)}"
 
         def delete_from_milvus() -> bool:
-            results = collection.query(expr=expr, output_fields=["id"], limit=1)
+            # 刚写入的未发布代次也必须可见，不能漏删后把清理事件标为已完成。
+            results = collection.query(expr=expr, output_fields=["id"], limit=1, consistency_level="Strong")
             if not results:
                 return False
             collection.delete(expr)
@@ -917,26 +834,6 @@ class MilvusKB(KnowledgeExecutor):
                 params[key] = []
             params[key].append(file_id)
         return " or ".join(clauses) or "file_id in []", params
-
-    async def _file_deleted(self, kb_id: str, file_id: str) -> bool:
-        """索引写入期间文件被删除时，本次代次不能留下 chunk。"""
-
-        record = await KnowledgeFileRepository().get_by_file_id(file_id, include_deleted=True)
-        return record is None or record.kb_id != kb_id or record.deleted_at is not None
-
-    async def _discard_deleted_file_generation(self, kb_id: str, file_id: str, generation: int) -> None:
-        """文件已经删除时撤销本次代次。清理失败只记录，原来的失败继续抛出。"""
-
-        try:
-            await self.delete_file_chunks_only(kb_id, file_id, generation=generation, update_file_stats=False)
-        except Exception as cleanup_error:
-            logger.error(
-                "Deleted file chunk cleanup failed: kb_id={}, file_id={}, generation={}, error_type={}",
-                kb_id,
-                file_id,
-                generation,
-                type(cleanup_error).__name__,
-            )
 
     @staticmethod
     def _build_explicit_file_ids_expr(file_ids: list[str] | None) -> str | None:

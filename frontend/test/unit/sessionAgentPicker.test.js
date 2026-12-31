@@ -34,9 +34,13 @@ test('首次打开编辑器时切换智能体或部门会取消旧操作，重�
   props.agentId = 'second'
   await first
   assert.deepEqual(opened, [])
+  const { authApi } = await server.ssrLoadModule('/src/apis/auth_api.js')
+  const profile = Promise.withResolvers()
+  t.mock.method(authApi, 'getCurrentUser', () => profile.promise)
+  const updating = user.getCurrentUser()
   const previousDepartment = picker.openAgentManagement('edit')
-  user.departmentId = 2
-  await previousDepartment
+  profile.resolve({ department_id: 2 })
+  await Promise.all([updating, previousDepartment])
   assert.deepEqual(opened, [])
   await picker.openAgentManagement('edit')
   assert.deepEqual(opened, ['second'])

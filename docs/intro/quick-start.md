@@ -7,7 +7,7 @@ const sandbox = ref('container')
 
 # 快速开始
 
-开始前准备 Git、Docker、Docker Compose v2 和一个 SiliconFlow API Key。默认路径只需要 Docker，不需要额外的执行节点。本文使用仓库根目录的开发 Compose，命令都在仓库根目录执行；正式上线改用[生产部署](../advanced/deployment.md)。
+请准备 Git、Python 3.9 或更新版本、Docker、Docker Compose v2 和一个 SiliconFlow API Key。默认的 Container 沙盒无需额外执行节点。以下命令使用仓库根目录的开发 Compose。正式上线请看[生产部署](../advanced/deployment.md)。
 
 ## 1. 下载代码
 
@@ -26,6 +26,8 @@ cd Yuxi
 
 后端由配置显式选择，Cube 不可用时不会自动切换。Container 与宿主共享内核，不适合不可信多租户代码。
 
+初始化脚本在当前目录创建 `.env`，不需要安装 Python 包。首次安装请勿预先复制模板。已有 `.env` 时，脚本只校验文件，缺少配置请备份原件并手工补齐。离线使用和凭据要求见[部署指南](../advanced/deployment.md#用初始化脚本生成)。
+
 <SandboxSetup v-model="sandbox">
 <template #container>
 
@@ -41,7 +43,7 @@ cd Yuxi
 
 :::
 
-两个脚本都默认选择 Container，并拉取基础镜像。脚本只要求填写 `SILICONFLOW_API_KEY`；应用安全密钥、实例标识、沙盒数据库密码和 Runner 令牌由脚本生成，安全密钥和实例标识的提示直接回车即可，只有手动配置 `.env` 时才需要自己填。其他模型供应商在登录后配置。已有 `.env` 时保留原有后端和密钥；如需切换，先把 `SANDBOX_BACKEND` 改成 `container` 再初始化。Docker Desktop 使用 Linux 容器模式，并允许项目目录共享。
+首次初始化默认选择 Container，并拉取基础镜像。请填写 `SILICONFLOW_API_KEY`。安全密钥和实例标识的提示可以按回车跳过，脚本会生成这些值、沙盒数据库密码和 Runner 令牌。其他模型供应商可在登录后配置。已有部署如需切换沙盒，请备份 `.env` 并将 `SANDBOX_BACKEND` 改成 `container`，再运行脚本校验。
 
 </template>
 <template #cube>
@@ -50,32 +52,18 @@ cd Yuxi
 
 节点安装、共享挂载和验证要求由[沙盒配置与运维](../advanced/sandbox-operations.md)说明。同机嵌套开发使用其中的[嵌套节点方案](../advanced/sandbox-operations.md#当前机器的嵌套开发节点)，控制端口和代理端口需按该方案填写。
 
-回到应用主机的仓库目录，先复制配置模板。已有 `.env` 时直接编辑，保留原有密钥，不要用模板覆盖。
+回到应用主机的仓库目录。首次安装用环境变量选择 Cube。已有 `.env` 时请先备份，直接修改文件中的相应设置，保留原密钥。
+
+同机部署沿用默认节点地址。独立节点需设置 `CUBE_ENDPOINT`，填写 Runner 能访问的内网地址，例如 `http://cube.example.com:3000`。控制面启用认证才需填写 `CUBE_API_KEY`。代理默认走控制面主机名的 80 端口，其他布局见[节点配置](../advanced/sandbox-operations.md#原生执行节点)。
 
 ::: code-group
 
 ```bash [Linux / macOS]
-cp .env.template .env
-chmod 600 .env
+SANDBOX_BACKEND=cube ./scripts/init.sh
 ```
 
 ```powershell [Windows PowerShell]
-Copy-Item .env.template .env
-```
-
-:::
-
-编辑 `.env`，把 `SANDBOX_BACKEND` 改成 `cube`。同机部署沿用默认地址。独立节点把 `CUBE_ENDPOINT` 设为 Runner 能访问的内网地址，例如 `http://cube.example.com:3000`。只有控制面启用认证时才需要填写 `CUBE_API_KEY`。代理默认走控制面主机名的 80 端口，其他布局见[节点配置](../advanced/sandbox-operations.md#原生执行节点)。
-
-保存后运行初始化：
-
-::: code-group
-
-```bash [Linux / macOS]
-./scripts/init.sh
-```
-
-```powershell [Windows PowerShell]
+$env:SANDBOX_BACKEND = 'cube'
 .\scripts\init.ps1
 ```
 

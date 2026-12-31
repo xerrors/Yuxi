@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers'
 import test, { before, after, afterEach } from 'node:test'
-import { createRenderer, reactive, ref, ssrContextKey } from 'vue'
+import { createRenderer, nextTick, reactive, ref, ssrContextKey } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { matchedRouteKey } from 'vue-router'
 import { message } from 'ant-design-vue'
@@ -58,8 +58,7 @@ async function editorLogic(overrides = {}) {
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
   const { useBackgroundJobsStore } = await server.ssrLoadModule('/src/modules/background-jobs/model/jobs.js')
   const userStore = useUserStore(pinia)
-  userStore.userRole = 'admin'
-  userStore.token = 'account-a'
+  userStore.applySession({ role: 'admin', access_token: 'account-a' })
   const jobsStore = useBackgroundJobsStore(pinia)
   jobsApi.fetchJobDetail = async (id) => {
     return { job: jobsStore.jobs.findLast((job) => job.id === id) || { id, status: 'pending' } }
@@ -172,7 +171,42 @@ test('已入库保存先确认，入队后不关闭且禁止重复提交，任�
   assert.deepEqual(action.events, [])
 })
 
-test('默认代次不是下游证据，uploaded 和 parsed 空稿直接保存，入库失败仍确认', async () => {
+test('打开详情后他人完成入库，保存新修订前必须确认清除索引', async () => {
+  const requests = []
+  const action = await editorLogic({
+    file: ref({ status: 'parsed', has_active_chunks: false }),
+    documentApi: {
+      getDocumentMarkdown: async () => ({
+        content: '原文', revision: 'rev-indexed', has_parsed_markdown: true, has_active_chunks: true
+      }),
+      saveDocumentMarkdown: async (...args) => {
+        requests.push(args)
+        return { job_id: 'job-a' }
+      }
+    }
+  })
+  await action.startMarkdownEdit()
+  action.markdownEditor.value.draft = '新正文'
+  action.requestMarkdownSave()
+  assert.deepEqual(requests, [])
+  assert.equal(action.markdownSaveConfirmOpen.value, true)
+  await action.submitMarkdownSave()
+  assert.deepEqual(requests, [['kb-a', 'file-a', 'rev-indexed', '新正文']])
+})
+
+test('保存前按已发布分块提示清除索引，兼容计数为零的旧文档', async () => {
+  for (const hasChunks of [true, false]) {
+    const file = ref({ status: hasChunks ? 'uploaded' : 'error_indexing', chunk_count: 0, has_active_chunks: hasChunks })
+    const action = await editorLogic({ file })
+    await action.startMarkdownEdit()
+    action.markdownEditor.value.draft = '新正文'
+    action.requestMarkdownSave()
+    assert.equal(action.markdownSaveConfirmOpen.value, hasChunks)
+    assert.equal(action.markdownEditor.value.saving, !hasChunks)
+  }
+})
+
+test('旧响应缺少分块标记时，uploaded 和 parsed 空稿直接保存，入库失败仍确认', async () => {
   for (const status of ['uploaded', 'parsed']) {
     const action = await editorLogic({ file: ref({ status, active_generation: 1, chunk_count: 0 }), documentApi: {
       getDocumentMarkdown: async () => ({ content: '', revision: 'empty-gen-one', has_parsed_markdown: false }),
@@ -209,11 +243,23 @@ test('409 保留修订与草稿并阻止盲目重试，切换账号后旧回执�
   await switched.startMarkdownEdit()
   switched.markdownEditor.value.draft = 'new'
   await switched.submitMarkdownSave()
-  switched.userStore.token = 'account-b'
+  switched.userStore.applySession({ role: 'admin', access_token: 'account-b' })
   switched.jobsStore.jobs.push({ id: 'job-a', status: 'success' })
   await switched.settle()
   assert.deepEqual(switched.events, [])
   assert.equal(switched.visible.value, true)
+})
+
+test('相同凭据重新登录，编辑器清除上次登录的草稿和修订', async () => {
+  const action = await editorLogic()
+  await action.startMarkdownEdit()
+  action.markdownEditor.value.draft = '上次登录的草稿'
+  action.userStore.applySession({ role: 'admin', access_token: 'account-a' })
+  await nextTick()
+  assert.equal(action.markdownEditor.value.active, false)
+  assert.equal(action.markdownEditor.value.draft, '')
+  assert.equal(action.markdownEditor.value.revision, '')
+  assert.equal(action.canSaveMarkdown.value, false)
 })
 
 test('脏稿取消与关闭均先确认，继续编辑不修改草稿或创建请求', async () => {
@@ -296,9 +342,34 @@ test('最新正文读取失败或过期响应不会替换冲突基线与草稿',
   resolveRead({ content: '迟到正文', revision: 'late', has_parsed_markdown: true })
   await pending
   assert.equal(action.latestMarkdown.value.open, false)
-  assert.equal(action.markdownEditor.value.revision, 'rev-a')
+  assert.equal(action.markdownEditor.value.revision, '')
+  assert.equal(action.markdownEditor.value.draft, '')
 })
 
+test('核对冲突版本时放弃编辑，再次编辑可读取新版本，旧回复不覆盖新稿', async () => {
+  const action = await editorLogic()
+  await action.startMarkdownEdit()
+  action.markdownEditor.value.conflict = true
+  const previous = Promise.withResolvers()
+  action.documentApi.getDocumentMarkdown = () => previous.promise
+  const reading = action.readLatestMarkdown()
+  action.cancelMarkdownEdit()
+  action.confirmMarkdownExit()
+  assert.equal(action.visible.value, true)
+
+  action.documentApi.getDocumentMarkdown = async () => ({
+    content: '新版本', revision: 'current', has_parsed_markdown: true
+  })
+  await action.startMarkdownEdit()
+  action.markdownEditor.value.draft = '新草稿'
+  action.markdownEditor.value.conflict = true
+  await action.readLatestMarkdown()
+  previous.resolve({ content: '旧回复', revision: 'old', has_parsed_markdown: true })
+  await reading
+  assert.equal(action.latestMarkdown.value.open, true)
+  assert.equal(action.latestMarkdown.value.data.revision, 'current')
+  assert.equal(action.markdownEditor.value.draft, '新草稿')
+})
 
 test('正文已发布后任务取消：先回读确认相同正文，再刷新页面而不重复保存', async () => {
   const action = await editorLogic()

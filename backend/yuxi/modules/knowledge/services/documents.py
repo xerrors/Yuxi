@@ -10,10 +10,11 @@ from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.minio.object_urls import is_minio_url, parse_minio_url
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.identity.models import User
+from yuxi.modules.knowledge.errors import KBNotFoundError
 from yuxi.modules.knowledge.file_status import status_filter_values
-from yuxi.modules.knowledge.models import KnowledgeBase
+from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeFile
 from yuxi.modules.knowledge.schemas import FindOutputSchema, FindWindowSchema
-from yuxi.modules.knowledge.utils.kb_utils import sanitize_processing_params
+from yuxi.modules.knowledge.utils.kb_utils import build_kb_image_proxy_url, image_prefix, markdown_prefix, sanitize_processing_params
 from yuxi.shared.datetime import utc_isoformat
 from yuxi.shared.errors import ContentTooLargeError, InvalidOperationError, ResourceNotFoundError
 from yuxi.shared.files import detect_media_type
@@ -27,7 +28,6 @@ class UnsupportedDocumentOperation(ValueError):
 
 async def get_document_library(kb_id: str) -> KnowledgeBase:
     """只读取库记录，不扫描文件表或装配执行器。"""
-    from yuxi.modules.knowledge.base import KBNotFoundError
     from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
     kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
@@ -212,6 +212,7 @@ async def document_file_exists(kb_id: str, filename: str) -> bool:
 async def list_document_file_ids_by_statuses(
     kb_id: str,
     *,
+    operator_id: str,
     statuses: list[str],
     after_file_id: str | None = None,
     limit: int = 500,
@@ -221,6 +222,7 @@ async def list_document_file_ids_by_statuses(
 
     return await KnowledgeFileRepository().list_file_ids_by_exact_statuses(
         kb_id=kb_id,
+        operator_id=operator_id,
         statuses=statuses,
         after_file_id=after_file_id,
         limit=limit,
@@ -378,23 +380,82 @@ async def load_file_meta(kb_id: str, file_id: str) -> dict:
     """读取文件元数据并校验知识库归属，缺失时抛出 ValueError。"""
     from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 
-    record = await KnowledgeFileRepository().get_by_file_id(file_id)
-    if record is None or record.kb_id != kb_id:
+    record = await KnowledgeFileRepository().get_document(kb_id, file_id)
+    if record is None:
         raise ValueError(f"File {file_id} not found")
 
-    return file_record_to_meta(record)
+    return {**file_record_to_meta(record), "has_active_chunks": record.has_active_chunks}
+
+
+def markdown_attempt(file: KnowledgeFile) -> str | None:
+    """只识别本库、本文件生成的正文路径。无法辨认的旧路径留给管理员。"""
+    if not file.markdown_file or not is_minio_url(file.markdown_file):
+        return None
+    bucket, key = parse_minio_url(file.markdown_file)
+    prefix = markdown_prefix(file.kb_id, file.file_id)
+    if bucket != get_minio_client().KB_BUCKETS["parsed"] or not key.startswith(prefix):
+        return None
+    match = re.fullmatch(r"([a-zA-Z0-9_-]{1,32})/document[.]md", key[len(prefix) :])
+    return match[1] if match else None
+
+
+async def parse_versions(file: KnowledgeFile, *, keep_images: bool = False) -> dict[str, str]:
+    """识别已发布的正文和图片版本。手工编辑要沿用图片，无法确认图片归属时须拒绝保存。"""
+    markdown = markdown_attempt(file)
+    images = file.image_attempt
+    if images is None and markdown:
+        prefix = build_kb_image_proxy_url(image_prefix(file.kb_id, file.file_id))
+        try:
+            content = await read_markdown_from_minio(file.markdown_file)
+        except Exception as exc:
+            if keep_images:
+                raise InvalidOperationError("无法核对旧正文的图片，请恢复解析产物后重试") from exc
+            # 旧正文损坏时仍允许重新解析和清除，无法确认的图片不回收。
+            logger.warning("无法核对旧解析图片 file_id={} error={}", file.file_id, type(exc).__name__)
+        else:
+            attempts = set(re.findall(re.escape(prefix) + r"([0-9a-f]{32})/", content))
+            if len(attempts) > 1 and keep_images:
+                raise InvalidOperationError("旧正文引用了多个解析版本的图片，请先重新解析")
+            if len(attempts) <= 1:
+                images = next(iter(attempts), markdown)
+    return {name: version for name, version in (("markdown", markdown), ("images", images)) if version}
+
+
+async def is_published_image(kb_id: str, object_path: str) -> bool:
+    """新版图片属于一次成功解析。旧版平铺图片仍按所属库授权。"""
+    from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+
+    parts = object_path.split("/", 3)
+    if len(parts) == 2:
+        return bool(parts[1])
+    if len(parts) != 4 or not all(parts):
+        return False
+    _, file_id, attempt, _ = parts
+    file = await KnowledgeFileRepository().get_by_file_id(file_id)
+    if file is None or file.kb_id != kb_id or not file.markdown_file:
+        return False
+    if file.image_attempt is not None:
+        return file.image_attempt == attempt
+    if markdown_attempt(file) == attempt:
+        return True
+    return (await parse_versions(file)).get("images") == attempt
 
 
 async def get_file_content_from_meta(file_id: str, file_meta: dict) -> dict:
     """读取完整解析文本，并校验片段行号与文件快照属于同一入库代次。"""
     from yuxi.modules.knowledge.repositories.chunks import KnowledgeChunkRepository
+    from yuxi.modules.knowledge.repositories.graphs import has_published_graph
 
     content_info = {"lines": [], "line_location": {"available": False, "reason": "content_unavailable"}}
-    location_reason = "document_not_indexed" if file_meta.get("status") not in {"indexed", "done"} else ""
+    location_reason = ""
     try:
         chunks = await KnowledgeChunkRepository().list_by_file_id(file_id)
-        if not location_reason and any(chunk.generation != file_meta.get("active_generation") for chunk in chunks):
+        if not chunks:
+            location_reason = "index_changed" if file_meta.get("has_active_chunks") else "document_not_indexed"
+        elif any(chunk.generation != file_meta.get("active_generation") for chunk in chunks):
             location_reason = "index_changed"
+            chunks = []
+        ready = bool(chunks) and await has_published_graph(file_meta["kb_id"])
         content_info["lines"] = [
             {
                 "id": chunk.chunk_id,
@@ -406,10 +467,10 @@ async def get_file_content_from_meta(file_id: str, file_meta: dict) -> dict:
                 "end_char_pos": chunk.end_char_pos,
                 "start_token_pos": chunk.start_token_pos,
                 "end_token_pos": chunk.end_token_pos,
-                "graph_indexed": chunk.graph_indexed,
-                "ent_ids": chunk.ent_ids,
-                "tags": chunk.tags,
-                "extraction_result": chunk.extraction_result,
+                "graph_indexed": chunk.graph_indexed if ready else False,
+                "ent_ids": chunk.ent_ids if ready else None,
+                "tags": chunk.tags if ready else None,
+                "extraction_result": chunk.extraction_result if ready else None,
             }
             for chunk in chunks
         ]
@@ -620,5 +681,6 @@ def _file_record_list_item(
         "children_count": child_count,
         "has_original_file": bool(getattr(record, "minio_url", None) or getattr(record, "path", None)),
         "has_parsed_markdown": bool(getattr(record, "markdown_file", None)),
+        "has_active_chunks": record.has_active_chunks,
         "error_message": getattr(record, "error_message", None),
     }

@@ -57,11 +57,11 @@ test('任务请求时序与轮询生命周期', async (t) => {
       name: 'graph-job-boundaries', enforce: 'pre',
       resolveId(id) { if (id === 'ant-design-vue') return '\0jobs-ant' },
       load(id) {
-        if (id === '\0jobs-ant') return 'export const message = { success() {}, error: (...args) => globalThis.__graphJob.error(...args) }; export const Modal = {}'
-        if (id.endsWith('/src/modules/knowledge/model/knowledgeBase.js')) return 'export const useKnowledgeBaseStore = () => ({ kbId: "test-kb", knowledgeBase: { kb_type: "milvus" } })'
+        if (id === '\0jobs-ant') return 'export const message = { success() {}, error: (...args) => globalThis.__graphJob.error(...args) }; export const Modal = { confirm: options => globalThis.__graphJob.confirm(options) }'
+        if (id.endsWith('/src/modules/knowledge/model/knowledgeBase.js')) return 'export const useKnowledgeBaseStore = () => ({ kbId: "test-kb", knowledgeBase: { kb_type: "milvus" }, captureKnowledgeBaseVisit: () => () => true })'
         if (id.endsWith('/src/modules/background-jobs/index.js')) return 'export const useBackgroundJobsStore = () => globalThis.__graphJob.store'
         if (id.endsWith('/src/modules/settings/index.js')) return 'export const useConfigStore = () => ({})'
-        if (id.endsWith('/src/apis/graph_api.js')) return 'export const graphApi = {}'
+        if (id.endsWith('/src/apis/graph_api.js')) return 'export const graphApi = { getSubgraph: (...args) => globalThis.__graphJob.api.getSubgraph(...args) }'
         if (id.endsWith('/src/apis/knowledge_api.js')) return 'export const documentApi = {}; export const graphBuildApi = new Proxy({}, { get: (_, k) => globalThis.__graphJob.api[k] })'
         if (['GraphCanvas.vue', 'FileSearchModal.vue', 'GraphDetailPanel.vue', 'ResourceEmptyState.vue', 'ModelSelectorComponent.vue'].some((name) => id.endsWith('/' + name))) return '<script>export default {}</script>'
       }
@@ -76,8 +76,7 @@ test('任务请求时序与轮询生命周期', async (t) => {
   const makeStore = () => {
     setActivePinia(createPinia())
     const user = useUserStore()
-    user.token = 'test-session'
-    user.userRole = 'admin'
+    user.applySession({ access_token: 'test-session', role: 'admin' })
     const store = useBackgroundJobsStore()
     backgroundJobsApi.fetchJobDetail = async (id) => ({ job: { id, status: 'pending' } })
     stores.push(store)
@@ -107,12 +106,76 @@ test('任务请求时序与轮询生命周期', async (t) => {
       assert.equal(calls, 1)
       store.reset()
     })
+    await t.test('按文件查看只影响查询，图谱暂停后丢弃旧结果并允许重建全库', async () => {
+      const { default: component } = await server.ssrLoadModule('/src/modules/knowledge/ui/KnowledgeGraphSection.vue')
+      const { store } = makeStore()
+      const response = deferred()
+      const starts = []
+      let viewedFile
+      globalThis.__graphJob = {
+        store,
+        api: {
+          getStatus: async () => ({ graph_status: 'stale', locked: true }),
+          getSubgraph: ({ file_id }) => { viewedFile = file_id; return response.promise },
+          buildLibrary: async (...args) => { starts.push(args); return {} },
+          reconcile: assert.fail
+        },
+        error: assert.fail
+      }
+      let state
+      const app = renderer.createApp({ setup() {
+        state = component.setup(reactive({ active: false, readonly: false, fileId: 'a' }), { expose() {}, emit() {} })
+        return () => h('div')
+      } })
+      app.provide(ssrContextKey, { modules: new Set() })
+      app.mount(node())
+      try {
+        const old = state.loadGraph()
+        await state.loadGraphBuildStatus()
+        response.resolve({ success: true, data: { nodes: [{ id: 'obsolete' }], edges: [] } })
+        await old
+        assert.equal(viewedFile, 'a')
+        assert.deepEqual(state.graphData.value.nodes, [])
+        await state.submitGraphJob('reconcile')
+        await state.submitGraphJob('build')
+        assert.deepEqual(starts, [['test-kb']])
+      } finally {
+        app.unmount()
+        delete globalThis.__graphJob
+        store.reset()
+      }
+    })
+    await t.test('退出图谱页后旧的重置确认不能再提交', async () => {
+      const { default: component } = await server.ssrLoadModule('/src/modules/knowledge/ui/KnowledgeGraphSection.vue')
+      const { store } = makeStore()
+      let dialog, state, resets = 0
+      globalThis.__graphJob = {
+        store, error: assert.fail,
+        api: { reset: async () => { resets++ }, getStatus: async () => ({ locked: true }) },
+        confirm: options => { dialog = options; return { destroy() {} } }
+      }
+      const props = reactive({ active: true, readonly: false, fileId: null })
+      const app = renderer.createApp({ setup() {
+        state = component.setup(props, { expose() {}, emit() {} })
+        return () => h('div')
+      } })
+      app.provide(ssrContextKey, { modules: new Set() })
+      app.mount(node())
+      try {
+        state.openGraphConfig()
+        state.confirmResetGraph()
+        props.active = false
+        await dialog.onOk()
+        assert.equal(resets, 0)
+      } finally {
+        app.unmount()
+        delete globalThis.__graphJob
+        store.reset()
+      }
+    })
     await t.test('图谱构建和重试的旧提交回执不能进入新会话', async () => {
       const { default: component } = await server.ssrLoadModule('/src/modules/knowledge/ui/KnowledgeGraphSection.vue')
-      for (const [name, apiMethod] of [
-        ['startGraphBuild', 'startIndex'],
-        ['retryGraphVectors', 'reconcile']
-      ]) {
+      for (const [action, apiMethod] of [['build', 'buildLibrary'], ['reconcile', 'reconcile']]) {
         const { store, user } = makeStore()
         const response = deferred()
         globalThis.__graphJob = { store, api: { [apiMethod]: () => response.promise, getStatus: async () => ({ locked: false }) }, error: assert.fail }
@@ -123,15 +186,13 @@ test('任务请求时序与轮询生命周期', async (t) => {
         } })
         app.provide(ssrContextKey, { modules: new Set() })
         app.mount(node())
-        const action = state[name]
-        const pending = action()
+        const pending = state.submitGraphJob(action)
         user.logout()
-        user.token = 'next-session'
-        user.userRole = 'admin'
+        user.applySession({ access_token: 'next-session', role: 'admin' })
         response.resolve({ job_id: 'old-graph-job' })
         await pending
         assert.deepEqual(store.jobs, [])
-        await action()
+        await state.submitGraphJob(action)
         assert.equal(store.jobs[0].id, 'old-graph-job')
         app.unmount()
         delete globalThis.__graphJob
@@ -142,8 +203,7 @@ test('任务请求时序与轮询生命周期', async (t) => {
       const { store, user } = makeStore()
       const registerOldJob = store.createJobRegistration()
       user.logout()
-      user.token = 'next-session'
-      user.userRole = 'admin'
+      user.applySession({ access_token: 'next-session', role: 'admin' })
       registerOldJob({ job_id: 'old-job' })
       assert.deepEqual(store.jobs, [])
       await store.createJobRegistration()({ job_id: 'new-job' })
@@ -238,8 +298,7 @@ test('任务请求时序与轮询生命周期', async (t) => {
       const cancel = store.cancelJob('job'),
         remove = store.deleteJob('job')
       user.logout()
-      user.token = 'next-session'
-      user.userRole = 'admin'
+      user.applySession({ access_token: 'next-session', role: 'admin' })
       backgroundJobsApi.fetchJobDetail = async () => ({ job: { id: 'job', status: 'pending' } })
       await store.createJobRegistration()({ job_id: 'job' })
       backgroundJobsApi.fetchJobDetail = () => assert.fail('旧会话不能启动详情读取')
@@ -361,8 +420,7 @@ test('已登记作业的终态通知覆盖分页遗漏、重复快照和账号�
   const { backgroundJobsApi } = await server.ssrLoadModule('/src/apis/background_jobs.js')
   setActivePinia(createPinia())
   const user = useUserStore()
-  user.token = 'completion-session'
-  user.userRole = 'admin'
+  user.applySession({ access_token: 'completion-session', role: 'admin' })
   const store = useBackgroundJobsStore()
   let status = 'running'
   backgroundJobsApi.fetchJobDetail = async (id) => ({ job: { id, status } })
@@ -396,8 +454,7 @@ test('已登记作业的终态通知覆盖分页遗漏、重复快照和账号�
       completed++
     })({ job_id: 'old-account' })
     user.logout()
-    user.token = 'another-account'
-    user.userRole = 'admin'
+    user.applySession({ access_token: 'another-account', role: 'admin' })
     status = 'success'
     await store.refreshJob('old-account')
     assert.equal(completed, 1)

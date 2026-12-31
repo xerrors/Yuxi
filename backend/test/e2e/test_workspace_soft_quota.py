@@ -118,7 +118,12 @@ async def test_over_quota_allows_active_turn_and_defers_new_turns_in_order(actor
         assert other_upload.status_code == 200, other_upload.text
         assert (user_workspace_dir(other["uid"]) / filler).read_bytes() == b"other"
 
-        edit = await client.put("/api/workspace/file", headers=headers, json={"path": f"/{note}", "content": "edited"})
+        preview = await client.get("/api/workspace/file", headers=headers, params={"path": f"/{note}"})
+        edit = await client.put(
+            "/api/workspace/file",
+            headers=headers,
+            json={"path": f"/{note}", "content": "edited", "expected_revision": preview.json()["revision"]},
+        )
         directory = await client.post("/api/workspace/directory", headers=headers, json={"parent_path": "/", "name": folder})
         viewer_directory = await client.post(
             "/api/viewer/filesystem/directory", headers=headers, json={"thread_id": thread_id, "parent_path": "/", "name": folder}

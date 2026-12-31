@@ -1108,11 +1108,95 @@ test('独立阅读装载共享历史与恢复；失败保持可重试而不是�
   assert.equal(runtime.threadMessages.reading, undefined)
 })
 
+for (const [action, method] of [['同步历史', 'getSessionItems'], ['取消运行', 'cancelThreadTurn']]) {
+  test(`${action}期间切换账号，不能用新账号查询原轮次或重建原会话`, async (t) => {
+    const { runtime, emit, counts } = setup(t)
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+    const user = useUserStore()
+    user.applySession({ access_token: 'old-user' })
+    t.after(runtime.observeThread('old', {}))
+    const started = Promise.withResolvers()
+    const request = Promise.withResolvers()
+    api[method] = () => {
+      started.resolve()
+      return request.promise
+    }
+    api.getThreadTurn = t.mock.fn(api.getThreadTurn)
+    const stream = runtime.startRunStream('old', 'run', null, { turnId: 'turn' })
+    await tick()
+    const operation = method === 'cancelThreadTurn'
+      ? runtime.requestTurnCancellation('old')
+      : emit({ type: 'yuxi.session.resync', session_id: 'old', turn_id: 'turn' })
+    await started.promise
+    user.applySession({ access_token: 'new-user' })
+    assert.equal(counts().aborted, 1)
+    request.resolve({ data: [], yuxi: { runs: [] }, has_more: false })
+    await Promise.all([stream, operation])
+    assert.equal(api.getThreadTurn.mock.callCount(), 0)
+    assert.equal(runtime.peekThreadState('old'), null)
+  })
+}
+
+test('重新登录后恢复同一轮，旧登录的取消请求不能锁住新会话的输入', async (t) => {
+  const { runtime } = setup(t)
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const user = useUserStore()
+  user.applySession({ access_token: 'first-login' })
+  const release = runtime.observeThread('same', {})
+  Object.assign(runtime.getThreadState('same'), { activeRunId: 'run', currentTurnId: 'turn' })
+  const pending = Promise.withResolvers()
+  api.cancelThreadTurn = () => pending.promise
+  const stopping = runtime.requestTurnCancellation('same')
+  user.logout()
+  release()
+  user.applySession({ access_token: 'next-login' })
+  t.after(runtime.observeThread('same', {}))
+  api.getThreadTurn = async () => ({
+    id: 'turn', status: 'in_progress', yuxi: { current_run_id: 'run', cancellation_pending: false }
+  })
+  await runtime.resumeActiveRunForThread('same')
+  pending.reject(new Error('旧请求被拒绝'))
+  assert.equal(await stopping, false)
+  const current = runtime.peekThreadState('same')
+  assert.equal(current.cancellationPending, false)
+  assert.equal(current.activeRunSteerable, true)
+})
+
+for (const phase of ['等候回读', '协作摘要等候首读']) {
+  test(`${phase}时换号，旧任务不能借同名会话的订阅查询新账号队列`, async (t) => {
+    const { runtime } = setup(t)
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+    const user = useUserStore()
+    user.applySession({ access_token: 'first' })
+    api.getThreadQueue = t.mock.fn(api.getThreadQueue)
+    t.after(runtime.observeThread('same', {}))
+    const opening = Promise.withResolvers()
+    let old
+    if (phase === '等候回读') {
+      old = runtime.resumeQueuedInputs('same')
+    } else {
+      api.getPublicThread = () => opening.promise
+      old = Promise.all([
+        runtime.loadThread('same'),
+        runtime.reconcileCooperationSessions([{ session_id: 'same' }])
+      ])
+      await tick()
+    }
+    user.applySession({ access_token: 'second' })
+    t.after(runtime.observeThread('same', {}))
+    opening.resolve({ id: 'same', yuxi: {} })
+    await old
+    assert.equal(api.getThreadQueue.mock.callCount(), 0)
+    await runtime.resumeQueuedInputs('same')
+    assert.equal(api.getThreadQueue.mock.callCount(), 1)
+  })
+}
+
 test('旧身份的在途历史与恢复不能写回同名 Thread 的新身份', async (t) => {
   const { runtime } = setup(t)
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
   const user = useUserStore()
-  user.token = 'old-user'
+  user.applySession({ access_token: 'old-user' })
   const releaseOld = runtime.observeThread('same', {})
   let resolveOld, started
   const pending = new Promise((resolve) => { started = resolve })
@@ -1121,7 +1205,7 @@ test('旧身份的在途历史与恢复不能写回同名 Thread 的新身份', 
   api.getSessionItems = () => { started(); return new Promise((resolve) => { resolveOld = resolve }) }
   const oldRead = runtime.loadThread('same')
   await pending
-  user.token = 'new-user'
+  user.applySession({ access_token: 'new-user' })
   releaseOld()
   const releaseNew = runtime.observeThread('same', {})
   t.after(releaseNew)
