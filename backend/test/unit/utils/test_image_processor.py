@@ -55,6 +55,25 @@ def test_process_uploaded_image_returns_jpeg_metadata_and_thumbnail():
         assert thumbnail.size == (200, 100)
 
 
+def test_process_uploaded_image_accepts_webp_uploads():
+    image = Image.new("RGB", (40, 20), (50, 87, 244))
+    with io.BytesIO() as buffer:
+        image.save(buffer, format="WEBP")
+        image_data = buffer.getvalue()
+
+    result = process_uploaded_image(image_data, "photo.webp")
+
+    assert result["success"] is True
+    assert result["original_filename"] == "photo.webp"
+    assert (result["width"], result["height"]) == (40, 20)
+    assert result["format"] == "JPEG"
+    assert result["mime_type"] == "image/jpeg"
+    processed_data = base64.b64decode(result["image_content"])
+    with Image.open(io.BytesIO(processed_data)) as processed_image:
+        assert processed_image.format == "JPEG"
+        assert processed_image.size == (40, 20)
+
+
 def test_process_uploaded_image_applies_exif_orientation():
     image = Image.new("RGB", (40, 20), (50, 87, 244))
     exif = image.getexif()
