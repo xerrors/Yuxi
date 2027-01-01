@@ -9,6 +9,7 @@ from sqlalchemy import BigInteger, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.messages import MODEL_AUDIT_MESSAGE_TYPE, Message
+from yuxi.modules.agents.repositories.messages import insert_running_audit
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 
 
@@ -37,13 +38,7 @@ class ModelMessageAuditRepository:
         if sequence < 0:
             raise ValueError("Model sequence 不能为负数")
 
-        run = await self.run_repo.lock_output_persistence(
-            run_id,
-            worker_id=worker_id,
-            thread_id=thread_id,
-        )
-        if run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
+        run = await self.run_repo.lock_output_persistence(run_id, worker_id=worker_id, thread_id=thread_id)
 
         existing = await self._get(run_id, normalized_operation_id)
         if existing is not None:
@@ -51,23 +46,16 @@ class ModelMessageAuditRepository:
             self._require_same_start(existing, sequence=sequence)
             return existing, False
 
-        message = Message(
-            session_record_id=run.session_record_id,
+        message = await insert_running_audit(
+            self.db,
+            run,
             role="assistant",
-            content="",
             message_type=MODEL_AUDIT_MESSAGE_TYPE,
             extra_metadata=dict(metadata or {}),
-            run_id=run.id,
-            turn_id=run.turn_id,
-            delivery_status="complete",
             operation_id=normalized_operation_id,
             started_at=started_at,
             sequence=sequence,
-            execution_status="running",
         )
-        self.db.add(message)
-        await self.db.flush()
-        await self.db.refresh(message)
         return message, True
 
     async def finish(
@@ -90,13 +78,7 @@ class ModelMessageAuditRepository:
         if duration_ms is not None and duration_ms < 0:
             raise ValueError("Model duration_ms 不能为负数")
 
-        run = await self.run_repo.lock_output_persistence(
-            run_id,
-            worker_id=worker_id,
-            thread_id=thread_id,
-        )
-        if run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
+        run = await self.run_repo.lock_output_persistence(run_id, worker_id=worker_id, thread_id=thread_id)
 
         message = await self._get(run_id, normalized_operation_id)
         if message is None:
@@ -121,10 +103,6 @@ class ModelMessageAuditRepository:
         await self.db.refresh(message)
         return message
 
-    async def get(self, *, run_id: str, operation_id: str) -> Message | None:
-        """按同一 Run 的稳定来源键读取审计消息。"""
-        return await self._get(run_id, operation_id)
-
     async def list_for_run(self, run_id: str) -> list[Message]:
         """返回 Run 的 Model 时间线，包括已发布为普通历史的最终消息。"""
         result = await self.db.execute(
@@ -141,8 +119,6 @@ class ModelMessageAuditRepository:
     async def save_stream_metrics(self, *, run_id: str, thread_id: str, worker_id: str, samples: dict[str, dict[str, int | str]]) -> None:
         """按回调 ID 将成功样本绑定到同一 Run 和会话的已完成审计。"""
         run = await self.run_repo.lock_output_persistence(run_id, thread_id=thread_id, worker_id=worker_id)
-        if run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
         messages = await self.db.scalars(
             select(Message).where(
                 Message.run_id == run_id,

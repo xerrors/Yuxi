@@ -24,6 +24,11 @@ RUN_STATUS_TO_DELIVERY_STATUS = {
 TOP_LEVEL_RUN_TYPES = ("chat", "resume")
 
 
+def _require_worker_id(worker_id: str) -> None:
+    if not worker_id.strip():
+        raise ValueError("worker_id 不能为空")
+
+
 class AgentRunRepository:
     def __init__(self, db_session: AsyncSession):
         self.db = db_session
@@ -229,8 +234,7 @@ class AgentRunRepository:
         normalized_trace_id = trace_id.strip()
         if not normalized_trace_id:
             raise ValueError("trace_id 不能为空")
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
 
         run = await self._lock_run(run_id)
         if run is None:
@@ -299,8 +303,7 @@ class AgentRunRepository:
     ) -> AgentRun | None:
         """仅允许当前 attempt 绑定属于本 Run 的 assistant 输出。"""
 
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
 
         run = await self._lock_run(run_id)
         if not run:
@@ -325,21 +328,23 @@ class AgentRunRepository:
         worker_id: str,
         thread_id: str,
         now: datetime | None = None,
-    ) -> AgentRun | None:
-        """在任何输出写入前锁定并验证当前 attempt 的完整因果边界。"""
-
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+    ) -> AgentRun:
+        """独立写入审计或公开消息时，先锁定 Run 再核对执行权。"""
+        _require_worker_id(worker_id)
         run = await self._lock_run(run_id)
         if run is None:
-            return None
+            raise ValueError(f"AgentRun 不存在: {run_id}")
+        self.require_output_owner(run, worker_id=worker_id, thread_id=thread_id, now=now)
+        return run
 
+    def require_output_owner(self, run: AgentRun, *, worker_id: str, thread_id: str, now: datetime | None = None) -> None:
+        """调用方须在当前事务中持有刚刷新过的 Run 行锁，租约按取得锁后的时间校验。"""
+        _require_worker_id(worker_id)
         self._require_lease_owner(run, worker_id=worker_id, now=now or utc_now(), action="持久化输出消息")
         if run.thread_id != thread_id:
             raise ValueError("AgentRun 输出必须属于同一 thread")
         if run.session_record_id is None:
             raise ValueError("AgentRun 输出缺少 agent_session 归属")
-        return run
 
     async def lock_cancel_snapshot(self, run_id: str, *, worker_id: str, thread_id: str) -> AgentRun:
         """仅允许仍持有效 lease 的取消执行保存已经公开的部分正文。"""
@@ -367,8 +372,7 @@ class AgentRunRepository:
         now: datetime | None = None,
     ) -> AgentRun | None:
         """锁定并验证允许写入用户 Memory 的当前顶层 attempt。"""
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
         run = await self._lock_run(run_id)
         if run is None:
             return None
@@ -387,8 +391,7 @@ class AgentRunRepository:
         now: datetime | None = None,
     ) -> tuple[AgentRun | None, bool]:
         """由一个 worker 原子取得或续接尚未过期的 Run ownership。"""
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
         if lease_seconds <= 0:
             raise ValueError("lease_seconds 必须大于 0")
 
@@ -466,8 +469,7 @@ class AgentRunRepository:
         now: datetime | None = None,
     ) -> bool:
         """仅允许当前且尚未过期的 owner 续租。"""
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
         if lease_seconds <= 0:
             raise ValueError("lease_seconds 必须大于 0")
 
@@ -546,26 +548,18 @@ class AgentRunRepository:
         run = await self.lock_run_for_user(run_id, str(uid))
         if run is None or run.status in TERMINAL_RUN_STATUSES:
             return run, []
-        await self._request_cancel_locked(run)
-        return run, [run.id]
 
-    async def _request_cancel_locked(self, run: AgentRun) -> None:
-        """转换一条已由当前事务锁定的 Run。"""
-        if run.status in TERMINAL_RUN_STATUSES:
-            return
-        current_time = utc_now()
+        run.updated_at = utc_now()
         if run.status == "pending" and run.worker_id is None:
             run.status = "cancelled"
             run.error_type = "cancelled"
             run.error_message = "对话已在等待执行时取消"
-            run.finished_at = current_time
-            run.updated_at = current_time
+            run.finished_at = run.updated_at
             await self._project_input_delivery_status(run)
-            await self.db.flush()
-            return
-        run.status = "cancel_requested"
-        run.updated_at = current_time
+        else:
+            run.status = "cancel_requested"
         await self.db.flush()
+        return run, [run.id]
 
     async def set_terminal_status(
         self,
@@ -719,8 +713,7 @@ class AgentRunRepository:
         已固化的 manifest 不可改写：重复投递幂等跳过，保证配置后续变化
         不会改写历史 Run 的事实。写入者必须是仍持有有效 lease 的 owner。
         """
-        if not worker_id.strip():
-            raise ValueError("worker_id 不能为空")
+        _require_worker_id(worker_id)
         if not fingerprint.strip():
             raise ValueError("fingerprint 不能为空")
 

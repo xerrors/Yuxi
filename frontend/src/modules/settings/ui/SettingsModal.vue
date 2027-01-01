@@ -20,70 +20,16 @@
       <div class="settings-sider">
         <div class="settings-sider-nav">
           <button
+            v-for="tab in availableTabs"
+            :key="tab.key"
             type="button"
             class="sider-item"
-            :class="{ activesec: activeTab === 'account' }"
-            :aria-pressed="activeTab === 'account'"
-            @click="activeTab = 'account'"
-            v-if="userStore.isLoggedIn"
+            :class="{ activesec: activeTab === tab.key }"
+            :aria-pressed="activeTab === tab.key"
+            @click="activeTab = tab.key"
           >
-            <CircleUser class="icon" :size="18" />
-            <span>账户设置</span>
-          </button>
-          <button
-            v-if="userStore.isLoggedIn"
-            type="button"
-            class="sider-item"
-            :class="{ activesec: activeTab === 'apiKeys' }"
-            :aria-pressed="activeTab === 'apiKeys'"
-            @click="activeTab = 'apiKeys'"
-          >
-            <KeyRound class="icon" :size="18" />
-            <span>API Key</span>
-          </button>
-          <button
-            type="button"
-            class="sider-item"
-            :class="{ activesec: activeTab === 'base' }"
-            :aria-pressed="activeTab === 'base'"
-            @click="activeTab = 'base'"
-            v-if="userStore.isSuperAdmin"
-          >
-            <Settings class="icon" :size="18" />
-            <span>基本设置</span>
-          </button>
-          <button
-            type="button"
-            class="sider-item"
-            :class="{ activesec: activeTab === 'security' }"
-            :aria-pressed="activeTab === 'security'"
-            @click="activeTab = 'security'"
-            v-if="userStore.isSuperAdmin"
-          >
-            <ShieldCheck class="icon" :size="18" />
-            <span>安全设置</span>
-          </button>
-          <button
-            type="button"
-            class="sider-item"
-            :class="{ activesec: activeTab === 'ocr' }"
-            :aria-pressed="activeTab === 'ocr'"
-            @click="activeTab = 'ocr'"
-            v-if="userStore.isSuperAdmin"
-          >
-            <ScanText class="icon" :size="18" />
-            <span>OCR 配置</span>
-          </button>
-          <button
-            type="button"
-            v-if="userStore.isSuperAdmin"
-            class="sider-item"
-            :class="{ activesec: activeTab === 'webSearch' }"
-            :aria-pressed="activeTab === 'webSearch'"
-            @click="activeTab = 'webSearch'"
-          >
-            <Globe class="icon" :size="18" />
-            <span>网络搜索</span>
+            <component :is="tab.icon" class="icon" :size="18" />
+            <span>{{ tab.label }}</span>
           </button>
         </div>
 
@@ -124,91 +70,23 @@
       <!-- 顶部导航 (Mobile) -->
       <div class="settings-mobile-nav">
         <button
+          v-for="tab in availableTabs"
+          :key="tab.key"
           type="button"
           class="nav-item"
-          :class="{ active: activeTab === 'account' }"
-          :aria-pressed="activeTab === 'account'"
-          @click="activeTab = 'account'"
-          v-if="userStore.isLoggedIn"
+          :class="{ active: activeTab === tab.key }"
+          :aria-pressed="activeTab === tab.key"
+          @click="activeTab = tab.key"
         >
-          账户设置
+          {{ tab.label }}
         </button>
-          <button
-            v-if="userStore.isLoggedIn"
-            type="button"
-            class="nav-item"
-            :class="{ active: activeTab === 'apiKeys' }"
-            :aria-pressed="activeTab === 'apiKeys'"
-            @click="activeTab = 'apiKeys'"
-          >
-            API Key
-          </button>
-        <button
-          type="button"
-          class="nav-item"
-          :class="{ active: activeTab === 'base' }"
-          :aria-pressed="activeTab === 'base'"
-          @click="activeTab = 'base'"
-          v-if="userStore.isSuperAdmin"
-        >
-          基本设置
-        </button>
-        <button
-          type="button"
-          class="nav-item"
-          :class="{ active: activeTab === 'security' }"
-          :aria-pressed="activeTab === 'security'"
-          @click="activeTab = 'security'"
-          v-if="userStore.isSuperAdmin"
-        >
-          安全设置
-        </button>
-        <button
-          type="button"
-          class="nav-item"
-          :class="{ active: activeTab === 'ocr' }"
-          :aria-pressed="activeTab === 'ocr'"
-          @click="activeTab = 'ocr'"
-          v-if="userStore.isSuperAdmin"
-        >
-          OCR 配置
-        </button>
-        <button
-          type="button"
-          v-if="userStore.isSuperAdmin"
-          class="nav-item"
-          :class="{ active: activeTab === 'webSearch' }"
-          :aria-pressed="activeTab === 'webSearch'"
-          @click="activeTab = 'webSearch'"
-        >网络搜索</button>
       </div>
 
       <!-- 内容区域 -->
       <div class="settings-content-wrapper">
         <div class="settings-content">
-          <div
-            v-show="activeTab === 'account'"
-            v-if="userStore.isLoggedIn && loadedTabs.has('account')"
-          >
-            <AccountSettingsComponent />
-          </div>
-
-          <div v-show="activeTab === 'apiKeys'" v-if="userStore.isLoggedIn && loadedTabs.has('apiKeys')">
-            <ApiKeyManagementComponent />
-          </div>
-
-          <div v-show="activeTab === 'base'" v-if="userStore.isSuperAdmin && loadedTabs.has('base')">
-            <BasicSettingsSection />
-          </div>
-
-          <div v-show="activeTab === 'ocr'" v-if="userStore.isSuperAdmin && loadedTabs.has('ocr')">
-            <OCRSettingsSection />
-          </div>
-          <div v-show="activeTab === 'security'" v-if="userStore.isSuperAdmin && loadedTabs.has('security')">
-            <SecuritySettingsSection />
-          </div>
-          <div v-show="activeTab === 'webSearch'" v-if="userStore.isSuperAdmin && loadedTabs.has('webSearch')">
-            <WebSearchSettingsSection />
+          <div v-for="tab in mountedTabs" :key="tab.key" v-show="activeTab === tab.key">
+            <component :is="tab.panel" />
           </div>
         </div>
       </div>
@@ -232,16 +110,46 @@ import {
 } from '@lucide/vue'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 
-const AccountSettingsComponent = createAsyncPanel(
-  () => import('@/modules/settings/ui/AccountSettingsComponent.vue')
-)
-const ApiKeyManagementComponent = createAsyncPanel(
-  () => import('@/modules/settings/ui/ApiKeyManagementComponent.vue')
-)
-const BasicSettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/BasicSettingsSection.vue'))
-const SecuritySettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/SecuritySettingsSection.vue'))
-const OCRSettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/OCRSettingsSection.vue'))
-const WebSearchSettingsSection = createAsyncPanel(() => import('@/modules/settings/ui/WebSearchSettingsSection.vue'))
+const accountTabs = [
+  {
+    key: 'account',
+    label: '账户设置',
+    icon: CircleUser,
+    panel: createAsyncPanel(() => import('./AccountSettingsComponent.vue'))
+  },
+  {
+    key: 'apiKeys',
+    label: 'API Key',
+    icon: KeyRound,
+    panel: createAsyncPanel(() => import('./ApiKeyManagementComponent.vue'))
+  }
+]
+const superAdminTabs = [
+  {
+    key: 'base',
+    label: '基本设置',
+    icon: Settings,
+    panel: createAsyncPanel(() => import('./BasicSettingsSection.vue'))
+  },
+  {
+    key: 'security',
+    label: '安全设置',
+    icon: ShieldCheck,
+    panel: createAsyncPanel(() => import('./SecuritySettingsSection.vue'))
+  },
+  {
+    key: 'ocr',
+    label: 'OCR 配置',
+    icon: ScanText,
+    panel: createAsyncPanel(() => import('./OCRSettingsSection.vue'))
+  },
+  {
+    key: 'webSearch',
+    label: '网络搜索',
+    icon: Globe,
+    panel: createAsyncPanel(() => import('./WebSearchSettingsSection.vue'))
+  }
+]
 
 const props = defineProps({
   visible: {
@@ -269,20 +177,11 @@ const visible = computed({
   set: (value) => emit('update:visible', value)
 })
 
-const availableTabs = computed(() => {
-  const tabs = []
-  if (userStore.isLoggedIn) tabs.push('account', 'apiKeys')
-  if (userStore.isSuperAdmin) tabs.push('base', 'security', 'ocr', 'webSearch')
-  return tabs
-})
-
-const setActiveTab = (preferredTab) => {
-  if (preferredTab && availableTabs.value.includes(preferredTab)) {
-    activeTab.value = preferredTab
-    return
-  }
-  activeTab.value = userStore.isSuperAdmin ? 'base' : availableTabs.value[0]
-}
+const availableTabs = computed(() => [
+  ...(userStore.isLoggedIn ? accountTabs : []),
+  ...(userStore.isSuperAdmin ? superAdminTabs : [])
+])
+const mountedTabs = computed(() => availableTabs.value.filter((tab) => loadedTabs.value.has(tab.key)))
 
 const handleClose = () => {
   emit('close')
@@ -297,12 +196,15 @@ onMounted(() => {
   showStarCard.value = localStorage.getItem(STAR_CARD_STORAGE_KEY) !== 'true'
 })
 
+// 变更角色时保留当前可用的标签，失去权限时退回默认页。
 watch(
-  () => [props.visible, props.initialTab],
-  ([newVal]) => {
-    if (newVal) {
-      setActiveTab(props.initialTab)
-    }
+  [visible, () => props.initialTab, availableTabs],
+  ([open, initial, tabs], [wasOpen, previous]) => {
+    if (!open) return
+    const preferred = wasOpen && initial === previous ? activeTab.value : initial
+    activeTab.value = tabs.some((tab) => tab.key === preferred)
+      ? preferred
+      : userStore.isSuperAdmin ? 'base' : tabs[0]?.key
   },
   { immediate: true }
 )

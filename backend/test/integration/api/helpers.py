@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import asyncpg
 
@@ -36,6 +39,25 @@ async def delete_department_by_id(test_client, headers: dict[str, str], departme
     assert response.status_code in {200, 404}, response.text
 
 
+@asynccontextmanager
+async def database_connection() -> AsyncIterator[asyncpg.Connection]:
+    """为当前测试创建独立 PostgreSQL 连接，退出时关闭。"""
+    dsn = os.environ["POSTGRES_URL"].replace("+asyncpg", "")
+    connection = await asyncpg.connect(dsn)
+    try:
+        yield connection
+    finally:
+        await connection.close()
+
+
+async def default_agent_slug(test_client, headers: dict[str, str]) -> str:
+    """从调用方可见的智能体列表中取默认智能体标识。"""
+    response = await test_client.get("/api/agent", headers=headers)
+    assert response.status_code == 200, response.text
+    agent = next(item for item in response.json()["agents"] if item.get("is_default"))
+    return str(agent.get("slug") or agent["agent_id"])
+
+
 async def create_default_agent_thread(test_client, headers: dict[str, str], *, title_prefix: str) -> str:
     """通过默认 Agent 创建隔离的 Public Thread。"""
     agent_response = await test_client.get("/api/agent/default", headers=headers)
@@ -66,6 +88,41 @@ async def get_thread_workdir_path(thread_id: str) -> str:
         await conn.close()
     assert workdir_path
     return str(workdir_path)
+
+
+@asynccontextmanager
+async def pause_after_queueing(postgres_sessions, thread_id: str) -> AsyncIterator[None]:
+    """前一轮执行期间接收消息，等该轮失败后由队列规则暂停待办。"""
+    from test.integration.services.agent_input_fixtures import settle_run
+    from yuxi.modules.agents.repositories.runs import AgentRunRepository
+    from yuxi.modules.agents.repositories.sessions import SessionRepository
+    from yuxi.modules.agents.repositories.turn import AgentTurnRepository
+
+    worker_id = f"test-{uuid.uuid4()}"
+    async with postgres_sessions.begin() as db:
+        session = await SessionRepository(db).lock_session_by_thread_id(thread_id)
+        turns = AgentTurnRepository(db)
+        runs = AgentRunRepository(db)
+        turn = await turns.create(turn_id=str(uuid.uuid4()), thread_id=thread_id, uid=session.uid, app_id=session.app_id)
+        run = await runs.create_run(
+            run_id=str(uuid.uuid4()),
+            thread_id=thread_id,
+            turn_id=turn.id,
+            session_record_id=session.id,
+            uid=session.uid,
+            app_id=session.app_id,
+            agent_slug=session.agent_id,
+            input_payload={"context_snapshot": session.config_snapshot},
+        )
+        await turns.set_current(turn, run_id=run.id)
+        _, claimed = await runs.mark_running(run.id, worker_id=worker_id, lease_seconds=120)
+        assert claimed
+    try:
+        yield
+    finally:
+        async with postgres_sessions.begin() as db:
+            result = await settle_run(db=db, run=run, worker_id=worker_id, status="failed")
+            assert result.changed
 
 
 async def delete_created_threads(*thread_ids: str | None) -> None:

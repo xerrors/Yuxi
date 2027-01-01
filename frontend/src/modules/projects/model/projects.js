@@ -69,7 +69,6 @@ export const useProjectsStore = defineStore('projects', () => {
     hasLoaded,
     error,
     loadProjects,
-    reset,
     upsertProject,
     replaceProject,
     removeProject

@@ -1,6 +1,6 @@
 import { ABRIDGE_OPERATION_RECEIPT_TOOLS, ABRIDGE_TOOL_NAMES, parseAbridgeResult } from './abridgeToolResult.js'
 
-export const TOOL_NAME_MAP = {
+const TOOL_NAME_MAP = {
   ...ABRIDGE_TOOL_NAMES,
   create_session: '创建会话',
   send_message: '投递协作消息',
@@ -50,23 +50,24 @@ export const TOOL_NAME_MAP = {
   ask_user_question: '向用户提问'
 }
 
-// Keep intentionally hidden tool calls centralized so group summaries and renderers stay consistent.
-export const HIDDEN_TOOL_CALL_IDS = ['present_artifacts']
-
 const IMAGE_RESULT_TYPES = new Set(['image', 'image_url', 'input_image'])
 const TEXT_RESULT_TYPES = new Set(['text', 'input_text'])
 
 export const getToolCallId = (toolCall) => toolCall?.name || toolCall?.function?.name || ''
 
-export const getToolName = (toolId) => TOOL_NAME_MAP[toolId] || toolId
+/** 完整元数据为空时才查内置选项。未提供显示名的工具沿用本地名称或标识。 */
+export function getToolName(toolId, catalog) {
+  const tools = catalog?.toolMetadata?.length
+    ? catalog.toolMetadata
+    : Object.values(catalog?.availableTools || {})
+  const tool = tools.find((item) => (item.slug ?? item.key ?? item.id) === toolId)
+  return tool?.name && tool.name !== toolId ? tool.name : TOOL_NAME_MAP[toolId] || toolId
+}
 
-// 从工具元数据列表（完整工具列表或 builtin options）中按工具 id 查找对应元数据
-export const findToolInList = (toolId, toolsList) =>
-  (toolsList || []).find((t) => (t.slug ?? t.key ?? t.id) === toolId)
+/** 交付物由文件卡片展示，调用分组和单张工具卡片都跳过这条调用。 */
+export const isHiddenToolCall = (toolCall) => getToolCallId(toolCall) === 'present_artifacts'
 
-export const isHiddenToolCall = (toolCall) => HIDDEN_TOOL_CALL_IDS.includes(getToolCallId(toolCall))
-
-export const isValidToolCall = (toolCall) => {
+const isValidToolCall = (toolCall) => {
   return Boolean(
     toolCall &&
     (toolCall.id || toolCall.name || toolCall.function?.name) &&
@@ -78,13 +79,7 @@ export const isValidToolCall = (toolCall) => {
 
 export const parseToolCallArgs = (toolCall) => {
   const args = toolCall?.args ?? toolCall?.function?.arguments
-  if (!args) return {}
-  if (typeof args === 'object') return args
-  try {
-    return JSON.parse(args)
-  } catch {
-    return {}
-  }
+  return args ? parseResultValue(args, {}) : {}
 }
 
 /** 统一读取实时 ToolMessage 与历史结果的正文。 */
@@ -123,7 +118,7 @@ export function getToolResultParts(content, { imageUrls = false } = {}) {
  * 知识库等经 MCP 调用的工具结果以信封持久化，专用渲染器需要先解包再读取字段。
  */
 export function unwrapToolResultContent(content) {
-  let value = typeof content === 'string' ? parseResultValue(content, content) : content
+  const value = parseResultValue(content, content)
   if (
     Array.isArray(value) &&
     value.length > 0 &&
@@ -161,7 +156,7 @@ export const getToolCallStatus = (toolCall) => {
   }
   // 已保存的旧搜索失败只有 error 正文，没有错误状态。
   if (
-    ['web_search', 'tavily_search', 'doubao_search'].includes(getToolCallId(toolCall)) &&
+    ['web_search', 'tavily_search', 'doubao_search'].includes(toolId) &&
     typeof result?.error === 'string' &&
     result.error.trim()
   ) {
@@ -220,15 +215,10 @@ export function getToolCallDisplayStatus(toolCall) {
   return status
 }
 
-export const normalizeToolCalls = (toolCalls, { includeHidden = false, mapToolCall } = {}) => {
+/** 生成消息分组前过滤无效调用和单独展示的交付物。 */
+export const normalizeToolCalls = (toolCalls) => {
   if (!Array.isArray(toolCalls)) return []
-
-  return toolCalls
-    .filter((toolCall) => {
-      if (!isValidToolCall(toolCall)) return false
-      return includeHidden || !isHiddenToolCall(toolCall)
-    })
-    .map((toolCall) => (mapToolCall ? mapToolCall(toolCall) : toolCall))
+  return toolCalls.filter((call) => isValidToolCall(call) && !isHiddenToolCall(call))
 }
 
 /** 保持既有解析失败契约，展示调用方可显式保留原始文本。 */

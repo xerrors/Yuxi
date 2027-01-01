@@ -10,12 +10,13 @@ from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.minio.object_urls import is_minio_url, parse_minio_url
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.identity.models import User
+from yuxi.modules.knowledge.errors import KBNotFoundError
 from yuxi.modules.knowledge.file_status import status_filter_values
-from yuxi.modules.knowledge.read_models import KnowledgeBaseDetail
+from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeFile
 from yuxi.modules.knowledge.schemas import FindOutputSchema, FindWindowSchema
-from yuxi.modules.knowledge.utils.kb_utils import sanitize_processing_params
+from yuxi.modules.knowledge.utils.kb_utils import build_kb_image_proxy_url, image_prefix, markdown_prefix, sanitize_processing_params
 from yuxi.shared.datetime import utc_isoformat
-from yuxi.shared.errors import ContentTooLargeError, InvalidOperationError
+from yuxi.shared.errors import ContentTooLargeError, InvalidOperationError, ResourceNotFoundError
 from yuxi.shared.files import detect_media_type
 
 KB_FILE_SEARCH_SCAN_LIMIT = 5000
@@ -25,32 +26,40 @@ class UnsupportedDocumentOperation(ValueError):
     """知识库类型不支持文档操作，供 HTTP 保留能力拒绝响应。"""
 
 
-async def require_document_support(kb_id: str, operation: str) -> None:
-    """按持久类型拒绝不支持的文档操作，不装配执行器或运行配置。"""
-
-    from yuxi.modules.knowledge.base import KBNotFoundError
-    from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
+async def get_document_library(kb_id: str) -> KnowledgeBase:
+    """只读取库记录，不扫描文件表或装配执行器。"""
     from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
     kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
     if kb is None:
         raise KBNotFoundError(f"知识库资源 '{kb_id}' 不存在")
-    kb_type = (kb.kb_type or "milvus").lower()
-    if not KnowledgeBaseFactory.supports_documents(kb_type):
-        operation_label = {"open": "文档查看", "find": "文档查找", "download": "文件下载"}.get(operation, operation)
-        raise UnsupportedDocumentOperation(f"{kb.name or kb_type} 只支持检索，不支持{operation_label}")
+    return kb
 
 
-async def get_knowledge_base_document_support(kb_id: str) -> tuple[KnowledgeBaseDetail | None, bool]:
-    """返回知识库信息及其是否支持文档全文操作。"""
-
+def check_document_support(kb: KnowledgeBase, operation: str) -> KnowledgeBase:
+    """按持久类型拒绝不支持的文档操作。"""
     from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
-    from yuxi.modules.knowledge.services import bases
 
-    kb_info = await bases.get_knowledge_base_info(kb_id)
-    if not kb_info:
-        return None, False
-    return kb_info, KnowledgeBaseFactory.supports_documents(kb_info.kb_type)
+    if not KnowledgeBaseFactory.supports_documents(kb.kb_type):
+        raise UnsupportedDocumentOperation(f"{kb.name or kb.kb_type.lower()} 只支持检索，不支持{operation}")
+    return kb
+
+
+async def require_document_support(kb_id: str, operation: str) -> KnowledgeBase:
+    """为未加载库记录的服务校验文档能力。"""
+    return check_document_support(await get_document_library(kb_id), operation)
+
+
+async def _get_file_creators(uids: list[str]) -> dict[str, User]:
+    """创建人查询与目录计数并行，各自使用独立会话。"""
+    from yuxi.infrastructure.postgres.manager import pg_manager
+    from yuxi.modules.identity.repositories.users import UserRepository
+
+    if not uids:
+        return {}
+    async with pg_manager.get_async_session_context() as db:
+        users = await UserRepository(db).list_by_uids(uids)
+    return {user.uid: user for user in users}
 
 
 async def list_document_files(
@@ -66,15 +75,9 @@ async def list_document_files(
     sort_by: str | None = None,
     sort_order: str | None = None,
 ) -> dict:
-    """按目录和筛选条件分页获取轻量文件列表；排序作用于筛选后的全部记录。"""
+    """列出已授权知识库的有效文件。删库事务会同步隐藏所有文件。"""
 
-    from yuxi.modules.knowledge.base import KBNotFoundError
-    from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
     from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
-    kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
-    if kb is None:
-        raise KBNotFoundError(f"Knowledge base {kb_id} not found")
 
     repo = KnowledgeFileRepository()
     if parent_id:
@@ -107,14 +110,11 @@ async def list_document_files(
         stats = None
 
     folder_ids = [record.file_id for record in records if record.is_folder]
-    creator_uids = [record.created_by for record in records if getattr(record, "created_by", None)]
-    from yuxi.modules.identity.repositories.users import UserRepository
-
+    creator_uids = [record.created_by for record in records if (getattr(record, "created_by", None) or "").strip()]
     child_counts, creators = await asyncio.gather(
         repo.count_children_by_parent_ids(kb_id=kb_id, parent_ids=folder_ids),
-        UserRepository().list_by_uids(creator_uids),
+        _get_file_creators(creator_uids),
     )
-    creators = {user.uid: user for user in creators}
     items = [_file_record_list_item(record, child_counts, creators.get(getattr(record, "created_by", None))) for record in records]
 
     result = {
@@ -212,6 +212,7 @@ async def document_file_exists(kb_id: str, filename: str) -> bool:
 async def list_document_file_ids_by_statuses(
     kb_id: str,
     *,
+    operator_id: str,
     statuses: list[str],
     after_file_id: str | None = None,
     limit: int = 500,
@@ -221,6 +222,7 @@ async def list_document_file_ids_by_statuses(
 
     return await KnowledgeFileRepository().list_file_ids_by_exact_statuses(
         kb_id=kb_id,
+        operator_id=operator_id,
         statuses=statuses,
         after_file_id=after_file_id,
         limit=limit,
@@ -247,7 +249,10 @@ async def get_file_info(kb_id: str, file_id: str) -> dict:
 
 async def open_original_file(kb_id: str, file_id: str):
     """打开原件对象流，由 HTTP 适配层在流结束后关闭连接。"""
-    meta = await load_file_meta(kb_id, file_id)
+    try:
+        meta = await load_file_meta(kb_id, file_id)
+    except ValueError as exc:
+        raise ResourceNotFoundError("文档不存在") from exc
     if meta.get("is_folder"):
         raise InvalidOperationError("文件夹不支持下载")
     if meta.get("file_type") == "url":
@@ -291,8 +296,8 @@ async def get_file_download(kb_id: str, file_id: str, variant: str = "original")
     }
 
 
-async def open_file_content(kb_id: str, file_id: str, offset: int = 0, limit: int = 800) -> dict:
-    """按行窗口打开文件解析后的 Markdown 内容"""
+async def _read_parsed_document(kb_id: str, file_id: str) -> str:
+    """打开和查找共用同一份解析正文，保留文件缺失、目录和未解析的错误。"""
     try:
         file_meta = await load_file_meta(kb_id, file_id)
     except ValueError as exc:
@@ -304,7 +309,12 @@ async def open_file_content(kb_id: str, file_id: str, offset: int = 0, limit: in
     if not markdown_file:
         raise ValueError(f"文件 {file_id} 没有解析后的 Markdown 内容")
 
-    content = await read_markdown_from_minio(markdown_file)
+    return await read_markdown_from_minio(markdown_file)
+
+
+async def open_file_content(kb_id: str, file_id: str, offset: int = 0, limit: int = 800) -> dict:
+    """按行窗口打开文件解析后的 Markdown 内容。"""
+    content = await _read_parsed_document(kb_id, file_id)
     return build_open_file_window(content, offset=offset, limit=limit)
 
 
@@ -322,19 +332,8 @@ async def find_in_document(
 
     不支持文档全文操作的知识库（如 dify 只读源）抛 ValueError。
     """
-    await require_document_support(kb_id, "find")
-    try:
-        file_meta = await load_file_meta(kb_id, file_id)
-    except ValueError as exc:
-        raise ValueError(f"文件不存在: {file_id}") from exc
-    if file_meta.get("is_folder"):
-        raise ValueError(f"文件 {file_id} 是文件夹")
-
-    markdown_file = file_meta.get("markdown_file")
-    if not markdown_file:
-        raise ValueError(f"文件 {file_id} 没有解析后的 Markdown 内容")
-
-    content = await read_markdown_from_minio(markdown_file)
+    await require_document_support(kb_id, "文档查找")
+    content = await _read_parsed_document(kb_id, file_id)
     result = build_find_file_windows(
         content,
         patterns=patterns,
@@ -377,52 +376,86 @@ def file_record_to_meta(record: Any) -> dict:
     }
 
 
-def file_meta_to_record_data(meta: dict) -> dict[str, Any]:
-    """将元数据字典还原为可持久化字段。"""
-    return {
-        "kb_id": meta.get("kb_id"),
-        "parent_id": meta.get("parent_id"),
-        "filename": meta.get("filename") or "",
-        "original_filename": meta.get("original_filename"),
-        "file_type": meta.get("file_type"),
-        "path": meta.get("path"),
-        "minio_url": meta.get("minio_url"),
-        "markdown_file": meta.get("markdown_file"),
-        "status": meta.get("status"),
-        "content_hash": meta.get("content_hash"),
-        "file_size": meta.get("size"),
-        "chunk_count": int(meta.get("chunk_count") or 0),
-        "token_count": int(meta.get("token_count") or 0),
-        "content_type": meta.get("content_type"),
-        "processing_params": sanitize_processing_params(meta.get("processing_params")),
-        "is_folder": meta.get("is_folder", False),
-        "error_message": meta.get("error"),
-        "created_by": str(meta.get("created_by")) if meta.get("created_by") else None,
-        "updated_by": str(meta.get("updated_by")) if meta.get("updated_by") else None,
-    }
-
-
 async def load_file_meta(kb_id: str, file_id: str) -> dict:
     """读取文件元数据并校验知识库归属，缺失时抛出 ValueError。"""
     from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 
-    record = await KnowledgeFileRepository().get_by_file_id(file_id)
-    if record is None or record.kb_id != kb_id:
+    record = await KnowledgeFileRepository().get_document(kb_id, file_id)
+    if record is None:
         raise ValueError(f"File {file_id} not found")
 
-    return file_record_to_meta(record)
+    return {**file_record_to_meta(record), "has_active_chunks": record.has_active_chunks}
+
+
+def markdown_attempt(file: KnowledgeFile) -> str | None:
+    """只识别本库、本文件生成的正文路径。无法辨认的旧路径留给管理员。"""
+    if not file.markdown_file or not is_minio_url(file.markdown_file):
+        return None
+    bucket, key = parse_minio_url(file.markdown_file)
+    prefix = markdown_prefix(file.kb_id, file.file_id)
+    if bucket != get_minio_client().KB_BUCKETS["parsed"] or not key.startswith(prefix):
+        return None
+    match = re.fullmatch(r"([a-zA-Z0-9_-]{1,32})/document[.]md", key[len(prefix) :])
+    return match[1] if match else None
+
+
+async def parse_versions(file: KnowledgeFile, *, keep_images: bool = False) -> dict[str, str]:
+    """识别已发布的正文和图片版本。手工编辑要沿用图片，无法确认图片归属时须拒绝保存。"""
+    markdown = markdown_attempt(file)
+    images = file.image_attempt
+    if images is None and markdown:
+        prefix = build_kb_image_proxy_url(image_prefix(file.kb_id, file.file_id))
+        try:
+            content = await read_markdown_from_minio(file.markdown_file)
+        except Exception as exc:
+            if keep_images:
+                raise InvalidOperationError("无法核对旧正文的图片，请恢复解析产物后重试") from exc
+            # 旧正文损坏时仍允许重新解析和清除，无法确认的图片不回收。
+            logger.warning("无法核对旧解析图片 file_id={} error={}", file.file_id, type(exc).__name__)
+        else:
+            attempts = set(re.findall(re.escape(prefix) + r"([0-9a-f]{32})/", content))
+            if len(attempts) > 1 and keep_images:
+                raise InvalidOperationError("旧正文引用了多个解析版本的图片，请先重新解析")
+            if len(attempts) <= 1:
+                images = next(iter(attempts), markdown)
+    return {name: version for name, version in (("markdown", markdown), ("images", images)) if version}
+
+
+async def is_published_image(kb_id: str, object_path: str) -> bool:
+    """新版图片属于一次成功解析。旧版平铺图片仍按所属库授权。"""
+    from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+
+    parts = object_path.split("/", 3)
+    if len(parts) == 2:
+        return bool(parts[1])
+    if len(parts) != 4 or not all(parts):
+        return False
+    _, file_id, attempt, _ = parts
+    file = await KnowledgeFileRepository().get_by_file_id(file_id)
+    if file is None or file.kb_id != kb_id or not file.markdown_file:
+        return False
+    if file.image_attempt is not None:
+        return file.image_attempt == attempt
+    if markdown_attempt(file) == attempt:
+        return True
+    return (await parse_versions(file)).get("images") == attempt
 
 
 async def get_file_content_from_meta(file_id: str, file_meta: dict) -> dict:
     """读取完整解析文本，并校验片段行号与文件快照属于同一入库代次。"""
     from yuxi.modules.knowledge.repositories.chunks import KnowledgeChunkRepository
+    from yuxi.modules.knowledge.repositories.graphs import has_published_graph
 
     content_info = {"lines": [], "line_location": {"available": False, "reason": "content_unavailable"}}
-    location_reason = "document_not_indexed" if file_meta.get("status") not in {"indexed", "done"} else ""
+    location_reason = ""
     try:
         chunks = await KnowledgeChunkRepository().list_by_file_id(file_id)
-        if not location_reason and any(chunk.generation != file_meta.get("active_generation") for chunk in chunks):
+        if not chunks:
+            location_reason = "index_changed" if file_meta.get("has_active_chunks") else "document_not_indexed"
+        elif any(chunk.generation != file_meta.get("active_generation") for chunk in chunks):
             location_reason = "index_changed"
+            chunks = []
+        ready = bool(chunks) and await has_published_graph(file_meta["kb_id"])
         content_info["lines"] = [
             {
                 "id": chunk.chunk_id,
@@ -434,10 +467,10 @@ async def get_file_content_from_meta(file_id: str, file_meta: dict) -> dict:
                 "end_char_pos": chunk.end_char_pos,
                 "start_token_pos": chunk.start_token_pos,
                 "end_token_pos": chunk.end_token_pos,
-                "graph_indexed": chunk.graph_indexed,
-                "ent_ids": chunk.ent_ids,
-                "tags": chunk.tags,
-                "extraction_result": chunk.extraction_result,
+                "graph_indexed": chunk.graph_indexed if ready else False,
+                "ent_ids": chunk.ent_ids if ready else None,
+                "tags": chunk.tags if ready else None,
+                "extraction_result": chunk.extraction_result if ready else None,
             }
             for chunk in chunks
         ]
@@ -611,7 +644,6 @@ async def _search_kb_files(
         statuses=statuses,
         offset=offset,
         limit=limit,
-        files_only=True,
     )
     return kb, files, total
 
@@ -649,5 +681,6 @@ def _file_record_list_item(
         "children_count": child_count,
         "has_original_file": bool(getattr(record, "minio_url", None) or getattr(record, "path", None)),
         "has_parsed_markdown": bool(getattr(record, "markdown_file", None)),
+        "has_active_chunks": record.has_active_chunks,
         "error_message": getattr(record, "error_message", None),
     }

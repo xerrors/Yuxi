@@ -37,36 +37,25 @@ function createDocumentStub(execResult = true) {
   }
 }
 
-function withClipboardGlobals({ secure, writeText, document }, callback) {
-  const previousWindow = globalThis.window
-  const previousNavigator = globalThis.navigator
-  const previousDocument = globalThis.document
-  Object.defineProperty(globalThis, 'window', {
-    configurable: true,
-    value: { isSecureContext: secure }
-  })
-  Object.defineProperty(globalThis, 'navigator', {
-    configurable: true,
-    value: { clipboard: writeText ? { writeText } : undefined }
-  })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: document })
-
-  return Promise.resolve(callback()).finally(() => {
-    if (previousWindow === undefined) delete globalThis.window
-    else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow })
-    if (previousNavigator === undefined) delete globalThis.navigator
-    else
-      Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: previousNavigator
-      })
-    if (previousDocument === undefined) delete globalThis.document
-    else
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: previousDocument
-      })
-  })
+async function withClipboardGlobals({ secure, writeText, document }, callback) {
+  const stubs = {
+    window: { isSecureContext: secure },
+    navigator: { clipboard: writeText ? { writeText } : undefined },
+    document
+  }
+  const saved = new Map()
+  try {
+    for (const [key, value] of Object.entries(stubs)) {
+      saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+      Object.defineProperty(globalThis, key, { configurable: true, value })
+    }
+    return await callback()
+  } finally {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  }
 }
 
 test('非安全上下文使用 execCommand 降级复制', async () => {
@@ -133,4 +122,20 @@ test('消息引用栏在非安全上下文回读复制结果，失败时显示�
   assert.equal(copied.removed[0], copied.appended[0])
   assert.deepEqual(notices, ['error', 'success'])
   assert.equal(refs.isCopied.value, true)
+})
+
+test('知识库 ID 复制失败时不报成功，临时输入框会移除', async (t) => {
+  const server = await createTestServer({ server: { middlewareMode: true } })
+  t.after(() => server.close())
+  const { message } = await import('ant-design-vue')
+  const success = t.mock.method(message, 'success', () => {})
+  const error = t.mock.method(message, 'error', () => {})
+  const { copyKnowledgeBaseId } = await server.ssrLoadModule('/src/modules/knowledge/model/knowledgeBase.js')
+  const document = createDocumentStub(false)
+  await withClipboardGlobals({ secure: false, document }, () => copyKnowledgeBaseId('kb-1'))
+
+  assert.equal(error.mock.callCount(), 1)
+  assert.equal(success.mock.callCount(), 0)
+  assert.equal(document.appended[0].value, 'kb-1')
+  assert.equal(document.removed[0], document.appended[0])
 })

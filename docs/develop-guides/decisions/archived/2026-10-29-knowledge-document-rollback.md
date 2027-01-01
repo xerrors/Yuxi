@@ -4,7 +4,7 @@
 
 知识文档的解析、分块、索引和图谱都由原件派生，用户要撤销某一阶段及下游产物并重做，只改文件状态证明不了产物已撤销。业务 service 登记持久任务，worker 在排他锁内清理外部存储后发布结果，不另建通用回放引擎。代价是没有跨库事务，清理失败要可观察、可重试，清理还会按知识库串行等待入库。
 
-状态：implemented
+状态：archived
 类型：feature
 Owner：backend/yuxi/modules/knowledge/services/document_resets.py
 

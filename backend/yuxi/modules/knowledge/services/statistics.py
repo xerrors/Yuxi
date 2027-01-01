@@ -6,7 +6,7 @@ from collections.abc import Awaitable
 from typing import Any
 
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.modules.knowledge.base import KBNotFoundError
+from yuxi.modules.knowledge.errors import KBNotFoundError
 
 
 async def run_with_stats_refresh(kb_id: str, operation: Awaitable[Any]) -> Any:

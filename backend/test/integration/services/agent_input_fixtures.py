@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import os
-import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import yuxi.modules.agents.services.run_lifecycle as lifecycle
-from yuxi.infrastructure.postgres.manager import PostgresManager
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.definitions import Agent
@@ -32,56 +30,37 @@ from yuxi.modules.workspace.paths import user_workspace_dir
 SCOPE = ActorScope(uid="input-user", app_id=None)
 
 
-async def create_input_schema():
-    """建立输入测试专用 Schema，并播种单一会话。"""
-    schema = f"pytest_agent_input_{uuid.uuid4().hex[:16]}"
-    admin_engine = create_async_engine(os.environ["POSTGRES_URL"], pool_pre_ping=True)
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_async_engine(
-        os.environ["POSTGRES_URL"],
-        pool_pre_ping=True,
-        connect_args={"server_settings": {"search_path": schema}},
-    )
-    manager = object.__new__(PostgresManager)
-    PostgresManager.__init__(manager)
-    manager.async_engine = engine
-    manager._initialized = True
-    await create_business_tables(manager)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as db:
-        db.add(ConfigOption(key=system_options.key, name=system_options.name, params=system_options.params, value={}))
-        await db.commit()
-    async with engine.begin() as connection:
-        await connection.execute(
-            text(
-                "INSERT INTO users (username, uid, password_hash, role, login_failed_count, is_deleted) VALUES "
-                "('input-user', 'input-user', 'hash', 'user', 0, 0)"
+@asynccontextmanager
+async def input_schema():
+    """为每个输入用例建立独立的会话、工作区和事务工厂。"""
+    async with isolated_schema("pytest_agent_input") as (schema, engine, manager):
+        await create_business_tables(manager)
+        factory = manager.AsyncSession
+        async with factory() as db:
+            db.add(ConfigOption(key=system_options.key, name=system_options.name, params=system_options.params, value={}))
+            await db.commit()
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO users (username, uid, password_hash, role, login_failed_count, is_deleted) VALUES "
+                    "('input-user', 'input-user', 'hash', 'user', 0, 0)"
+                )
             )
-        )
-        await connection.execute(
-            text(
-                "INSERT INTO projects (id, uid, selection_status, workdir_path, directory_mode) "
-                "VALUES ('input-project', 'input-user', 'implicit', 'projects/input-project', 'managed')"
+            await connection.execute(
+                text(
+                    "INSERT INTO projects (id, uid, selection_status, workdir_path, directory_mode) "
+                    "VALUES ('input-project', 'input-user', 'implicit', 'projects/input-project', 'managed')"
+                )
             )
-        )
-        await connection.execute(
-            text(
-                "INSERT INTO sessions "
-                "(thread_id, tree_root_thread_id, uid, agent_id, project_id, is_pinned, status, config_snapshot) "
-                "VALUES ('input-thread', 'input-thread', 'input-user', 'main', 'input-project', false, 'active', "
-                '\'{"model":"test:chat","tool_approval_mode":"default"}\')'
+            await connection.execute(
+                text(
+                    "INSERT INTO sessions "
+                    "(thread_id, tree_root_thread_id, uid, agent_id, project_id, is_pinned, status, config_snapshot) "
+                    "VALUES ('input-thread', 'input-thread', 'input-user', 'main', 'input-project', false, 'active', "
+                    '\'{"model":"test:chat","tool_approval_mode":"default"}\')'
+                )
             )
-        )
-    return schema, admin_engine, engine
-
-
-async def drop_input_schema(schema: str, admin_engine, engine) -> None:
-    """释放输入用例创建的独立 Schema。"""
-    await engine.dispose()
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-    await admin_engine.dispose()
+        yield schema, engine, factory
 
 
 async def queue_inputs(sessions, *, count: int) -> None:
@@ -136,50 +115,52 @@ def prepare_input_workdir(monkeypatch, tmp_path):
 async def sessions(monkeypatch, tmp_path):
     """为输入契约建真实数据库，替代外部发现、沙盒、投递与通知。"""
     prepare_input_workdir(monkeypatch, tmp_path)
-    schema, admin_engine, engine = await create_input_schema()
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as db:
-        db.add(
-            Agent(
-                slug="main",
-                backend_id="ChatbotAgent",
-                name="test",
-                created_by=SCOPE.uid,
-                share_config=DEFAULT_SHARE_CONFIG.copy(),
-                config_json={"context": {"model": "test:chat"}},
+    async with input_schema() as (_, _, factory):
+        async with factory() as db:
+            db.add(
+                Agent(
+                    slug="main",
+                    backend_id="ChatbotAgent",
+                    name="test",
+                    created_by=SCOPE.uid,
+                    share_config=DEFAULT_SHARE_CONFIG.copy(),
+                    config_json={"context": {"model": "test:chat"}},
+                )
             )
-        )
-        agent_session = await SessionRepository(db).get_session_by_thread_id("input-thread")
-        agent_session.queue_paused = True
-        agent_session.config_snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
-        await db.commit()
-
-    async def deliver(claimed_run_id):
-        """回读已提交 Run，避免触碰 Redis worker。"""
-        async with factory() as db:
-            assert (await db.get(AgentRun, claimed_run_id)).status == "pending"
-        return True
-
-    @asynccontextmanager
-    async def context():
-        """为调度代码提供当前隔离 schema 的短事务。"""
-        async with factory() as db:
-            yield db
+            agent_session = await SessionRepository(db).get_session_by_thread_id("input-thread")
+            agent_session.queue_paused = True
+            agent_session.config_snapshot = {"model": "test:chat", "tool_approval_mode": "default"}
             await db.commit()
 
-    notify = AsyncMock()
+        async def deliver(claimed_run_id):
+            """回读已提交 Run，避免触碰 Redis worker。"""
+            async with factory() as db:
+                assert (await db.get(AgentRun, claimed_run_id)).status == "pending"
+            return True
 
-    monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda spec: SimpleNamespace(model_type="chat"))
-    monkeypatch.setattr(lifecycle, "finish_turn_observation_if_terminal", notify)
-    monkeypatch.setattr(turns, "finish_turn_observation_if_terminal", notify)
-    monkeypatch.setattr(turns, "publish_cancel_signals", notify)
-    monkeypatch.setattr(threads, "deliver", deliver)
-    monkeypatch.setattr(scheduler, "deliver", deliver)
-    monkeypatch.setattr(scheduler.pg_manager, "get_async_session_context", context)
-    try:
+        @asynccontextmanager
+        async def context():
+            """为调度代码提供当前隔离 schema 的短事务。"""
+            async with factory() as db:
+                yield db
+                await db.commit()
+
+        notify = AsyncMock()
+
+        monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda spec: SimpleNamespace(model_type="chat"))
+        monkeypatch.setattr(lifecycle, "finish_turn_observation_if_terminal", notify)
+        monkeypatch.setattr(turns, "finish_turn_observation_if_terminal", notify)
+        monkeypatch.setattr(turns, "publish_cancel_signals", notify)
+        monkeypatch.setattr(threads, "deliver", deliver)
+        monkeypatch.setattr(scheduler, "deliver", deliver)
+        monkeypatch.setattr(scheduler.pg_manager, "get_async_session_context", context)
         yield factory
-    finally:
-        await drop_input_schema(schema, admin_engine, engine)
+
+
+async def settle_run(*, db: AsyncSession, run: AgentRun, worker_id: str | None, status: str, **outcome) -> lifecycle.RunSettlement:
+    """结算不生成模型输出的测试运行。锁和结算均使用用例持有的事务。"""
+    locked = await lifecycle.lock_run_lifecycle(db, run_id=run.id, allow_steer=status == "completed")
+    return await lifecycle.settle_checkpoint(db=db, locked=locked, worker_id=worker_id, status=status, token_usage=None, **outcome)
 
 
 async def start_input_run(sessions, *, running: bool = True):

@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta
 
 from yuxi.modules.agents.models.runs import AgentRun, build_agent_run_timing
+from yuxi.modules.agents.services.public_items import serialize_public_run
 
 
 def test_agent_run_timing_derives_stage_latencies_from_authoritative_timestamps():
     created_at = datetime(2026, 9, 4, 8, 0, 0)
-    timing = build_agent_run_timing(
+    run = AgentRun(
         created_at=created_at,
         started_at=created_at + timedelta(milliseconds=200),
         prepared_at=created_at + timedelta(milliseconds=1000),
@@ -14,6 +15,8 @@ def test_agent_run_timing_derives_stage_latencies_from_authoritative_timestamps(
         first_model_request_at=created_at + timedelta(milliseconds=1500),
     )
 
+    payload = serialize_public_run(run, [])
+    timing = payload["timing"]
     assert timing == {
         "created_at": "2026-09-04T08:00:00Z",
         "started_at": "2026-09-04T08:00:00.200000Z",
@@ -28,11 +31,13 @@ def test_agent_run_timing_derives_stage_latencies_from_authoritative_timestamps(
         "first_output_latency_ms": 7500,
         "total_latency_ms": 43670,
     }
+    for key in ("created_at", "started_at", "prepared_at", "first_model_request_at", "first_output_at", "finished_at"):
+        assert payload[key] == timing[key]
 
 
 def test_agent_run_timing_keeps_missing_and_invalid_intervals_unknown():
     created_at = datetime(2026, 9, 4, 8, 0, 1)
-    timing = build_agent_run_timing(
+    run = AgentRun(
         created_at=created_at,
         started_at=created_at - timedelta(seconds=1),
         prepared_at=None,
@@ -40,37 +45,10 @@ def test_agent_run_timing_keeps_missing_and_invalid_intervals_unknown():
         finished_at=None,
     )
 
+    timing = build_agent_run_timing(run)
     assert timing["dispatch_latency_ms"] is None
     assert timing["preparation_latency_ms"] is None
     assert timing["model_first_output_latency_ms"] is None
     assert timing["first_output_latency_ms"] == 1000
     assert timing["first_model_request_latency_ms"] is None
     assert timing["total_latency_ms"] is None
-
-
-def test_agent_run_dict_uses_the_shared_timing_projection():
-    created_at = datetime(2026, 9, 4, 8, 0, 0)
-    run = AgentRun(
-        id="run-1",
-        thread_id="thread-1",
-        runtime_scope_id="thread-1",
-        agent_slug="main",
-        uid="user-1",
-        turn_id="turn-1",
-        input_payload={},
-        created_at=created_at,
-        started_at=created_at + timedelta(seconds=1),
-        prepared_at=created_at + timedelta(seconds=2),
-        first_output_at=created_at + timedelta(seconds=4),
-        finished_at=created_at + timedelta(seconds=8),
-        first_model_request_at=created_at + timedelta(seconds=3),
-    )
-
-    payload = run.to_dict()
-
-    assert payload["prepared_at"] == "2026-09-04T08:00:02Z"
-    assert payload["first_model_request_at"] == "2026-09-04T08:00:03Z"
-    assert payload["first_output_at"] == "2026-09-04T08:00:04Z"
-    assert payload["timing"]["preparation_latency_ms"] == 1000
-    assert payload["timing"]["first_model_request_latency_ms"] == 3000
-    assert payload["timing"]["first_output_latency_ms"] == 4000

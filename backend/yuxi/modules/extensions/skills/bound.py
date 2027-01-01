@@ -13,12 +13,14 @@ from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.permissions import user_can_access_agent, user_can_manage_agent
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.extensions.skills.access import get_skills_root_dir
-from yuxi.modules.extensions.skills.content import commit_skill_content, content_path
+from yuxi.modules.extensions.skills.content import commit_skill_content
 from yuxi.modules.extensions.skills.install_draft import prepared_uploaded_skill
 from yuxi.modules.extensions.skills.models import Skill
-from yuxi.modules.extensions.skills.package import SkillEditConflict, parse_skill_dir_metadata
-from yuxi.modules.extensions.skills.projection import (
+from yuxi.modules.extensions.skills.package import (
+    SkillEditConflict,
     compute_skill_directory_hash,
+    parse_skill_dir_metadata,
+    shared_skill_path,
 )
 from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
@@ -87,7 +89,7 @@ async def upload_agent_bound_skill(
 
 async def describe_bound_skill(item: Skill, operator: User, revision: str | None = None) -> dict:
     """绑定元数据与目录字节同受 Skill 行锁保护。"""
-    path = content_path(item)
+    path = shared_skill_path(item.slug, item.dir_path)
     if revision is None:
         revision = (await asyncio.to_thread(compute_skill_directory_hash, path)).hex()
     skill = item.to_dict()

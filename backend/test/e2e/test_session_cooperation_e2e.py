@@ -37,8 +37,6 @@ from test.live_api_cleanup import (
     make_test_session_title,
     validate_test_runs_terminal,
 )
-from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.infrastructure.postgres.models import load_models
 from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.modules.agents.runtime.workspace_files import WorkspaceFileBackend
 from yuxi.modules.system.options import system_options
@@ -740,12 +738,8 @@ async def test_full_tree_capacity_control_and_sibling_tools(e2e_client, e2e_head
             assert queued["turn_id"] is None
             await event(root_id, {"type": "yuxi.session.tree.stop"})
             # 独立测试进程重读持久停止意图，与真实 worker 同时重复执行恢复。
-            pg_manager.initialize()
-            try:
-                await reconcile_stopped_trees()
-                await reconcile_stopped_trees()
-            finally:
-                await pg_manager.close()
+            await reconcile_stopped_trees()
+            await reconcile_stopped_trees()
             gate_file.write_text("released")
             ready_file.write_text("released")
         async with asyncio.timeout(90):
@@ -876,12 +870,11 @@ async def _assert_thread_activity(client, headers, thread_id, expected):
 
 
 @pytest.fixture
-async def cooperation_limit(request, e2e_client, e2e_headers):
+async def cooperation_limit(request, e2e_client, e2e_headers, service_postgres):
     """通过配置接口设置用例所需的限制，退出时恢复原始字段。"""
     field, limit = request.param
-    load_models()
     try:
-        async with pg_manager.get_async_session_context() as db:
+        async with service_postgres.get_async_session_context() as db:
             original = (await get_option(db, system_options.key)).value
         try:
             changed = await e2e_client.post("/api/system/config/update", headers=e2e_headers, json={field: limit})
@@ -889,7 +882,7 @@ async def cooperation_limit(request, e2e_client, e2e_headers):
             yield
         finally:
             # 生效值可能来自默认值或上限截断，需恢复数据库中原有的字段状态。
-            async with pg_manager.get_async_session_context() as db:
+            async with service_postgres.get_async_session_context() as db:
                 record = await get_option(db, system_options.key, for_update=True)
                 restored = dict(record.value)
                 if field in original:
@@ -900,7 +893,6 @@ async def cooperation_limit(request, e2e_client, e2e_headers):
             await invalidate_option_cache(system_options.key)
     finally:
         await close_async_redis_client()
-        await pg_manager.close()
 
 
 @pytest.mark.parametrize("cooperation_limit", [("max_cooperation_depth", 2)], indirect=True, ids=["2"])

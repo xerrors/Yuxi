@@ -48,6 +48,8 @@ backend/test/run_tests.sh all
 
 Compose API 容器只挂载 `backend/yuxi` 与 `backend/test`，部署配置测试因此跳过；这些用例须在宿主仓库根目录用 `uv run --project backend --no-sync --group test pytest backend/test/unit/config -q` 补跑，容器的 skip 不算部署契约通过，缺 `docker` 命令的用例仍会跳过。
 
+初始化脚本测试需要宿主 Python 3.9 或更新版本、Bash 和 Docker Compose。镜像下载使用替身，配置解析走真实 Compose，不需要启动 Docker 服务。安装 PowerShell 后运行上述配置测试，覆盖两个入口并发创建同一文件的情形。再用 `pwsh -NoProfile -File scripts/ci/test_init_security.ps1` 检查 PowerShell 的密钥校验、首次生成和只读复查。
+
 模型重放服务由测试环境启动：默认 Compose 环境启动 `test/support/openai_replay_server.py` 与 `test.support.cooperation_replay_server`，在宿主导出 `OPENAI_REPLAY_URL=http://api:8765/v1` 与 `COOPERATION_REPLAY_URL=http://api:8766/v1`，脚本和 CI 写入同样的值。依赖共享重放的场景显式读取这两个变量；需要独占状态的场景复用 `e2e/conftest.py` 的重放 fixture，不在测试文件内重复启停。
 
 ### 前端

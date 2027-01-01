@@ -9,57 +9,72 @@
       :confirm-loading="Boolean(clearingGraphFileId)"
       :cancel-button-props="{ disabled: Boolean(clearingGraphFileId) }"
       :closable="!clearingGraphFileId"
+      :keyboard="!clearingGraphFileId"
       :mask-closable="false"
       @ok="submitClearFileGraph"
       @cancel="fileGraphClearTarget = null"
     >
-      确定清除“{{ fileGraphClearTarget?.row.filename }}”的图谱吗？将移除此文件的图谱抽取结果、图谱关联和图谱检索索引，保留原件、Markdown、分块和普通检索。之后可重新构建图谱。
+      将清除“{{ fileGraphClearTarget?.row.filename }}”的抽取结果。全库图谱和图增强检索会暂停，需要重建全库图谱。原件、Markdown、分块和普通检索不受影响。
     </a-modal>
-    <!-- 解析/批量解析/重试解析参数配置模态框 -->
     <a-modal
-      v-model:open="parseConfigModalVisible"
-      :title="parseConfigModalTitle"
-      :confirm-loading="parseConfigModalLoading"
+      :open="Boolean(configTarget)"
+      :title="configTarget?.title"
       :closable="!documentReparseSubmitting"
       :keyboard="!documentReparseSubmitting"
       :mask-closable="!documentReparseSubmitting"
-      width="560px"
-      @cancel="handleParseConfigCancel"
+      :width="isIndexConfig ? 600 : 560"
+      @cancel="closeConfig"
     >
       <template #footer>
-        <a-button key="back" :disabled="parseConfigModalLoading" @click="handleParseConfigCancel">取消</a-button>
+        <a-button key="back" :disabled="documentReparseSubmitting" @click="closeConfig">
+          取消
+        </a-button>
         <a-button
           key="submit"
           type="primary"
-          :loading="parseConfigModalLoading"
-          @click="handleParseConfigConfirm"
+          :loading="configLoading"
+          :disabled="lock || readonly || !configTarget"
+          @click="handleConfigConfirm"
         >
-          {{ documentReparseTarget ? '重新解析' : '开始解析' }}
+          {{ isIndexConfig ? '开始入库' : configTarget?.kind === 'reparse' ? '重新解析' : '开始解析' }}
         </a-button>
       </template>
-      <div class="parse-params">
+      <div v-if="configTarget" :class="isIndexConfig ? 'index-params' : 'parse-params'">
         <a-alert
-          v-if="documentReparseTarget"
+          v-if="isIndexConfig"
           type="warning"
           show-icon
-          message="将从原件重新解析，撤销现有 Markdown、解析图片及分块、普通检索和图谱。完成后为待入库，需要重新入库并构建图谱。"
+          message="若替换已有分块，全库图谱和图增强检索将暂停，需管理员重建。"
+        />
+        <a-alert
+          v-if="configTarget.kind === 'reparse'"
+          type="warning"
+          show-icon
+          message="重新解析失败时，原版本仍可用。新正文发布后，旧正文、解析图片、分块和检索索引将被移除，全库图谱会暂停。请重新入库并重建全库图谱。"
           class="parse-pending-alert"
         />
         <a-alert
-          v-if="isPendingParseOperation"
-          class="parse-pending-alert"
+          v-if="configTarget.kind === 'pending'"
+          :class="isIndexConfig ? 'index-pending-alert' : 'parse-pending-alert'"
           type="info"
           show-icon
-          :message="`将提交 ${pendingParseTotalText} 个待解析文件，任务会在后台按批处理，可在文件列表查看处理状态。`"
+          :message="`将提交 ${configTarget.total.toLocaleString('zh-CN')} 个待${isIndexConfig ? '入库' : '解析'}文件，任务会在后台按批处理，可在文件列表查看处理状态。`"
         />
-        <div class="setting-item">
+        <ChunkParamsConfig
+          v-if="isIndexConfig"
+          :temp-chunk-params="configTarget.params"
+          :allow-preset-follow-default="true"
+          :knowledge-base-preset-id="
+            store.knowledgeBase?.additional_params?.chunk_preset_id || 'general'
+          "
+        />
+        <div v-else class="setting-item">
           <div class="setting-label">OCR 引擎（仅应用于 PDF/图片文件）</div>
           <div class="setting-content">
             <OCRSelector
-              v-if="parseConfigModalVisible"
-              @change="ocrEngineTouched = true"
-              v-model="parseParams.ocr_engine"
-              :disabled="parseConfigModalLoading"
+              v-model="configTarget.params.ocr_engine"
+              :disabled="configLoading"
+              @change="configTarget.ocrTouched = true"
               @options-loaded="handleOcrOptionsLoaded"
             />
           </div>
@@ -68,61 +83,19 @@
       </div>
     </a-modal>
 
-    <!-- 入库/重新入库参数配置模态框 -->
     <a-modal
-      v-model:open="indexConfigModalVisible"
-      :title="indexConfigModalTitle"
-      :confirm-loading="indexConfigModalLoading"
-      width="600px"
-      @cancel="handleIndexConfigCancel"
-    >
-      <template #footer>
-        <a-button key="back" @click="handleIndexConfigCancel">取消</a-button>
-        <a-button key="submit" type="primary" @click="handleIndexConfigConfirm">确定</a-button>
-      </template>
-      <div class="index-params">
-        <a-alert
-          v-if="isPendingIndexOperation"
-          class="index-pending-alert"
-          type="info"
-          show-icon
-          :message="`将提交 ${pendingIndexTotalText} 个待入库文件，任务会在后台按批处理，可在文件列表查看处理状态。`"
-        />
-        <ChunkParamsConfig
-          :temp-chunk-params="indexParams"
-          :allow-preset-follow-default="true"
-          :knowledge-base-preset-id="
-            store.knowledgeBase?.additional_params?.chunk_preset_id || 'general'
-          "
-        />
-      </div>
-    </a-modal>
-
-    <!-- 新建文件夹模态框 -->
-    <a-modal
-      v-model:open="createFolderModalVisible"
-      title="新建文件夹"
-      :confirm-loading="createFolderLoading"
-      @ok="handleCreateFolder"
+      :open="!!folderDialog"
+      :title="folderDialog?.renameId ? '重命名文件夹' : '新建文件夹'"
+      :confirm-loading="folderDialog?.saving"
+      @cancel="folderDialog = null"
+      @ok="saveFolder"
     >
       <a-input
-        v-model:value="newFolderName"
-        placeholder="请输入文件夹名称"
-        @pressEnter="handleCreateFolder"
-      />
-    </a-modal>
-
-    <a-modal
-      v-model:open="renameFolderModalVisible"
-      title="重命名文件夹"
-      :confirm-loading="renameFolderLoading"
-      @ok="handleRenameFolder"
-    >
-      <a-input
-        v-model:value="renamedFolderName"
+        v-if="folderDialog"
+        v-model:value="folderDialog.name"
         aria-label="文件夹名称"
         placeholder="请输入文件夹名称"
-        @pressEnter="handleRenameFolder"
+        @pressEnter="saveFolder"
       />
     </a-modal>
 
@@ -136,7 +109,7 @@
       :pagination="tablePagination"
       :selection="tableSelection"
       :scroll="{ x: 868 }"
-      :empty-text="emptyText"
+      :empty-text="store.fileBrowser.error || '暂无文件'"
       refreshable
       :refreshing="refreshing"
       :breadcrumb-droppable="canUseFileMutations"
@@ -255,6 +228,7 @@
             <a-checkbox
               :checked="isAllSelected"
               :indeterminate="isPartiallySelected"
+              :disabled="lock"
               @change="onSelectAllChange"
               style="margin-right: 8px"
             />
@@ -264,7 +238,7 @@
             <a-button
               type="link"
               @click="handleBatchParse"
-              :loading="batchParsing"
+              :loading="chunkLoading"
               :disabled="!canBatchParse"
               :icon="h(FileText, { size: 16 })"
             >
@@ -273,7 +247,7 @@
             <a-button
               type="link"
               @click="handleBatchIndex"
-              :loading="batchIndexing"
+              :loading="chunkLoading"
               :disabled="!canBatchIndex"
               :icon="h(Database, { size: 16 })"
             >
@@ -287,7 +261,7 @@
               :disabled="!canBatchDelete"
               :icon="h(Trash2, { size: 16 })"
             >
-              批量删除
+              {{ isFilteredView ? '请到文件所在目录删除' : '批量删除' }}
             </a-button>
           </div>
         </div>
@@ -333,8 +307,11 @@
       <template #status="{ row, text }">
         <div class="file-status-cell">
           <template v-if="!row.is_folder">
+            <span v-if="row.has_active_chunks && !isIndexedStatus(row.status)" class="published-index">
+              已入库
+            </span>
             <a-popover
-              v-if="['error_parsing', 'error_indexing', 'failed'].includes(row.status)"
+              v-if="isTerminalFileFailure(row)"
               :open="Boolean(failurePopoverVisibleMap[row.file_id])"
               @open-change="setFailureDetailOpen(row.file_id, $event)"
               :trigger="['hover', 'click']"
@@ -346,7 +323,7 @@
                 :id="`file-failure-trigger-${row.file_id}`"
                 type="button"
                 class="file-status-pill file-status-failure"
-                :aria-label="`${getStatusText(text)}，查看失败原因`"
+                :aria-label="`${getFileStatusLabel(row)}，查看失败原因`"
                 :aria-expanded="Boolean(failurePopoverVisibleMap[row.file_id])"
                 :aria-describedby="`file-failure-reason-${row.file_id}`"
                 @click.stop
@@ -356,7 +333,7 @@
                 <span class="file-status-icon" aria-hidden="true">
                   <component :is="getStatusIcon(text)" />
                 </span>
-                <span>{{ getStatusText(text) }}</span>
+                <span>{{ getFileStatusLabel(row) }}</span>
               </button>
               <template #content>
                 <div
@@ -396,13 +373,13 @@
               <span v-if="getStatusIcon(text)" class="file-status-icon">
                 <component :is="getStatusIcon(text)" />
               </span>
-              <span>{{ getStatusText(text) }}</span>
+              <span>{{ getFileStatusLabel(row) }}</span>
             </button>
             <span v-else :class="['file-status-pill', getStatusTone(text)]">
               <span v-if="getStatusIcon(text)" class="file-status-icon">
                 <component :is="getStatusIcon(text)" />
               </span>
-              <span>{{ getStatusText(text) }}</span>
+              <span>{{ getFileStatusLabel(row) }}</span>
             </span>
           </template>
         </div>
@@ -472,7 +449,8 @@
                     type="text"
                     block
                     danger
-                    @click="handleDeleteFolder(row)"
+                    :disabled="!canUseFileMutations"
+                    @click="handleDeleteFile(row)"
                   >
                     <template #icon><Trash2 size="14" /></template>
                     删除文件夹
@@ -484,7 +462,7 @@
                     查看图谱
                   </a-button>
                   <a-button
-                    v-if="!readonly && store.knowledgeBase.kb_type?.toLowerCase() === 'milvus'"
+                    v-if="canManageMilvus"
                     type="text"
                     block
                     danger
@@ -506,10 +484,10 @@
                   </a-button>
 
                   <a-button
-                    v-if="!readonly && store.knowledgeBase.kb_type?.toLowerCase() === 'milvus'"
+                    v-if="canManageMilvus"
                     type="text"
                     block
-                    :disabled="!canEditFileMarkdown(row)"
+                    :disabled="!canModifyStableFile(row)"
                     @click="editFileMarkdown(row)"
                   >
                     <template #icon><Pencil size="14" aria-hidden="true" /></template>
@@ -530,30 +508,21 @@
 
                   <!-- Index Action -->
                   <a-button
-                    v-if="!readonly && getFilePrimaryAction(row)?.type === FILE_ACTIONS.INDEX"
+                    v-if="!readonly && canIndexFile(row)"
                     type="text"
                     block
                     @click="handleIndexFile(row)"
                     :disabled="lock"
                   >
-                    <template #icon><Database size="14" /></template>
-                    {{ getFilePrimaryAction(row)?.label || '入库' }}
-                  </a-button>
-
-                  <!-- Reindex Action -->
-                  <a-button
-                    v-if="!readonly && canReindexFile(row)"
-                    type="text"
-                    block
-                    @click="handleReindexFile(row)"
-                    :disabled="lock"
-                  >
-                    <template #icon><RotateCw size="14" /></template>
-                    重新入库
+                    <template #icon>
+                      <RotateCw v-if="canReindexFile(row)" size="14" />
+                      <Database v-else size="14" />
+                    </template>
+                    {{ canReindexFile(row) ? '重新入库' : getFilePrimaryAction(row)?.label || '入库' }}
                   </a-button>
 
                   <a-button
-                    v-if="!readonly && store.knowledgeBase.kb_type?.toLowerCase() === 'milvus'"
+                    v-if="canManageMilvus"
                     type="text"
                     block
                     :disabled="!canReparseDocument(row)"
@@ -568,11 +537,11 @@
                     type="text"
                     block
                     danger
-                    @click="handleDeleteFile(row.file_id)"
-                    :disabled="!canDeleteFile(row, lock)"
+                    @click="handleDeleteFile(row)"
+                    :disabled="!canUseFileMutations || !canDeleteFile(row)"
                   >
                     <template #icon><Trash2 size="14" /></template>
-                    删除文件
+                    {{ isFilteredView ? '请到文件所在目录删除' : '删除文件' }}
                   </a-button>
                 </template>
               </div>
@@ -586,14 +555,14 @@
 </template>
 
 <script setup>
-import { ref, computed, h, watch } from 'vue'
+import { ref, computed, h, onBeforeUnmount, watch } from 'vue'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { useBackgroundJobsStore } from '@/modules/background-jobs'
-import { useUserStore } from '@/modules/identity'
 import OCRSelector from '@/modules/settings/ui/OCRSelector.vue'
-import { message, Modal } from 'ant-design-vue'
+import { message } from 'ant-design-vue'
 import { documentApi, graphBuildApi } from '@/apis/knowledge_api'
 import { fileFailureReason } from '../model/fileSummary'
+import { confirmFileDeletion } from './confirmFileDeletion'
 import {
   FILE_ACTIONS,
   FILE_STATUS_FILTER_OPTIONS,
@@ -601,13 +570,16 @@ import {
   canDownloadFile,
   canIndexFile,
   canOpenFileDetail,
-  isTerminalFileFailure,
   canParseFile,
   canReindexFile,
   canSelectFile,
   getBatchIndexButtonLabel,
   getFilePrimaryAction,
-  getFileStatusView
+  getFileStatusLabel,
+  getFileStatusView,
+  isIndexedStatus,
+  isStableDocument,
+  isTerminalFileFailure
 } from '@/modules/knowledge/model/knowledge_file_policy'
 import { normalizeDocumentSort } from '@/modules/knowledge/model/document_list_params'
 import {
@@ -640,9 +612,8 @@ import {
 
 const store = useKnowledgeBaseStore()
 const jobsStore = useBackgroundJobsStore()
-const userStore = useUserStore()
 
-const emit = defineEmits(['search', 'view-graph', 'edit-markdown'])
+const emit = defineEmits(['search', 'view-graph'])
 
 const props = defineProps({
   readonly: { type: Boolean, default: false }
@@ -708,11 +679,11 @@ const fileBreadcrumbItems = computed(() =>
   }))
 )
 const isFilteredView = computed(() => Boolean(store.fileBrowser.recursive))
-const refreshing = computed(() => store.state.knowledgeBaseLoading || store.fileBrowser.loading)
-const lock = computed(() => store.state.lock)
+const manualRefreshPending = ref(false)
+const refreshing = computed(() => manualRefreshPending.value || store.state.knowledgeBaseLoading || store.fileBrowser.loading)
+const lock = computed(() => store.state.lock || store.state.batchDeleting || store.fileBrowser.loading || Boolean(store.fileBrowser.error))
 const batchDeleting = computed(() => store.state.batchDeleting)
-const batchParsing = computed(() => store.state.chunkLoading)
-const batchIndexing = computed(() => store.state.chunkLoading)
+const chunkLoading = computed(() => store.state.chunkLoading)
 const selectedRowKeys = computed({
   get: () => store.selectedRowKeys,
   set: (keys) => (store.selectedRowKeys = keys)
@@ -727,28 +698,34 @@ const currentStatusLabel = computed(() => {
   return opt ? opt.label : getStatusText(statusFilter.value)
 })
 
-const allSelectableFiles = computed(() =>
-  files.value.filter((file) => canSelectFile(file, lock.value))
+// 只从当前页取可选文件，保留用户勾选的顺序。锁定时保留选择，禁用操作。
+const selectableFiles = computed(() =>
+  new Map(files.value.filter((file) => canSelectFile(file)).map((file) => [file.file_id, file]))
 )
-
-const isAllSelected = computed(() => {
-  const selectableIds = allSelectableFiles.value.map((f) => f.file_id)
-  if (selectableIds.length === 0) return false
-  return selectableIds.every((id) => selectedRowKeys.value.includes(id))
-})
-
-const isPartiallySelected = computed(() => {
-  const selectableIds = allSelectableFiles.value.map((f) => f.file_id)
-  const selectedCount = selectableIds.filter((id) => selectedRowKeys.value.includes(id)).length
-  return selectedCount > 0 && selectedCount < selectableIds.length
-})
+const selectedFiles = computed(() =>
+  selectedRowKeys.value.map((id) => selectableFiles.value.get(id)).filter(Boolean)
+)
+const selectedParseIds = computed(() =>
+  selectedFiles.value.filter(canParseFile).map((file) => file.file_id)
+)
+const selectedIndexIds = computed(() =>
+  selectedFiles.value.filter(canIndexFile).map((file) => file.file_id)
+)
+const canBatchParse = computed(() => !lock.value && selectedParseIds.value.length > 0)
+const canBatchIndex = computed(() => !lock.value && selectedIndexIds.value.length > 0)
+const canBatchDelete = computed(() =>
+  canUseFileMutations.value && selectedFiles.value.length > 0 &&
+  selectedFiles.value.length === selectedRowKeys.value.length && selectedFiles.value.every(file => canDeleteFile(file))
+)
+const batchIndexButtonLabel = computed(() => getBatchIndexButtonLabel(selectedFiles.value))
+const isAllSelected = computed(() =>
+  selectedFiles.value.length > 0 && selectedFiles.value.length === selectableFiles.value.size
+)
+const isPartiallySelected = computed(() => selectedFiles.value.length > 0 && !isAllSelected.value)
 
 const onSelectAllChange = (e) => {
-  if (e.target.checked) {
-    selectedRowKeys.value = allSelectableFiles.value.map((f) => f.file_id)
-  } else {
-    selectedRowKeys.value = []
-  }
+  if (lock.value) return
+  selectedRowKeys.value = e.target.checked ? [...selectableFiles.value.keys()] : []
 }
 
 const failurePopoverVisibleMap = ref({})
@@ -796,134 +773,132 @@ const viewFileGraph = (row) => {
   emit('view-graph', row)
 }
 
-const clearingGraphFileId = ref(null)
 const fileGraphClearTarget = ref(null)
-const documentReparseTarget = ref(null)
-const documentReparseSubmitting = ref(false)
-const documentReparseStableStatuses = new Set([
-  'uploaded', 'parsed', 'done', 'indexed', 'error_parsing', 'error_indexing', 'failed'
-])
+const clearingGraphFileId = computed(() => {
+  const target = fileGraphClearTarget.value
+  return target?.submitting ? target.row.file_id : null
+})
+const processing = ref(null)
+const configTarget = computed(() => (processing.value?.params ? processing.value : null))
+const isIndexConfig = computed(() => configTarget.value?.action === FILE_ACTIONS.INDEX)
+const configLoading = computed(() => chunkLoading.value || Boolean(configTarget.value?.submitting))
+const documentReparseSubmitting = computed(() =>
+  configTarget.value?.kind === 'reparse' && Boolean(configTarget.value.submitting)
+)
+const canManageMilvus = computed(() => !readonly.value && store.knowledgeBase.kb_type?.toLowerCase() === 'milvus')
+const canModifyContent = computed(() =>
+  canManageMilvus.value && !lock.value && !documentReparseSubmitting.value && !clearingGraphFileId.value
+)
 
-/** 稳定文件可人工编辑解析结果，不要求现有原件或解析产物。 */
-const canEditFileMarkdown = (row) =>
-  Boolean(row && !row.is_folder && !readonly.value && !lock.value &&
-    !documentReparseSubmitting.value && !clearingGraphFileId.value &&
-    store.knowledgeBase.kb_type?.toLowerCase() === 'milvus' &&
-    documentReparseStableStatuses.has(row.status))
+const canModifyStableFile = (row) => canModifyContent.value && isStableDocument(row)
 
-/** 单独打开编辑入口，不复用解析物料的阅读准入条件。 */
+/** 尚无解析正文的文件也可以从空稿开始编辑。 */
 const editFileMarkdown = (row) => {
-  if (!canEditFileMarkdown(row)) return
+  if (!canModifyStableFile(row)) return
   closePopover(row.file_id)
-  emit('edit-markdown', row)
+  store.openFileDetail(row.file_id, { edit: true })
 }
 
 /** 有原件的稳定文件可重新解析，失败后仍保留恢复入口。 */
-const canReparseDocument = (row) =>
-  Boolean(
-    row && !row.is_folder &&
-    !readonly.value && !lock.value &&
-    !documentReparseSubmitting.value && !clearingGraphFileId.value &&
-    store.knowledgeBase.kb_type?.toLowerCase() === 'milvus' &&
-    documentReparseStableStatuses.has(row.status) && row.has_original_file === true
-  )
+const canReparseDocument = (row) => canModifyStableFile(row) && row.has_original_file === true
 
-/** 重新解析沿用现有 OCR 参数对话框，并明确撤销下游的后果。 */
-const handleReparseDocument = async (row) => {
-  if (!canReparseDocument(row)) return
-  closePopover(row.file_id)
-  const target = { row, kbId: store.kbId, token: userStore.token }
-  documentReparseTarget.value = target
-  try {
-    const params = await loadRecordProcessingParams(row)
-    if (
-      store.kbId !== target.kbId ||
-      userStore.token !== target.token ||
-      documentReparseTarget.value?.row.file_id !== row.file_id
-    ) return
-    resetParseParams(params)
-    parseConfigModalTitle.value = `重新解析：${row.filename}`
-    parseConfigModalVisible.value = true
-  } catch (error) {
-    documentReparseTarget.value = null
-    message.error(error.message || '加载解析参数失败')
+/** 重新解析成功后才会替换旧版。配置框需要区分首次解析和重新解析。 */
+const handleReparseDocument = (row) => {
+  if (canReparseDocument(row)) {
+    return openFileConfig(row, FILE_ACTIONS.PARSE, `重新解析：${row.filename}`, 'reparse')
   }
 }
 
 /** 后台任务终态回读列表和统计，提交成功不代替持久状态。 */
-const submitReparseDocument = async (params = {}) => {
-  const target = documentReparseTarget.value
-  if (!target || store.kbId !== target.kbId || userStore.token !== target.token || !canReparseDocument(target.row)) return
-  documentReparseSubmitting.value = true
+const submitReparseDocument = async ({ row, isCurrent }, params) => {
   const registerJob = jobsStore.createJobRegistration(() => {
-    if (store.kbId === target.kbId && userStore.token === target.token) void refreshAfterMutation()
+    if (isCurrent()) void store.refreshFilesAndInfo()
   })
-  try {
-    const data = await documentApi.reparseDocument(target.kbId, target.row.file_id, params)
-    if (data.job_id) registerJob({ job_id: data.job_id })
-    message.success(data.message || '重新解析任务已提交，完成后需重新入库和构建图谱')
-    documentReparseTarget.value = null
-    parseConfigModalVisible.value = false
-    if (store.kbId === target.kbId && userStore.token === target.token) await refreshAfterMutation()
-  } catch (error) {
-    message.error(error.message || '提交文件处理任务失败')
-  } finally {
-    documentReparseSubmitting.value = false
-  }
+  const data = await documentApi.reparseDocument(store.kbId, row.file_id, params)
+  if (data.job_id) registerJob({ job_id: data.job_id })
+  if (!isCurrent()) return false
+  message.success(data.message || '重新解析任务已提交，完成后请重新入库并重建全库图谱')
+  await store.refreshFilesAndInfo()
+  return true
 }
 
 /** 仅允许清除已有分块的稳定文件，后端最终执行权限与并发检查。 */
 const canClearFileGraph = (row) =>
-  !readonly.value &&
-  !lock.value &&
-  !clearingGraphFileId.value &&
-  !documentReparseSubmitting.value &&
-  store.knowledgeBase.kb_type?.toLowerCase() === 'milvus' &&
-  canIndexFile(row) &&
-  Number(row.chunk_count) > 0
+  canModifyContent.value && canIndexFile(row) && (row.has_active_chunks ?? Number(row.chunk_count) > 0)
 
 /** 展示清除范围，并绑定确认时所属的知识库。 */
 const handleClearFileGraph = (row) => {
   if (!canClearFileGraph(row)) return
   closePopover(row.file_id)
-  fileGraphClearTarget.value = { row, kbId: store.kbId }
+  fileGraphClearTarget.value = { row, isCurrent: store.captureKnowledgeBaseVisit() }
 }
 
 /** 提交后台清除任务，失败保留确认内容以便重试。 */
 const submitClearFileGraph = async () => {
   const target = fileGraphClearTarget.value
-  if (!target || store.kbId !== target.kbId || !canClearFileGraph(target.row)) return
-  clearingGraphFileId.value = target.row.file_id
+  if (!target?.isCurrent() || !canClearFileGraph(target.row)) return
+  target.submitting = true
   const registerJob = jobsStore.createJobRegistration()
   try {
-    const data = await graphBuildApi.clearFile(target.kbId, target.row.file_id)
+    const data = await graphBuildApi.clearFile(store.kbId, target.row.file_id)
     if (data.job_id) registerJob({ job_id: data.job_id })
+    if (target !== fileGraphClearTarget.value || !target.isCurrent()) return
     message.success(data.message || '图谱清除任务已提交，可在后台任务中查看进度')
     fileGraphClearTarget.value = null
   } catch (error) {
-    message.error(error.message || '提交图谱清除任务失败')
+    if (target === fileGraphClearTarget.value && target.isCurrent()) {
+      message.error(error.message || '提交图谱清除任务失败')
+    }
   } finally {
-    clearingGraphFileId.value = null
+    target.submitting = false
   }
 }
 
-// 新建文件夹相关
-const createFolderModalVisible = ref(false)
-const newFolderName = ref('')
-const createFolderLoading = ref(false)
-const currentParentId = ref(null)
+const folderDialog = ref(null)
 
-const showCreateFolderModal = (parentId = null) => {
-  if (typeof parentId === 'string') {
-    closePopover(parentId)
+const showCreateFolderModal = (parentId = store.fileBrowser.parentId) => {
+  if (readonly.value || lock.value) return
+  if (parentId) closePopover(parentId)
+  folderDialog.value = { parentId, name: '', isCurrent: store.captureKnowledgeBaseVisit() }
+}
+
+const showRenameFolderModal = (record) => {
+  if (!canUseFileMutations.value) return
+  closePopover(record.file_id)
+  folderDialog.value = {
+    renameId: record.file_id,
+    name: record.filename || '',
+    isCurrent: store.captureKnowledgeBaseVisit()
   }
-  newFolderName.value = ''
-  // 如果是事件对象（来自顶部按钮点击），则设为null
-  if (parentId && typeof parentId === 'object') {
-    parentId = store.fileBrowser.parentId
+}
+
+/** 保存前重新检查目标，旧弹窗的请求不能关闭新弹窗或刷新另一个知识库。 */
+const saveFolder = async () => {
+  const target = folderDialog.value
+  if (!target || target.saving || !target.isCurrent() || readonly.value || lock.value) return
+  if (target.renameId && !canUseFileMutations.value) return
+  const name = target.name.trim()
+  if (!name) {
+    message.warning('请输入文件夹名称')
+    return
   }
-  currentParentId.value = parentId ?? store.fileBrowser.parentId
-  createFolderModalVisible.value = true
+
+  target.saving = true
+  const action = target.renameId ? '重命名' : '创建'
+  try {
+    if (target.renameId) await documentApi.renameFolder(store.kbId, target.renameId, name)
+    else await documentApi.createFolder(store.kbId, target.name, target.parentId)
+    if (!target.isCurrent()) return
+    if (folderDialog.value === target) folderDialog.value = null
+    message.success(`${action}成功`)
+    await store.refreshFilesAndInfo()
+  } catch (error) {
+    if (target.isCurrent() && folderDialog.value === target) {
+      message.error(`${action}失败 ${error.message || '未知错误'}`)
+    }
+  } finally {
+    target.saving = false
+  }
 }
 
 defineExpose({
@@ -932,10 +907,8 @@ defineExpose({
     statusFilter.value = status
     await applyFilters({ status })
   },
-  startPendingIndex: (count) => startPendingIndex(count),
-  startPendingParse: (count) => startPendingParse(count),
-  getCurrentFolderId: () => store.fileBrowser.parentId,
-  refresh: () => handleRefresh()
+  startPendingIndex: (count) => startPending(FILE_ACTIONS.INDEX, count),
+  startPendingParse: (count) => startPending(FILE_ACTIONS.PARSE, count)
 })
 
 const openFolder = async (record) => {
@@ -947,70 +920,6 @@ const toggleSelectionMode = () => {
   isSelectionMode.value = !isSelectionMode.value
   if (!isSelectionMode.value) {
     selectedRowKeys.value = []
-  }
-}
-
-const refreshAfterMutation = async () => {
-  try {
-    await handleRefresh()
-  } catch (error) {
-    console.error(error)
-    message.warning('操作已完成，但列表刷新失败，请手动刷新')
-  }
-}
-
-const handleCreateFolder = async () => {
-  if (!newFolderName.value.trim()) {
-    message.warning('请输入文件夹名称')
-    return
-  }
-
-  createFolderLoading.value = true
-  try {
-    await documentApi.createFolder(store.kbId, newFolderName.value, currentParentId.value)
-    message.success('创建成功')
-    createFolderModalVisible.value = false
-    await refreshAfterMutation()
-  } catch (error) {
-    console.error(error)
-    message.error('创建失败: ' + (error.message || '未知错误'))
-  } finally {
-    createFolderLoading.value = false
-  }
-}
-
-const renameFolderModalVisible = ref(false)
-const renameFolderLoading = ref(false)
-const renamedFolderName = ref('')
-const folderBeingRenamed = ref(null)
-
-const showRenameFolderModal = (record) => {
-  if (!canUseFileMutations.value) return
-  closePopover(record.file_id)
-  folderBeingRenamed.value = record
-  renamedFolderName.value = record.filename || ''
-  renameFolderModalVisible.value = true
-}
-
-const handleRenameFolder = async () => {
-  if (!canUseFileMutations.value || !folderBeingRenamed.value) return
-  const folderName = renamedFolderName.value.trim()
-  if (!folderName) {
-    message.warning('请输入文件夹名称')
-    return
-  }
-
-  renameFolderLoading.value = true
-  try {
-    await documentApi.renameFolder(store.kbId, folderBeingRenamed.value.file_id, folderName)
-    renameFolderModalVisible.value = false
-    message.success('重命名成功')
-    await refreshAfterMutation()
-  } catch (error) {
-    console.error(error)
-    message.error('重命名失败: ' + (error.message || '未知错误'))
-  } finally {
-    renameFolderLoading.value = false
   }
 }
 
@@ -1064,13 +973,15 @@ const handleDragLeave = (event, target) => {
 
 const moveDocument = async (record, targetFolderId) => {
   if (!canUseFileMutations.value || !record) return
+  const isCurrent = store.captureKnowledgeBaseVisit()
   try {
     await documentApi.moveDocument(store.kbId, record.file_id, targetFolderId)
+    if (!isCurrent()) return
     message.success(`已将“${record.filename}”移动到目标文件夹`)
-    await refreshAfterMutation()
+    await store.refreshFilesAndInfo()
   } catch (error) {
     console.error(error)
-    message.error('移动失败: ' + (error.message || '未知错误'))
+    if (isCurrent()) message.error('移动失败: ' + (error.message || '未知错误'))
   }
 }
 
@@ -1089,60 +1000,66 @@ const handleBreadcrumbDrop = async ({ item }) => {
   await moveDocument(record, item.file_id || null)
 }
 
-// 入库/重新入库参数配置相关
-const indexConfigModalVisible = ref(false)
-const indexConfigModalLoading = computed(() => store.state.chunkLoading)
-const indexConfigModalTitle = ref('入库参数配置')
+/** 参数加载和弹窗共用一个目标，后一次操作使前一次的读取与提交回执失效。 */
+const selectProcessingTarget = (action, options) => {
+  processing.value = {
+    action,
+    ...options,
+    isCurrent: store.captureKnowledgeBaseVisit(),
+    params: options.row ? null : processingParams(action)
+  }
+  return processing.value
+}
 
-// 解析/批量解析/重试解析参数配置相关
+const isCurrentTarget = (target) => target === processing.value && target.isCurrent()
 
-const parseConfigModalVisible = ref(false)
-const parseConfigModalLoading = computed(() => store.state.chunkLoading || documentReparseSubmitting.value)
-const parseConfigModalTitle = ref('解析参数配置')
-const currentParseFileIds = ref([])
-const isBatchParseOperation = ref(false)
-const isPendingParseOperation = ref(false)
-const pendingParseTotal = ref(0)
-const ocrEngineTouched = ref(false)
+const closeConfig = () => {
+  processing.value = null
+}
 
-const parseParams = ref({ ocr_engine: '' })
-
-const pendingParseTotalText = computed(() =>
-  Number(pendingParseTotal.value || 0).toLocaleString('zh-CN')
+watch(
+  [
+    readonly,
+    () => processing.value?.isCurrent() ?? true,
+    () => folderDialog.value?.isCurrent() ?? true,
+    () => fileGraphClearTarget.value?.isCurrent() ?? true,
+    () => store.fileDetailFileId,
+    () => store.fileBrowser.parentId,
+    () => store.fileBrowser.page,
+    () => store.fileBrowser.pageSize,
+    () => store.fileBrowser.status,
+    () => store.fileBrowser.sortBy,
+    () => store.fileBrowser.sortOrder
+  ],
+  () => {
+    closeConfig()
+    folderDialog.value = null
+    fileGraphClearTarget.value = null
+    resetDragState()
+  },
+  { flush: 'sync' }
 )
-
-const handleOcrOptionsLoaded = (data) => {
-  if (!ocrEngineTouched.value) {
-    parseParams.value.ocr_engine = data?.default_engine || ''
-  }
-}
-
-const resetParseParams = (processingParams = null) => {
-  ocrEngineTouched.value = Boolean(processingParams?.ocr_engine)
-  if (processingParams?.ocr_engine) {
-    parseParams.value = { ocr_engine: processingParams.ocr_engine }
-  } else {
-    parseParams.value = { ocr_engine: '' }
-  }
-}
-
-const createDefaultIndexParams = () => ({
-  chunk_preset_id: '',
-  chunk_parser_config: {}
+onBeforeUnmount(() => {
+  closeConfig()
+  store.closeDeletionConfirmation(store.pendingDeletion)
 })
 
-const indexParams = ref(createDefaultIndexParams())
-
-const buildIndexParamsPayload = () => {
-  return buildChunkParamsPayload(indexParams.value)
+const processingParams = (action, params) => {
+  if (action === FILE_ACTIONS.PARSE) return { ocr_engine: params?.ocr_engine || '' }
+  const config = params?.chunk_parser_config
+  return {
+    chunk_preset_id: params?.chunk_preset_id || '',
+    chunk_parser_config: isPlainObject(config) ? { ...config } : {}
+  }
 }
-const currentIndexFileIds = ref([])
-const isBatchIndexOperation = ref(false)
-const isPendingIndexOperation = ref(false)
-const pendingIndexTotal = ref(0)
-const pendingIndexTotalText = computed(() =>
-  Number(pendingIndexTotal.value || 0).toLocaleString('zh-CN')
-)
+
+/** 文件保存的 OCR 引擎和用户的选择都优先于默认值。 */
+const handleOcrOptionsLoaded = (data) => {
+  const target = configTarget.value
+  if (target?.action === FILE_ACTIONS.PARSE && !target.ocrTouched) {
+    target.params.ocr_engine = data?.default_engine || ''
+  }
+}
 
 const pageSizeOptions = ['100', '300', '500']
 
@@ -1232,48 +1149,14 @@ const columnsCompact = computed(() => [
   { title: '操作', key: 'action', dataIndex: 'file_id', width: 64, align: 'center' }
 ])
 
-// 空状态文本
-const emptyText = computed(() => {
-  return '暂无文件'
-})
-
-// 计算是否可以批量删除
-const canBatchDelete = computed(() => {
-  return selectedRowKeys.value.some((key) => {
-    const file = files.value.find((f) => f.file_id === key)
-    return canSelectFile(file, lock.value)
-  })
-})
-
-// 计算是否可以批量解析
-const canBatchParse = computed(() => {
-  return selectedRowKeys.value.some((key) => {
-    const file = files.value.find((f) => f.file_id === key)
-    return !lock.value && canParseFile(file)
-  })
-})
-
-// 计算是否可以批量入库
-const canBatchIndex = computed(() => {
-  return selectedRowKeys.value.some((key) => {
-    const file = files.value.find((f) => f.file_id === key)
-    return !lock.value && canIndexFile(file)
-  })
-})
-
-const batchIndexButtonLabel = computed(() =>
-  getBatchIndexButtonLabel(
-    selectedRowKeys.value
-      .map((key) => files.value.find((file) => file.file_id === key))
-      .filter(Boolean)
-  )
-)
-
 const handleRefresh = async () => {
-  await Promise.all([
-    store.getKnowledgeBaseInfo(undefined, true),
-    store.loadDocumentFiles({ isBackground: true })
-  ])
+  if (refreshing.value) return
+  manualRefreshPending.value = true
+  try {
+    await store.refreshFilesAndInfo()
+  } finally {
+    manualRefreshPending.value = false
+  }
 }
 
 const handleBreadcrumbClick = async (index) => {
@@ -1293,11 +1176,8 @@ const handleOpenRow = (record) => {
   openFileDetail(record)
 }
 
-const onSelectChange = (keys, selectedRows) => {
-  // 只保留非文件夹的文件ID
-  const fileKeys = selectedRows.filter((row) => !row.is_folder).map((row) => row.file_id)
-
-  selectedRowKeys.value = fileKeys
+const onSelectChange = (keys) => {
+  if (!lock.value) selectedRowKeys.value = keys.filter((key) => selectableFiles.value.has(key))
 }
 
 const getCheckboxProps = (record) => ({
@@ -1313,117 +1193,61 @@ const tableSelection = computed(() => {
   }
 })
 
-const handleDeleteFile = (fileId) => {
-  if (readonly.value) return
-  store.handleDeleteFile(fileId)
-  closePopover(fileId)
-}
+// 每次确认绑定打开时的目标。关闭旧弹窗不能取消新的确认。
+watch(
+  () => store.pendingDeletion,
+  (request, _, onCleanup) => {
+    if (!request) return
+    const dialog = confirmFileDeletion({
+      breadcrumbs: folderBreadcrumbs.value,
+      targets: request.targets,
+      batch: request.batch,
+      afterClose: () => store.closeDeletionConfirmation(request),
+      onOk: () => store.submitDeletion(request)
+    })
+    onCleanup(() => dialog.destroy())
+  },
+  { flush: 'sync' }
+)
 
-const handleDeleteFolder = (record) => {
-  if (readonly.value) return
+const handleDeleteFile = (record) => {
+  if (!canUseFileMutations.value) return
   closePopover(record.file_id)
-  Modal.confirm({
-    title: '删除文件夹',
-    content: `确定要删除文件夹 "${record.filename}" 及其包含的所有内容吗？`,
-    okText: '确认',
-    cancelText: '取消',
-    onOk: async () => {
-      try {
-        await store.deleteFile(record.file_id)
-        message.success('删除成功')
-      } catch {
-        // Error handled in store but we can add extra handling if needed
-      }
-    }
-  })
+  store.requestFileDeletion(record)
 }
 
 const handleBatchDelete = () => {
-  if (readonly.value) return
-  store.handleBatchDelete()
+  if (!canBatchDelete.value) return
+  store.requestBatchDeletion()
 }
 
-const handleBatchParse = async () => {
-  if (readonly.value) return
-  const validKeys = selectedRowKeys.value.filter((key) => {
-    const file = files.value.find((f) => f.file_id === key)
-    return canParseFile(file)
-  })
-
-  if (validKeys.length === 0) {
-    message.warning('没有可解析的文件')
+const openBatchConfig = (action, ids, label) => {
+  if (readonly.value || lock.value || configLoading.value) return
+  if (!ids.length) {
+    message.warning(`没有可${label}的文件`)
     return
   }
-
-  currentParseFileIds.value = [...validKeys]
-  isBatchParseOperation.value = true
-  isPendingParseOperation.value = false
-  pendingParseTotal.value = 0
-  parseConfigModalTitle.value = '批量解析参数配置'
-  resetParseParams()
-  parseConfigModalVisible.value = true
+  selectProcessingTarget(action, { kind: 'batch', ids: [...ids], title: `批量${label}参数配置` })
 }
 
-const startPendingParse = (count = 0) => {
+const handleBatchParse = () => openBatchConfig(FILE_ACTIONS.PARSE, selectedParseIds.value, '解析')
+const handleBatchIndex = () => openBatchConfig(FILE_ACTIONS.INDEX, selectedIndexIds.value, '入库')
+
+const startPending = (action, count) => {
+  if (readonly.value || configLoading.value) return false
   if (lock.value) {
     message.warning('当前有文件处理中，请稍后再试')
     return false
   }
 
+  const label = action === FILE_ACTIONS.PARSE ? '解析' : '入库'
   const total = Number(count || 0)
   if (total <= 0) {
-    message.info('没有待解析文档')
+    message.info(`没有待${label}文档`)
     return false
   }
 
-  currentParseFileIds.value = []
-  isBatchParseOperation.value = false
-  isPendingParseOperation.value = true
-  pendingParseTotal.value = total
-  parseConfigModalTitle.value = '待解析文件参数配置'
-  resetParseParams()
-  parseConfigModalVisible.value = true
-  return true
-}
-
-const handleBatchIndex = async () => {
-  const validKeys = selectedRowKeys.value.filter((key) => {
-    const file = files.value.find((f) => f.file_id === key)
-    return canIndexFile(file)
-  })
-
-  if (validKeys.length === 0) {
-    message.warning('没有可入库的文件')
-    return
-  }
-
-  currentIndexFileIds.value = [...validKeys]
-  isBatchIndexOperation.value = true
-  isPendingIndexOperation.value = false
-  pendingIndexTotal.value = 0
-  indexConfigModalTitle.value = '批量入库参数配置'
-  indexConfigModalVisible.value = true
-}
-
-const startPendingIndex = (count = 0) => {
-  if (lock.value) {
-    message.warning('当前有文件处理中，请稍后再试')
-    return false
-  }
-
-  const total = Number(count || 0)
-  if (total <= 0) {
-    message.info('没有待入库文档')
-    return false
-  }
-
-  currentIndexFileIds.value = []
-  isBatchIndexOperation.value = false
-  isPendingIndexOperation.value = true
-  pendingIndexTotal.value = total
-  indexConfigModalTitle.value = '待入库文件参数配置'
-  resetIndexParams()
-  indexConfigModalVisible.value = true
+  selectProcessingTarget(action, { kind: 'pending', total, title: `待${label}文件参数配置` })
   return true
 }
 
@@ -1450,20 +1274,7 @@ const handleDownloadFile = async (record) => {
 
   try {
     const response = await documentApi.downloadDocument(kbId, record.file_id)
-
-    const contentDisposition = response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || record.filename
-    // 创建blob并下载
-    const blob = await response.blob()
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, record.filename)
   } catch (error) {
     console.error('下载文件时出错:', error)
     const errorMessage = error.message || '下载失败，请稍后重试'
@@ -1471,62 +1282,16 @@ const handleDownloadFile = async (record) => {
   }
 }
 
-const handleParseFile = async (record) => {
-  closePopover(record.file_id)
-  currentParseFileIds.value = [record.file_id]
-  isBatchParseOperation.value = false
-  isPendingParseOperation.value = false
-  pendingParseTotal.value = 0
-  parseConfigModalTitle.value =
-    record.status === 'error_parsing' ? '重试解析参数配置' : '解析参数配置'
-
-  const processingParams = await loadRecordProcessingParams(record)
-  resetParseParams(processingParams)
-
-  parseConfigModalVisible.value = true
+const handleParseFile = (record) => {
+  if (!canParseFile(record)) return
+  const title = record.status === 'error_parsing' ? '重试解析参数配置' : '解析参数配置'
+  return openFileConfig(record, FILE_ACTIONS.PARSE, title)
 }
 
-const handleParseConfigConfirm = async () => {
-  if (!parseParams.value.ocr_engine) {
-    message.error('OCR 引擎选项尚未加载，请稍后重试')
-    return
-  }
-  try {
-    const params = { ocr_engine: parseParams.value.ocr_engine }
-    if (documentReparseTarget.value) {
-      await submitReparseDocument(params)
-      return
-    }
-    const result = isPendingParseOperation.value
-      ? await store.parsePendingFiles(params)
-      : await store.parseFiles(currentParseFileIds.value, params)
-    if (result) {
-      currentParseFileIds.value = []
-      pendingParseTotal.value = 0
-      if (isBatchParseOperation.value || isPendingParseOperation.value) {
-        selectedRowKeys.value = []
-      }
-      parseConfigModalVisible.value = false
-      isBatchParseOperation.value = false
-      isPendingParseOperation.value = false
-      resetParseParams()
-    }
-  } catch (error) {
-    console.error('解析失败:', error)
-    const errorMessage = error.message || '解析失败，请稍后重试'
-    message.error(errorMessage)
-  }
-}
-
-const handleParseConfigCancel = () => {
-  if (documentReparseSubmitting.value) return
-  documentReparseTarget.value = null
-  parseConfigModalVisible.value = false
-  currentParseFileIds.value = []
-  isBatchParseOperation.value = false
-  isPendingParseOperation.value = false
-  pendingParseTotal.value = 0
-  resetParseParams()
+const handleIndexFile = (record) => {
+  if (!canIndexFile(record)) return
+  const title = canReindexFile(record) ? '重新入库参数配置' : '入库参数配置'
+  return openFileConfig(record, FILE_ACTIONS.INDEX, title)
 }
 
 const handleStatusAction = async (record) => {
@@ -1543,94 +1308,55 @@ const handleStatusAction = async (record) => {
   }
 }
 
-const resetIndexParams = (processingParams = null) => {
-  if (!processingParams) {
-    indexParams.value = createDefaultIndexParams()
+const openFileConfig = async (row, action, title, kind = 'single') => {
+  if (readonly.value || lock.value || configLoading.value) return
+  closePopover(row.file_id)
+  const target = selectProcessingTarget(action, { kind, title, row, ids: [row.file_id] })
+  try {
+    const params = row.processing_params ||
+      (await documentApi.getDocumentInfo(store.kbId, row.file_id))?.meta?.processing_params
+    if (!isCurrentTarget(target)) return
+    target.ocrTouched = Boolean(params?.ocr_engine)
+    target.params = processingParams(action, params)
+  } catch (error) {
+    if (!isCurrentTarget(target)) return
+    closeConfig()
+    message.error(error.message || '加载文件处理参数失败')
+  }
+}
+
+const handleConfigConfirm = async () => {
+  const target = configTarget.value
+  if (!target || !target.isCurrent() || readonly.value || lock.value || configLoading.value) return
+  const { kind, ids, params } = target
+  if (kind === 'reparse' && !canReparseDocument(target.row)) return
+  if (!isIndexConfig.value && !params.ocr_engine) {
+    message.error('OCR 引擎选项尚未加载，请稍后重试')
     return
   }
 
-  const chunkParserConfig = processingParams.chunk_parser_config
-  indexParams.value = {
-    chunk_preset_id: processingParams.chunk_preset_id || '',
-    chunk_parser_config: isPlainObject(chunkParserConfig) ? { ...chunkParserConfig } : {}
-  }
-}
-
-const loadRecordProcessingParams = async (record) => {
-  if (record?.processing_params) {
-    return record.processing_params
-  }
-
-  const detail = await documentApi.getDocumentInfo(store.kbId, record.file_id)
-  return detail?.meta?.processing_params || null
-}
-
-const handleIndexFile = async (record) => {
-  closePopover(record.file_id)
-  currentIndexFileIds.value = [record.file_id]
-  isBatchIndexOperation.value = false
-  isPendingIndexOperation.value = false
-  pendingIndexTotal.value = 0
-  indexConfigModalTitle.value = '入库参数配置'
-
-  const processingParams = await loadRecordProcessingParams(record)
-  resetIndexParams(processingParams)
-
-  indexConfigModalVisible.value = true
-}
-
-const handleReindexFile = async (record) => {
-  closePopover(record.file_id)
-  currentIndexFileIds.value = [record.file_id]
-  isBatchIndexOperation.value = false
-  isPendingIndexOperation.value = false
-  pendingIndexTotal.value = 0
-  indexConfigModalTitle.value = '重新入库参数配置'
-
-  const processingParams = await loadRecordProcessingParams(record)
-  resetIndexParams(processingParams)
-
-  indexConfigModalVisible.value = true
-}
-
-// 入库确认 (统一处理 Index 和 Reindex)
-const handleIndexConfigConfirm = async () => {
+  target.submitting = true
   try {
-    const params = buildIndexParamsPayload()
-    const result = isPendingIndexOperation.value
-      ? await store.indexPendingFiles(params)
-      : await store.indexFiles(currentIndexFileIds.value, params)
-    if (result) {
-      currentIndexFileIds.value = []
-      pendingIndexTotal.value = 0
-      // 清空选择
-      if (isBatchIndexOperation.value || isPendingIndexOperation.value) {
-        selectedRowKeys.value = []
-      }
-      // 关闭模态框
-      indexConfigModalVisible.value = false
-
-      isBatchIndexOperation.value = false
-      isPendingIndexOperation.value = false
-      resetIndexParams()
+    let result
+    if (isIndexConfig.value) {
+      const payload = buildChunkParamsPayload(params)
+      result = kind === 'pending'
+        ? await store.indexPendingFiles(payload)
+        : await store.indexFiles(ids, payload)
     } else {
-      // message.error(`入库失败: ${result.message}`); // store already shows message
+      const payload = { ocr_engine: params.ocr_engine }
+      if (kind === 'reparse') result = await submitReparseDocument(target, payload)
+      else if (kind === 'pending') result = await store.parsePendingFiles(payload)
+      else result = await store.parseFiles(ids, payload)
     }
+    if (!result || !isCurrentTarget(target)) return
+    if (kind === 'batch' || kind === 'pending') selectedRowKeys.value = []
+    closeConfig()
   } catch (error) {
-    console.error('入库失败:', error)
-    const errorMessage = error.message || '入库失败，请稍后重试'
-    message.error(errorMessage)
+    if (isCurrentTarget(target)) message.error(error.message || '提交文件处理任务失败')
+  } finally {
+    target.submitting = false
   }
-}
-
-// 入库取消
-const handleIndexConfigCancel = () => {
-  indexConfigModalVisible.value = false
-  currentIndexFileIds.value = []
-  isBatchIndexOperation.value = false
-  isPendingIndexOperation.value = false
-  pendingIndexTotal.value = 0
-  resetIndexParams()
 }
 
 watch(
@@ -1638,7 +1364,6 @@ watch(
   async (nextKbId) => {
     if (!nextKbId) return
     statusFilter.value = 'all'
-    store.resetFileBrowser()
     await store.loadDocumentFiles({ kbId: nextKbId, page: 1 })
   },
   { immediate: true }
@@ -1671,7 +1396,7 @@ const formatChunkAmount = (file) => `${formatContentCount(file?.chunk_count)} Ch
 // 导入工具函数
 import { parseToShanghai } from '@/shared/lib/time'
 import { buildChunkParamsPayload, isPlainObject } from '@/modules/knowledge/model/chunkUtils'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 import ChunkParamsConfig from '@/modules/knowledge/ui/ChunkParamsConfig.vue'
 import FileBrowserTable from '@/shared/ui/FileBrowserTable.vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
@@ -1922,9 +1647,16 @@ import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 
 .file-status-cell {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   color: var(--gray-700);
   white-space: nowrap;
+}
+
+.published-index {
+  color: var(--gray-700);
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .file-status-pill {

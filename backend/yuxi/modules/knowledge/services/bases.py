@@ -6,8 +6,8 @@ from typing import Any
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.identity.permissions import normalize_permission_config
-from yuxi.modules.knowledge.base import KBNameConflictError, KBNotFoundError
 from yuxi.modules.knowledge.chunking.presets import ChunkConfigError, deep_merge
+from yuxi.modules.knowledge.errors import KBNameConflictError, KBNotFoundError
 from yuxi.modules.knowledge.factory import KnowledgeBaseFactory
 from yuxi.modules.knowledge.read_models import KnowledgeBaseDetail, KnowledgeBaseSummary
 from yuxi.modules.knowledge.services import statistics
@@ -146,11 +146,11 @@ async def update_knowledge_base(
     return knowledge_base
 
 
-async def delete_knowledge_base(kb_id: str) -> dict:
-    """提交知识库不可见事实；外部存储清理由 durable outbox 重放。"""
+async def delete_knowledge_base(kb_id: str, *, operator_id: str) -> dict:
+    """删除事务隐藏知识库并登记外部存储清理。"""
     from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
-    await KnowledgeBaseRepository().mark_deleted(kb_id)
+    await KnowledgeBaseRepository().mark_deleted(kb_id, operator_id=operator_id)
     return {"message": "删除成功"}
 
 

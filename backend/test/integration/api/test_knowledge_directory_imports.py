@@ -287,7 +287,10 @@ async def test_delete_and_new_child_share_tree_lock(test_client, admin_headers, 
     parent = folder.json()["file_id"]
     async with postgres_sessions() as guard:
         await guard.execute(text("SELECT pg_advisory_xact_lock(hashtext(:kb))"), {"kb": directory_kb})
-        deleting = asyncio.create_task(test_client.delete(root + "/documents/" + parent, headers=admin_headers))
+        target = dict(file_id=parent, filename="parent", parent_id=None, is_folder=True)
+        deleting = asyncio.create_task(
+            test_client.request("DELETE", root + "/documents/batch", json={"targets": [target]}, headers=admin_headers)
+        )
         creating = asyncio.create_task(
             test_client.post(root + "/folders", json={"folder_name": "child", "parent_id": parent}, headers=admin_headers)
         )
@@ -302,49 +305,45 @@ async def test_delete_and_new_child_share_tree_lock(test_client, admin_headers, 
         assert nodes and all(node.deleted_at is not None for node in nodes)
 
 
+@pytest.mark.usefixtures("job_connections")
 async def test_initial_queue_failure_keeps_committed_import_and_real_worker_recovers(
     test_client, admin_headers, directory_kb, postgres_sessions, monkeypatch
 ):
     """首投失败不撤销文件，重放后重复投递仍只处理已登记身份。"""
-    from yuxi.infrastructure.postgres.manager import pg_manager
     from yuxi.modules.background_jobs import dispatch
     from yuxi.modules.knowledge.services.imports import register_import
 
     p = await staged(test_client, admin_headers, directory_kb, name="delivery.txt")
     body = manifest([p], ["docs/delivery.txt"])
     uid = (await test_client.get("/api/auth/me", headers=admin_headers)).json()["uid"]
-    publish = dispatch.publish_job
 
     async def unavailable(_job_id):
         raise ConnectionError("injected initial queue failure")
 
-    try:
-        monkeypatch.setattr(dispatch, "publish_job", unavailable)
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "publish_job", unavailable)
         result = await register_import(kb_id=directory_kb, items=body["items"], params=body["params"], operator_id=uid, process=True)
-        async with postgres_sessions() as observer:
-            node = await observer.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == result["items"][0]["file_id"]))
-            job = await observer.get(BackgroundJobRecord, result["job_id"])
-            assert node is not None and job is not None and job.handler_version == 2
-        monkeypatch.setattr(dispatch, "publish_job", publish)
-        replay = await test_client.post(f"/api/knowledge/knowledge-bases/{directory_kb}/documents", json=body, headers=admin_headers)
-        assert replay.json() == result
-        await publish(result["job_id"])
-        await publish(result["job_id"])
-        async with asyncio.timeout(60):
-            while True:
-                async with postgres_sessions() as observer:
-                    job = await observer.get(BackgroundJobRecord, result["job_id"])
-                    if job.status in {"success", "failed", "cancelled"}:
-                        break
-                await asyncio.sleep(0.2)
-        assert job.status == "success", job.error
-        async with postgres_sessions() as observer:
-            files = (
-                await observer.scalars(select(KnowledgeFile).where(KnowledgeFile.kb_id == directory_kb, KnowledgeFile.is_folder.is_(False)))
-            ).all()
-            assert len(files) == 1 and files[0].file_id == result["items"][0]["file_id"] and files[0].status == "parsed"
-    finally:
-        await pg_manager.close()
+    async with postgres_sessions() as observer:
+        node = await observer.scalar(select(KnowledgeFile).where(KnowledgeFile.file_id == result["items"][0]["file_id"]))
+        job = await observer.get(BackgroundJobRecord, result["job_id"])
+        assert node is not None and job is not None and job.handler_version == 2
+    replay = await test_client.post(f"/api/knowledge/knowledge-bases/{directory_kb}/documents", json=body, headers=admin_headers)
+    assert replay.json() == result
+    await dispatch.publish_job(result["job_id"])
+    await dispatch.publish_job(result["job_id"])
+    async with asyncio.timeout(60):
+        while True:
+            async with postgres_sessions() as observer:
+                job = await observer.get(BackgroundJobRecord, result["job_id"])
+                if job.status in {"success", "failed", "cancelled"}:
+                    break
+            await asyncio.sleep(0.2)
+    assert job.status == "success", job.error
+    async with postgres_sessions() as observer:
+        files = (
+            await observer.scalars(select(KnowledgeFile).where(KnowledgeFile.kb_id == directory_kb, KnowledgeFile.is_folder.is_(False)))
+        ).all()
+        assert len(files) == 1 and files[0].file_id == result["items"][0]["file_id"] and files[0].status == "parsed"
 
 
 async def test_import_permissions_and_foreign_parent_are_enforced(

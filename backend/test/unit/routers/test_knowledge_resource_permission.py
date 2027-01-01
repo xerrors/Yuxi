@@ -1,17 +1,17 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-import yuxi.api.dependencies.knowledge as knowledge_permissions
 import yuxi.api.routers.knowledge.evaluation as knowledge_eval_router
 import yuxi.api.routers.knowledge.management as knowledge_router
 from yuxi.api.dependencies.auth import get_required_user
 from yuxi.api.responses.knowledge import serialize_knowledge_base
 from yuxi.modules.identity.permissions import ResourcePermission
 from yuxi.modules.knowledge.read_models import KnowledgeBaseSummary
-from yuxi.modules.knowledge.services import bases as knowledge_bases
+from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
 
 def test_serialize_knowledge_base_redacts_credentials_from_compatibility_fields():
@@ -37,22 +37,16 @@ def test_serialize_knowledge_base_redacts_credentials_from_compatibility_fields(
     assert "dify_token" not in response["metadata"]
 
 
+def _set_read_scope(monkeypatch, read_scope):
+    """权限判断读取库行，不应为每次鉴权加载文件统计。"""
+    kb = SimpleNamespace(created_by="owner", share_config={"version": 2, "read_scope": read_scope, "manage_scope": None})
+    monkeypatch.setattr(KnowledgeBaseRepository, "get_by_kb_id", AsyncMock(return_value=kb))
+
+
 @pytest.mark.parametrize(("uid", "role", "can_read"), [("admin-1", "admin", True), ("other-user", "user", False)])
 @pytest.mark.asyncio
 async def test_non_manager_cannot_manage_global_read_knowledge_base(monkeypatch, uid, role, can_read):
-    knowledge_base = {
-        "created_by": "owner",
-        "share_config": {
-            "version": 2,
-            "read_scope": {"access_level": "global"},
-            "manage_scope": None,
-        },
-    }
-
-    async def fake_get_knowledge_base_info(_kb_id):
-        return knowledge_base
-
-    monkeypatch.setattr(knowledge_bases, "get_knowledge_base_info", fake_get_knowledge_base_info)
+    _set_read_scope(monkeypatch, {"access_level": "global"})
     user = SimpleNamespace(uid=uid, role=role, department_id=2)
 
     if can_read:
@@ -65,19 +59,7 @@ async def test_non_manager_cannot_manage_global_read_knowledge_base(monkeypatch,
 
 @pytest.mark.asyncio
 async def test_query_parameter_routes_apply_knowledge_base_acl(monkeypatch):
-    knowledge_base = {
-        "created_by": "owner",
-        "share_config": {
-            "version": 2,
-            "read_scope": {"access_level": "user", "user_uids": ["admin-1"]},
-            "manage_scope": None,
-        },
-    }
-
-    async def fake_get_knowledge_base_info(_kb_id):
-        return knowledge_base
-
-    monkeypatch.setattr(knowledge_bases, "get_knowledge_base_info", fake_get_knowledge_base_info)
+    _set_read_scope(monkeypatch, {"access_level": "user", "user_uids": ["admin-1"]})
     readonly_admin = SimpleNamespace(uid="admin-1", role="admin", department_id=2)
 
     assert await knowledge_router.require_knowledge_base_read("kb-1", readonly_admin) is readonly_admin
@@ -113,18 +95,8 @@ async def test_dataset_manage_route_rejects_admin_without_manage_permission(monk
     async def fake_get_dataset(_service, _dataset_id):
         return SimpleNamespace(kb_id="kb-1")
 
-    async def fake_get_knowledge_base_info(_kb_id):
-        return {
-            "created_by": "owner",
-            "share_config": {
-                "version": 2,
-                "read_scope": {"access_level": "global"},
-                "manage_scope": None,
-            },
-        }
-
     monkeypatch.setattr(knowledge_eval_router.EvaluationService, "get_dataset", fake_get_dataset)
-    monkeypatch.setattr(knowledge_permissions.knowledge_bases, "get_knowledge_base_info", fake_get_knowledge_base_info)
+    _set_read_scope(monkeypatch, {"access_level": "global"})
     admin = SimpleNamespace(uid="other-admin", role="admin", department_id=1)
 
     with pytest.raises(HTTPException) as exc_info:
@@ -140,18 +112,8 @@ async def test_dataset_download_rejects_admin_outside_read_scope(monkeypatch):
     async def fake_get_dataset(_service, _dataset_id):
         return SimpleNamespace(kb_id="kb-1")
 
-    async def fake_get_knowledge_base_info(_kb_id):
-        return {
-            "created_by": "owner",
-            "share_config": {
-                "version": 2,
-                "read_scope": {"access_level": "user", "user_uids": ["owner"]},
-                "manage_scope": None,
-            },
-        }
-
     monkeypatch.setattr(knowledge_eval_router.EvaluationService, "get_dataset", fake_get_dataset)
-    monkeypatch.setattr(knowledge_permissions.knowledge_bases, "get_knowledge_base_info", fake_get_knowledge_base_info)
+    _set_read_scope(monkeypatch, {"access_level": "user", "user_uids": ["owner"]})
     outsider = SimpleNamespace(uid="other-admin", role="admin", department_id=1)
 
     with pytest.raises(HTTPException) as exc_info:

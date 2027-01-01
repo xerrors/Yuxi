@@ -18,7 +18,7 @@
           v-if="scope.key !== 'read_scope' || !requireReadScope"
           :checked="Boolean(scopes[scope.key])"
           :aria-label="`${scope.title}${scopes[scope.key] ? '已开启' : '已关闭'}`"
-          :disabled="disabled || (scope.key === 'read_scope' && requireReadScope)"
+          :disabled="disabled"
           @change="(enabled) => toggleScope(scope.key, enabled)"
         />
       </div>
@@ -134,14 +134,6 @@
         </div>
       </template>
     </section>
-
-    <a-alert
-      v-if="disabled && disabledReason"
-      type="info"
-      show-icon
-      class="share-disabled-alert"
-      :message="disabledReason"
-    />
   </div>
 </template>
 
@@ -152,10 +144,9 @@ import { useUserStore } from '@/modules/identity'
 import { authApi } from '@/apis/auth_api'
 import { departmentApi } from '@/apis/department_api'
 import { useShareUserPicker } from '../model/shareUserPicker'
+import { createGlobalReadShareConfig } from '../model/shareConfig'
 
 const userStore = useUserStore()
-const departments = ref([])
-const departmentsLoaded = ref(false)
 const syncingFromProps = ref(false)
 let emittedConfig
 
@@ -163,15 +154,10 @@ const props = defineProps({
   modelValue: {
     type: Object,
     required: true,
-    default: () => ({
-      version: 2,
-      read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-      manage_scope: null
-    })
+    default: createGlobalReadShareConfig
   },
   autoSelectUserDept: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
-  disabledReason: { type: String, default: '' },
   requireReadScope: { type: Boolean, default: false },
   allowedAccessLevels: {
     type: Array,
@@ -199,17 +185,24 @@ const baseShareModeOptions = [
 
 const scopes = reactive({ read_scope: null, manage_scope: null })
 const departmentSearch = reactive({ read_scope: '', manage_scope: '' })
+const departments = ref({ status: 'idle', options: [] })
+const canSearch = () => userStore.isAdmin && !props.disabled
 const userPickers = Object.fromEntries(
   scopeOptions.map(({ key }) => [
     key,
     useShareUserPicker({
       getOptions: authApi.getUserAccessOptions,
       selectedUids: () => scopes[key]?.user_uids || [],
-      canSearch: () => userStore.isAdmin && !props.disabled,
+      canSearch,
       manage: key === 'manage_scope'
     })
   ])
 )
+watch([() => userStore.accessIdentity, canSearch], () => {
+  departments.value = { status: 'idle', options: [] }
+  for (const picker of Object.values(userPickers)) picker.setOpen(false)
+}, { flush: 'sync' })
+
 for (const { key } of scopeOptions) {
   watch(
     () => scopes[key]?.access_level,
@@ -339,12 +332,6 @@ const setAccessLevel = (scopeKey, accessLevel) => {
   })
 }
 
-const departmentOptions = computed(() =>
-  departments.value.map((dept) => ({
-    label: dept.name,
-    value: Number(dept.id)
-  }))
-)
 const getAccessCount = (scopeKey, accessLevel) => {
   const scope = scopes[scopeKey]
   if (accessLevel === 'department') return scope?.department_ids.length || 0
@@ -360,8 +347,10 @@ const getAccessSummary = (scopeKey, accessLevel) => {
 const getSelectionGroups = (scopeKey, accessLevel) => {
   if (accessLevel === 'department') {
     const query = departmentSearch[scopeKey].trim().toLowerCase()
-    const options = departmentOptions.value.filter((item) => item.label.toLowerCase().includes(query))
-    return [{ title: '', options, message: options.length ? '' : '暂无可选项' }]
+    const { status, options: all } = departments.value
+    const options = all.filter((item) => item.label.toLowerCase().includes(query))
+    const messages = { loading: '正在加载部门…', error: '部门加载失败，请重新打开列表。' }
+    return [{ title: '', options, message: options.length ? '' : messages[status] || '暂无可选项' }]
   }
 
   const { selected, candidates, status } = userPickers[scopeKey]
@@ -420,20 +409,24 @@ const toggleSelection = (
   }
 }
 
+/** 两个范围共用部门目录。身份变更会替换目录，旧请求只能写回旧对象。 */
 const loadDepartments = async () => {
+  const directory = departments.value
+  if (!canSearch() || directory.status === 'loading' || directory.status === 'ready') return
+  directory.status = 'loading'
   try {
     const result = await departmentApi.getDepartments()
-    departments.value = result || []
-    departmentsLoaded.value = true
-  } catch (error) {
-    console.error('加载部门列表失败:', error)
+    directory.options = result.map((dept) => ({ label: dept.name, value: Number(dept.id) }))
+    directory.status = 'ready'
+  } catch {
+    directory.status = 'error'
   }
 }
 
 const handleSelectionOpen = async (open, scopeKey, accessLevel) => {
   if (accessLevel === 'user') {
     userPickers[scopeKey].setOpen(open)
-  } else if (open && userStore.isAdmin && !departmentsLoaded.value) {
+  } else if (open) {
     await loadDepartments()
   }
 }
@@ -487,7 +480,7 @@ const hasManageScopeViolation = computed(() =>
 
 initConfig()
 
-defineExpose({ scopes, validate })
+defineExpose({ validate })
 </script>
 
 <style lang="less" scoped>
@@ -628,9 +621,6 @@ defineExpose({ scopes, validate })
   margin-left: 3px;
 }
 
-.share-disabled-alert {
-  margin-top: 2px;
-}
 
 .selection-dropdown {
   width: min(280px, calc(100vw - 64px));

@@ -3,9 +3,20 @@ export function groupKnowledgeChunks(chunks) {
   const groups = new Map()
 
   for (const item of chunks) {
-    const filename = item?.metadata?.source || '未知来源'
     const kbId = item?.kb_id || ''
     const fileId = item?.file_id || ''
+    const metadata = item?.metadata
+    // 外部检索结果的来源可能是数字或对象，排序只使用有效的名称。
+    const filename = [
+      metadata?.source,
+      metadata?.file_name,
+      metadata?.filename,
+      metadata?.title,
+      item?.file_name,
+      item?.filename,
+      fileId,
+      kbId
+    ].find((name) => typeof name === 'string' && name.trim()) || '未知来源'
     const key = `${kbId}\u0000${fileId}\u0000${filename}`
 
     if (!groups.has(key)) {

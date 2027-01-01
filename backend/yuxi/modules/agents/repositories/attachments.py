@@ -7,6 +7,18 @@ from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.shared.datetime import utc_now
 
 
+def summarize_attachment_statuses(input_ids, attachments) -> dict[str, dict]:
+    """附件按 ID 升序传入。无附件视为就绪，未就绪附件保留最后一条非空错误。"""
+    result = {input_id: {"attachment_status": "ready", "attachment_error": None} for input_id in input_ids}
+    for attachment in attachments:
+        if attachment.status != "ready":
+            state = result[attachment.input_id]
+            state["attachment_status"] = "preparing"
+            if attachment.error:
+                state["attachment_error"] = attachment.error
+    return result
+
+
 class AttachmentRepository:
     """所有变更复用调用方事务，文件操作持有附件行锁。"""
 
@@ -54,26 +66,26 @@ class AttachmentRepository:
         return list(await self.db.scalars(statement.order_by(AgentAttachment.created_at, AgentAttachment.id)))
 
     async def list_for_input(self, input_id, *, lock=False) -> list[AgentAttachment]:
-        """接收事务与准备事务都在所属 Session 锁内操作。"""
+        """刷新当前事务可见的附件状态，只有准备事务需要加锁。"""
         statement = select(AgentAttachment).where(AgentAttachment.input_id == input_id).order_by(AgentAttachment.id)
         if lock:
             statement = statement.with_for_update()
-        return list(await self.db.scalars(statement.execution_options(populate_existing=lock)))
+        return list(await self.db.scalars(statement.execution_options(populate_existing=True)))
 
     async def has_unready(self, input_id) -> bool:
         """调度和消费统一拒绝尚未准备的附件。"""
         return bool(await self.db.scalar(select(exists().where(AgentAttachment.input_id == input_id, AgentAttachment.status != "ready"))))
 
     async def statuses_for_inputs(self, input_ids) -> dict[str, dict]:
-        """一次读取 Input 的准备结果，空附件集合天然就绪。"""
-        result = {input_id: {"attachment_status": "ready", "attachment_error": None} for input_id in input_ids}
+        """队列只读未就绪附件的归属、状态和错误。"""
+        if not input_ids:
+            return {}
         rows = await self.db.execute(
-            select(AgentAttachment.input_id, AgentAttachment.status, AgentAttachment.error).where(AgentAttachment.input_id.in_(input_ids))
+            select(AgentAttachment.input_id, AgentAttachment.status, AgentAttachment.error)
+            .where(AgentAttachment.input_id.in_(input_ids), AgentAttachment.status != "ready")
+            .order_by(AgentAttachment.id)
         )
-        for input_id, status, error in rows:
-            if status != "ready":
-                result[input_id] = {"attachment_status": "preparing", "attachment_error": error}
-        return result
+        return summarize_attachment_statuses(input_ids, rows)
 
     async def for_messages(self, message_ids) -> dict[int, list[AgentAttachment]]:
         """按最终 Message 归属批量读取附件。"""

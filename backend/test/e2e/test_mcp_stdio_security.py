@@ -4,28 +4,13 @@ import uuid
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
 from sqlalchemy import delete, select
 
-from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.extensions.mcp.models import MCPServer
 from yuxi.modules.extensions.mcp.runtime import load_mcp_tools
 from yuxi.modules.extensions.mcp.service import ensure_builtin_mcp_servers_in_db, is_builtin_mcp_server
 
 pytestmark = pytest.mark.e2e
-
-
-@pytest_asyncio.fixture
-async def current_loop_pg_manager():
-    """让全局 PostgreSQL 引擎绑定到当前测试事件循环。"""
-    from yuxi.infrastructure.postgres.models import load_models
-
-    load_models()
-    if pg_manager.async_engine is not None:
-        await pg_manager.async_engine.dispose()
-    pg_manager._initialized = False
-    pg_manager.initialize()
-    yield pg_manager
 
 
 async def test_stdio_mcp_payload_is_rejected_without_side_effects(e2e_client, e2e_headers):
@@ -74,11 +59,11 @@ async def test_direct_stdio_config_cannot_start_process(tmp_path):
     assert not marker.exists()
 
 
-async def test_deepwiki_registered_from_remote_manifest(current_loop_pg_manager):
+async def test_deepwiki_registered_from_remote_manifest(service_postgres):
     """真实 PostgreSQL 注册清单中的固定远程 DeepWiki。"""
     await ensure_builtin_mcp_servers_in_db()
     await ensure_builtin_mcp_servers_in_db()
-    async with current_loop_pg_manager.get_async_session_context() as db:
+    async with service_postgres.get_async_session_context() as db:
         server = await db.scalar(select(MCPServer).where(MCPServer.slug == "deepwiki-official"))
         assert server is not None
         assert server.name == "DeepWiki"
@@ -87,9 +72,9 @@ async def test_deepwiki_registered_from_remote_manifest(current_loop_pg_manager)
         assert not {"icon", "tags"}.intersection(server.to_dict())
 
 
-async def test_official_builtin_preserves_user_deepwiki(current_loop_pg_manager):
+async def test_official_builtin_preserves_user_deepwiki(service_postgres):
     """官方内置标识不占用已有用户 deepwiki 配置。"""
-    async with current_loop_pg_manager.get_async_session_context() as db:
+    async with service_postgres.get_async_session_context() as db:
         assert await db.scalar(select(MCPServer.id).where(MCPServer.slug == "deepwiki")) is None, (
             "测试要求未占用的 deepwiki 标识，不能覆盖共享环境的已有配置"
         )
@@ -104,12 +89,11 @@ async def test_official_builtin_preserves_user_deepwiki(current_loop_pg_manager)
             updated_by="admin",
         )
         db.add(server)
-        await db.commit()
-        server_id = server.id
+    server_id = server.id
     try:
         await ensure_builtin_mcp_servers_in_db()
         await ensure_builtin_mcp_servers_in_db()
-        async with current_loop_pg_manager.get_async_session_context() as db:
+        async with service_postgres.get_async_session_context() as db:
             server = await db.get(MCPServer, server_id)
             assert server is not None and server.slug == "deepwiki"
             assert server.created_by == "admin"
@@ -118,6 +102,5 @@ async def test_official_builtin_preserves_user_deepwiki(current_loop_pg_manager)
             assert server.url == "https://private.example/mcp"
             assert server.headers == {"X-Test": "preserve"}
     finally:
-        async with current_loop_pg_manager.get_async_session_context() as db:
+        async with service_postgres.get_async_session_context() as db:
             await db.execute(delete(MCPServer).where(MCPServer.id == server_id))
-            await db.commit()

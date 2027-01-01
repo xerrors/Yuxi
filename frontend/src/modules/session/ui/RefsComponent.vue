@@ -59,7 +59,7 @@
       </span>
 
       <div
-        v-if="referenceEntry?.available || hasSources || (referenceEntry?.error && !referenceEntry.loaded)"
+        v-if="referenceEntry?.available || canOpenSources || (referenceEntry?.error && !referenceEntry.loaded)"
         class="source-actions"
       >
         <button
@@ -78,22 +78,17 @@
           v-else-if="referenceEntry?.error && !referenceEntry.loaded"
           type="button"
           class="item btn"
-          @click="referenceStore.load(threadId, msg.turn_id)"
+          @click="loadEntry"
         >来源加载失败，重试</button>
         <button
-          v-if="hasSources"
+          v-if="canOpenSources"
           type="button"
           class="item btn sources-btn"
           :title="'在侧边栏查看来源详情'"
           @click="openSourcesPanel"
         >
           <BookOpen size="12" />
-          <span class="sources-label">
-            来源
-            <template v-if="sourceCount > 0">
-              {{ sourceCount }}
-            </template>
-          </span>
+          <span class="sources-label">来源<span v-if="sourceCount"> {{ sourceCount }}</span></span>
         </button>
       </div>
     </div>
@@ -141,12 +136,13 @@ import { formatChatTime } from '@/shared/lib/time'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import UserFeedbackModal from '@/modules/session/ui/UserFeedbackModal.vue'
 import { formatRunTimingDuration, getRunTotalLatencyMs } from '@/modules/session/model/runTiming'
-import { useTurnReferencesStore } from '@/modules/session/model/turnReferences'
+import { useTurnSources } from '@/modules/session/model/turnReferences'
 import { useSessionFeedbackStore } from '@/modules/session/model/sessionFeedback'
 import { useModelDirectory } from '@/modules/settings'
 
 const emit = defineEmits(['openRefs'])
 const props = defineProps({
+  active: { type: Boolean, default: true },
   threadId: { type: String, default: '' },
   message: Object,
   run: { type: Object, default: null },
@@ -157,12 +153,9 @@ const props = defineProps({
 })
 
 const msg = computed(() => props.message)
-const referenceStore = useTurnReferencesStore()
-const referenceEntry = computed(() =>
-  props.threadId && msg.value?.turn_id && msg.value?.phase === 'final_answer'
-    ? referenceStore.getEntry(props.threadId, msg.value.turn_id)
-    : null
-)
+const { entry: referenceEntry, loadEntry, annotate, displayedSources } = useTurnSources(props, {
+  getTurnId: () => msg.value?.phase === 'final_answer' ? msg.value.turn_id : null
+})
 const referenceButtonLabel = computed(() => {
   if (referenceEntry.value?.annotating) return '正在标注…'
   if (referenceEntry.value?.references) return referenceEntry.value.visible ? '隐藏标注' : '显示标注'
@@ -173,52 +166,18 @@ const annotateSources = () => {
     referenceEntry.value.visible = !referenceEntry.value.visible
     return
   }
-  return referenceStore.annotate(props.threadId, msg.value.turn_id)
+  return annotate()
 }
-watch(
-  [() => props.threadId, () => props.message?.turn_id, () => props.message?.phase],
-  ([threadId, turnId, phase]) => {
-    if (threadId && turnId && phase === 'final_answer') void referenceStore.load(threadId, turnId)
-  },
-  { immediate: true }
+const sourceCount = computed(() =>
+  displayedSources.value.knowledgeChunks.length + displayedSources.value.webSources.length
 )
+const canOpenSources = computed(() => sourceCount.value > 0 || referenceEntry.value?.hadKnowledge)
 
-// Sources state
-const knowledgeChunks = computed(() => {
-  if (!referenceEntry.value?.loaded) {
-    return Array.isArray(props.sources?.knowledgeChunks) ? props.sources.knowledgeChunks : []
-  }
-  return referenceEntry.value.sources
-    .filter((source) => source.kind === 'knowledge')
-    .map((source) => ({
-      kb_id: source.kb_id,
-      file_id: source.file_id,
-      content: source.content,
-      metadata: {
-        source: source.title,
-        chunk_id: source.chunk_id,
-        start_line: source.start_line,
-        end_line: source.end_line
-      }
-    }))
-})
-const webSources = computed(() => {
-  if (!referenceEntry.value?.loaded) {
-    return Array.isArray(props.sources?.webSources) ? props.sources.webSources : []
-  }
-  return referenceEntry.value.sources.filter((source) => source.kind === 'web')
-})
-
-const hasSources = computed(() => knowledgeChunks.value.length > 0 || webSources.value.length > 0)
-
-const sourceCount = computed(() => knowledgeChunks.value.length + webSources.value.length)
-
-/** 来源详情统一在右侧栏展示，附带当前回退数据供标注接口缺失时兜底。 */
+/** 侧栏复用当前轮次和来源，旧消息可保留工具摘录。 */
 const openSourcesPanel = () => {
   emit('openRefs', {
     turnId: msg.value?.turn_id || '',
-    knowledgeChunks: knowledgeChunks.value,
-    webSources: webSources.value
+    ...displayedSources.value
   })
 }
 

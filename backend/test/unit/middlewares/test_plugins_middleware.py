@@ -93,6 +93,33 @@ def context(monkeypatch):
     )
 
 
+def _plugin_agent(model, *, checkpointer=None):
+    """每次构建新实例，恢复测试只共享持久化的 checkpoint。"""
+    return create_agent(
+        model,
+        middleware=[
+            plugins.PluginLoaderMiddleware(),
+            plugins.PluginMiddleware(ExamplePlugin),
+            authorization.RuntimeAuthorizationMiddleware(),
+        ],
+        checkpointer=checkpointer,
+    )
+
+
+async def _run_plugin_agent(model, context):
+    return await _plugin_agent(model).ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+
+
+def _load_plugin_model():
+    """只请求加载示例插件，下一步直接结束。"""
+    return RecordingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
+            AIMessage(content="done"),
+        ]
+    )
+
+
 @pytest.mark.asyncio
 async def test_load_opens_tools_only_next_model_request_and_survives_rebuild(context):
     """工具结果、真实模型 schema 与 checkpoint 独立证明激活成功。"""
@@ -106,26 +133,14 @@ async def test_load_opens_tools_only_next_model_request_and_survives_rebuild(con
     saver = InMemorySaver()
     config = {"configurable": {"thread_id": "plugin-thread"}}
 
-    def build():
-        """重建真实执行图，模拟进程内实例全部丢失。"""
-        return create_agent(
-            model,
-            middleware=[
-                plugins.PluginLoaderMiddleware(),
-                plugins.PluginMiddleware(ExamplePlugin),
-                authorization.RuntimeAuthorizationMiddleware(),
-            ],
-            checkpointer=saver,
-        )
-
-    graph = build()
+    graph = _plugin_agent(model, checkpointer=saver)
     result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, config, context=context)
     assert "private_tool" not in model.requests[0]
     assert "private_tool" in model.requests[1]
     entry = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
     assert entry.content.splitlines() == ["入口文件：/guide/SKILL.md（文内相对路径以此文件为基准）", "", "Exact entry instructions"]
     assert any(message.content == "private-result" for message in result["messages"])
-    saved = await build().aget_state(config)
+    saved = await _plugin_agent(model, checkpointer=saver).aget_state(config)
     assert saved.values["activated_plugins"] == ["example"]
     assert "activated_skills" not in saved.values
 
@@ -145,15 +160,7 @@ async def test_same_batch_cannot_use_newly_activated_tools(context):
             AIMessage(content="done"),
         ]
     )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    result = await _run_plugin_agent(model, context)
     forced = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "forced")
     assert forced.status == "error"
     assert "无权" in forced.content
@@ -230,21 +237,8 @@ async def test_load_rejects_disabled_or_unreadable_plugin(context, selected, rea
     context.plugins = ["example"] if selected else []
     if not readable:
         context.skill_runtime_snapshot["plugin_entry_contents"] = {}
-    model = RecordingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
-            AIMessage(content="done"),
-        ]
-    )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    model = _load_plugin_model()
+    result = await _run_plugin_agent(model, context)
     assert not result.get("activated_plugins")
     assert next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load").status == "error"
 
@@ -307,21 +301,8 @@ async def test_missing_mcp_does_not_activate_plugin(context, monkeypatch):
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", AsyncMock(return_value={}))
     context.uid = "caller"
     context.mcp_unavailable["remote"] = "授权凭据不可用或已失效，请在扩展页面重新连接"
-    model = RecordingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
-            AIMessage(content="done"),
-        ]
-    )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    model = _load_plugin_model()
+    result = await _run_plugin_agent(model, context)
     assert not result.get("activated_plugins")
     message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
     assert message.status == "error" and "remote" in message.content
@@ -354,15 +335,7 @@ async def test_loaded_mcp_is_callable_and_repeated_load_is_idempotent(context, m
             AIMessage(content="done"),
         ]
     )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    result = await _run_plugin_agent(model, context)
     assert "mcp__remote__remote_query" not in model.requests[0]
     assert model.requests[1].count("mcp__remote__remote_query") == 1
     assert result["activated_plugins"] == ["example"]
@@ -459,21 +432,8 @@ async def test_missing_auxiliary_skill_reports_resource_without_activation(conte
         context.skill_runtime_snapshot["runtime_skills"]["missing-guide"] = {"path": "/personal/SKILL.md"}
         context.skill_runtime_snapshot["skill_metadata"] = {"missing-guide": {"source_scope": "personal"}}
         assert not is_plugin_active(ExamplePlugin, context, {"activated_plugins": ["example"]})
-    model = RecordingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
-            AIMessage(content="done"),
-        ]
-    )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    model = _load_plugin_model()
+    result = await _run_plugin_agent(model, context)
     message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
     assert message.status == "error"
     assert "配套 Skill" in message.content and "missing-guide" in message.content
@@ -499,21 +459,8 @@ async def test_load_rejects_mcp_collision_before_activation(context, monkeypatch
         return {"remote": remote_tools} if "remote" in servers else {}
 
     monkeypatch.setattr(plugins, "resolve_runtime_mcp_tools", resolve)
-    model = RecordingModel(
-        responses=[
-            AIMessage(content="", tool_calls=[{"name": "load_plugin", "args": {"plugin_id": "example"}, "id": "load"}]),
-            AIMessage(content="done"),
-        ]
-    )
-    graph = create_agent(
-        model,
-        middleware=[
-            plugins.PluginLoaderMiddleware(),
-            plugins.PluginMiddleware(ExamplePlugin),
-            authorization.RuntimeAuthorizationMiddleware(),
-        ],
-    )
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": "run"}]}, context=context)
+    model = _load_plugin_model()
+    result = await _run_plugin_agent(model, context)
     message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None) == "load")
     assert message.status == "error" and "工具名冲突" in message.content
     assert not result.get("activated_plugins")

@@ -23,8 +23,7 @@ const WebSearchTool = createRenderer(() => import('./renderers/WebSearchTool.vue
 const WebFetchTool = createRenderer(() => import('./renderers/WebFetchTool.vue'))
 const ListKbsTool = createRenderer(() => import('./renderers/ListKbsTool.vue'))
 const QueryKbTool = createRenderer(() => import('./renderers/QueryKbTool.vue'))
-const FindKbDocumentTool = createRenderer(() => import('./renderers/FindKbDocumentTool.vue'))
-const OpenKbDocumentTool = createRenderer(() => import('./renderers/OpenKbDocumentTool.vue'))
+const KbDocumentTool = createRenderer(() => import('./renderers/KbDocumentTool.vue'))
 const CalculatorTool = createRenderer(() => import('./renderers/CalculatorTool.vue'))
 const ImageTool = createRenderer(() => import('./renderers/ImageTool.vue'))
 const WriteFileTool = createRenderer(() => import('./renderers/WriteFileTool.vue'))
@@ -60,7 +59,7 @@ export const TOOL_RENDERERS = {
   execute: ExecuteTool,
   wait_command: ExecuteTool,
   stop_command: ExecuteTool,
-  find_kb_document: FindKbDocumentTool,
+  find_kb_document: KbDocumentTool,
   glob: GlobTool,
   grep: GrepTool,
   list_directory: ListDirectoryTool,
@@ -70,7 +69,7 @@ export const TOOL_RENDERERS = {
   mysql_list_tables: MysqlListTablesTool,
   mysql_query: MysqlQueryTool,
   ocr_parse_file: OcrParseFileTool,
-  open_kb_document: OpenKbDocumentTool,
+  open_kb_document: KbDocumentTool,
   query_kb: QueryKbTool,
   read_file: ReadFileTool,
   remember_memory: RememberMemoryTool,

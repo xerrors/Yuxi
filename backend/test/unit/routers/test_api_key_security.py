@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 from yuxi.shared.errors import PermissionDeniedError
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from test.support.sqlite import create_utc_sqlite_engine
 
@@ -22,31 +23,8 @@ from yuxi.shared.datetime import utc_now
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 
 
-@pytest.fixture(autouse=True)
-def api_key_derivation_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("API_KEY_DERIVATION_SECRET", "test-api-key-derivation-secret-32-chars")
-
-
-class _ScalarResult:
-    def __init__(self, value):
-        self.value = value
-
-    def scalar_one_or_none(self):
-        return self.value
-
-
-class _FakeApiKeySession:
-    def __init__(self, api_key: APIKey):
-        self.api_key = api_key
-        self.execute_calls = 0
-
-    async def execute(self, _statement):
-        self.execute_calls += 1
-        return _ScalarResult(self.api_key)
-
-
 @pytest_asyncio.fixture()
-async def session():
+async def session(api_key_derivation_secret):
     engine = create_utc_sqlite_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -101,7 +79,7 @@ async def session():
 
 async def test_api_key_rejects_deleted_bound_user_without_department_or_superadmin_fallback(session):
     db = session["db"]
-    secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    secret, key_hash, key_prefix = AuthUtils.derive_api_key("deleted", session["deleted_user"].id)
     api_key = APIKey(
         key_hash=key_hash,
         key_prefix=key_prefix,
@@ -120,7 +98,7 @@ async def test_api_key_rejects_deleted_bound_user_without_department_or_superadm
 
 
 async def test_api_key_without_user_binding_is_rejected_before_department_mapping(session):
-    secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    secret, key_hash, key_prefix = AuthUtils.derive_api_key("unbound", session["superadmin"].id)
     api_key = APIKey(
         key_hash=key_hash,
         key_prefix=key_prefix,
@@ -129,13 +107,15 @@ async def test_api_key_without_user_binding_is_rejected_before_department_mappin
         department_id=session["dept_b"].id,
         created_by=str(session["superadmin"].id),
     )
-    fake_db = _FakeApiKeySession(api_key)
+    fake_db = AsyncMock(spec=AsyncSession)
+    fake_db.execute.return_value = Mock()
+    fake_db.execute.return_value.scalar_one_or_none.return_value = api_key
 
     user, verified_key = await verify_api_key(secret, fake_db)
 
     assert user is None
     assert verified_key is None
-    assert fake_db.execute_calls == 1
+    fake_db.execute.assert_awaited_once()
 
 
 async def test_create_api_key_rejects_mismatched_department(session):
@@ -176,7 +156,7 @@ async def test_create_api_key_allows_current_user_department(session):
 async def test_api_key_repository_enforces_requester_visibility(session):
     """非超级管理员的查询必须在 repository 层过滤其他用户的 Key。"""
     db = session["db"]
-    _secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    _secret, key_hash, key_prefix = AuthUtils.derive_api_key("visibility", session["regular_user"].id)
     api_key = APIKey(
         key_hash=key_hash,
         key_prefix=key_prefix,
@@ -212,7 +192,7 @@ async def test_api_key_repository_enforces_requester_visibility(session):
 
 async def test_delete_user_disables_owned_api_keys(session):
     db = session["db"]
-    _secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    _secret, key_hash, key_prefix = AuthUtils.derive_api_key("owned", session["regular_user"].id)
     api_key = APIKey(
         key_hash=key_hash,
         key_prefix=key_prefix,
@@ -236,7 +216,7 @@ async def test_identity_verifies_api_key_lifecycle(session, key_state):
     """只有未停用、未撤销、未过期的凭据返回绑定身份。"""
     db = session["db"]
     owner = session["regular_user"]
-    secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+    secret, key_hash, key_prefix = AuthUtils.derive_api_key("lifecycle", owner.id)
     key = APIKey(
         key_hash=key_hash,
         key_prefix=key_prefix,

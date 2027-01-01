@@ -1,4 +1,4 @@
-import { reactive, watch } from 'vue'
+import { reactive } from 'vue'
 import { defineStore } from 'pinia'
 import { agentApi } from '@/apis'
 import { useUserStore } from '@/modules/identity'
@@ -99,7 +99,7 @@ export const useSessionFeedbackStore = defineStore('sessionFeedback', () => {
     reads.clear()
   }
 
-  watch(() => user.sessionRevision, reset, { flush: 'sync' })
+  user.onSessionChange(reset)
 
   return { getEntry, load, rate, saveReason, reset }
 })

@@ -9,6 +9,7 @@ import httpx
 import pytest
 from PIL import Image
 
+from test.support.storage import object_metadata
 from test.e2e.e2e_helpers import (
     DETERMINISTIC_OUTPUT,
     archive_public_thread,
@@ -113,7 +114,7 @@ async def test_submission_files_snapshot_idempotency_cancel_and_delete(test_clie
             assert await conn.fetchval("SELECT count(*) FROM agent_attachments WHERE id=$1", file_id) == 0
             storage = get_minio_client()
             prefix = f"tmp/chat_attachments/{standard_user['user']['uid']}/{file_id}/"
-            assert await storage.alist_object_metadata(storage.KB_BUCKETS["documents"], prefix) == []
+            assert await object_metadata(storage, storage.KB_BUCKETS["documents"], prefix) == []
         snapshot = (await test_client.get(input_url, headers=headers)).json()
         assert snapshot["status"] == "cancelled" and snapshot["items"] == [] and snapshot["attachments"] == []
         assert snapshot["attachment_file_ids"] == files and snapshot["messages"] == pending["messages"]
@@ -170,7 +171,7 @@ async def test_draft_upload_does_not_create_session_and_deletes_original(test_cl
         assert record["size_bytes"] == 11
         assert "input_position" not in record
         assert await storage.adownload_file(bucket, record["object_name"]) == b"draft bytes"
-        assert {item["object_name"] for item in await storage.alist_object_metadata(bucket, f"tmp/chat_attachments/{uid}/{file_id}/")} == {
+        assert {item["object_name"] for item in await object_metadata(storage, bucket, f"tmp/chat_attachments/{uid}/{file_id}/")} == {
             record["object_name"]
         }
         assert (await test_client.get(f"/api/v1/agents/files/{file_id}", headers=headers)).json() == file
@@ -184,7 +185,7 @@ async def test_draft_upload_does_not_create_session_and_deletes_original(test_cl
         deleted = await test_client.delete(f"/api/v1/agents/files/{file_id}", headers=headers)
         assert deleted.json() == {"id": file_id, "object": "file.deleted", "deleted": True}
         assert await conn.fetchrow("SELECT id FROM agent_attachments WHERE id=$1", file_id) is None
-        assert await storage.alist_object_metadata(bucket, f"tmp/chat_attachments/{uid}/{file_id}/") == []
+        assert await object_metadata(storage, bucket, f"tmp/chat_attachments/{uid}/{file_id}/") == []
     finally:
         if file_id:
             await storage.adelete_objects_by_prefix(bucket, f"tmp/chat_attachments/{uid}/{file_id}/")
@@ -294,7 +295,7 @@ async def test_expired_draft_cleanup_is_bounded_and_keeps_live_drafts(test_clien
                 == remaining
             )
         assert await conn.fetchval("SELECT count(*) FROM agent_attachments WHERE uid=$1 AND app_id=$2 AND status='draft'", uid, app_id) == 3
-        names = {item["object_name"] for item in await storage.alist_object_metadata(bucket, prefix)}
+        names = {item["object_name"] for item in await object_metadata(storage, bucket, prefix)}
         assert len(names) == 3 and all("manifest" not in name for name in names)
     finally:
         if prefix:

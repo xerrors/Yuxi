@@ -6,6 +6,7 @@ import fnmatch
 import io
 import os
 import stat
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 from yuxi.infrastructure.filesystem import copy_file_fd, open_directory_fd, open_regular_file_fd
@@ -65,15 +66,31 @@ class RuntimeFiles:
                 raise FileTransferLimitError("file exceeds transfer limit")
             return content
 
-    def write(self, path: str, content: bytes, *, overwrite: bool) -> None:
-        """新建或完整发布 Workspace 文件，不跟随宿主链接。"""
+    def write(
+        self,
+        path: str,
+        content: bytes,
+        *,
+        overwrite: bool,
+        expected_content: bytes | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
+        """新建或替换文件。编辑时比对原件，before_publish 须能重复执行，抛错即停止写入。"""
         scope = self.scope(path)
+        if expected_content is not None:
+            if not overwrite:
+                raise ValueError("editing requires overwrite")
+            if len(content) > MAX_FILE_BYTES:
+                raise FileTransferLimitError("file exceeds limit")
+            self.workspace.replace_authorized_file(scope, content, expected_content=expected_content, before_publish=before_publish)
+            return
         self.workspace.upload_authorized_file_from_stream(
             scope,
             io.BytesIO(content),
             max_bytes=MAX_FILE_BYTES,
             overwrite=overwrite,
             root=self._write_root(scope),
+            before_publish=before_publish,
         )
 
     def download_to_path(self, path: str, target_path: str, max_bytes: int) -> int:

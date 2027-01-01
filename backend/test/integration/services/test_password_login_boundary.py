@@ -120,7 +120,7 @@ async def test_success_resets_failure_state_and_returns_identity(login_boundary)
     assert payload["uid"] == "fixture"
     assert payload["department_name"] == "Fixture department"
     assert payload["token_type"] == "bearer"
-    assert AuthUtils.decode_token(payload["access_token"])["sub"] == str(payload["user_id"])
+    assert AuthUtils.verify_access_token(payload["access_token"])["sub"] == str(payload["user_id"])
     async with factory() as observer:
         user = await observer.scalar(select(User).where(User.uid == "fixture"))
         assert user.login_failed_count == 0

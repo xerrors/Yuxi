@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 
+from arq.jobs import Job, JobStatus
+
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.redis import get_async_redis_client
 from yuxi.infrastructure.redis.queue import get_arq_pool
@@ -30,10 +32,22 @@ async def get_redis_client():
     return await get_async_redis_client()
 
 
-async def enqueue_agent_run(run_id: str) -> None:
-    """只投递 owning transaction 已提交的 Run。"""
+async def agent_run_waiting(run_id: str, *, attempt: int) -> bool:
+    """ARQ 中仍排队或等待延时重试的任务保留原位置。"""
     queue = await get_arq_pool()
-    await queue.enqueue_job("process_agent_run", run_id, _job_id=f"run:{run_id}")
+    job = Job(_job_id(run_id, attempt), queue, _queue_name=queue.default_queue_name)
+    return await job.status() in {JobStatus.queued, JobStatus.deferred}
+
+
+async def enqueue_agent_run(run_id: str, *, attempt: int) -> None:
+    """同一投递序号复用同一条 ARQ 通知。"""
+    queue = await get_arq_pool()
+    await queue.enqueue_job("process_agent_run", run_id, _job_id=_job_id(run_id, attempt))
+
+
+def _job_id(run_id: str, attempt: int) -> str:
+    """首投沿用旧编号，补发编号的后缀从 1 起算。"""
+    return f"run:{run_id}" if attempt == 1 else f"run:{run_id}:{attempt - 1}"
 
 
 async def publish_cancel_signal(run_id: str) -> None:

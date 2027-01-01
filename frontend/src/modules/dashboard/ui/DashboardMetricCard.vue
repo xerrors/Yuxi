@@ -1,12 +1,5 @@
 <template>
-  <component
-    :is="clickable ? 'button' : 'article'"
-    :type="clickable ? 'button' : undefined"
-    class="dashboard-metric-card"
-    :class="[`tone-${tone}`, { compact }]"
-    :aria-label="clickable ? ariaLabel || `${label} ${value}` : undefined"
-    @click="clickable && $emit('click')"
-  >
+  <article class="dashboard-metric-card" :class="[`tone-${tone}`, { compact }]">
     <div class="dashboard-metric-content">
       <div v-if="icon" class="dashboard-metric-icon">
         <component :is="icon" class="dashboard-metric-icon-svg" aria-hidden="true" />
@@ -19,7 +12,7 @@
         </div>
       </div>
     </div>
-  </component>
+  </article>
 </template>
 
 <script setup>
@@ -45,18 +38,8 @@ defineProps({
   compact: {
     type: Boolean,
     default: false
-  },
-  clickable: {
-    type: Boolean,
-    default: false
-  },
-  ariaLabel: {
-    type: String,
-    default: ''
   }
 })
-
-defineEmits(['click'])
 </script>
 
 <style lang="less">
@@ -84,11 +67,6 @@ defineEmits(['click'])
   &:hover {
     outline: none;
     background: var(--gray-10);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--main-color);
-    outline-offset: 2px;
   }
 
   &.tone-primary {

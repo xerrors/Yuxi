@@ -8,6 +8,7 @@ import json
 import threading
 import zipfile
 from copy import deepcopy
+from datetime import timedelta
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,33 +21,32 @@ from PIL import Image
 from pypdf import PdfWriter
 from sqlalchemy import update
 
-from test.live_api_cleanup import make_test_session_title
 from test.e2e.e2e_helpers import archive_public_thread, cleanup_uploaded_chat_attachment, wait_for_consumed_input
-from yuxi.infrastructure.postgres.models import load_models
+from test.live_api_cleanup import make_test_session_title
+from test.support.storage import object_metadata
 from yuxi.infrastructure.minio import get_minio_client
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.redis import close_async_redis_client
 from yuxi.modules.agents.models.attachments import AgentAttachment
+from yuxi.modules.background_jobs.models import BackgroundJobRecord
+from yuxi.modules.knowledge.models import KnowledgeFile
 from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
 from yuxi.modules.system.models import ConfigOption
 from yuxi.modules.system.repositories.options import get_option
 from yuxi.modules.system.services.options import invalidate_option_cache
 from yuxi.modules.workspace.filesystem import Workspace
-
-load_models()
+from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e]
 
 
 @pytest.fixture(autouse=True)
-async def parser_test_connections():
+async def parser_test_connections(service_postgres):
     """在当前测试事件循环内创建并关闭直接回读所用连接池。"""
-    pg_manager.initialize()
     try:
         yield
     finally:
         await close_async_redis_client()
-        await pg_manager.close()
 
 
 def _result_archive() -> tuple[bytes, bytes]:
@@ -251,7 +251,7 @@ async def test_private_draft_parse_send_and_delete_preserve_complete_local_direc
     assert previous.status_code == 200, previous.text
     previous_value = next(item["value"] for item in previous.json()["options"] if item["key"] == "mineru_ocr_host_opts")
     await asyncio.to_thread(client.ensure_bucket_exists, client.KB_BUCKETS["images"])
-    image_objects_before = await client.alist_object_metadata(client.KB_BUCKETS["images"], "unknown/")
+    image_objects_before = await object_metadata(client, client.KB_BUCKETS["images"], "unknown/")
     try:
         configured = await e2e_client.put(
             "/api/system/config/options/mineru_ocr_host_opts",
@@ -291,8 +291,8 @@ async def test_private_draft_parse_send_and_delete_preserve_complete_local_direc
         temporary_directory = PurePosixPath(parsed_name).parent
         workspace = Workspace(uid)
         assert workspace.read_authorized_file(f"/{temporary_directory}/images/images/chart.png", 1024) == image
-        assert await client.alist_object_metadata(client.KB_BUCKETS["documents"], parsed_name) == []
-        assert await client.alist_object_metadata(client.KB_BUCKETS["images"], "unknown/") == image_objects_before
+        assert await object_metadata(client, client.KB_BUCKETS["documents"], parsed_name) == []
+        assert await object_metadata(client, client.KB_BUCKETS["images"], "unknown/") == image_objects_before
         accepted = await e2e_client.post(
             f"/api/v1/agents/sessions/{thread_id}/events",
             json={
@@ -441,7 +441,7 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
         bucket, markdown_name = parse_minio_url(record.markdown_file)
         assert markdown_name.startswith(f"{kb_id}/parsed/{file_id}/")
         markdown = (await client.adownload_file(bucket, markdown_name)).decode()
-        image_objects = await client.alist_object_metadata(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")
+        image_objects = await object_metadata(client, client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")
         assert len(image_objects) == 1
         image_name = image_objects[0]["object_name"]
         assert await client.adownload_file(client.KB_BUCKETS["images"], image_name) == image
@@ -450,41 +450,36 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
         # 上传已完成但 owning PG 更新失去 owner 时，只回收本次 attempt。
         from yuxi.modules.documents import service as document_service
         from yuxi.modules.knowledge.implementations.milvus import MilvusKB
+        from yuxi.modules.knowledge.repositories.job_access import DocumentTask
 
-        from datetime import timedelta
-        from sqlalchemy import update
-        from yuxi.modules.background_jobs.models import BackgroundJobRecord
-        from yuxi.shared.datetime import utc_now
-
+        change_file = update(KnowledgeFile).where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id)
         async with pg_manager.get_async_session_context() as session:
             await session.execute(
                 update(BackgroundJobRecord)
                 .where(BackgroundJobRecord.id == job_id)
                 .values(status="running", worker_id="test-owner", lease_expires_at=utc_now() + timedelta(minutes=5))
             )
+            await session.execute(change_file.values(status="uploaded", processing_job_id=job_id, processing_owner="test-owner"))
         repository = KnowledgeFileRepository()
-        await repository.update_fields(
-            file_id=file_id,
-            kb_id=kb_id,
-            data={"status": "uploaded", "processing_job_id": job_id, "processing_owner": "test-owner"},
-        )
         real_hosted_parse = document_service.parse_to_hosted_markdown
 
         async def lose_owner_after_upload(*args, **kwargs):
             content = await real_hosted_parse(*args, **kwargs)
-            await repository.update_fields(file_id=file_id, kb_id=kb_id, data={"processing_owner": "other-owner"})
+            async with pg_manager.get_async_session_context() as session:
+                await session.execute(change_file.values(processing_owner="other-owner"))
             return content
 
         with monkeypatch.context() as patch:
             patch.setattr(document_service, "parse_to_hosted_markdown", lose_owner_after_upload)
             with pytest.raises(asyncio.CancelledError):
                 await MilvusKB.__new__(MilvusKB).parse_file(
-                    kb_id, file_id, additional_params={"ocr_engine": "mineru_ocr"}, processing_job_id=job_id, processing_owner="test-owner"
+                    DocumentTask(kb_id=kb_id, file_id=file_id, job_id=job_id, worker_id="test-owner"),
+                    additional_params={"ocr_engine": "mineru_ocr"},
                 )
         assert await client.adownload_file(bucket, markdown_name)
         assert await client.adownload_file(client.KB_BUCKETS["images"], image_name) == image
-        assert len(await client.alist_object_metadata(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")) == 1
-        assert len(await client.alist_object_metadata(client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/")) == 1
+        assert len(await object_metadata(client, client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")) == 1
+        assert len(await object_metadata(client, client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/")) == 1
         record = await repository.get_by_file_id(file_id)
         assert record.processing_owner == "other-owner"
         assert record.markdown_file.endswith(markdown_name)
@@ -495,12 +490,8 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
                 .where(BackgroundJobRecord.id == job_id)
                 .values(status="success", worker_id=None, lease_expires_at=None)
             )
-        # 现有重试入口接收 uploaded/error_parsing；新结果提交后回收先前产物。
-        await repository.update_fields(
-            file_id=file_id,
-            kb_id=kb_id,
-            data={"status": "uploaded", "processing_owner": None, "processing_job_id": None},
-        )
+            # 重试入口接收 uploaded/error_parsing，新结果提交后回收先前产物。
+            await session.execute(change_file.values(status="uploaded", processing_owner=None, processing_job_id=None))
         retry = await e2e_client.post(
             f"/api/knowledge/knowledge-bases/{kb_id}/documents/parse",
             json={"file_ids": [file_id], "params": {"ocr_engine": "mineru_ocr"}},
@@ -517,19 +508,26 @@ async def test_knowledge_worker_hosts_document_resources_and_file_delete_reclaim
         replacement = await repository.get_by_file_id(file_id)
         assert replacement.status == "parsed"
         assert replacement.markdown_file != record.markdown_file
-        assert await client.alist_object_metadata(bucket, markdown_name) == []
-        assert await client.alist_object_metadata(client.KB_BUCKETS["images"], image_name) == []
-        assert len(await client.alist_object_metadata(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")) == 1
+        # 旧产物与索引在同一事务登记回收。等待 worker 完成这一轮清理。
+        async with asyncio.timeout(40):
+            while await client.astat_file(bucket, markdown_name) or await client.astat_file(client.KB_BUCKETS["images"], image_name):
+                await asyncio.sleep(0.2)
+        assert await object_metadata(client, bucket, markdown_name) == []
+        assert await object_metadata(client, client.KB_BUCKETS["images"], image_name) == []
+        assert len(await object_metadata(client, client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")) == 1
         # 单文件清理的负控：其他文件的对象不能被知识库级前缀误删。
         other_name = f"{kb_id}/kb-images/other-file/attempt/images/chart.png"
         await client.aupload_file(bucket_name=client.KB_BUCKETS["images"], object_name=other_name, data=image)
-        deleted = await e2e_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}/documents/{file_id}", headers=e2e_headers)
+        target = dict(file_id=file_id, filename=replacement.filename, parent_id=None, is_folder=False)
+        deleted = await e2e_client.request(
+            "DELETE", f"/api/knowledge/knowledge-bases/{kb_id}/documents/batch", json={"targets": [target]}, headers=e2e_headers
+        )
         assert deleted.status_code == 200, deleted.text
         assert await KnowledgeFileRepository().get_by_file_id(file_id) is None
         # 删除先提交 tombstone；真实 worker 异步回收对象，读取最终产物确认完成。
         for _ in range(200):
-            images = await client.alist_object_metadata(client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")
-            parsed = await client.alist_object_metadata(client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/")
+            images = await object_metadata(client, client.KB_BUCKETS["images"], f"{kb_id}/kb-images/{file_id}/")
+            parsed = await object_metadata(client, client.KB_BUCKETS["parsed"], f"{kb_id}/parsed/{file_id}/")
             if not images and not parsed:
                 break
             await asyncio.sleep(0.2)

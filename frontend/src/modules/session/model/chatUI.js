@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useUserStore } from '@/modules/identity'
 
 export const useChatUIStore = defineStore(
@@ -7,7 +7,7 @@ export const useChatUIStore = defineStore(
   () => {
     // ==================== 聊天界面 UI 状态 ====================
     // 应用侧边栏折叠态
-    const sidebarCollapsed = ref(true)
+    const sidebarCollapsed = ref(false)
     const navigationByUser = ref({})
     const userStore = useUserStore()
     const navigation = computed(() => navigationByUser.value?.[String(userStore.userId)] || {})
@@ -30,19 +30,27 @@ export const useChatUIStore = defineStore(
     const projectVisibleCounts = ref({})
     const navigationScrollTop = ref(0)
     const projectPendingId = ref(null)
-    watch(
-      () => userStore.userId,
-      () => {
-        sessionPeekOpen.value = false
-        projectPendingId.value = null
-        projectsExpanded.value = true
-        recentExpanded.value = true
-        expandedProjects.value = new Set()
-        projectVisibleCounts.value = {}
-        navigationScrollTop.value = 0
-      },
-      { flush: 'sync' }
-    )
+    // 首页输入只在本次登录的路由跳转中交接，不参与持久化。
+    let entryDraft = ''
+    function saveEntryDraft(text) {
+      entryDraft = userStore.isLoggedIn && userStore.userId ? text : ''
+    }
+    function takeEntryDraft() {
+      const text = entryDraft
+      entryDraft = ''
+      return text
+    }
+
+    userStore.onSessionChange(() => {
+      entryDraft = ''
+      sessionPeekOpen.value = false
+      projectPendingId.value = null
+      projectsExpanded.value = true
+      recentExpanded.value = true
+      expandedProjects.value = new Set()
+      projectVisibleCounts.value = {}
+      navigationScrollTop.value = 0
+    })
 
     /** 按已认证账号保存导航偏好，不复用其他账号的线程或展开状态。 */
     function updateNavigation(patch) {
@@ -68,7 +76,9 @@ export const useChatUIStore = defineStore(
       expandedProjects,
       projectVisibleCounts,
       navigationScrollTop,
-      projectPendingId
+      projectPendingId,
+      saveEntryDraft,
+      takeEntryDraft
     }
   },
   {

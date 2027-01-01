@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { createRenderer, h, nextTick, ssrContextKey, toRaw } from 'vue'
+import { createRenderer, h, nextTick, ref, ssrContextKey, toRaw } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 /** 加载完整 SFC 与实际 Pinia store；轻量渲染宿主只替代 DOM。 */
-async function setup(t) {
+async function setup(t, { knowledgeEnabled } = {}) {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   const server = await createTestServer({ server: { middlewareMode: true }, appType: 'custom' })
   const pinia = createPinia()
@@ -24,9 +25,10 @@ async function setup(t) {
     const app = renderer.createApp({ ...component, render: () => h('div') }, props)
     app.use(pinia).use(router)
     app.provide(ssrContextKey, { modules: new Set() })
+    if (knowledgeEnabled) app.provide('knowledgeEnabled', knowledgeEnabled)
     app.mount({})
     apps.push(app)
-    return { app, state: toRaw(app._instance.setupState) }
+    return { app, props: app._instance.props, state: toRaw(app._instance.setupState) }
   }
   t.after(async () => {
     for (const app of apps) if (app._instance) app.unmount()
@@ -60,10 +62,12 @@ async function setupEditPage(t) {
   }))
   const { useKnowledgeBaseStore } = await server.ssrLoadModule('/src/modules/knowledge/model/knowledgeBase.js')
   const store = useKnowledgeBaseStore(pinia)
-  t.mock.method(store, 'startAutoRefresh', () => {})
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const user = useUserStore(pinia)
+  user.applySession({ role: 'admin', access_token: 'fixture' })
   router.addRoute({ path: '/knowledge/:kbId', component: { render: () => h('div') } })
   await router.push('/knowledge/A')
-  const { state } = await mount('/src/pages/KnowledgeBaseInfoView.vue')
+  const { state, app } = await mount('/src/pages/KnowledgeBaseInfoView.vue')
   const panel = await mount('/src/modules/knowledge/ui/SearchConfigPanel.vue', { kbId: 'A' })
   await setImmediate()
   state.showEditModal()
@@ -72,8 +76,102 @@ async function setupEditPage(t) {
   state.editForm.name = 'edited A'
   state.editShareConfig.value.read_scope = { access_level: 'user', department_ids: [], user_uids: ['reader-A'] }
   panel.state.meta.final_top_k = 5
-  return { ...fixture, store, state, panel }
+  return { ...fixture, app, store, state, panel, departmentApi, authApi, user }
 }
+
+test('知识库配置打开基础信息时不读取用户和部门目录', async (t) => {
+  const { departmentApi, authApi } = await setupEditPage(t)
+  assert.equal(authApi.getUserAccessOptions.mock.callCount(), 0)
+  assert.equal(departmentApi.getDepartments.mock.callCount(), 0)
+})
+
+test('知识库配置切换部门后读取失败不能沿用旧权限，普通用户不请求管理接口', async (t) => {
+  const { server, state, store, user } = await setupEditPage(t)
+  const read = t.mock.method(store, 'openKnowledgeBase', async () => false)
+  await refreshProfile(server, user, { department_id: 7 })
+  await setImmediate()
+  assert.equal(read.mock.callCount(), 1)
+  assert.equal(state.editModalVisible.value, false)
+  assert.equal(state.canManageKnowledgeBase.value, false)
+  await refreshProfile(server, user, { role: 'user' })
+  await setImmediate()
+  assert.equal(read.mock.callCount(), 1)
+})
+
+test('知识库配置快速往返同一个库时，旧响应不能提前打开编辑链接', async (t) => {
+  const { state, router, knowledgeBaseApi } = await setupEditPage(t)
+  const pending = []
+  t.mock.method(knowledgeBaseApi, 'getKnowledgeBaseInfo', (id) => new Promise((resolve) => {
+    pending.push(() => resolve({ kb_id: id, can_manage: false, supports_document_read: true }))
+  }))
+  for (const target of ['B', 'A', 'B', 'A?action=edit']) {
+    await router.push('/knowledge/' + target)
+    await setImmediate()
+  }
+  pending[1]()
+  await setImmediate()
+  assert.equal(state.editModalVisible.value, false)
+  for (const finish of pending) finish()
+  await setImmediate()
+  assert.equal(state.editModalVisible.value, false)
+})
+
+test('知识库配置等待检索保存时失去管理权限，清空草稿且不再提交共享配置', async (t) => {
+  const { state, store, knowledgeBaseApi, queryApi } = await setupEditPage(t)
+  let release
+  t.mock.method(queryApi, 'updateKnowledgeBaseQueryParams', () => new Promise((resolve) => { release = resolve }))
+  const update = t.mock.method(knowledgeBaseApi, 'updateKnowledgeBase', async () => ({}))
+  const saving = state.handleEditSubmit()
+  await setImmediate()
+  store.knowledgeBase.can_manage = false
+  release({ message: 'success' })
+  await saving
+  assert.equal(update.mock.callCount(), 0)
+  assert.equal(state.editModalVisible.value, false)
+  assert.equal(state.editForm.name, '')
+  assert.deepEqual(state.editShareConfig.value.read_scope.user_uids, [])
+})
+
+test('检索保存期间关闭配置再重开或离开详情页，不再发出旧草稿的后续写入', async (t) => {
+  for (const action of ['reopen', 'unmount']) {
+    await t.test(action, async (t) => {
+      const { state, app, store, queryApi, knowledgeBaseApi } = await setupEditPage(t)
+      const response = Promise.withResolvers()
+      const search = t.mock.method(queryApi, 'updateKnowledgeBaseQueryParams', () => response.promise)
+      const update = t.mock.method(knowledgeBaseApi, 'updateKnowledgeBase', async () => ({}))
+      const saving = state.handleEditSubmit()
+      await setImmediate()
+      assert.equal(search.mock.callCount(), 1)
+      if (action === 'unmount') {
+        app.unmount()
+        assert.equal(store.kbId, null)
+      } else {
+        state.editModalVisible.value = false
+        state.showEditModal()
+      }
+      response.resolve({ message: 'success' })
+      await saving
+      assert.equal(update.mock.callCount(), 0)
+    })
+  }
+})
+
+test('关闭配置只离开没有详情页的当前知识库，旧弹窗不能带走新页面', async (t) => {
+  const { state, store, router } = await setupEditPage(t)
+  const navigate = t.mock.method(router, 'push', async () => {})
+  state.editModalVisible.value = false
+  state.handleEditModalAfterClose()
+  assert.equal(navigate.mock.callCount(), 0)
+
+  store.knowledgeBase.supports_document_read = false
+  state.showEditModal()
+  state.handleEditModalAfterClose()
+  assert.equal(navigate.mock.callCount(), 0)
+  store.knowledgeBase.can_manage = false
+  await nextTick()
+  state.handleEditModalAfterClose()
+  assert.deepEqual(navigate.mock.calls[0].arguments[0], { path: '/extensions', query: { tab: 'knowledge' } })
+})
 
 for (const phase of ['validation', 'query-save', 'base-save']) {
   test(`父配置在 ${phase} 期间切库，不写入新库或释放新库读取锁`, async (t) => {
@@ -159,15 +257,43 @@ test('检索面板跨知识库读取各自保存参数，不发送前库的覆�
   store.stopAutoRefresh()
 })
 
-test('飞书引用使用原文阅读能力，只有检索能力的来源保持摘录', async (t) => {
-  const { mount } = await setup(t)
-  const { state } = await mount('/src/modules/session/ui/ReferenceAnnotatedAnswer.vue', { message: {} })
-  state.openReference({ source: { kind: 'knowledge', kb_id: 'feishu', file_id: 'node', supports_documents: false, supports_document_read: true } })
+test('历史引用保留原文和摘录弹窗，正文或标注变化时关闭', async (t) => {
+  const { server, mount } = await setup(t)
+  const { useTurnReferencesStore } = await server.ssrLoadModule('/src/modules/session/model/turnReferences.js')
+  const entry = useTurnReferencesStore().getEntry('thread', 'turn')
+  entry.references = {
+    sources: [
+      { id: 'document', kind: 'knowledge', kb_id: 'feishu', file_id: 'node', supports_documents: false, supports_document_read: true },
+      { id: 'snippet', kind: 'knowledge', kb_id: 'dify', file_id: 'source', supports_documents: false, supports_document_read: false }
+    ],
+    citations: [{ source_id: 'document' }, { source_id: 'snippet', quote: '摘要' }]
+  }
+  const message = { id: 'answer', phase: 'final_answer', turn_id: 'turn', content: '历史回答' }
+  const { props, state } = await mount('/src/modules/session/ui/ReferenceAnnotatedAnswer.vue', {
+    threadId: 'thread', message, content: message.content
+  })
+  state.openReference(state.citations.value[0])
+  // 后续回答的流式增量会重建历史消息对象。
+  props.message = { ...message }
+  await nextTick()
   assert.equal(state.fileOpen.value, true)
-  state.fileOpen.value = false
-  state.openReference({ source: { kind: 'knowledge', kb_id: 'dify', file_id: 'source', supports_documents: false, supports_document_read: false } })
+  state.openReference(state.citations.value[1])
+  props.message = { ...message }
   assert.equal(state.fileOpen.value, false)
   assert.equal(state.snippetOpen.value, true)
+  entry.visible = false
+  assert.equal(state.snippetOpen.value, false)
+  entry.visible = true
+  state.openReference(state.citations.value[1])
+  props.message = { ...message, turn_id: 'other' }
+  assert.equal(state.snippetOpen.value, false)
+  props.message = message
+  state.openReference(state.citations.value[0])
+  props.content = '替换后的回答'
+  assert.equal(state.fileOpen.value, false)
+  state.openReference(state.citations.value[1])
+  entry.references = null
+  assert.equal(state.selected.value, null)
 })
 
 test('检索测试保留生产片段的分数、高亮和文件定位', async (t) => {
@@ -191,10 +317,49 @@ test('检索测试保留生产片段的分数、高亮和文件定位', async (t
   assert.deepEqual([state.selectedChunk.value.metadata.file_id, state.selectedChunk.value.metadata.chunk_id, state.selectedChunk.value.metadata.start_line], ['file', 'chunk', 7])
 })
 
+test('文件搜索命中所属库优先于查询参数，普通读者只能打开可读原文', async (t) => {
+  const knowledgeEnabled = ref(false)
+  const { server, pinia, mount } = await setup(t, { knowledgeEnabled })
+  const { useKnowledgeBaseStore } = await server.ssrLoadModule('/src/modules/knowledge/index.js')
+  useKnowledgeBaseStore(pinia).knowledgeBases = [
+    { kb_id: 'A', supports_document_read: false },
+    { kb_id: 'B', supports_document_read: true, supports_documents: true }
+  ]
+  const file = { file_id: 'shared', filename: '公开说明.md' }
+  const result = { files: [file, { ...file, kb_id: 'B' }] }
+  const { state } = await mount('/src/modules/session/ui/tools/renderers/SearchFileTool.vue', {
+    toolCall: { name: 'search_file', args: { kb_id: 'A' }, result: [{ type: 'input_text', text: JSON.stringify(result) }] }
+  })
+  const [unreadable, readable] = state.files.value
+  state.openDocument(readable)
+  assert.equal(state.modalOpen.value, false, '部署关闭知识库时，历史搜索结果不能打开原文')
+  knowledgeEnabled.value = null
+  state.openDocument(readable)
+  assert.equal(state.modalOpen.value, false, '等待部署能力发现时不能请求原文')
+  knowledgeEnabled.value = true
+  state.openDocument(unreadable)
+  assert.equal(state.modalOpen.value, false)
+  state.openDocument(readable)
+  assert.equal(state.modalOpen.value, true)
+  const selected = state.selectedDocument.value
+  assert.deepEqual([selected.kb_id, selected.file_id], ['B', 'shared'])
+  const { state: modal } = await mount('/src/modules/knowledge/ui/KbDocumentModal.vue', { document: selected })
+  assert.equal(modal.useFileDetail.value, false)
+})
+
 test('多库同名片段打开各自原文，能力不足或缺少身份时保留片段预览', async (t) => {
   const { server, pinia, mount } = await setup(t)
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
   const user = useUserStore(pinia)
+
+  async function checkReaderByRole(document, id) {
+    const { state } = await mount('/src/modules/knowledge/ui/KbDocumentModal.vue', { document })
+    assert.equal(state.useFileDetail.value, false, '普通用户使用只读原文接口')
+    await refreshProfile(server, user, { role: 'admin' })
+    assert.equal(state.useFileDetail.value, id === 'A', '管理员仅在本地库保留完整文件详情')
+    await refreshProfile(server, user, { role: 'user' })
+  }
+
   const { state } = await mount('/src/modules/knowledge/ui/KbResultGroupedList.vue', {
     chunks: [
       { kb_id: 'A', file_id: 'same', content: 'A正文', supports_documents: true, supports_document_read: true, metadata: { source: '同名.md', start_line: 7, end_line: 9 } },
@@ -211,10 +376,7 @@ test('多库同名片段打开各自原文，能力不足或缺少身份时保�
     assert.equal(state.documentOpen.value, true)
     assert.deepEqual([state.selectedDocument.value.kb_id, state.selectedDocument.value.file_id, state.selectedDocument.value.start_line], [id, 'same', start])
     assert.equal(state.selectedDocument.value.supports_documents, id === 'A')
-    assert.equal(state.useFileDetail.value, false, '普通用户使用只读原文接口')
-    user.userRole = 'admin'
-    assert.equal(state.useFileDetail.value, id === 'A', '管理员仅在本地库保留完整文件详情')
-    user.userRole = 'user'
+    await checkReaderByRole(state.selectedDocument.value, id)
     state.documentOpen.value = false
   }
   for (const id of ['readonly', 'missing']) {
@@ -222,6 +384,272 @@ test('多库同名片段打开各自原文，能力不足或缺少身份时保�
     state.openDocument(group, group.chunks[0])
     assert.equal(state.documentOpen.value, false)
   }
+})
+
+test('回答栏交给侧栏的来源保留原文能力，服务端清空来源后不再显示旧摘录', async (t) => {
+  const { server, pinia, mount } = await setup(t)
+  const { useTurnReferencesStore } = await server.ssrLoadModule('/src/modules/session/model/turnReferences.js')
+  const entry = useTurnReferencesStore(pinia).getEntry('thread', 'turn')
+  entry.loaded = true
+  entry.sources = [
+    { kind: 'knowledge', kb_id: 'docs', file_id: 'manual', content: '正文', title: '指南', start_line: 7, supports_document_read: true, supports_documents: false },
+    { kind: 'web', title: '网页' }
+  ]
+  let opened
+  const { state } = await mount('/src/modules/session/ui/RefsComponent.vue', {
+    threadId: 'thread',
+    message: { phase: 'final_answer', turn_id: 'turn' },
+    sources: { knowledgeChunks: [{ content: '旧摘录' }] },
+    onOpenRefs: (sources) => { opened = sources }
+  })
+  state.openSourcesPanel()
+  const [chunk] = opened.knowledgeChunks
+  assert.deepEqual([chunk.supports_document_read, chunk.supports_documents, chunk.metadata.start_line], [true, false, 7])
+  assert.deepEqual(opened.webSources, [entry.sources[1]])
+  entry.sources = []
+  assert.equal(state.sourceCount.value, 0)
+})
+
+/** 控制每轮来源的返回时间，验证不同视图共享读取和迟到响应的归属。 */
+async function setupReferenceReads(t) {
+  const fixture = await setup(t)
+  const { agentApi } = await fixture.server.ssrLoadModule('/src/apis/index.js')
+  const reads = []
+  t.mock.method(agentApi, 'getTurnReferences', (threadId, turnId) => {
+    const request = Promise.withResolvers()
+    reads.push({ threadId, turnId, ...request })
+    return request.promise
+  })
+  return { ...fixture, reads, agentApi }
+}
+
+test('可见回答和侧栏只读取一次来源，权限变化后隐藏页等待恢复，旧摘录不回退', async (t) => {
+  const { server, mount, reads } = await setupReferenceReads(t)
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const user = useUserStore()
+  user.applySession({ access_token: 'test', role: 'user', department_id: 1 })
+  const web = { kind: 'web', title: '网页' }
+  const source = { id: 's1', kind: 'knowledge', kb_id: 'old', content: '已撤权摘录' }
+  const message = { phase: 'final_answer', turn_id: 'turn' }
+  const props = {
+    active: true, threadId: 'thread',
+    sources: { knowledgeChunks: [source], webSources: [web] }
+  }
+  const answer = await mount('/src/modules/session/ui/RefsComponent.vue', { ...props, message })
+  const annotation = await mount('/src/modules/session/ui/ReferenceAnnotatedAnswer.vue', {
+    threadId: 'thread', message
+  })
+  const panel = await mount('/src/modules/session/ui/workspace/TurnSourcesPanel.vue', {
+    ...props, turnId: 'turn'
+  })
+  assert.equal(reads.length, 1)
+  reads[0].resolve({
+    sources: [source, web],
+    references: { sources: [source], citations: [{ source_id: 's1', quote: '旧摘录' }] }
+  })
+  await setImmediate()
+  annotation.state.openReference(annotation.state.citations.value[0])
+  assert.equal(annotation.state.snippetOpen.value, true)
+  assert.equal(answer.state.sourceCount.value, 2)
+  assert.equal(panel.state.displayedSources.value.knowledgeChunks.length, 1)
+  answer.props.active = panel.props.active = false
+  await refreshProfile(server, user, { department_id: 2 })
+  assert.deepEqual(annotation.state.citations.value, [])
+  assert.equal(annotation.state.snippetOpen.value, false)
+  assert.equal(annotation.state.selected.value, null)
+  for (const { state } of [answer, panel]) {
+    assert.deepEqual(state.displayedSources.value.knowledgeChunks, [])
+    assert.deepEqual(state.displayedSources.value.webSources, [web])
+  }
+  await nextTick()
+  assert.equal(reads.length, 1)
+  panel.props.active = true
+  await nextTick()
+  assert.equal(reads.length, 2)
+  answer.props.active = true
+  await nextTick()
+  assert.equal(reads.length, 2)
+  reads[1].resolve({ sources: [web] })
+  await setImmediate()
+  assert.equal(answer.state.sourceCount.value, 1)
+  assert.deepEqual(panel.state.displayedSources.value.knowledgeChunks, [])
+  panel.props.active = false
+  await refreshProfile(server, user, { role: 'admin' })
+  await nextTick()
+  assert.equal(reads.length, 3)
+  reads[2].reject(new Error('来源不可用'))
+  await setImmediate()
+  assert.deepEqual(answer.state.displayedSources.value.knowledgeChunks, [])
+  const retry = answer.state.loadEntry()
+  reads[3].resolve({ sources: [web, source] })
+  await retry
+  assert.equal(answer.state.sourceCount.value, 2)
+})
+
+test('重开来源只复查当前轮的知识权限，失败和迟到标注不能恢复旧摘录', async (t) => {
+  const { mount, reads, agentApi } = await setupReferenceReads(t)
+  const annotation = Promise.withResolvers()
+  t.mock.method(agentApi, 'annotateTurnReferences', () => annotation.promise)
+  const web = { kind: 'web', title: '保留的网页' }
+  const kb = { id: 's1', kind: 'knowledge', kb_id: 'shared', content: '共享摘录' }
+  const message = { phase: 'final_answer', turn_id: 'first', content: '原回答' }
+  const answer = await mount('/src/modules/session/ui/RefsComponent.vue', { threadId: 'thread', message })
+  reads[0].resolve({ available: true, sources: [kb, web] })
+  await setImmediate()
+  const pending = answer.state.annotateSources()
+  answer.props.active = false
+  await nextTick()
+  answer.props.active = true
+  await nextTick()
+  assert.equal(reads.length, 1, '恢复时间线不应重查历史回答')
+
+  const panel = await mount('/src/modules/session/ui/workspace/TurnSourcesPanel.vue', {
+    active: true, threadId: 'thread', turnId: 'first', sources: { knowledgeChunks: [kb] }
+  })
+  assert.equal(reads.length, 2)
+  assert.deepEqual(panel.state.displayedSources.value, { knowledgeChunks: [], webSources: [web] })
+  panel.props.active = false
+  await nextTick()
+  panel.props.active = true
+  await nextTick()
+  assert.equal(reads.length, 2, '重开同一面板共用在途读取')
+  reads[1].reject(new Error('暂时无法读取'))
+  await setImmediate()
+  annotation.resolve({ sources: [kb], citations: [] })
+  await pending
+  assert.equal(answer.state.referenceEntry.value.references, null)
+  assert.deepEqual(panel.state.displayedSources.value, { knowledgeChunks: [], webSources: [web] })
+  assert.equal(panel.state.entryError.value, '暂时无法读取')
+
+  const retry = panel.state.loadEntry()
+  panel.props.turnId = 'second'
+  await nextTick()
+  reads[3].resolve({ sources: [web] })
+  reads[2].resolve({ sources: [kb, web], references: { sources: [kb], citations: [{ source_id: 's1' }] } })
+  await retry
+  assert.deepEqual(panel.state.displayedSources.value.knowledgeChunks, [])
+  assert.equal(answer.state.referenceEntry.value.references.sources[0].kb_id, 'shared')
+  panel.props.turnId = 'first'
+  await nextTick()
+  assert.deepEqual(reads.map(({ turnId }) => turnId), ['first', 'first', 'first', 'second', 'first'])
+  assert.equal(answer.state.referenceEntry.value.references, null)
+  reads[4].resolve({ sources: [web] })
+  await setImmediate()
+  assert.deepEqual(answer.state.displayedSources.value, { knowledgeChunks: [], webSources: [web] })
+  assert.equal(message.content, '原回答')
+  panel.props.turnId = 'second'
+  await nextTick()
+  assert.equal(reads.length, 5, '纯网页来源切换标签时使用缓存')
+})
+
+for (const first of ['复查', '标注']) {
+  test(`来源复查与标注并发，${first}先返回时只提交一次标注并显示当前可读结果`, async (t) => {
+    const { mount, reads, agentApi } = await setupReferenceReads(t)
+    const annotation = Promise.withResolvers()
+    const submit = t.mock.method(agentApi, 'annotateTurnReferences', () => annotation.promise)
+    const kb = { id: 's1', kind: 'knowledge', kb_id: 'shared', content: '本轮摘录' }
+    const answer = await mount('/src/modules/session/ui/RefsComponent.vue', {
+      threadId: 'thread', message: { phase: 'final_answer', turn_id: 'first' }
+    })
+    const entry = answer.state.referenceEntry
+    const unmarked = { available: true, sources: [kb], references: null }
+    reads[0].resolve(unmarked)
+    await setImmediate()
+    const pending = answer.state.annotateSources()
+    await mount('/src/modules/session/ui/workspace/TurnSourcesPanel.vue', {
+      active: true, threadId: 'thread', turnId: 'first'
+    })
+    const finish = () => annotation.resolve({ sources: [{ ...kb, content: '过期摘录' }], citations: [] })
+    if (first === '标注') finish()
+    await setImmediate()
+    assert.equal(entry.value.references, null)
+    reads[1].resolve(unmarked)
+    await setImmediate()
+    assert.equal(entry.value.annotating, true)
+    void answer.state.annotateSources()
+    assert.equal(submit.mock.callCount(), 1)
+    if (first === '复查') finish()
+    await setImmediate()
+    assert.equal(reads.length, 3)
+    const references = { sources: [kb], citations: [{ source_id: 's1' }] }
+    reads[2].resolve({ ...unmarked, references })
+    await pending
+    assert.deepEqual(entry.value.references, references)
+    assert.equal(entry.value.annotating, false)
+  })
+}
+
+test('撤权后不保留摘录，同一身份恢复共享后能重开来源', async (t) => {
+  const { mount, reads } = await setupReferenceReads(t)
+  const kb = { id: 's1', kind: 'knowledge', kb_id: 'shared', content: '共享摘录' }
+  const answer = await mount('/src/modules/session/ui/RefsComponent.vue', {
+    threadId: 'thread', message: { phase: 'final_answer', turn_id: 'first' }
+  })
+  reads[0].resolve({ sources: [kb] })
+  await setImmediate()
+  const panel = await mount('/src/modules/session/ui/workspace/TurnSourcesPanel.vue', {
+    active: true, threadId: 'thread', turnId: 'first'
+  })
+  reads[1].resolve({ sources: [], available: false })
+  await setImmediate()
+  assert.equal(answer.state.sourceCount.value, 0)
+  assert.deepEqual(panel.state.displayedSources.value.knowledgeChunks, [])
+  assert.equal(answer.state.canOpenSources.value, true)
+  panel.props.active = false
+  await nextTick()
+  panel.props.active = true
+  await nextTick()
+  assert.equal(reads.length, 3)
+  reads[2].resolve({ sources: [{ ...kb, content: '重新共享的摘录' }] })
+  await setImmediate()
+  assert.equal(panel.state.displayedSources.value.knowledgeChunks[0].content, '重新共享的摘录')
+})
+
+test('没有轮次的旧来源按当前可见库名更新，保留网页和历史记录', async (t) => {
+  const { server, mount } = await setup(t)
+  const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
+  const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
+  const user = useUserStore()
+  user.applySession({ access_token: 'test', role: 'user', department_id: 1 })
+  const agents = useAgentStore()
+  let reads = 0
+  agents.availableKnowledgeBases = [{ get name() { reads++; return '部门库' } }, { name: '公开库' }]
+  const restricted = { kb_name: '部门库', content: '部门摘录' }
+  const shared = { kb_name: '公开库', content: '公开摘录' }
+  const sources = { knowledgeChunks: [restricted, shared], webSources: [{ title: '网页' }] }
+  const { state } = await mount('/src/modules/session/ui/workspace/TurnSourcesPanel.vue', {
+    active: true, threadId: 'legacy', sources
+  })
+  const answer = await mount('/src/modules/session/ui/RefsComponent.vue', {
+    threadId: 'legacy', message: { phase: 'final_answer' }, sources
+  })
+  assert.deepEqual(state.displayedSources.value, sources)
+  assert.deepEqual(answer.state.displayedSources.value, sources)
+  assert.equal(reads, 1)
+  await refreshProfile(server, user, { department_id: 2 })
+  assert.deepEqual(state.displayedSources.value.knowledgeChunks, [])
+  assert.deepEqual(answer.state.displayedSources.value.knowledgeChunks, [])
+  agents.availableKnowledgeBases = [{ name: '公开库' }]
+  assert.deepEqual(state.displayedSources.value.knowledgeChunks, [shared])
+  assert.deepEqual(state.displayedSources.value.webSources, sources.webSources)
+  assert.equal(sources.knowledgeChunks.length, 2)
+})
+
+test('知识库关闭后历史检索片段仍可查看，不能请求原文', async (t) => {
+  const knowledgeEnabled = ref(false)
+  const { mount } = await setup(t, { knowledgeEnabled })
+  const { state } = await mount('/src/modules/knowledge/ui/KbResultGroupedList.vue', {
+    chunks: [{ kb_id: 'docs', file_id: 'manual', content: '已保存的摘录', supports_document_read: true }]
+  })
+  const [group] = state.fileGroupList.value
+  state.openFileChunksModal(group)
+  state.openDocument(group, group.chunks[0])
+  assert.equal(state.chunksModalVisible.value, true)
+  assert.equal(state.documentOpen.value, false)
+  knowledgeEnabled.value = null
+  assert.equal(state.canReadDocument(state.selectedFileGroup.value), false)
+  knowledgeEnabled.value = true
+  assert.equal(state.canReadDocument(state.fileGroupList.value[0]), true)
 })
 
 test('正文阅读从引用行开始，窗口内容保留缩进', async (t) => {

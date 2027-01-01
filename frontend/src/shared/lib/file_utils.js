@@ -1,7 +1,4 @@
 import { getPreviewFileExtension } from '@/shared/lib/file_preview'
-import { formatRelative } from '@/shared/lib/time'
-
-export const formatRelativeTime = (value) => formatRelative(value)
 
 export const formatFileSize = (bytes, binaryUnits = false) => {
   if (bytes === 0 || bytes === '0') return '0 B'
@@ -18,6 +15,22 @@ export const getDisplayFileName = (pathOrName, fallback = '文件') => {
   const value = String(pathOrName || '').trim()
   if (!value) return fallback
   return value.split('/').pop() || value || fallback
+}
+
+/** 文件名由调用方决定。等浏览器处理下载点击后，释放本次下载专用的地址。 */
+export const downloadBlob = (blob, filename) => {
+  const link = document.createElement('a')
+  const url = URL.createObjectURL(blob)
+  try {
+    link.href = url
+    link.download = filename
+    link.hidden = true
+    document.body.appendChild(link)
+    link.click()
+  } finally {
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
 }
 
 // 从 Content-Disposition 提取 UTF-8 文件名，并在解码失败时回退到普通 filename。
@@ -43,6 +56,12 @@ export const parseDownloadFilename = (contentDisposition) => {
     console.warn('解析文件名失败:', filename, error)
     return filename
   }
+}
+
+/** 下载接口返回的文件，响应头中没有文件名时沿用页面上的名称。 */
+export const downloadResponse = async (response, fallbackName) => {
+  const filename = parseDownloadFilename(response.headers.get('content-disposition')) || fallbackName
+  downloadBlob(await response.blob(), filename)
 }
 
 export const getFileExtensionLabel = (pathOrName) => {

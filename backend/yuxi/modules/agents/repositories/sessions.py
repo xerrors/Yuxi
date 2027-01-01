@@ -182,15 +182,6 @@ class SessionRepository:
         )
         return bool(await self.db.scalar(select(or_(pending_input, active_turn, active_run, has_session_commands(members, uid)))))
 
-    async def mark_thread_viewed(self, thread_id: str, run_id: str) -> bool:
-        """更新查看目标并报告是否有持久变化，由用例提交。"""
-        agent_session = await self.get_session_by_thread_id(thread_id)
-        if agent_session is None or agent_session.last_viewed_run_id == run_id:
-            return False
-        agent_session.last_viewed_run_id = run_id
-        await self.db.flush()
-        return True
-
     async def save_agent_state_view(self, *, uid: str, thread_id: str, payload: dict) -> None:
         """按 checkpoint 版本顺序更新未删除会话的投影，保留会话更新时间。"""
         stored_checkpoint_id = Session.agent_state_view["checkpoint_id"].as_string()

@@ -2,11 +2,8 @@
   <div class="graph-canvas-container" ref="rootEl">
     <div v-show="graphData.nodes.length > 0" class="graph-canvas" ref="container"></div>
     <div class="slots">
-      <div v-if="$slots.top" class="overlay top">
+      <div v-if="$slots.top" class="overlay">
         <slot name="top" />
-      </div>
-      <div class="canvas-content">
-        <slot name="content" />
       </div>
       <div class="graph-stats-wrapper" v-if="graphData.nodes.length > 0">
         <transition name="stats-panel">
@@ -40,7 +37,7 @@
             @click="toggleStatsPanel('node')"
           >
             <span class="stat-label">实体</span>
-            <span class="stat-value">{{ visibleEntityCount }}</span>
+            <span class="stat-value">{{ visibleEntityNodes.length }}</span>
           </button>
           <button
             class="stat-item"
@@ -49,12 +46,9 @@
             @click="toggleStatsPanel('edge')"
           >
             <span class="stat-label">关系</span>
-            <span class="stat-value">{{ visibleRelationshipCount }}</span>
+            <span class="stat-value">{{ visibleRelationshipEdges.length }}</span>
           </button>
         </div>
-      </div>
-      <div v-if="$slots.bottom" class="overlay bottom">
-        <slot name="bottom" />
       </div>
     </div>
   </div>
@@ -62,22 +56,11 @@
 
 <script setup>
 import { Graph } from '@antv/g6'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useThemeStore } from '@/shared/model/theme'
 
 const props = defineProps({
-  graphData: {
-    type: Object,
-    required: true,
-    default: () => ({ nodes: [], edges: [] })
-  },
-  labelField: { type: String, default: 'name' },
-  autoFit: { type: Boolean, default: true },
-  autoResize: { type: Boolean, default: true },
-  layoutOptions: { type: Object, default: () => ({}) },
-  nodeStyleOptions: { type: Object, default: () => ({}) },
-  edgeStyleOptions: { type: Object, default: () => ({}) },
-  sizeByDegree: { type: Boolean, default: true }
+  graphData: { type: Object, required: true }
 })
 
 const emit = defineEmits(['node-click', 'edge-click', 'canvas-click'])
@@ -86,14 +69,10 @@ const container = ref(null)
 const rootEl = ref(null)
 const themeStore = useThemeStore()
 const activeStatsPanel = ref('')
+const fitOptions = { when: 'overflow' }
 let graphInstance = null
 let resizeObserver = null
-let renderTimeout = null
-let retryCount = 0
 let resizeTimer = null
-let layoutGeneration = 0
-let isMounted = false
-const MAX_RETRIES = 5
 
 const defaultLayout = {
   type: 'd3-force',
@@ -134,11 +113,6 @@ const EDGE_LABEL_COLORS = [
   '#52c41a',
   '#ff9d4d'
 ]
-
-// CSS 变量解析工具函数
-function getCSSVariable(variableName, element = document.documentElement) {
-  return getComputedStyle(element).getPropertyValue(variableName).trim()
-}
 
 function hashString(value) {
   let hash = 0
@@ -192,14 +166,11 @@ function buildTypeStats(items, getName, getColor) {
   })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
 }
 
-const visibleEntityNodes = computed(() => (props.graphData?.nodes || []).filter(isEntityNode))
+const visibleEntityNodes = computed(() => props.graphData.nodes.filter(isEntityNode))
 
 const visibleRelationshipEdges = computed(() =>
-  (props.graphData?.edges || []).filter(isEntityRelationEdge)
+  props.graphData.edges.filter(isEntityRelationEdge)
 )
-
-const visibleEntityCount = computed(() => visibleEntityNodes.value.length)
-const visibleRelationshipCount = computed(() => visibleRelationshipEdges.value.length)
 
 const nodeTypeStats = computed(() =>
   buildTypeStats(visibleEntityNodes.value, getNodeVisualLabel, getNodeColor)
@@ -224,12 +195,9 @@ function handleStatsOutsideClick(event) {
 }
 
 function formatData() {
-  const data = props.graphData || { nodes: [], edges: [] }
+  const data = props.graphData
   const degrees = new Map()
 
-  for (const n of data.nodes) {
-    degrees.set(String(n.id), 0)
-  }
   for (const e of data.edges) {
     const s = String(e.source_id)
     const t = String(e.target_id)
@@ -237,24 +205,22 @@ function formatData() {
     degrees.set(t, (degrees.get(t) || 0) + 1)
   }
 
-  const nodes = (data.nodes || []).map((n) => ({
+  const nodes = data.nodes.map((n) => ({
     id: String(n.id),
     data: {
-      label: n[props.labelField] ?? n.name ?? String(n.id),
-      visualLabel: getNodeVisualLabel(n),
+      label: n.name ?? String(n.id),
       color: getNodeColor(n),
       degree: degrees.get(String(n.id)) || 0,
       original: n // 保存原始数据
     }
   }))
 
-  const edges = (data.edges || []).map((e, idx) => ({
+  const edges = data.edges.map((e, idx) => ({
     id: e.id ? String(e.id) : `edge-${idx}`,
     source: String(e.source_id),
     target: String(e.target_id),
     data: {
       label: e.type ?? '',
-      visualLabel: getEdgeVisualLabel(e),
       color: getEdgeColor(e),
       original: e // 保存原始数据
     }
@@ -263,76 +229,44 @@ function formatData() {
   return { nodes, edges }
 }
 
-function initGraph() {
-  if (!container.value) return
-
-  const width = container.value.offsetWidth
-  const height = container.value.offsetHeight
-
-  if (width === 0 && height === 0) {
-    if (retryCount < MAX_RETRIES) {
-      retryCount++
-      clearTimeout(renderTimeout)
-      renderTimeout = setTimeout(initGraph, 200)
-    }
-    return
-  }
-
-  retryCount = 0
-  container.value.innerHTML = ''
-
-  if (graphInstance) {
-    try {
-      graphInstance.destroy()
-    } catch {
-      // ignore cleanup error
-    }
-    graphInstance = null
-  }
-
-  graphInstance = new Graph({
+function createGraph(width, height) {
+  const styles = getComputedStyle(document.documentElement)
+  const css = (name) => styles.getPropertyValue(name).trim()
+  const graph = new Graph({
     container: container.value,
     width,
     height,
-    autoFit: props.autoFit,
-    autoResize: props.autoResize,
-    layout: { ...defaultLayout, ...props.layoutOptions },
+    autoFit: { type: 'view', options: fitOptions },
+    layout: defaultLayout,
+    data: formatData(),
     node: {
       type: 'circle',
       style: {
         labelText: (d) => d.data.label,
-        labelFill: getCSSVariable('--gray-700'),
-        labelWordWrap: true, // enable label ellipsis
+        labelFill: css('--gray-700'),
+        labelWordWrap: true,
         labelMaxWidth: '300%',
-        size: (d) => {
-          if (!props.sizeByDegree) return 24
-          const deg = d.data.degree || 0
-          return Math.min(15 + deg * 5, 50)
-        },
+        size: (d) => Math.min(15 + d.data.degree * 5, 50),
         fill: (d) => d.data.color,
         opacity: 0.9,
-        stroke: getCSSVariable('--color-bg-container'),
+        stroke: css('--color-bg-container'),
         lineWidth: 1.5,
-        shadowColor: getCSSVariable('--gray-400'),
-        shadowBlur: 4,
-        ...(props.nodeStyleOptions.style || {})
-      },
-      palette: props.nodeStyleOptions.palette
+        shadowColor: css('--gray-400'),
+        shadowBlur: 4
+      }
     },
     edge: {
       type: 'quadratic',
       style: {
         labelText: (d) => d.data.label,
-        labelFill: getCSSVariable('--gray-800'),
+        labelFill: css('--gray-800'),
         labelBackground: true,
-        labelBackgroundFill: getCSSVariable('--gray-100'),
+        labelBackgroundFill: css('--gray-100'),
         stroke: (d) => d.data.color,
         opacity: 0.8,
         lineWidth: 1.2,
-        endArrow: true,
-        ...(props.edgeStyleOptions.style || {})
-      },
-      palette: props.edgeStyleOptions.palette
+        endArrow: true
+      }
     },
     behaviors: [
       'drag-element',
@@ -346,159 +280,90 @@ function initGraph() {
         neighborState: 'active', // 相邻节点附着状态
         unselectedState: 'inactive', // 未选中节点状态
         multiple: true,
-        trigger: ['shift'],
-        // 禁用默认的选中效果，避免与自定义事件冲突
-        disableDefault: false
+        trigger: ['shift']
       }
     ]
   })
 
-  // 绑定事件
-  graphInstance.on('node:click', (evt) => {
+  graph.on('node:click', ({ target }) => {
     activeStatsPanel.value = ''
-    const { target } = evt
-    // 获取节点ID
-    const nodeId = target.id
-    const nodeData = graphInstance.getNodeData(nodeId)
-    emit('node-click', nodeData)
+    emit('node-click', graph.getNodeData(target.id))
   })
-
-  graphInstance.on('edge:click', (evt) => {
+  graph.on('edge:click', ({ target }) => {
     activeStatsPanel.value = ''
-    const { target } = evt
-    const edgeId = target.id
-    const edgeData = graphInstance.getEdgeData(edgeId)
-    emit('edge-click', edgeData)
+    emit('edge-click', graph.getEdgeData(target.id))
   })
-
-  graphInstance.on('canvas:click', (evt) => {
+  graph.on('canvas:click', () => {
     activeStatsPanel.value = ''
-    // 只有点击画布空白处才触发
-    if (!evt.target) {
-      emit('canvas-click')
-    }
+    emit('canvas-click')
   })
+  return graph
 }
 
-async function setGraphData() {
-  if (!graphInstance || !isMounted) initGraph()
-  if (!graphInstance || !isMounted) return
-  const data = formatData()
-  const generation = ++layoutGeneration
-  const graph = graphInstance
+function destroyGraph() {
+  clearTimeout(resizeTimer)
+  graphInstance?.destroy()
+  graphInstance = null
+}
 
-  graph.setData(data)
-  try {
-    await graph.render()
-    if (generation !== layoutGeneration || !isMounted || graph !== graphInstance) return
-    await graph.layout()
-  } catch (error) {
-    if (generation !== layoutGeneration || !isMounted || graph !== graphInstance) return
-    console.warn('布局重新计算失败:', error)
+/** 数据可能先于标签页显示。容器有尺寸后再绘制，缩放不重建力导向布局。 */
+function syncCanvas() {
+  if (!container.value || !props.graphData.nodes.length) return
+  const { offsetWidth: width, offsetHeight: height } = container.value
+  if (!width || !height) return
+
+  if (!graphInstance) {
+    const graph = createGraph(width, height)
+    graphInstance = graph
+    // G6 的 render 已执行布局和视口适配。
+    graph.render().catch((error) => {
+      if (graph === graphInstance) console.warn('图谱绘制失败:', error)
+    })
+    return
   }
+
+  const [previousWidth, previousHeight] = graphInstance.getSize()
+  if (width === previousWidth && height === previousHeight) return
+  graphInstance.setSize(width, height)
+  clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => graphInstance?.fitView(fitOptions), 150)
 }
 
-function renderGraph() {
-  if (!graphInstance) initGraph()
-  setGraphData()
-}
-
-function refreshGraph() {
-  if (!isMounted) return
-  if (graphInstance) {
-    try {
-      graphInstance.destroy()
-    } catch {
-      // ignore cleanup error
-    }
-    graphInstance = null
-  }
-  if (container.value) container.value.innerHTML = ''
-  retryCount = 0
-  clearTimeout(renderTimeout)
-  renderTimeout = setTimeout(() => {
-    if (isMounted) renderGraph()
-  }, 300)
-}
-
-async function clearFocus() {
+function clearFocus() {
   if (!graphInstance) return
   const { nodes, edges } = graphInstance.getData()
-  const nodeIds = nodes.map((n) => n.id)
-  const edgeIds = edges.map((e) => e.id)
-  const updates = {}
-  nodeIds.forEach((nid) => (updates[nid] = []))
-  edgeIds.forEach((eid) => (updates[eid] = []))
-  await graphInstance.setElementState(updates)
-  await graphInstance.draw()
+  const updates = Object.fromEntries([...nodes, ...edges].map(({ id }) => [id, []]))
+  return graphInstance.setElementState(updates)
 }
 
 watch(
-  () => props.graphData,
+  [() => props.graphData, () => themeStore.isDark],
   () => {
-    if (!isMounted) return
-    clearTimeout(renderTimeout)
-    renderTimeout = setTimeout(() => setGraphData(), 50)
+    destroyGraph()
+    syncCanvas()
   },
-  { deep: true }
-)
-
-// 监听主题切换，重新加载图形
-watch(
-  () => themeStore.isDark,
-  () => {
-    if (graphInstance && isMounted) {
-      refreshGraph()
-    }
-  }
+  { flush: 'post' }
 )
 
 onMounted(() => {
-  isMounted = true
   document.addEventListener('click', handleStatsOutsideClick)
-  // ResizeObserver 监听容器尺寸，自动重渲染
   if (window.ResizeObserver) {
-    resizeObserver = new ResizeObserver(() => {
-      if (!container.value || !graphInstance || !isMounted) return
-      const width = container.value.offsetWidth
-      const height = container.value.offsetHeight
-      if (width === 0 && height === 0) return
-      graphInstance.setSize(width, height)
-      clearTimeout(resizeTimer)
-      resizeTimer = setTimeout(() => {
-        if (graphInstance && isMounted) {
-          graphInstance.fitView()
-        }
-      }, 150)
-    })
-    if (container.value) resizeObserver.observe(container.value)
+    resizeObserver = new ResizeObserver(syncCanvas)
+    resizeObserver.observe(container.value)
+  } else {
+    window.addEventListener('resize', syncCanvas)
   }
-
-  clearTimeout(renderTimeout)
-  renderTimeout = setTimeout(() => {
-    if (isMounted) renderGraph()
-  }, 300)
-
-  window.addEventListener('resize', refreshGraph)
+  syncCanvas()
 })
 
-onUnmounted(() => {
-  isMounted = false
-  layoutGeneration += 1
+onBeforeUnmount(() => {
   document.removeEventListener('click', handleStatsOutsideClick)
-  window.removeEventListener('resize', refreshGraph)
-  if (resizeObserver && container.value) resizeObserver.unobserve(container.value)
-  clearTimeout(renderTimeout)
-  clearTimeout(resizeTimer)
-  try {
-    graphInstance?.destroy()
-  } catch {
-    // ignore cleanup error
-  }
-  graphInstance = null
+  resizeObserver?.disconnect()
+  window.removeEventListener('resize', syncCanvas)
+  destroyGraph()
 })
 
-defineExpose({ refreshGraph, clearFocus })
+defineExpose({ clearFocus })
 </script>
 
 <style lang="less">
@@ -506,7 +371,6 @@ defineExpose({ refreshGraph, clearFocus })
   position: relative;
   width: 100%;
   height: 100%;
-  // background-color: var(--gray-0);
 
   .graph-canvas {
     width: 100%;
@@ -667,22 +531,6 @@ defineExpose({ refreshGraph, clearFocus })
       flex-shrink: 0;
       flex-grow: 0;
       pointer-events: auto;
-
-      &.top {
-        top: 0;
-      }
-      &.bottom {
-        bottom: 0;
-      }
-    }
-    .canvas-content {
-      // 中间内容层及其子元素全部穿透
-      pointer-events: none;
-      flex: 1;
-      background: transparent !important;
-    }
-    .canvas-content * {
-      pointer-events: none;
     }
   }
 }

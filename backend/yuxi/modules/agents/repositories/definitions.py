@@ -148,6 +148,27 @@ class AgentRepository:
         if visibility_user is None:
             return None
         agent = await self.get_by_slug(slug, for_key_share=for_key_share)
+        return self._visible_agent(agent, user, visibility_user, for_run=for_run)
+
+    async def lock_execution_access(self, *, slug: str, uid: str, app_id: str | None) -> Agent | None:
+        """按管理入口的锁序共享锁定 Agent 和执行身份，直至单次写入完成。"""
+        agent = await self.db.scalar(
+            select(Agent).where(Agent.slug == slug).with_for_update(read=True).execution_options(populate_existing=True)
+        )
+        if agent is None:
+            return None
+        user = await self.db.scalar(
+            select(User).where(User.uid == uid, User.is_deleted == 0).with_for_update(read=True).execution_options(populate_existing=True)
+        )
+        if user is None or (user.user_kind == "end_user" and user.app_id != app_id):
+            return None
+        visibility_user = await self._visibility_user(user, lock_owner=True)
+        if visibility_user is None:
+            return None
+        return self._visible_agent(agent, user, visibility_user, for_run=True)
+
+    @staticmethod
+    def _visible_agent(agent: Agent | None, user: User, visibility_user, *, for_run: bool) -> Agent | None:
         if not agent:
             return None
         if getattr(user, "user_kind", "human") == "end_user" and agent.visibility != "shared":
@@ -158,19 +179,20 @@ class AgentRepository:
             return None
         return agent
 
-    async def _visibility_user(self, user: User) -> User | None:
+    async def _visibility_user(self, user: User, *, lock_owner: bool = False) -> User | SimpleNamespace | None:
         """终端用户只借用 Key 用户的 Agent 可见性，执行 UID 保持不变。"""
         if user is None or user.is_deleted:
             return None
         if getattr(user, "user_kind", "human") != "end_user":
             return user
-        owner = await self.db.scalar(
-            select(User).where(
-                User.id == user.owner_user_id,
-                User.user_kind == "human",
-                User.is_deleted == 0,
-            )
+        statement = select(User).where(
+            User.id == user.owner_user_id,
+            User.user_kind == "human",
+            User.is_deleted == 0,
         )
+        if lock_owner:
+            statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
+        owner = await self.db.scalar(statement)
         if owner is None or user.is_deleted:
             return None
         return SimpleNamespace(uid=owner.uid, department_id=owner.department_id, role="user", is_deleted=0)

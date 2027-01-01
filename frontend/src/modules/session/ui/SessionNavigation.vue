@@ -1,6 +1,6 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { onClickOutside } from '@vueuse/core'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { onClickOutside, useEventListener } from '@vueuse/core'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { message } from 'ant-design-vue'
@@ -51,9 +51,6 @@ const activeSessionThreadId = computed(() =>
   isAgentView.value ? route.params.thread_id || null : null
 )
 const productName = computed(() => infoStore.branding.name || 'Yuxi')
-const visible = computed(() =>
-  props.panel ? props.active && (props.docked || sessionPeekOpen.value) : props.visible
-)
 const panelActionLabel = computed(() => {
   if (!props.canPin) return '关闭对话列表'
   return props.docked ? '收起对话侧栏' : '固定对话侧栏'
@@ -71,7 +68,7 @@ let sessionCloseTimer
 /** 浮层打开或入口消失时，把焦点移到对话列表。 */
 function focusSessionPanel() {
   void nextTick(() => {
-    if (visible.value) sessionSearchButton.value?.focus()
+    if (props.visible) sessionSearchButton.value?.focus()
   })
 }
 
@@ -158,11 +155,11 @@ onClickOutside(
   },
   { ignore: [sessionTrigger, sessionMenu, sessionDialog, '.global-search-overlay'] }
 )
-watch(
-  () => userStore.userId,
-  () => { sessionSearchOpen.value = false },
-  { flush: 'sync' }
-)
+const chatsRefreshing = ref(false)
+userStore.onSessionChange(() => {
+  sessionSearchOpen.value = false
+  chatsRefreshing.value = false
+})
 watch(
   () => props.active,
   (active) => {
@@ -202,13 +199,8 @@ watch(
     if (!shown) sessionSearchOpen.value = false
   }
 )
-onMounted(() => {
-  if (props.panel) window.addEventListener('keydown', handleKeydown)
-})
-onUnmounted(() => {
-  cancelSessionPeekClose()
-  if (props.panel) window.removeEventListener('keydown', handleKeydown)
-})
+useEventListener('keydown', handleKeydown)
+onUnmounted(closeSessionPeek)
 defineExpose({ openSessionSearch, sessionSearchOpen })
 
 /** 已有列表时刷新失败才提示；首次失败仍只用行内错误。 */
@@ -218,17 +210,12 @@ const loadProjects = () => {
     if (refresh) message.error('项目刷新失败')
   })
 }
-const chatsRefreshing = ref(false)
 /** 手动重新读取对话，刷新期间保留已有列表。 */
 const retryChats = async () => {
   chatsRefreshing.value = true
-  try {
-    await chatThreadsStore.loadThreads()
-  } catch {
-    // 请求错误由对话 store 统一提示。
-  } finally {
-    chatsRefreshing.value = false
-  }
+  const finish = userStore.loginSession.guard(() => { chatsRefreshing.value = false })
+  // 请求错误由对话 store 统一提示。
+  await chatThreadsStore.loadThreads().catch(() => {}).finally(finish)
 }
 const handleSelectChat = (threadId) => {
   if (!threadId || threadCreationInFlight.value) return
@@ -252,94 +239,82 @@ const handleCreateProjectChat = (projectId) => {
   return router.push({ name: 'AgentComp', query: { project_id: projectId } })
 }
 
-const searchWorkspace = (query) => searchWorkspaceFiles(query)
-
 // 侧边栏搜索到工作区文件后跳转到工作区并打开对应文件
 const handleSearchSelectFile = (entry) => {
   if (!entry?.path) return
   router.push({ name: 'WorkspaceComp', query: { open: entry.path } })
 }
 
-const handleArchiveChat = async (threadId) => {
-  if (!threadId) return
-  const initiatingUserId = userStore.userId
+/** 导航只处理发起者的回执；详情仍由打开该会话的阅读器持有。 */
+const updateChat = (threadId, request, onUpdated) => {
   const state = runtime.peekThreadState(threadId)
-  try {
-    const detail = await chatThreadsStore.archiveThread(threadId)
-    if (userStore.userId !== initiatingUserId) return
-    if (state) runtime.applyThreadDetail(threadId, detail, state)
-    if (route.params.thread_id === threadId) {
-      await router.replace({ name: 'AgentComp' })
-    }
-  } catch (error) {
-    console.warn('归档对话失败:', error)
-  }
+  return userStore.loginSession.run(
+    request,
+    (detail) => {
+      if (state) runtime.applyThreadDetail(threadId, detail, state)
+      return onUpdated?.()
+    },
+    (error) => console.warn('更新对话失败:', error)
+  )
 }
 
-const handleRenameChat = async ({ chatId, title }) => {
-  const state = runtime.peekThreadState(chatId)
-  try {
-    const detail = await chatThreadsStore.updateThread(chatId, title)
-    if (state) runtime.applyThreadDetail(chatId, detail, state)
-  } catch (error) {
-    console.warn('重命名对话失败:', error)
-  }
+const handleArchiveChat = (threadId) => {
+  if (!threadId) return
+  return updateChat(threadId, () => chatThreadsStore.archiveThread(threadId), () => {
+    if (route.params.thread_id === threadId) return router.replace({ name: 'AgentComp' })
+  })
 }
 
-const handleTogglePinChat = async (threadId) => {
+const handleRenameChat = ({ chatId, title }) =>
+  updateChat(chatId, () => chatThreadsStore.updateThread(chatId, title))
+
+const handleTogglePinChat = (threadId) => {
   const thread = threads.value.find((item) => item.id === threadId)
   if (!thread) return
-  const state = runtime.peekThreadState(threadId)
-  try {
-    const detail = await chatThreadsStore.updateThread(threadId, null, !thread.yuxi.is_pinned)
-    if (state) runtime.applyThreadDetail(threadId, detail, state)
-    await chatThreadsStore.loadThreads()
-  } catch (error) {
-    console.warn('更新置顶状态失败:', error)
-  }
+  return updateChat(
+    threadId,
+    () => chatThreadsStore.updateThread(threadId, null, !thread.yuxi.is_pinned),
+    () => chatThreadsStore.loadThreads()
+  )
 }
 
-const handleRenameProject = async ({ projectId, name }) => {
+const updateProject = (projectId, request, success, failureText) => {
   if (!projectId || projectPendingId.value) return
+  const session = userStore.loginSession
   projectPendingId.value = projectId
-  const initiatingUserId = userStore.userId
-  try {
-    const updatedProject = await projectApi.renameProject(projectId, name)
-    if (userStore.userId !== initiatingUserId) return
-    projectsStore.replaceProject(updatedProject)
-    message.success('项目已重命名')
-  } catch (error) {
-    message.error(error?.message || '重命名项目失败')
-  } finally {
-    if (userStore.userId === initiatingUserId) projectPendingId.value = null
-  }
+  return session.run(request, success, (error) => { message.error(error?.message || failureText) })
+    .finally(session.guard(() => { projectPendingId.value = null }))
 }
 
-const handleDeleteProject = async (projectId) => {
-  if (!projectId || projectPendingId.value) return
-  projectPendingId.value = projectId
-  const initiatingUserId = userStore.userId
-  try {
-    const removedThreadIds = await chatThreadsStore.withThreadListUpdate(async () => {
-      if (userStore.userId !== initiatingUserId) return []
-      await projectApi.deleteProject(projectId)
-      if (userStore.userId !== initiatingUserId) return []
-      return chatThreadsStore.removeThreadsByProject(projectId)
-    })
-    if (userStore.userId !== initiatingUserId) return
-    projectsStore.removeProject(projectId)
-    const routedThreadId = route.params.thread_id
-    if (removedThreadIds.includes(routedThreadId) ||
-        runtime.peekThreadState(routedThreadId)?.detail?.yuxi.project_id === projectId) {
-      await router.replace({ name: 'AgentComp' })
-    }
-    message.success('项目已删除，其中对话已归档，项目文件夹已保留')
-  } catch (error) {
-    message.error(error?.message || '删除项目失败')
-  } finally {
-    if (userStore.userId === initiatingUserId) projectPendingId.value = null
-  }
-}
+const handleRenameProject = ({ projectId, name }) =>
+  updateProject(
+    projectId,
+    () => projectApi.renameProject(projectId, name),
+    (updated) => {
+      projectsStore.replaceProject(updated)
+      message.success('项目已重命名')
+    },
+    '重命名项目失败'
+  )
+
+const handleDeleteProject = (projectId) =>
+  updateProject(
+    projectId,
+    () => chatThreadsStore.withThreadListUpdate(
+      () => projectApi.deleteProject(projectId),
+      () => chatThreadsStore.removeThreadsByProject(projectId)
+    ),
+    (removedThreadIds) => {
+      projectsStore.removeProject(projectId)
+      message.success('项目已删除，其中对话已归档，项目文件夹已保留')
+      const routedThreadId = route.params.thread_id
+      if (removedThreadIds.includes(routedThreadId) ||
+          runtime.peekThreadState(routedThreadId)?.detail?.yuxi.project_id === projectId) {
+        return router.replace({ name: 'AgentComp' })
+      }
+    },
+    '删除项目失败'
+  )
 </script>
 <template>
   <div v-show="!panel || active" class="session-navigation" :class="{ 'session-panel-shell': panel }">
@@ -409,6 +384,7 @@ const handleDeleteProject = async (projectId) => {
         </div>
         <SessionNavSection
           :visible="visible"
+          :panel="panel"
           class="sidebar-sessions"
           :current-chat-id="activeSessionThreadId"
           :chats-list="visibleThreads"
@@ -440,7 +416,7 @@ const handleDeleteProject = async (projectId) => {
       :modes="['session', 'file']"
       default-mode="session"
       :recent-threads="visibleThreads"
-      :file-search="searchWorkspace"
+      :file-search="searchWorkspaceFiles"
       file-placeholder="搜索个人空间文件..."
       file-scope-hint="仅搜索个人空间，不包含知识库文件。"
       @select-thread="handleSearchSelectThread"

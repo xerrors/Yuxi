@@ -717,7 +717,7 @@ async def delete_skill_route(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        await delete_skill(db, slug=slug, operator=current_user)
+        await delete_skill(db, slug=slug, operator_uid=current_user.uid)
         return {"success": True}
     except ValueError as e:
         _raise_from_value_error(e)

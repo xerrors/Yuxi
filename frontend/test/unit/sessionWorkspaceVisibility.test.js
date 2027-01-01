@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { createSSRApp, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { mountSessionWorkspace } from '../helpers/sessionWorkspace.js'
 
 test('根会话进入新等待点后刷新状态面板的检查点数据', async (t) => {
@@ -84,6 +86,68 @@ test('智能体不可用时拒绝发送，恢复后可以提交', async (t) => {
   await state.refreshSessionAgent('thread', 'agent')
   await state.handleSendMessage({ text: 'draft' })
   assert.deepEqual(sent, [['thread', 'draft']])
+})
+
+test('同一登录会话变更部门或角色后重新核对发送权限，旧详情不能覆盖新结果', async (t) => {
+  const sent = []
+  const { server, state, agentStore, agentApi } = await mountSessionWorkspace(t, undefined, {
+    threadId: 'thread', stubChildren: true,
+    send: async (id, draft) => { sent.push([id, draft.text]); return true }
+  })
+  const agent = { agent_id: 'agent', can_run: true }
+  const prior = Promise.withResolvers()
+  const canRun = () => state.userStore.departmentId !== 2 || state.userStore.userRole === 'admin'
+  agentStore.isInitialized = false
+  t.mock.method(agentStore, 'initialize', async () => {
+    agentStore.agents = canRun() ? [agent] : []
+  })
+  const detail = t.mock.method(agentApi, 'getAgentDetail', async () => ({ agent: { ...agent, can_run: canRun() } }))
+  await state.refreshSessionAgent('thread', 'agent')
+  assert.equal(state.sessionAgentStatus.value, 'ready')
+  state.userInput.value = '保留草稿'
+  await refreshProfile(server, state.userStore, { department_id: 2 })
+  assert.equal(state.sessionAgentStatus.value, 'loading')
+  await setImmediate()
+  assert.equal(state.sessionAgentStatus.value, 'unavailable')
+  await state.handleSendMessage()
+  assert.deepEqual(sent, [])
+  assert.equal(state.userInput.value, '保留草稿')
+
+  detail.mock.mockImplementationOnce(() => prior.promise)
+  const pending = state.refreshSessionAgent('thread', 'agent')
+  await refreshProfile(server, state.userStore, { role: 'admin' })
+  await setImmediate()
+  assert.equal(state.sessionAgentStatus.value, 'ready')
+  prior.resolve({ agent: { ...agent, can_run: false } })
+  await pending
+  await state.handleSendMessage()
+  assert.deepEqual(sent, [['thread', '保留草稿']])
+})
+
+test('隐藏会话换部门后不发起详情请求，重新打开不等旧请求结束', async (t) => {
+  const { server, state, agentStore, agentApi, props } = await mountSessionWorkspace(t, undefined, {
+    threadId: 'thread', stubChildren: true
+  })
+  agentStore.isInitialized = false
+  t.mock.method(state.chatThreadsStore, 'markThreadViewed', async () => {})
+  const old = Promise.withResolvers()
+  const detail = t.mock.method(agentApi, 'getAgentDetail', async () => ({ agent_id: 'agent', can_run: true }))
+  detail.mock.mockImplementationOnce(() => old.promise)
+  const load = () => state.initializeThreadInput({ threadId: 'thread' })
+  const pending = load()
+  props.active = false
+  await refreshProfile(server, state.userStore, { department_id: 2 })
+  await nextTick()
+  await load()
+  assert.equal(detail.mock.callCount(), 1)
+  props.active = true
+  await nextTick()
+  await load()
+  assert.equal(detail.mock.callCount(), 2)
+  assert.equal(state.sessionAgentStatus.value, 'ready')
+  old.resolve({ agent_id: 'agent', can_run: false })
+  await pending
+  assert.equal(state.sessionAgentStatus.value, 'ready')
 })
 
 test('首条待消费输入只展示消息气泡，后续输入、暂停及附件准备保留队列入口', async (t) => {

@@ -1,13 +1,21 @@
 """验证 Neo4j 发回的种子子图，避免 Python 二次截断掩盖传输越界。"""
 
+from contextlib import nullcontext
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
+from yuxi.modules.knowledge.repositories.graphs import KnowledgeGraphRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
+
+
+@pytest.fixture(autouse=True)
+def ready_snapshot(monkeypatch):
+    """用例只核对 Neo4j 采样预算，文件与快照可见性由跨库集成测试覆盖。"""
+    monkeypatch.setattr(KnowledgeGraphRepository, "read_snapshot", lambda *_: nullcontext((None, True)))
 
 
 @pytest.mark.parametrize(("budget", "count", "expected_edges"), [(1, 1, 0), (2, 4, 4), (2, 5, 4)])

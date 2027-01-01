@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiDelete, apiPut, apiRequest } from './base'
-import { getApiAuthHeaders } from './auth_context'
+import { captureApiSession, getApiAuthHeaders } from './auth_context'
 
 /**
  * 智能体API模块
@@ -12,12 +12,20 @@ import { getApiAuthHeaders } from './auth_context'
 // =============================================================================
 
 /** Web 来源与公开 item 分开读取，持久输入身份是唯一关联键。 */
-async function attachInputOrigins(threadId, items) {
+async function attachInputOrigins(threadId, items, session) {
+  // 内容与来源分两次读取。账号切换后不能继续发送上一账号的输入 ID。
+  const checkSession = () => {
+    if (!session.isCurrent()) {
+      throw new DOMException('已停止读取会话输入', 'AbortError')
+    }
+  }
+  checkSession()
   const inputIds = [...new Set(items.filter((item) => item.role === 'user').map((item) => item.yuxi?.input_id).filter(Boolean))]
   if (!inputIds.length) return
   const params = new URLSearchParams()
   for (const id of inputIds) params.append('input_ids', id)
-  const { origins } = await apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/input-origins?${params}`)
+  const { origins } = await apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/input-origins?${params}`, { signal: session.signal })
+  checkSession()
   for (const item of items) {
     if (item.role === 'user') item.yuxi.input_origin = origins[item.yuxi.input_id] || null
   }
@@ -60,8 +68,9 @@ export const agentApi = {
     const params = new URLSearchParams({ limit: String(limit), order })
     if (after) params.set('after', after)
     const path = turnId ? `/turns/${encodeURIComponent(turnId)}/items` : '/items'
+    const session = captureApiSession()
     const page = await apiGet(`/api/v1/agents/sessions/${threadId}${path}?${params}`)
-    await attachInputOrigins(threadId, page.data)
+    await attachInputOrigins(threadId, page.data, session)
     return page
   },
 
@@ -207,8 +216,9 @@ export const agentApi = {
     apiPost(`/api/agent/threads/${threadId}/turns/${turnId}/references`),
 
   getThreadInput: async (threadId, inputId, options = {}) => {
+    const session = captureApiSession(options.signal)
     const input = await apiGet(`/api/v1/agents/sessions/${threadId}/inputs/${inputId}`, options)
-    await attachInputOrigins(threadId, input.items || [])
+    await attachInputOrigins(threadId, input.items || [], session)
     return input
   },
 
@@ -216,14 +226,13 @@ export const agentApi = {
     apiGet(`/api/agent/threads/${encodeURIComponent(threadId)}/navigation`),
 
   streamThreadEvents: (threadId, afterCursor = null, { signal } = {}) => {
-    const headers = {
-      ...getApiAuthHeaders()
-    }
+    const session = captureApiSession(signal)
+    const headers = getApiAuthHeaders(session.token)
     if (afterCursor) headers['Last-Event-ID'] = afterCursor
     return fetch(`/api/v1/agents/sessions/${threadId}/events`, {
       method: 'GET',
       headers,
-      signal
+      signal: session.signal
     })
   },
 

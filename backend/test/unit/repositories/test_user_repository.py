@@ -19,7 +19,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 
 
 @pytest_asyncio.fixture()
-async def user_session():
+async def user_session(api_key_derivation_secret):
     """创建带活动 Key 与历史 tombstone 的 SQLite 会话。"""
 
     engine = create_utc_sqlite_engine()
@@ -37,7 +37,7 @@ async def user_session():
         await session.flush()
         keys = []
         for name in ("active", "already revoked"):
-            _secret, key_hash, key_prefix = AuthUtils.generate_api_key()
+            _secret, key_hash, key_prefix = AuthUtils.derive_api_key(name, user.id)
             keys.append(
                 APIKey(
                     key_hash=key_hash,
@@ -81,8 +81,8 @@ async def test_user_page_filters_before_pagination_and_excludes_deleted_users(us
     rows, total = await UserRepository(session).list_page_with_department(
         offset=1,
         limit=1,
-        department_id=department.id,
-        role="user",
+        department_ids=[department.id],
+        roles=["user"],
         search="page_user_",
     )
 
@@ -93,13 +93,15 @@ async def test_user_page_filters_before_pagination_and_excludes_deleted_users(us
 
 
 async def test_admin_delete_preserves_existing_api_key_tombstones(user_session) -> None:
-    """管理员删除停用凭据并保留已有撤销时间。"""
+    """软删除停用凭据、保留已有撤销时间，不能重新开放首次初始化。"""
 
     session, user, keys, previous_revocation = user_session
 
-    await UserRepository(session).delete_for_admin(user)
+    repo = UserRepository(session)
+    await repo.delete_for_admin(user)
 
     assert user.is_deleted == 1
+    assert not await repo.is_first_run()
     assert keys[0].is_enabled is False
     assert keys[0].revoked_at is not None
     assert keys[1].is_enabled is False
@@ -135,7 +137,8 @@ async def test_user_page_defaults_to_humans_and_filters_kind_before_counting(use
 
     assert [row[0].id for row in await repo.list_with_department(skip=1, limit=1)] == [human.id]
     assert [row[0].id for row in await repo.list_with_department(skip=2, limit=1)] == []
-    assert await repo.count() == 2
+    _, total = await repo.list_page_with_department(offset=0, limit=1)
+    assert total == 2
     assert end_user.uid in await repo.get_all_uids()
     assert (await repo.get_by_uid(end_user.uid)).id == end_user.id
     assert (await repo.get_by_username(end_user.username)).id == end_user.id

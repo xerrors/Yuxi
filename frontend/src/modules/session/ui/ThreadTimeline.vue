@@ -42,7 +42,6 @@
           />
           <ToolCallsGroupComponent
             v-else-if="displayItem.type === 'tool-group'"
-            :tool-calls="displayItem.toolCalls"
             :entries="displayItem.entries"
             :cooperation-view="cooperationView"
             :is-active="isToolGroupActive(row.group, itemIndex, row.displayItems)"
@@ -78,6 +77,7 @@
         <!-- 显示对话最后一个消息使用的模型 -->
         <RefsComponent
           v-if="row.showMessageActions"
+          :active="workspaceActive && pageVisible"
           :thread-id="threadId"
           :message="row.lastMessage"
           :run="getMessageRun(row.lastMessage)"
@@ -103,7 +103,6 @@ import {
   computed,
   provide,
   ref,
-  toRef,
   watch,
   nextTick,
   onMounted,
@@ -112,6 +111,7 @@ import {
   onDeactivated
 } from 'vue'
 import { storeToRefs } from 'pinia'
+import { useAgentStore } from '@/modules/agents'
 import { useUserStore } from '@/modules/identity'
 import AgentMessageComponent from './AgentMessageComponent.vue'
 import RunFailureNotice from './RunFailureNotice.vue'
@@ -143,12 +143,12 @@ const props = defineProps({
   suppressRefs: { type: Boolean, default: false },
   mentionConfig: { type: Object, default: null },
   cooperationView: { type: Object, default: null },
-  knowledgeBases: { type: Array, default: () => [] },
   widgetAction: { type: Function, default: null },
   widgetActionsDisabled: { type: Boolean, default: true }
 })
 const emit = defineEmits(['loaded', 'terminal', 'open-refs', 'open-session', 'artifact-saved', 'open-preview'])
 const user = useUserStore()
+const agentStore = useAgentStore()
 const runtime = useSessionRuntimeStore()
 const currentChatId = computed(() => user.isLoggedIn ? props.threadId : null)
 const state = computed(() => runtime.getThreadState(currentChatId.value))
@@ -158,7 +158,6 @@ const workspaceActive = computed(() => props.active && activated.value && user.i
 const pageVisible = computed(() => props.pageVisible && documentVisible.value)
 const isLoadingMessages = computed(() => props.loading || Boolean(state.value?.readingLoading && !state.value?.historyLoaded))
 const isProcessing = computed(() => props.processing || Boolean(state.value?.isStreaming))
-const availableKnowledgeBases = toRef(props, 'knowledgeBases')
 provide('getAgentThreadState', runtime.getThreadState)
 const { historyPages } = storeToRefs(runtime)
 const { runGroups, currentThreadRuns } = useThreadMessageProjection(currentChatId)
@@ -248,9 +247,8 @@ const getLastMessage = (group) => {
   return null
 }
 
-const getMessageGroupSources = (group) => {
-  return MessageProcessor.extractSourcesFromMessageGroup(group, availableKnowledgeBases.value)
-}
+const getMessageGroupSources = (group) =>
+  MessageProcessor.extractSourcesFromMessageGroup(group, agentStore.availableKnowledgeBaseNames)
 
 const chatMainRef = ref(null)
 const scrollController = new ScrollController(() =>
@@ -419,13 +417,14 @@ const load = (fresh = false) => {
 }
 const retry = () => { void load(true).catch(() => {}) }
 
+// 新登录需要重新订阅，补齐账号资料和隐藏保活视图都保留原订阅。
 watch(
-  [currentChatId, () => user.token, workspaceActive, pageVisible],
-  ([threadId, token, active, visible], [previousId, previousToken, wasActive] = []) => {
+  [currentChatId, () => user.loginSession, workspaceActive, pageVisible],
+  ([threadId, session, active, visible], [previousId, previousSession, wasActive] = []) => {
     // 快速隐藏可先于 scroll 事件，停用前直接保存真实位置。
     if (wasActive && chatMainRef.value) retainedScrollTop = chatMainRef.value.scrollTop
     stopLayout()
-    const changed = threadId !== previousId || token !== previousToken
+    const changed = threadId !== previousId || session !== previousSession
     if (changed) {
       threadGeneration++
       loadingPromise = null

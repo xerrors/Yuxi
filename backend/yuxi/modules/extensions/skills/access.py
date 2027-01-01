@@ -9,12 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.models import Skill
-from yuxi.modules.extensions.skills.package import is_valid_skill_slug, validated_shared_skill_parts
+from yuxi.modules.extensions.skills.package import is_valid_skill_slug, shared_skill_path
 from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.extensions.skills.resolved import ResolvedSkill
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions import ResourcePermission, normalize_permission_config, resolve_skill_permission
 from yuxi.modules.identity.permissions.resource_permission import ADMIN_ROLES
+from yuxi.modules.identity.repositories.users import UserRepository
 
 BUILTIN_SKILL_SHARE_CONFIG = {"access_level": "global", "department_ids": [], "user_uids": []}
 
@@ -57,8 +58,7 @@ async def get_skill_or_raise(db: AsyncSession, slug: str, *, for_update: bool = 
     if not is_valid_skill_slug(slug):
         raise ValueError("无效 skill slug")
 
-    repo = SkillRepository(db)
-    item = await repo.get_by_slug(slug, for_update=True) if for_update else await repo.get_by_slug(slug)
+    item = await SkillRepository(db).get_by_slug(slug, for_update=for_update)
     if not item:
         raise ValueError(f"技能 '{slug}' 不存在")
     return item
@@ -66,27 +66,43 @@ async def get_skill_or_raise(db: AsyncSession, slug: str, *, for_update: bool = 
 
 async def get_management_readable_skill_or_raise(db: AsyncSession, user: User, slug: str) -> Skill:
     """读取当前用户可查看的共享 Skill。"""
+    return _require_management_read(user, slug, await get_skill_or_raise(db, slug))
+
+
+async def lock_management_readable_skill(db: AsyncSession, user: User, slug: str) -> Skill:
+    """只锁定可见的 Skill，等待共享锁后用锁定记录复查读取权限。"""
+    candidate = await get_management_readable_skill_or_raise(db, user, slug)
+    item = await SkillRepository(db).get_by_slug_for_read(candidate.slug)
+    current = await UserRepository(db).get_by_uid(user.uid)
+    return _require_management_read(current, slug, item)
+
+
+def _require_management_read(user: User | None, slug: str, item: Skill | None) -> Skill:
+    """管理者可以查看停用的 Skill，读者只能查看已启用的 Skill。"""
+    if item is not None and user is not None:
+        permission = resolve_skill_permission(user, item)
+        if permission == ResourcePermission.MANAGE or (item.enabled and permission == ResourcePermission.READ):
+            return item
+    raise ValueError(f"技能 '{slug}' 不存在或无权访问")
+
+
+async def get_manageable_skill_or_raise(db: AsyncSession, user: User, slug: str) -> Skill:
+    """编辑内容前依次锁定绑定的 Agent、操作用户和 Skill。"""
     item = await get_skill_or_raise(db, slug)
-    if not user_can_manage_skill(user, item) and not user_can_access_skill(user, item):
-        raise ValueError(f"技能 '{slug}' 不存在或无权访问")
-    return item
-
-
-async def get_manageable_skill_or_raise(db: AsyncSession, user: User, slug: str, *, for_update: bool = False) -> Skill:
-    """读取当前用户可管理的共享 Skill。"""
-    candidate = await get_skill_or_raise(db, slug)
-    if candidate.bound_agent_id is not None:
+    bound_agent_id = item.bound_agent_id
+    if bound_agent_id is not None:
         from sqlalchemy import select
 
         from yuxi.modules.agents.models.definitions import Agent
-        from yuxi.modules.identity.repositories.users import UserRepository
 
-        await db.scalar(select(Agent).where(Agent.id == candidate.bound_agent_id).with_for_update(read=True))
+        await db.scalar(select(Agent).where(Agent.id == bound_agent_id).with_for_update(read=True))
         user = await UserRepository(db).lock_active_human(user.uid)
         if user is None:
             raise ValueError(f"技能 '{slug}' 不存在或无权管理")
-    item = await get_skill_or_raise(db, slug, for_update=for_update)
-    if not user_can_manage_skill(user, item):
+    item = await get_skill_or_raise(db, slug, for_update=True)
+    if bound_agent_id is None and item.bound_agent_id is None:
+        user = await UserRepository(db).lock_active_human(user.uid)
+    if bound_agent_id != item.bound_agent_id or user is None or not user_can_manage_skill(user, item):
         raise ValueError(f"技能 '{slug}' 不存在或无权管理")
     return item
 
@@ -109,7 +125,7 @@ def resolved_shared_skill(item: Skill) -> ResolvedSkill:
         source_scope=source_scope,
         bound_agent_id=item.bound_agent_id,
         bound_agent=item.bound_agent if item.bound_agent_id is not None else None,
-        source_dir=_resolve_skill_dir(item),
+        source_dir=shared_skill_path(item.slug, item.dir_path),
         enabled=bool(item.enabled),
         created_by=item.created_by,
         share_config=share_config,
@@ -177,8 +193,3 @@ def get_skills_root_dir() -> Path:
     root = get_skill_data_dir() / "shared"
     root.mkdir(parents=True, exist_ok=True)
     return root
-
-
-def _resolve_skill_dir(item: Skill) -> Path:
-    """将共享 Skill 数据库路径解析到持久根下。"""
-    return get_skill_data_dir().joinpath(*validated_shared_skill_parts(item.slug, item.dir_path))

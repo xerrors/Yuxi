@@ -28,12 +28,13 @@ const STATUS_ACTION = {
 const PARSED_PREVIEW_STATUSES = new Set(['done', 'parsed', 'indexed', 'error_indexing'])
 const SOURCE_ONLY_PREVIEW_STATUSES = new Set(['uploaded', 'error_parsing'])
 const TABLE_SELECTION_BLOCKED_STATUSES = new Set(['processing', 'waiting'])
-const DELETE_BLOCKED_STATUSES = new Set(['processing', 'parsing', 'indexing'])
+const STABLE_STATUSES = new Set([
+  'uploaded', 'parsed', 'done', 'indexed', 'error_parsing', 'error_indexing', 'failed'
+])
 const PROCESSING_STATUSES = new Set(['processing', 'waiting', 'parsing', 'indexing'])
 const INDEXABLE_STATUSES = new Set(['parsed', 'error_indexing', 'failed', 'done', 'indexed'])
 const PARSEABLE_STATUSES = new Set(['uploaded', 'error_parsing'])
 const DOWNLOADABLE_STATUSES = new Set(['done', 'indexed', 'parsed', 'error_indexing', 'failed'])
-const CHUNK_PREVIEW_STATUSES = new Set(['done', 'indexed'])
 
 export const FILE_STATUS_FILTER_OPTIONS = [
   { label: '待解析', value: 'uploaded' },
@@ -50,6 +51,13 @@ export const FILE_STATUS_FILTER_OPTIONS = [
 export const getFileStatusView = (status) =>
   STATUS_VIEW[status] || { label: status || '', tone: '', icon: null }
 
+/** 同一次入库失败，有旧分块时显示“重建失败”。筛选项仍用原状态名。 */
+export function getFileStatusLabel(record) {
+  if (record.has_active_chunks && record.status === 'indexing') return '重建中'
+  if (record.has_active_chunks && isIndexFailure(record.status)) return '重建失败'
+  return getFileStatusView(record.status).label
+}
+
 export const getFilePrimaryAction = (record) => {
   if (!record || record.is_folder) return null
   return STATUS_ACTION[record.status] || null
@@ -62,7 +70,7 @@ export const canIndexFile = (record) =>
   Boolean(record && !record.is_folder && INDEXABLE_STATUSES.has(record.status))
 
 export const canReindexFile = (record) =>
-  Boolean(record && !record.is_folder && (record.status === 'done' || record.status === 'indexed'))
+  Boolean(record && !record.is_folder && isIndexedStatus(record.status))
 
 /** 选中项里只要有首次入库，批量按钮就保持“批量入库”。 */
 export const getBatchIndexButtonLabel = (records) => {
@@ -87,10 +95,47 @@ export const canSelectFile = (record, locked = false) =>
   )
 
 export const canDeleteFile = (record, locked = false) =>
-  Boolean(record && !record.is_folder && !locked && !DELETE_BLOCKED_STATUSES.has(record.status))
+  Boolean(record && !record.is_folder && !locked && !PROCESSING_STATUSES.has(record.status))
+
+/** 编辑正文和重新解析只接受已知的稳定状态。权限与原件要求由各入口判断。 */
+export const isStableDocument = (record) =>
+  Boolean(record && !record.is_folder && STABLE_STATUSES.has(record.status))
 
 export const isProcessingFile = (record) =>
   Boolean(record && PROCESSING_STATUSES.has(record.status))
+
+/** 固定确认框展示的文件身份、名称、类型和所在目录。 */
+export function deletionTarget({ file_id, filename, parent_id, is_folder }) {
+  return { file_id, filename, parent_id: parent_id ?? null, is_folder: Boolean(is_folder) }
+}
+
+/** 列表刷新和提交时都核对当前行，避免文件移动或开始处理后沿用旧确认。 */
+export function matchesDeletionTarget(row, target, parentId) {
+  if (!row || isProcessingFile(row)) return false
+  return row.file_id === target.file_id &&
+    row.filename === target.filename && Boolean(row.is_folder) === target.is_folder &&
+    target.parent_id === parentId && (row.parent_id ?? null) === parentId
+}
+
+export const isTerminalFileFailure = (record) =>
+  Boolean(record && !record.is_folder && (record.status === 'error_parsing' || isIndexFailure(record.status)))
+
+export const canOpenFileDetail = (record) =>
+  canPreviewParsed(record) ||
+  canPreviewChunks(record) ||
+  Boolean(record && SOURCE_ONLY_PREVIEW_STATUSES.has(record.status) && canPreviewOriginal(record))
+
+export const getDefaultDetailView = (record) => {
+  if (canPreviewParsed(record)) return 'markdown'
+  if (canPreviewOriginal(record)) return 'source'
+  return canPreviewChunks(record) ? 'chunks' : 'markdown'
+}
+
+/** 旧版响应无法区分首次入库失败和重建失败。保存正文可能清除索引，两种情况都要提醒。 */
+export function shouldConfirmIndexRemoval(record) {
+  if (record.has_active_chunks != null) return record.has_active_chunks
+  return Number(record.chunk_count) > 0 || isIndexedStatus(record.status) || isIndexFailure(record.status)
+}
 
 export const canPreviewParsed = (record) => {
   if (!record || record.is_folder) return false
@@ -104,19 +149,14 @@ export const canPreviewOriginal = (record) => {
   return true
 }
 
+/** 重建期间和重建失败后仍可读旧分块。只有旧版响应需要根据状态推断。 */
 export const canPreviewChunks = (record) =>
-  Boolean(record && !record.is_folder && CHUNK_PREVIEW_STATUSES.has(record.status))
+  Boolean(record && !record.is_folder && (record.has_active_chunks ?? isIndexedStatus(record.status)))
 
-export const canOpenFileDetail = (record) =>
-  canPreviewParsed(record) ||
-  Boolean(record && SOURCE_ONLY_PREVIEW_STATUSES.has(record.status) && canPreviewOriginal(record))
+export function isIndexedStatus(status) {
+  return status === 'indexed' || status === 'done'
+}
 
-const TERMINAL_FILE_FAILURE_STATUSES = new Set(['error_parsing', 'error_indexing', 'failed'])
-
-export const isTerminalFileFailure = (record) =>
-  Boolean(record && !record.is_folder && TERMINAL_FILE_FAILURE_STATUSES.has(record.status))
-
-export const getDefaultDetailView = (record) => {
-  if (!canPreviewParsed(record) && canPreviewOriginal(record)) return 'source'
-  return 'markdown'
+function isIndexFailure(status) {
+  return status === 'error_indexing' || status === 'failed'
 }

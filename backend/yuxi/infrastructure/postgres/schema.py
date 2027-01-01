@@ -11,8 +11,8 @@ if TYPE_CHECKING:
 
     from yuxi.infrastructure.postgres.manager import PostgresManager
 
-BUSINESS_SCHEMA_VERSION = 3
-KNOWLEDGE_SCHEMA_VERSION = 2
+BUSINESS_SCHEMA_VERSION = 4
+KNOWLEDGE_SCHEMA_VERSION = 3
 SCHEMA_VERSION_TABLE = "yuxi_schema_migrations"
 
 
@@ -47,18 +47,30 @@ async def require_current_schema(manager: PostgresManager) -> None:
     if mismatches:
         detail = ", ".join(mismatches)
         raise RuntimeError(f"Database schema initialization is incomplete or incompatible: {detail}")
-    await require_workspace_schema(manager)
-
-
-async def require_workspace_schema(manager: PostgresManager) -> None:
-    """区分当前业务基线与其他同编号的开发库。"""
     async with manager.async_engine.connect() as conn:
-        await require_schema_table(conn, "workspace_recent_files")
-        await require_schema_table(conn, "workspace_usage")
+        await require_current_layout(conn)
 
 
-async def require_schema_table(conn: AsyncConnection, table_name: str) -> None:
-    """核对版本号所代表的实际表已经存在。"""
-    exists = await conn.scalar(text("SELECT to_regclass(:table_name) IS NOT NULL"), {"table_name": table_name})
-    if not exists:
-        raise RuntimeError(f"Database schema initialization is incomplete or incompatible: {table_name} is missing")
+async def require_current_layout(conn: AsyncConnection) -> None:
+    """核对启动必需的表和列。迁移须传入执行 DDL 的连接，才能检查尚未提交的结构。"""
+    required = {
+        "workspace_recent_files": set(),
+        "workspace_usage": set(),
+        "agent_run_dispatches": {"run_id", "attempt", "next_check_at", "last_error_type"},
+        "knowledge_bases": {"graph_status"},
+        "knowledge_files": {"image_attempt"},
+        "knowledge_projection_outbox": {"retired_parse"},
+    }
+    rows = await conn.execute(
+        text("""
+            SELECT table_name, column_name FROM information_schema.columns
+            WHERE table_schema=current_schema() AND table_name=ANY(:tables)
+        """),
+        {"tables": list(required)},
+    )
+    columns: dict[str, set[str]] = {}
+    for table, column in rows:
+        columns.setdefault(table, set()).add(column)
+    for table, fields in required.items():
+        if table not in columns or fields - columns[table]:
+            raise RuntimeError(f"Database schema initialization is incomplete or incompatible: {table} is missing or incomplete")

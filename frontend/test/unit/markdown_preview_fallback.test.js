@@ -45,6 +45,30 @@ test('来源范围仅包含正文、图片、表格行，紧凑列表不扩大�
   assert.doesNotMatch(renderer.render(content), /data-reference-/)
 })
 
+test('宽表可用键盘聚焦，保留数字对齐、链接地址和原文行号', () => {
+  const url = 'https://example.org/search?state=open&limit=20'
+  const content = `| 编号 | 查询 | 结果 |
+| ---: | --- | --- |
+| 1273 | [查看](${url}) | 这是需要换行展示的较长查询结果 |`
+  const html = createMarkdownRenderer().render(content, { sourceLines: true })
+  assert.match(html, /tabindex="0"/)
+  assert.match(html, /text-align:right[^>]*>1273/)
+  assert.ok(html.includes(`href="${url.replace('&', '&amp;')}"`))
+  assert.match(html, /data-reference-start="3" data-reference-end="3"/)
+})
+
+test('长备注比普通说明获得更多列宽，重复长文不会无限加宽', () => {
+  const renderer = createMarkdownRenderer()
+  const measure = (note) => {
+    const html = renderer.render(`| 编号 | 备注 | 状态 |\n| --- | :---: | --- |\n| 1 | ${note} | 已完成 |`)
+    assert.match(html, /text-align:center[^>]*>设备/)
+    return Number(html.match(/--markdown-text-width:([\d.]+)em/)?.[1])
+  }
+  const note = '设备已到货并完成清点，数量与合同一致。'
+  assert.ok(measure(note.repeat(4)) > measure(note))
+  assert.equal(measure(note.repeat(10)), measure(note.repeat(100)))
+})
+
 test('任务列表生成的 checkbox 不排除文字，源 Markdown 内的 HTML 仍排除', () => {
   const renderer = createMarkdownRenderer({ themeName: 'github-light', highlighter: null })
   const html = renderer.render('- [x] 文字结论\n- [ ] 后续结论\n- <span>HTML</span>', { sourceLines: true })

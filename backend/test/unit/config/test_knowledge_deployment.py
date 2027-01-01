@@ -120,6 +120,7 @@ async def main():
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         statuses = {path: (await client.get(path)).status_code for path in (
             "/api/mcp", "/api/knowledge/knowledge-bases", "/api/graph/list",
+            "/api/workspace/knowledge/tree", "/api/workspace/knowledge/file", "/api/workspace/knowledge/download",
             "/api/evaluation/knowledge-bases/example/datasets", "/api/v1/knowledge/tools/list_kbs"
         )}
         discovery = (await client.get("/api/system/discovery")).json()
@@ -141,4 +142,5 @@ asyncio.run(main())
     assert evidence["health"] == "ok"
     assert evidence["mcp_mounted"] is False
     assert not any("knowledge_projections" in name for name in evidence["cron_names"])
-    assert not any(path.startswith(("/api/knowledge", "/api/graph", "/api/evaluation", "/api/v1/knowledge")) for path in evidence["paths"])
+    disabled = ("/api/knowledge", "/api/graph", "/api/evaluation", "/api/v1/knowledge", "/api/workspace/knowledge")
+    assert not any(path.startswith(disabled) for path in evidence["paths"])

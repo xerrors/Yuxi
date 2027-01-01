@@ -4,14 +4,14 @@
       <div class="graph-wrapper">
         <GraphCanvas
           ref="graphRef"
-          :graph-data="graph.graphData"
-          @node-click="handleGraphNodeClick"
-          @edge-click="handleGraphEdgeClick"
-          @canvas-click="graph.handleCanvasClick"
+          :graph-data="graphData"
+          @node-click="showDetail('node', $event)"
+          @edge-click="showDetail('edge', $event)"
+          @canvas-click="closeDetail"
         >
           <template #top>
             <div class="compact-actions">
-              <div class="actions-left">
+              <div v-if="!isGraphStale" class="actions-left">
                 <a-button
                   class="action-btn search-action-btn"
                   @click="onSearch"
@@ -19,9 +19,9 @@
                   aria-label="搜索"
                 >
                   <component
-                    :is="graph.fetching ? Loader2 : Search"
+                    :is="graphFetching ? Loader2 : Search"
                     :size="16"
-                    :class="{ spin: graph.fetching }"
+                    :class="{ spin: graphFetching }"
                   />
                 </a-button>
                 <a-input
@@ -56,16 +56,6 @@
                 </a-button>
               </div>
               <a-button
-                v-if="fileId && !readonly && filePendingChunks > 0"
-                class="lucide-icon-btn file-build-action"
-                :disabled="!graphBuildStatus || graphBuildStatusError || isBuildActive || awaitingBuildStatus"
-                :loading="graphBuildSubmitting"
-                @click="graphBuildStatus?.locked ? startGraphBuild(fileId) : openGraphConfig()"
-              >
-                <Database :size="16" />
-                {{ isBuildActive ? '知识库图谱构建中' : awaitingBuildStatus ? '正在确认构建状态' : graphBuildStatus && !graphBuildStatus.locked ? '配置抽取器' : '构建此文件图谱' }}
-              </a-button>
-              <a-button
                 v-if="!readonly && graphBuildStatusError"
                 class="lucide-icon-btn build-status-retry"
                 :loading="graphBuildLoading"
@@ -73,14 +63,6 @@
               >
                 <RefreshCw :size="16" />
                 图谱构建状态加载失败，重试
-              </a-button>
-              <a-button
-                v-if="fileId && !readonly && fileStatusError"
-                class="lucide-icon-btn file-status-retry"
-                @click="loadFileBuildStatus"
-              >
-                <RefreshCw :size="16" />
-                文件构建状态加载失败，重试
               </a-button>
               <div v-if="!readonly" class="actions-right">
                 <a-button
@@ -105,7 +87,32 @@
           </template>
         </GraphCanvas>
         <ResourceEmptyState
-          v-if="graphError && !graph.fetching"
+          v-if="isGraphStale"
+          class="graph-empty-state"
+          :title="isBuildActive ? '图谱处理中' : '图谱已暂停'"
+          :description="pausedDescription"
+          :icon="Network"
+          full-height
+        >
+          <template v-if="!isBuildActive" #actions>
+            <a-button
+              v-if="!readonly && !graphBuildStatusError"
+              type="primary"
+              class="lucide-icon-btn"
+              :loading="graphBuildSubmitting"
+              @click="graphBuildStatus?.locked ? submitGraphJob('build') : openGraphConfig()"
+            >
+              <Database :size="16" />
+              {{ graphBuildStatus?.locked ? '重建全库图谱' : '配置抽取器' }}
+            </a-button>
+            <a-button v-else class="lucide-icon-btn" :loading="graphBuildLoading" @click="loadGraphBuildStatus">
+              <RefreshCw :size="16" />
+              刷新状态
+            </a-button>
+          </template>
+        </ResourceEmptyState>
+        <ResourceEmptyState
+          v-else-if="graphError && !graphFetching"
           class="graph-empty-state"
           title="加载图谱失败"
           description="请检查网络或稍后重试。"
@@ -123,15 +130,11 @@
           v-else-if="showGraphConfigEmpty"
           class="graph-empty-state"
           title="暂无知识图谱"
-          :description="
-            readonly
-              ? '图谱尚未构建，请等待知识库管理员配置抽取器并索引后查看。'
-              : '请先配置抽取器，再构建全库图谱以生成实体与关系。'
-          "
+          description="请先配置抽取器，再构建全库图谱以生成实体与关系。"
           :icon="Network"
           full-height
         >
-          <template v-if="!readonly" #actions>
+          <template #actions>
             <a-button type="primary" class="lucide-icon-btn" @click="openGraphConfig">
               <Settings :size="16" />
               配置抽取器
@@ -156,13 +159,13 @@
               type="primary"
               class="lucide-icon-btn"
               :loading="graphBuildSubmitting"
-              @click="startGraphBuild()"
+              @click="submitGraphJob('build')"
             >
               <Database :size="16" />
               构建全库图谱
             </a-button>
             <a-button v-else class="lucide-icon-btn" @click="loadGraph">
-              <RefreshCw :size="16" :class="{ spin: graph.fetching }" />
+              <RefreshCw :size="16" :class="{ spin: graphFetching }" />
               刷新图谱
             </a-button>
           </template>
@@ -170,10 +173,10 @@
 
         <!-- 详情浮动卡片 -->
         <GraphDetailPanel
-          :visible="graph.showDetailDrawer"
-          :item="graph.selectedItem"
-          :type="graph.selectedItemType"
-          @close="graph.handleCanvasClick"
+          :visible="Boolean(selection)"
+          :item="selection?.item"
+          :type="selection?.type"
+          @close="closeDetail"
         />
 
         <!-- 设置浮动面板 -->
@@ -207,8 +210,8 @@
                   <a-switch v-model:checked="subgraphParams.excludeChunk" />
                 </div>
                 <div class="settings-actions">
-                  <a-button @click="loadGraph" :disabled="graph.fetching">
-                    <RefreshCw :size="14" :class="{ spin: graph.fetching }" />
+                  <a-button @click="loadGraph" :disabled="graphFetching">
+                    <RefreshCw :size="14" :class="{ spin: graphFetching }" />
                     刷新
                   </a-button>
                   <a-button type="primary" @click="applySettings">应用</a-button>
@@ -306,22 +309,23 @@
                   构建中 {{ graphBuildStatus?.build_job_progress ?? 0 }}%
                 </a-button>
                 <a-button
-                  v-else-if="isBuildFailed"
+                  v-else-if="vectorFailedCount && !isGraphStale"
                   type="primary"
                   block
-                  :disabled="!graphBuildStatus?.pending_chunks"
-                  @click="vectorFailedCount ? retryGraphVectors() : startGraphBuild()"
+                  :loading="graphBuildSubmitting"
+                  @click="submitGraphJob('reconcile')"
                 >
-                  {{ vectorFailedCount ? '重试全库失败向量' : '重试全库索引' }}
+                  重试全库失败向量
                 </a-button>
                 <a-button
                   v-else
                   type="primary"
                   block
-                  :disabled="!graphBuildStatus?.pending_chunks"
-                  @click="startGraphBuild()"
+                  :disabled="!isGraphStale && !graphBuildStatus?.pending_chunks"
+                  :loading="graphBuildSubmitting"
+                  @click="submitGraphJob('build')"
                 >
-                  构建全库图谱
+                  {{ isGraphStale ? '重建全库图谱' : '构建全库图谱' }}
                 </a-button>
               </div>
             </div>
@@ -432,7 +436,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onUnmounted, reactive } from 'vue'
+import { ref, shallowRef, computed, watch, nextTick, onUnmounted, reactive } from 'vue'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { useBackgroundJobsStore } from '@/modules/background-jobs'
 import { useConfigStore } from '@/modules/settings'
@@ -451,10 +455,10 @@ import FileSearchModal from '@/modules/knowledge/ui/FileSearchModal.vue'
 import GraphDetailPanel from '@/modules/knowledge/ui/GraphDetailPanel.vue'
 import ResourceEmptyState from '@/shared/ui/ResourceEmptyState.vue'
 import { graphApi } from '@/apis/graph_api'
+import { resolveApiErrorMessage } from '@/apis/base'
 import { documentApi, graphBuildApi } from '@/apis/knowledge_api'
 import { Modal, message } from 'ant-design-vue'
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
-import { useGraph } from '@/modules/knowledge/model/useGraph'
 
 const MILVUS_KB_TYPE = 'milvus'
 
@@ -505,9 +509,8 @@ const graphBuildLoading = ref(false)
 const graphBuildStatusError = ref(false)
 const graphBuildSubmitting = ref(false)
 const awaitingBuildStatus = ref(false)
-const filePendingChunks = ref(null)
-const fileStatusError = ref(false)
 const showGraphConfig = ref(false)
+let resetDialog
 const showFailedChunkSamples = ref(false)
 const failedChunkSamplesLoading = ref(false)
 const failedChunkSamples = ref([])
@@ -522,8 +525,11 @@ const isBuildActive = computed(() => {
   return s === 'pending' || s === 'running'
 })
 
-const isBuildFailed = computed(() => {
-  return graphBuildStatus.value?.build_job_status === 'failed'
+const isGraphStale = computed(() => graphBuildStatus.value?.graph_status === 'stale')
+const pausedDescription = computed(() => {
+  if (isBuildActive.value) return '处理期间暂停图谱查询和图增强检索，普通检索仍可用。'
+  if (props.readonly) return '请联系管理员重建全库图谱。普通检索仍可用。'
+  return '普通检索仍可用。重建全库图谱后可恢复图增强检索。'
 })
 
 const pendingGraphChunks = computed(() => {
@@ -544,18 +550,20 @@ const isGraphIndexComplete = computed(() => {
   return (
     Boolean(graphBuildStatus.value?.locked) &&
     !isBuildActive.value &&
+    !isGraphStale.value &&
     pendingGraphChunks.value === 0
   )
 })
 
 const graphIndexDotStatus = computed(() => {
   if (isBuildActive.value) return 'active'
-  if (hasPendingGraphChunks.value) return 'pending'
+  if (hasPendingGraphChunks.value || isGraphStale.value) return 'pending'
   if (isGraphIndexComplete.value) return 'complete'
   return ''
 })
 
 const graphIndexButtonTitle = computed(() => {
+  if (isGraphStale.value) return '全库索引管理，图谱已暂停'
   if (hasPendingGraphChunks.value) return `全库索引管理，${pendingGraphChunks.value} 待索引`
   if (isGraphIndexComplete.value) return '全库索引管理，已全部索引'
   if (isBuildActive.value) return '全库索引管理，索引中'
@@ -565,25 +573,26 @@ const graphIndexButtonTitle = computed(() => {
 const toggleBuildPanel = () => {
   showBuildPanel.value = !showBuildPanel.value
   showSettings.value = false
-  if (showBuildPanel.value) graph.handleCanvasClick()
+  if (showBuildPanel.value) closeDetail()
 }
 
 const toggleSettingsPanel = () => {
   showSettings.value = !showSettings.value
   showBuildPanel.value = false
-  if (showSettings.value) graph.handleCanvasClick()
+  if (showSettings.value) closeDetail()
 }
 
-const handleGraphNodeClick = (nodeData) => {
+const selection = shallowRef(null)
+
+const showDetail = (type, item) => {
   showSettings.value = false
   showBuildPanel.value = false
-  graph.handleNodeClick(nodeData)
+  selection.value = { type, item }
 }
 
-const handleGraphEdgeClick = (edgeData) => {
-  showSettings.value = false
-  showBuildPanel.value = false
-  graph.handleEdgeClick(edgeData)
+const closeDetail = () => {
+  selection.value = null
+  graphRef.value?.clearFocus()
 }
 
 const isEditingGraphConfig = computed(() => Boolean(graphBuildStatus.value?.locked))
@@ -624,10 +633,7 @@ watch(
       startBuildStatusPoll()
     } else {
       stopBuildStatusPoll()
-      if (wasPolling && props.active && !graphSectionDisposed) {
-        loadGraph()
-        loadFileBuildStatus()
-      }
+      if (wasPolling && props.active && !graphSectionDisposed) loadGraph()
     }
   },
   { immediate: true, flush: 'sync' }
@@ -641,20 +647,27 @@ const graphConfigForm = reactive({
   model_params_text: ''
 })
 
-const graph = reactive(useGraph(graphRef))
+// 每次请求替换整张子图，详情仅属于当前结果。
+const graphData = shallowRef({ nodes: [], edges: [] })
+const graphFetching = ref(false)
+const setGraphData = (nodes, edges) => {
+  selection.value = null
+  graphData.value = { nodes: nodes || [], edges: edges || [] }
+}
 const graphLoaded = ref(false)
 
-const hasGraphNodes = computed(() => graph.graphData.nodes.length > 0)
+const hasGraphNodes = computed(() => graphData.value.nodes.length > 0)
 const showGraphConfigEmpty = computed(
-  () => !props.fileId && !props.readonly && isMilvus.value && Boolean(graphBuildStatus.value) && !graphBuildStatus.value.locked && !graphBuildLoading.value && !graphBuildStatusError.value && !graphError.value
+  () => !props.readonly && isMilvus.value && graphBuildStatus.value && !graphBuildStatus.value.locked &&
+    !graphBuildLoading.value && !graphBuildStatusError.value && !graphError.value
 )
 const showGraphDataEmpty = computed(
   () =>
     isMilvus.value &&
-    (props.readonly || Boolean(graphBuildStatus.value?.locked) || Boolean(props.fileId)) &&
+    (props.readonly || graphBuildStatus.value?.locked) &&
     !graphError.value &&
     graphLoaded.value &&
-    !graph.fetching &&
+    !graphFetching.value &&
     !hasGraphNodes.value
 )
 const graphDataEmptyTitle = computed(() =>
@@ -662,10 +675,7 @@ const graphDataEmptyTitle = computed(() =>
 )
 const graphDataEmptyDescription = computed(() => {
   if (searchInput.value.trim()) return '换个关键词或调整图谱设置后再搜索。'
-  if (props.fileId) {
-    if (!props.readonly && graphBuildStatus.value && !graphBuildStatus.value.locked) return '请先配置抽取器，再构建此文件的图谱。'
-    return '该文件没有可展示的实体与关系。'
-  }
+  if (props.fileId) return '该文件没有可展示的实体与关系。'
   if (isBuildActive.value) return '图谱索引正在运行，完成后会展示实体与关系。'
   if (hasPendingGraphChunks.value) return '当前还有待索引 Chunk，完成索引后会展示实体与关系。'
   return '当前知识库还没有可展示的实体与关系。'
@@ -675,35 +685,9 @@ let pendingLoadTimer = null
 let graphStatusRequestSeq = 0
 let graphLoadRequestSeq = 0
 let fileInfoRequestSeq = 0
-let fileStatusRequestSeq = 0
-
-/** 读取当前文件待构建分块，丢弃切换文件后的旧结果。 */
-const loadFileBuildStatus = async () => {
-  const requestSeq = ++fileStatusRequestSeq
-  const fileId = props.fileId
-  const currentKnowledgeBaseId = kbId.value
-  filePendingChunks.value = null
-  fileStatusError.value = false
-  if (!fileId || !currentKnowledgeBaseId || props.readonly || !isMilvus.value) return
-  try {
-    const status = await graphBuildApi.getFileStatus(currentKnowledgeBaseId, fileId)
-    if (requestSeq === fileStatusRequestSeq && currentKnowledgeBaseId === kbId.value && fileId === props.fileId && !graphSectionDisposed) {
-      filePendingChunks.value = status.pending_chunks
-    }
-  } catch (error) {
-    if (requestSeq === fileStatusRequestSeq && currentKnowledgeBaseId === kbId.value && fileId === props.fileId && !graphSectionDisposed) {
-      console.error('Failed to load file graph build status:', error)
-      fileStatusError.value = true
-    }
-  }
-}
-
-const getErrorDetail = (e, fallback) => {
-  return e?.response?.data?.detail || e?.response?.data?.message || e?.message || fallback
-}
 
 const loadGraphBuildStatus = async () => {
-  if (!kbId.value || !isMilvus.value || props.readonly) return
+  if (!kbId.value || !isMilvus.value) return
   const requestSeq = ++graphStatusRequestSeq
   const currentKnowledgeBaseId = kbId.value
   graphBuildLoading.value = true
@@ -774,30 +758,38 @@ const buildExtractorOptions = () => {
 }
 
 const configureGraphBuild = async () => {
+  const target = kbId.value
+  const isCurrent = store.captureKnowledgeBaseVisit()
   try {
     document.activeElement?.blur()
     await nextTick()
-    await graphBuildApi.configure(kbId.value, {
+    if (!isCurrent() || !props.active || props.readonly || !showGraphConfig.value) return
+    await graphBuildApi.configure(target, {
       extractor_type: 'llm',
       extractor_options: buildExtractorOptions()
     })
+    if (!isCurrent() || graphSectionDisposed) return
     message.success(isEditingGraphConfig.value ? '图谱抽取配置已更新' : '图谱抽取配置已保存')
     showGraphConfig.value = false
     await loadGraphBuildStatus()
   } catch (e) {
     console.error('Failed to configure graph build:', e)
-    message.error(getErrorDetail(e, '配置图谱抽取失败'))
+    message.error(resolveApiErrorMessage(e, '配置图谱抽取失败'))
   }
 }
 
-const startGraphBuild = async (fileId = null) => {
-  if (graphBuildSubmitting.value) return
+/** 文件筛选只控制查看。全库构建和向量修复共用同一份作业状态。 */
+const submitGraphJob = async (action) => {
+  const repair = action === 'reconcile'
+  if (props.readonly || graphBuildSubmitting.value || isBuildActive.value || (repair && isGraphStale.value)) return
   graphBuildSubmitting.value = true
   const registerJob = jobsStore.createJobRegistration()
   const currentKnowledgeBaseId = kbId.value
   try {
-    const data = await graphBuildApi.startIndex(currentKnowledgeBaseId, fileId)
-    message.success(data.message || '图谱构建任务已提交')
+    const data = repair
+      ? await graphBuildApi.reconcile(currentKnowledgeBaseId, 'failed')
+      : await graphBuildApi.buildLibrary(currentKnowledgeBaseId)
+    message.success(data.message || '图谱任务已提交')
     if (data.job_id) {
       registerJob({ job_id: data.job_id })
     }
@@ -806,25 +798,10 @@ const startGraphBuild = async (fileId = null) => {
       await loadGraphBuildStatus()
     }
   } catch (e) {
-    console.error('Failed to start graph build:', e)
-    message.error(getErrorDetail(e, '提交图谱构建任务失败'))
+    console.error('Failed to submit graph job:', e)
+    message.error(resolveApiErrorMessage(e, '提交图谱任务失败'))
   } finally {
     graphBuildSubmitting.value = false
-  }
-}
-
-const retryGraphVectors = async () => {
-  const registerJob = jobsStore.createJobRegistration()
-  try {
-    const data = await graphBuildApi.reconcile(kbId.value, 'failed')
-    message.success(data.message || '图谱向量索引修复任务已提交')
-    if (data.job_id) {
-      registerJob({ job_id: data.job_id })
-    }
-    await loadGraphBuildStatus()
-  } catch (e) {
-    console.error('Failed to reconcile graph vectors:', e)
-    message.error(getErrorDetail(e, '提交图谱向量索引修复任务失败'))
   }
 }
 
@@ -840,47 +817,55 @@ const openFailedChunkSamples = async () => {
     activeFailedChunkKey.value = failedChunkSamples.value[0]?.chunk_id || ''
   } catch (e) {
     console.error('Failed to load graph extraction failed chunks:', e)
-    message.error(getErrorDetail(e, '加载抽取失败 Chunk 失败'))
+    message.error(resolveApiErrorMessage(e, '加载抽取失败 Chunk 失败'))
   } finally {
     failedChunkSamplesLoading.value = false
   }
 }
 
-const confirmResetGraph = () => {
-  Modal.confirm({
-    title: '清空并重建图谱',
-    content: '将删除该知识库在 Neo4j 中的图谱，重置 Chunk 图谱状态，并清空抽取结果与配置。',
-    okText: '确认重置',
-    cancelText: '取消',
-    onOk: resetGraphBuild
-  })
+const closeGraphConfig = () => {
+  resetDialog?.destroy()
+  resetDialog = null
+  showGraphConfig.value = false
 }
 
-const resetGraphBuild = async () => {
-  try {
-    await graphBuildApi.reset(kbId.value, {
-      clear_extraction_result: true,
-      clear_config: true
-    })
-    message.success('图谱构建状态已重置')
-    showGraphConfig.value = false
-    graphLoaded.value = false
-    graph.clearGraph()
-    await loadGraphBuildStatus()
-  } catch (e) {
-    console.error('Failed to reset graph build:', e)
-    message.error(getErrorDetail(e, '重置图谱构建状态失败'))
-  }
+watch([kbId, () => props.active, () => props.readonly], closeGraphConfig)
+
+const confirmResetGraph = () => {
+  const target = kbId.value
+  const isCurrent = store.captureKnowledgeBaseVisit()
+  const dialog = Modal.confirm({
+    title: '重置全库图谱',
+    content: '将清空全库图谱、图向量、抽取结果和配置。再次使用前，需要配置抽取器并构建图谱。',
+    okText: '确认重置',
+    okType: 'danger',
+    cancelText: '取消',
+    async onOk() {
+      if (dialog !== resetDialog || !isCurrent() || !props.active || props.readonly) return
+      try {
+        await graphBuildApi.reset(target, { clear_extraction_result: true, clear_config: true })
+        if (dialog !== resetDialog || !isCurrent()) return
+        message.success('图谱构建状态已重置')
+        showGraphConfig.value = false
+        graphLoaded.value = false
+        setGraphData()
+        await loadGraphBuildStatus()
+      } catch (e) {
+        message.error(resolveApiErrorMessage(e, '重置图谱构建状态失败'))
+      }
+    }
+  })
+  resetDialog = dialog
 }
 
 const loadGraph = async () => {
-  if (!kbId.value || !isMilvus.value) return
+  if (!kbId.value || !isMilvus.value || isGraphStale.value) return
 
   const requestSeq = ++graphLoadRequestSeq
   const currentKnowledgeBaseId = kbId.value
   const currentFileId = props.fileId
   graphError.value = false
-  graph.fetching = true
+  graphFetching.value = true
   if (!hasGraphNodes.value) {
     graphLoaded.value = false
   }
@@ -900,17 +885,21 @@ const loadGraph = async () => {
       currentFileId === props.fileId
     ) {
       if (!res.success || !res.data) throw new Error('加载图谱失败')
-      graph.updateGraphData(res.data.nodes, res.data.edges)
+      setGraphData(res.data.nodes, res.data.edges)
     }
   } catch (e) {
     if (requestSeq === graphLoadRequestSeq && currentKnowledgeBaseId === kbId.value && currentFileId === props.fileId) {
-      console.error('Failed to load graph:', e)
-      graph.clearGraph()
-      graphError.value = true
+      setGraphData()
+      if (e.status === 409) {
+        await loadGraphBuildStatus()
+      } else {
+        console.error('Failed to load graph:', e)
+        graphError.value = true
+      }
     }
   } finally {
     if (requestSeq === graphLoadRequestSeq && currentKnowledgeBaseId === kbId.value && currentFileId === props.fileId) {
-      graph.fetching = false
+      graphFetching.value = false
       graphLoaded.value = true
     }
   }
@@ -954,17 +943,28 @@ const scheduleGraphLoad = (delay = 200) => {
   }, delay)
 }
 
+watch(isGraphStale, (stale) => {
+  if (stale) {
+    // 旧查询可能晚于暂停通知返回，详情和画布必须一起清空。
+    graphLoadRequestSeq++
+    graphFetching.value = false
+    showSettings.value = false
+    setGraphData()
+  } else if (!graphFetching.value) {
+    scheduleGraphLoad(0)
+  }
+})
+
 watch(
   [() => props.fileId, kbId],
   async ([fileId, currentKnowledgeBaseId], previous) => {
     graphLoadRequestSeq++
-    graph.fetching = false
+    graphFetching.value = false
     graphLoaded.value = false
     graphError.value = false
-    graph.clearGraph()
+    setGraphData()
     const requestSeq = ++fileInfoRequestSeq
     scheduleGraphLoad(0)
-    loadFileBuildStatus()
     if (previous && previous[1] !== currentKnowledgeBaseId) selectedFile.value = null
     if (!fileId) {
       selectedFile.value = null
@@ -972,7 +972,7 @@ watch(
       selectedFile.value = null
       try {
         const response = await documentApi.getDocumentBasicInfo(currentKnowledgeBaseId, fileId)
-        if (requestSeq === fileInfoRequestSeq) selectedFile.value = response?.meta || response
+        if (requestSeq === fileInfoRequestSeq) selectedFile.value = response.meta
       } catch {
         // 文件名不可用时仍保留文件范围，图谱请求负责报告错误。
       }
@@ -985,15 +985,11 @@ watch(
   () => props.active,
   (active) => {
     if (active) {
-      if (isMilvus.value) {
-        loadGraphBuildStatus()
-        loadFileBuildStatus()
-      }
+      if (isMilvus.value) loadGraphBuildStatus()
       scheduleGraphLoad()
     } else {
       awaitingBuildStatus.value = false
       graphStatusRequestSeq++
-      fileStatusRequestSeq++
       graphStatusInFlight = null
       graphBuildLoading.value = false
     }
@@ -1008,7 +1004,7 @@ watch(kbId, () => {
   graphBuildLoading.value = false
   graphLoadRequestSeq += 1
   graphLoaded.value = false
-  graph.clearGraph()
+  setGraphData()
   graphBuildStatus.value = null
   graphBuildStatusError.value = false
   showFailedChunkSamples.value = false
@@ -1026,20 +1022,20 @@ watch(isMilvus, (supported) => {
     graphStatusInFlight = null
     graphBuildLoading.value = false
     graphLoadRequestSeq++
-    graph.fetching = false
+    graphFetching.value = false
     graphLoaded.value = false
-    graph.clearGraph()
+    setGraphData()
     graphBuildStatus.value = null
     graphBuildStatusError.value = false
     return
   }
   loadGraphBuildStatus()
-  loadFileBuildStatus()
   scheduleGraphLoad(200)
 })
 
 onUnmounted(() => {
   graphSectionDisposed = true
+  closeGraphConfig()
   graphStatusRequestSeq++
   awaitingBuildStatus.value = false
   if (pendingLoadTimer) {
@@ -1048,7 +1044,6 @@ onUnmounted(() => {
   }
   graphLoadRequestSeq++
   fileInfoRequestSeq++
-  fileStatusRequestSeq++
   stopBuildStatusPoll()
 })
 </script>
@@ -1101,14 +1096,9 @@ onUnmounted(() => {
   gap: 6px;
   pointer-events: none; /* Let clicks pass through empty areas */
 
-  .file-build-action {
-    pointer-events: auto;
-  }
-
   .actions-left,
   .actions-right,
   .file-filter,
-  .file-status-retry,
   .build-status-retry {
     pointer-events: auto; /* Re-enable clicks for buttons/inputs */
     display: flex;

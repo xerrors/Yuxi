@@ -3,14 +3,19 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from yuxi.workers.background_job_context import BackgroundJobContext
 
 JobHandler = Callable[["BackgroundJobContext"], Awaitable[object]]
-JobSuccessHandler = Callable[[object, object, object], Awaitable[None]]
 JobFailureHandler = Callable[[object, object, str], Awaitable[None]]
+
+
+class JobSuccessHandler(Protocol):
+    """成功钩子接收执行结果。返回公开摘要时保存该摘要，返回 None 时保存原结果。"""
+
+    async def __call__(self, session, job, /, *, result: object) -> dict | None: ...
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,7 @@ JOB_DEFINITIONS = {
             "knowledge_graph_index",
             "yuxi.modules.knowledge.services.background_jobs",
             "run_knowledge_graph",
+            success_function="finish_knowledge_graph",
             requires_knowledge=True,
         ),
         JobDefinition(

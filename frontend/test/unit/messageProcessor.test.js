@@ -3,8 +3,6 @@ import test from 'node:test'
 
 import { MessageProcessor } from '../../src/modules/session/model/messageProcessor.js'
 
-const knowledgeBases = [{ name: '财税库' }, { name: 'DifyKB' }, { name: 'LightGraphKB' }]
-
 test('流式与历史只消费统一展示字段，不解释供应商元数据', () => {
   for (const message of [
     { content: 'OK', reasoning_content: '先检查。' },
@@ -96,83 +94,51 @@ test('交付物忽略历史图片类型，保序去重，失败与待执行调�
   ])
 })
 
-test('知识库来源与历史消息保持独立的归一化语义', () => {
-  const group = {
-    messages: [
-      {
-        type: 'ai',
-        tool_calls: [
-          {
-            name: '财税库',
-            tool_call_result: {
-              content: JSON.stringify([
-                {
-                  content: 'A',
-                  score: 0.9,
-                  metadata: { source: 'doc-a', chunk_id: 'c1', file_id: 'f1', chunk_index: 1 }
-                },
-                {
-                  content: 'A',
-                  score: 0.8,
-                  metadata: { source: 'doc-a', chunk_id: 'c1', file_id: 'f1', chunk_index: 1 }
-                }
-              ])
-            }
-          },
-          {
-            name: 'LightGraphKB',
-            tool_call_result: {
-              content: JSON.stringify({
-                data: {
-                  chunks: [
-                    {
-                      content: 'B',
-                      score: 0.4,
-                      metadata: { source: 'doc-b', chunk_id: 'c2', file_id: 'f2', chunk_index: 2 }
-                    }
-                  ]
-                }
-              })
-            }
-          },
-          {
-            name: 'not_kb_tool',
-            tool_call_result: {
-              content: JSON.stringify([{ content: 'X', score: 0.99, metadata: { chunk_id: 'cx' } }])
-            }
-          },
-          {
-            name: 'DifyKB',
-            tool_call_result: { content: 'not-json' }
-          }
-        ]
-      }
-    ]
+test('旧消息按当前可见库名筛选摘录，网页按网址去重，两类来源各按分数排序', () => {
+  const chunkA = {
+    content: 'A',
+    score: 0.9,
+    metadata: { source: 'doc-a', chunk_id: 'c1', file_id: 'f1', chunk_index: 1 }
   }
-
-  const chunks = MessageProcessor.extractKnowledgeChunksFromMessageGroup(group, knowledgeBases)
-
-  assert.equal(chunks.some((chunk) => chunk.content === 'A' && chunk.kb_name === '财税库'), true)
-  assert.equal(
-    chunks.some((chunk) => chunk.content === 'B' && chunk.kb_name === 'LightGraphKB'),
-    true
+  const chunkB = {
+    content: 'B',
+    score: 0.4,
+    metadata: { source: 'doc-b', chunk_id: 'c2', file_id: 'f2', chunk_index: 2 }
+  }
+  const result = (name, content) => ({ name, tool_call_result: { content } })
+  const toolCalls = [
+    result('LightGraphKB', JSON.stringify({ data: { chunks: [chunkB] } })),
+    result('财税库', JSON.stringify([chunkA, { ...chunkA, score: 0.8 }])),
+    result('not_kb_tool', JSON.stringify([{ content: 'X', score: 0.99, metadata: { chunk_id: 'cx' } }])),
+    result('DifyKB', 'not-json'),
+    result('Tavily_Search', {
+      results: [
+        { title: '首次', url: 'https://example.org/1' },
+        { title: '高分', url: 'https://example.org/2', score: 0.9 },
+        { title: '重复', url: 'https://example.org/1', score: 1 }
+      ]
+    })
+  ]
+  const group = { messages: [{ type: 'ai', tool_calls: toolCalls }] }
+  const { knowledgeChunks: chunks, webSources } = MessageProcessor.extractSourcesFromMessageGroup(
+    group, new Set(['财税库', 'DifyKB', 'LightGraphKB'])
   )
-  assert.equal(chunks.some((chunk) => chunk.content === 'X'), false)
-  assert.equal(chunks.some((chunk) => chunk.kb_name === 'DifyKB'), false)
-  assert.equal(chunks.filter((chunk) => chunk.metadata?.chunk_id === 'c1').length, 1)
+  assert.deepEqual(webSources.map((item) => item.title), ['高分', '首次'])
+  assert.equal(MessageProcessor.extractSourcesFromMessageGroup(group).knowledgeChunks.length, 0)
 
-  const idxA = chunks.findIndex((chunk) => chunk.content === 'A')
-  const idxB = chunks.findIndex((chunk) => chunk.content === 'B')
-  assert.equal(idxA < idxB, true)
+  assert.deepEqual(
+    chunks.map((chunk) => [chunk.kb_name, chunk.content, chunk.metadata.chunk_id, chunk.score]),
+    [
+      ['财税库', 'A', 'c1', 0.9],
+      ['LightGraphKB', 'B', 'c2', 0.4]
+    ]
+  )
+})
 
+test('排队输入各自成组，历史回答保留原始正文', () => {
   const runGroups = MessageProcessor.convertServerHistoryToMessages([
     { type: 'human', content: '排队输入一' },
     { type: 'human', content: '排队输入二' },
-    {
-      type: 'human',
-      content: '{"language":"python"}',
-      extra_metadata: { source: 'ask_user_question_resume' }
-    },
     { type: 'ai', content: '这是 Python 版本', run_id: 'run-1' }
   ])
 
@@ -192,7 +158,6 @@ test('知识库来源与历史消息保持独立的归一化语义', () => {
     { content: '<think>推理过程</think>最终答案', reasoningContent: '' }
   )
 })
-
 
 test('History 按 Run ID 分组，保留零消息 Run、续写和无关联旧消息', () => {
   const runs = [

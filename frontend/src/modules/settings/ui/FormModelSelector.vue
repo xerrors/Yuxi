@@ -1,8 +1,8 @@
 <template>
   <ModelSelectorComponent
     :model_spec="value"
-    model-type="embedding"
-    :placeholder="placeholder"
+    :model-type="modelType"
+    :placeholder="placeholder ?? placeholders[modelType]"
     :size="size === 'default' ? 'small' : size"
     :disabled="disabled"
     @select-model="handleSelect"
@@ -12,9 +12,12 @@
 <script setup>
 import ModelSelectorComponent from '@/modules/agents/ui/ModelSelectorComponent.vue'
 
+const placeholders = { embedding: '请选择嵌入模型', rerank: '请选择重排序模型' }
+
 defineProps({
+  modelType: { type: String, required: true },
   value: { type: String, default: '' },
-  placeholder: { type: String, default: '请选择嵌入模型' },
+  placeholder: String,
   size: { type: String, default: 'small' },
   disabled: { type: Boolean, default: false }
 })

@@ -6,17 +6,15 @@ Thread 标识执行线程，沿用 checkpoint、队列和事件订阅身份。
 
 from __future__ import annotations
 
-import uuid
 from copy import deepcopy
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES
-from yuxi.modules.agents.receipts import control_intent_hash, require_idempotency_key, require_receipt_replay
+from yuxi.modules.agents.receipts import ReceiptIntent, accepted_input, control_intent_hash, require_idempotency_key
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
-from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepository
 from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
@@ -111,12 +109,12 @@ async def search_threads(
 
 async def mark_thread_viewed(*, db: AsyncSession, scope: ActorScope, thread_id: str) -> None:
     """仅将当前作用域最新的终态顶层 Run 标为已查看。"""
-    await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
+    agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
     run_map = await AgentRunRepository(db).get_latest_top_level_runs_for_threads(scope.uid, [thread_id])
     run_id, run_status = run_map.get(thread_id, (None, None))
-    if run_id and run_status in AGENT_RUN_TERMINAL_STATUSES:
-        if await SessionRepository(db).mark_thread_viewed(thread_id, run_id):
-            await db.commit()
+    if run_id and run_status in AGENT_RUN_TERMINAL_STATUSES and agent_session.last_viewed_run_id != run_id:
+        agent_session.last_viewed_run_id = run_id
+        await db.commit()
 
 
 async def update_thread(
@@ -222,18 +220,15 @@ async def continue_queue(*, db: AsyncSession, scope: ActorScope, thread_id: str,
     """显式解除失败或取消后的暂停，并在同一事务领取优先队头。"""
     require_idempotency_key(idempotency_key)
     event_type = "yuxi.session.input.continue"
-    intent_hash = control_intent_hash(event_type)
-    receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    intent = ReceiptIntent(idempotency_key, event_type, control_intent_hash(event_type))
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return control_accepted(existing)
+        return accepted_input(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return control_accepted(existing)
+        return accepted_input(existing)
     if not agent_session.queue_paused:
         raise StateConflictError("队列未暂停")
     if await AgentTurnRepository(db).lock_active_for_thread(thread_id=thread_id, uid=scope.uid, app_id=scope.app_id):
@@ -243,39 +238,26 @@ async def continue_queue(*, db: AsyncSession, scope: ActorScope, thread_id: str,
     agent_session.queue_paused = False
     run_id = await claim_next_input(db=db, agent_session=agent_session)
     run = await AgentRunRepository(db).get_run(run_id) if run_id else None
-    receipt = await receipt_repo.create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        event_type=event_type,
-        intent_hash=intent_hash,
-        turn_id=run.turn_id if run else None,
-        run_id=run_id,
-    )
+    receipt = await intent.record(db, scope, thread_id, turn_id=run.turn_id if run else None, run_id=run_id)
     await db.commit()
     if run_id:
         await deliver(run_id)
-    return control_accepted(receipt)
+    return accepted_input(receipt)
 
 
 async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, input_id: str, idempotency_key: str) -> dict:
     """取消未领取的 Input，不伪造尚未存在的 Turn。"""
     require_idempotency_key(idempotency_key)
     event_type = "yuxi.session.input.cancel_input"
-    intent_hash = control_intent_hash(event_type, input_id)
-    receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    intent = ReceiptIntent(idempotency_key, event_type, control_intent_hash(event_type, input_id))
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return control_accepted(existing)
+        return accepted_input(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return control_accepted(existing)
+        return accepted_input(existing)
     input_repo = AgentInputRepository(db)
     input_item = await input_repo.get_for_scope(input_id=input_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id, for_update=True)
     if input_item is None:
@@ -286,40 +268,24 @@ async def cancel_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, i
     dispatcher = await input_repo.dispatching_turn_id(input_id) if input_item.source == "cooperation" else None
     if agent_session.queue_paused:
         await pause_pending_queue(db, agent_session)
-    receipt = await receipt_repo.create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        event_type=event_type,
-        intent_hash=intent_hash,
-        input_id=input_id,
-    )
+    receipt = await intent.record(db, scope, thread_id, input_id=input_id)
     await db.commit()
     if dispatcher:
         from yuxi.modules.agents.services.cooperation import try_recover_cooperation_wait
 
         await try_recover_cooperation_wait(dispatcher)
-    return control_accepted(receipt)
+    return accepted_input(receipt)
 
 
 async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, input_id: str, idempotency_key: str) -> dict:
     """在 Session 锁内提升未消费输入，暂停状态保持不变。"""
     require_idempotency_key(idempotency_key)
     event_type = "yuxi.session.input.promote"
-    intent_hash = control_intent_hash(event_type, input_id)
+    intent = ReceiptIntent(idempotency_key, event_type, control_intent_hash(event_type, input_id))
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
-    receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        idempotency_key=idempotency_key,
-    )
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, event_type, intent_hash)
-        return control_accepted(existing)
+        return accepted_input(existing)
     item = await AgentInputRepository(db).get_for_scope(
         input_id=input_id,
         thread_id=thread_id,
@@ -339,31 +305,10 @@ async def promote_input(*, db: AsyncSession, scope: ActorScope, thread_id: str, 
         raise StateConflictError("附件尚未就绪")
     changed = item.kind != "steer"
     item.kind = "steer"
-    receipt = await receipt_repo.create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=thread_id,
-        event_type=event_type,
-        intent_hash=intent_hash,
-        input_id=input_id,
-    )
+    receipt = await intent.record(db, scope, thread_id, input_id=input_id)
     await db.commit()
     if changed:
         from yuxi.modules.agents.services.scheduler import dispatch_next_input
 
         await dispatch_next_input(uid=scope.uid, agent_slug=agent_session.agent_id, thread_id=thread_id)
-    return control_accepted(receipt)
-
-
-def control_accepted(receipt) -> dict:
-    """返回控制事件首次固定的目标事实。"""
-    return {
-        "event_id": receipt.id,
-        "thread_id": receipt.thread_id,
-        "input_id": receipt.input_id,
-        "turn_id": receipt.turn_id,
-        "run_id": receipt.run_id,
-        "status": "accepted",
-    }
+    return accepted_input(receipt)

@@ -316,6 +316,23 @@ async def test_skill_runtime_skips_locked_invisible_row(authorized_context):
         assert rows == []
 
 
+async def _commit_while_skill_locked(owner, writer, operation):
+    """等 PostgreSQL 确认操作被当前连接阻塞，再提交权限变化。"""
+    pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+    pending = asyncio.create_task(operation())
+    try:
+        async with asyncio.timeout(5):
+            while not await owner.scalar(text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}):
+                assert not pending.done()
+                await asyncio.sleep(0.01)
+        await owner.commit()
+        return await asyncio.wait_for(pending, timeout=3)
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
 async def test_skill_runtime_rechecks_revocation_after_waiting_for_lock(authorized_context):
     """初始可见的候选在等待行锁期间被撤权，锁后必须拒绝。"""
     from yuxi.modules.extensions.skills.access import lock_accessible_shared_skills_for_runtime
@@ -326,16 +343,72 @@ async def test_skill_runtime_rechecks_revocation_after_waiting_for_lock(authoriz
         skill.share_config = {"version": 2, "read_scope": None, "manage_scope": None}
         await editor.flush()
         reader = await runtime.scalar(select(User).where(User.uid == "caller"))
-        pending = asyncio.create_task(lock_accessible_shared_skills_for_runtime(runtime, reader, ["live-skill"]))
-        try:
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(pending), timeout=0.2)
-            await editor.commit()
-            assert await asyncio.wait_for(pending, timeout=3) == []
-        finally:
-            if not pending.done():
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+
+        async def read_skill():
+            return await lock_accessible_shared_skills_for_runtime(runtime, reader, ["live-skill"])
+
+        assert await _commit_while_skill_locked(editor, runtime, read_skill) == []
+
+
+@pytest.mark.parametrize(
+    ("operation", "revocation"),
+    [("share", "grant"), ("disable", "grant"), ("disable", "account"), ("delete", "account"), ("read", "account"), ("edit", "account")],
+)
+async def test_skill_management_rechecks_permissions_after_lock(authorized_context, operation, revocation):
+    """等待技能锁期间撤回授权或注销账号，已加载的旧记录不能再放行。"""
+    from yuxi.modules.extensions.skills.access import get_manageable_skill_or_raise, lock_management_readable_skill
+    from yuxi.modules.extensions.skills.shared import delete_skill, update_skill_enabled, update_skill_share_config
+
+    async with authorized_context.sessions() as owner, authorized_context.sessions() as editor:
+        manager = await owner.scalar(select(User).where(User.uid == "caller"))
+        manager.role = "admin"
+        skill = await owner.scalar(select(Skill).where(Skill.slug == "live-skill"))
+        skill.share_config = {**SHARED, "manage_scope": {"access_level": "user", "user_uids": ["caller"]}}
+        await owner.commit()
+
+        operator = await editor.get(User, manager.id)
+        cached = await editor.get(Skill, skill.id)
+        assert cached.share_config["manage_scope"]["user_uids"] == ["caller"]
+        await owner.scalar(select(Skill.id).where(Skill.id == skill.id).with_for_update())
+        if revocation == "account":
+            manager.is_deleted = 1
+        else:
+            skill.share_config = SHARED
+        expected = skill.share_config
+        await owner.flush()
+
+        async def use_skill():
+            if operation == "read":
+                return await lock_management_readable_skill(editor, operator, cached.slug)
+            if operation == "edit":
+                return await get_manageable_skill_or_raise(editor, operator, cached.slug)
+            if operation == "delete":
+                return await delete_skill(editor, slug=cached.slug, operator_uid=operator.uid)
+            if operation == "share":
+                return await update_skill_share_config(
+                    editor, slug=cached.slug, operator=operator, share_config={"version": 2, "read_scope": None}
+                )
+            return await update_skill_enabled(editor, slug=cached.slug, operator=operator, enabled=False)
+
+        with pytest.raises(ValueError, match="无权"):
+            await _commit_while_skill_locked(owner, editor, use_skill)
+        await editor.rollback()
+        await owner.refresh(skill)
+        assert skill.share_config == expected and skill.enabled
+
+
+async def test_skill_batch_delete_rechecks_actor_after_rollback(authorized_context):
+    """第一项不存在触发回滚，后一项仍能按有效身份删除。"""
+    from yuxi.modules.extensions.skills.shared import delete_skills_batch
+
+    async with authorized_context.sessions() as db:
+        operator = await db.scalar(select(User).where(User.uid == "owner"))
+        operator.role = "admin"
+        await db.commit()
+        result = await delete_skills_batch(db, slugs=["missing", "live-skill"], operator=operator)
+        assert [row["success"] for row in result] == [False, True]
+        assert "不存在" in result[0]["error"]
+        assert not await db.scalar(select(Skill.id).where(Skill.slug == "live-skill"))
 
 
 async def test_skill_prompt_is_built_after_current_request_authorization(authorized_context):

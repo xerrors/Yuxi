@@ -42,7 +42,7 @@ cd Yuxi
 docker compose --profile container up --build -d
 ```
 
-The commands above use the stable release. On the current development branch, set `SANDBOX_BACKEND` in `.env` and run `docker compose up -d`.
+The commands above use the stable release. The development branch requires Python 3.9 or later on the host for initialization. The script creates `.env` or validates an existing file without changing it. Follow the [quick start](docs/intro/quick-start.md) to select `SANDBOX_BACKEND` and run `docker compose up -d`.
 
 In Windows PowerShell, use `.\scripts\init.ps1` in place of `./scripts/init.sh`.
 

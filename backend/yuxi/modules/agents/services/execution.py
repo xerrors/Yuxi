@@ -15,6 +15,7 @@ from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.input_messages import AgentRunInputMessage
 from yuxi.modules.agents.models.definitions import Agent
+from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.attachments import AttachmentRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
@@ -71,35 +72,6 @@ def _with_attachment_context(message: HumanMessage, attachments: list[dict]) -> 
     return message.model_copy(update={"content": content})
 
 
-def _build_langfuse_run_context(
-    *,
-    current_user,
-    thread_id: str,
-    agent_id: str,
-    turn_id: str,
-    run_id: str,
-    operation: str,
-    backend_id: str | None = None,
-    message_type: str | None = None,
-    meta: dict | None = None,
-) -> LangfuseRunContext:
-    """为当前执行段建立同一 Turn 的 trace 上下文。"""
-    return build_run_context(
-        user_id=str(getattr(current_user, "uid", None) or getattr(current_user, "id", "")),
-        thread_id=thread_id,
-        agent_id=agent_id,
-        turn_id=turn_id,
-        run_id=run_id,
-        operation=operation,
-        backend_id=backend_id,
-        message_type=message_type,
-        username=getattr(current_user, "username", None),
-        login_user_id=getattr(current_user, "uid", None),
-        department_id=getattr(current_user, "department_id", None),
-        parent_observation_id=(meta or {}).get("langfuse_root_observation_id"),
-    )
-
-
 async def _flush_langfuse_best_effort(*, timeout: float = 2) -> None:
     """限制可选追踪网络等待，不延迟 Run 的持久终态与事件发布。"""
     try:
@@ -126,18 +98,6 @@ def _current_run_token_usage(agent_state: AgentStatePayload | dict | None, run_i
         if isinstance(run_usage, dict):
             return dict(run_usage)
     return {"available": False}
-
-
-async def _persist_model_request_timing(
-    recorder: FirstModelRequestRecorder | None,
-    meta: dict,
-) -> None:
-    """在 Run 终态事件发布前持久化首次模型请求时间。"""
-    if recorder is not None:
-        await recorder.persist(
-            run_id=str(meta.get("run_id") or ""),
-            worker_id=str(meta.get("worker_id") or ""),
-        )
 
 
 def _extract_interrupts(state) -> list:
@@ -238,22 +198,22 @@ class RunExecutionResult:
 
 async def stream_agent_execution(
     *,
-    thread_id: str,
-    meta: dict,
-    current_user,
+    run: AgentRun,
+    worker_id: str,
+    current_user: User,
     db,
     prepared_execution: PreparedRunExecution,
     adapter: OpenAIEventAdapter,
+    model_request_recorder: FirstModelRequestRecorder,
     on_prepared: Callable[[], Awaitable[None]] | None = None,
-    model_request_recorder: FirstModelRequestRecorder | None = None,
-    agent_slug: str | None = None,
     input_messages: list[AgentRunInputMessage] | None = None,
     resume_input: Any = None,
-    is_resume: bool = False,
 ) -> AsyncIterator[dict[str, Any] | RunExecutionResult]:
     """用同一图事件循环执行 chat 和 resume，最终结果携带 checkpoint。"""
-    meta = dict(meta or {})
-    if not thread_id or not meta.get("run_id") or not meta.get("turn_id"):
+    # Run 在领取租约前读取。执行者以本次领取成功的 worker_id 为准。
+    run_id, turn_id, thread_id = run.id, run.turn_id, run.thread_id
+    is_resume = run.run_type == "resume"
+    if not thread_id or not run_id or not turn_id:
         raise ValueError("执行需要已持久化的 Thread、Turn 和 Run")
     if not is_resume and not input_messages:
         raise ValueError("Run 缺少已消费的输入消息")
@@ -265,7 +225,7 @@ async def stream_agent_execution(
         agent_item, agent, context, agent_session = await _resolve_agent_runtime(
             db=db,
             user=current_user,
-            requested_agent_slug=None if is_resume else agent_slug,
+            requested_agent_slug=None if is_resume else run.agent_slug,
             thread_id=thread_id,
             prepared_execution=prepared_execution,
         )
@@ -288,25 +248,15 @@ async def stream_agent_execution(
                 user_messages.append(user_message)
         if is_resume:
             # 恢复先补齐原工具结果，模型安全边界再追加用户消息。
-            update = {"resume_user_input": (meta["run_id"], user_messages)} if user_messages else None
+            update = {"resume_user_input": (run_id, user_messages)} if user_messages else None
             graph_input = Command(resume=resume_input, update=update)
             message_type = "resume"
         else:
             graph_input = user_messages
             message_type = input_messages[0].message_type
-        langfuse_run = _build_langfuse_run_context(
-            current_user=current_user,
-            thread_id=thread_id,
-            agent_id=agent_item.slug,
-            backend_id=agent_item.backend_id,
-            turn_id=meta["turn_id"],
-            run_id=meta["run_id"],
-            operation="agent_chat_resume" if is_resume else "agent_chat_stream",
-            message_type=message_type,
-            meta=meta,
-        )
+        langfuse_run = build_run_context(run=run, user=current_user, agent=agent_item, message_type=message_type)
         try:
-            await _persist_agent_run_langfuse_trace(db=db, meta=meta, run_context=langfuse_run)
+            await _persist_agent_run_langfuse_trace(db=db, run=run, worker_id=worker_id, run_context=langfuse_run)
             # 结束 runtime/附件/追踪准备事务后才进入模型流，禁用追踪也经过此提交点。
             await db.commit()
         except BaseException:
@@ -315,9 +265,6 @@ async def stream_agent_execution(
             finish_run_observation(langfuse_run)
             raise
         trace_info = get_trace_info(langfuse_run)
-        callbacks = list(langfuse_run.callbacks)
-        if model_request_recorder is not None:
-            callbacks.append(model_request_recorder)
         kwargs = {
             "context": context,
             "metadata": langfuse_run.metadata,
@@ -325,13 +272,13 @@ async def stream_agent_execution(
             "run_name": agent_item.name or agent_item.slug,
             "on_prepared": on_prepared,
         }
-        recorder = RunMessageRecorder(run_id=meta["run_id"], thread_id=thread_id, worker_id=meta["worker_id"])
+        recorder = RunMessageRecorder(run_id=run_id, thread_id=thread_id, worker_id=worker_id)
         state_signature = ""
         sequence_offset = 0
         last_sequence = -1
         while True:
             async with recorder.collect_model_metrics() as metrics:
-                kwargs["callbacks"] = [*callbacks, metrics]
+                kwargs["callbacks"] = [*langfuse_run.callbacks, model_request_recorder, metrics]
                 source = (
                     agent.stream_resume_with_state(graph_input, **kwargs)
                     if is_resume
@@ -359,26 +306,26 @@ async def stream_agent_execution(
                 raise ValueError("Agent 执行流缺少最终 checkpoint")
             interrupts = _extract_interrupts(final_state)
             interrupt = build_pending_interrupt_payload(interrupts, thread_id) if interrupts else None
-            waitpoint = _waitpoint_from_interrupt(interrupt, meta["run_id"]) if interrupt else None
+            waitpoint = _waitpoint_from_interrupt(interrupt, run_id) if interrupt else None
             error_type, error_message = _interrupt_terminal_details(interrupt) if interrupt else (None, None)
             state = extract_agent_state(final_state.values)
-            await _persist_model_request_timing(model_request_recorder, meta)
+            await model_request_recorder.persist(run_id=run_id, worker_id=worker_id)
             trace_info = get_trace_info(langfuse_run)
             terminal_status = await save_messages_from_langgraph_state(
                 state=final_state,
                 thread_id=thread_id,
                 db=db,
                 trace_info=trace_info,
-                run_id=meta["run_id"],
-                turn_id=meta["turn_id"],
-                worker_id=meta["worker_id"],
+                run_id=run_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
                 complete_run=interrupt is None,
                 steer_before_model=steer_before_model,
                 interrupt_run=interrupt is not None,
                 waitpoint=waitpoint,
                 interrupt_error_type=error_type,
                 interrupt_error_message=error_message,
-                token_usage=_current_run_token_usage(state, meta["run_id"]),
+                token_usage=_current_run_token_usage(state, run_id),
             )
             if terminal_status != "running":
                 break
@@ -390,7 +337,7 @@ async def stream_agent_execution(
             await checkpoint_state.project_agent_state_after_terminal(
                 uid=str(agent_session.uid),
                 thread_id=thread_id,
-                run_id=meta["run_id"],
+                run_id=run_id,
                 values=final_state.values,
                 checkpoint_id=final_state.config["configurable"].get("checkpoint_id"),
                 interrupt_payload=interrupt if terminal_status == "interrupted" else None,
@@ -401,8 +348,8 @@ async def stream_agent_execution(
         yield RunExecutionResult(checkpoint=final_state, status=terminal_status, committed=True)
     except Exception as exc:
         async with pg_manager.get_async_session_context() as db:
-            current = await AgentRunRepository(db).get_run(meta["run_id"])
-        if current is not None and current.status == "cancel_requested" and current.worker_id == meta["worker_id"]:
+            current = await AgentRunRepository(db).get_run(run_id)
+        if current is not None and current.status == "cancel_requested" and current.worker_id == worker_id:
             raise asyncio.CancelledError("输出提交与用户取消竞争") from exc
         logger.exception("Agent 执行失败")
         error_message = str(exc)
@@ -410,7 +357,7 @@ async def stream_agent_execution(
             await adapter.persist_incomplete()
         except Exception:
             logger.opt(exception=True).warning("失败执行的部分 item 未能持久化")
-        await _persist_model_request_timing(model_request_recorder, meta)
+        await model_request_recorder.persist(run_id=run_id, worker_id=worker_id)
         async with pg_manager.get_async_session_context() as new_db:
             output = await save_partial_message(
                 new_db,
@@ -419,9 +366,9 @@ async def stream_agent_execution(
                 error_message=error_message,
                 error_type="execution_error",
                 trace_info=trace_info,
-                run_id=meta["run_id"],
-                turn_id=meta["turn_id"],
-                worker_id=meta["worker_id"],
+                run_id=run_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
             )
         if output is not None:
             for event in await adapter.finish():
@@ -439,50 +386,44 @@ async def stream_agent_execution(
         await _flush_langfuse_best_effort()
 
 
-async def _persist_agent_run_langfuse_trace(*, db, meta: dict, run_context: LangfuseRunContext) -> None:
-    """按 Thread→Turn→Run 顺序固定跨执行段的 trace 与观察身份。"""
-    run_id = meta.get("run_id")
-    worker_id = meta.get("worker_id")
-    if not run_id or not worker_id or not run_context.trace_id:
+async def _persist_agent_run_langfuse_trace(*, db, run: AgentRun, worker_id: str, run_context: LangfuseRunContext) -> None:
+    """按 Thread、Turn、Run 的顺序固定追踪标识。"""
+    if not worker_id or not run_context.trace_id:
         return
 
-    root_thread_id = str(meta.get("thread_id") or "")
-    agent_session = await SessionRepository(db).lock_session_by_thread_id(root_thread_id)
+    agent_session = await SessionRepository(db).lock_session_by_thread_id(run.thread_id)
     if agent_session is None:
         raise ValueError("Langfuse 根 Thread 不存在")
-    turn = await AgentTurnRepository(db).get_for_scope(
-        turn_id=str(meta["turn_id"]),
-        thread_id=root_thread_id,
-        uid=str(meta["uid"]),
-        app_id=agent_session.app_id,
-        for_update=True,
+    turn_repo = AgentTurnRepository(db)
+    turn = await turn_repo.get_for_scope(
+        turn_id=run.turn_id, thread_id=run.thread_id, uid=run.uid, app_id=agent_session.app_id, for_update=True
     )
     if turn is None:
         raise ValueError("Langfuse Turn 不存在")
     run_repo = AgentRunRepository(db)
-    run = await run_repo.get_run(str(run_id))
-    if run is None or run.turn_id != turn.id or run.thread_id != root_thread_id:
+    current = await run_repo.get_run(run.id)
+    if current is None or current.turn_id != turn.id or current.thread_id != run.thread_id:
         raise ValueError("Langfuse Run 与 Turn 归属不一致")
     root_id = turn.langfuse_root_observation_id
     if root_id is None:
         root_id = start_turn_observation(run_context)
         if root_id:
-            await AgentTurnRepository(db).set_langfuse_root_observation_id(turn, root_id)
+            await turn_repo.set_langfuse_root_observation_id(turn, root_id)
     else:
-        earlier_runs = await AgentTurnRepository(db).list_runs(turn.id)
+        earlier_runs = await turn_repo.list_runs(turn.id)
         trace_id = next((item.langfuse_trace_id for item in earlier_runs if item.langfuse_trace_id), None)
         if trace_id is None:
             raise ValueError("Langfuse Turn 根观察缺少持久 trace")
         run_context.trace_id = trace_id
     if root_id:
-        await run_repo.set_langfuse_trace_id(str(run_id), str(run_context.trace_id), worker_id=str(worker_id))
+        await run_repo.set_langfuse_trace_id(run.id, run_context.trace_id, worker_id=worker_id)
         observation_id = attach_run_observation(
             run_context,
             root_observation_id=root_id,
-            existing_observation_id=run.langfuse_observation_id,
+            existing_observation_id=current.langfuse_observation_id,
         )
-        if observation_id and run.langfuse_observation_id is None:
-            await run_repo.set_langfuse_observation_id(str(run_id), observation_id, worker_id=str(worker_id))
+        if observation_id and current.langfuse_observation_id is None:
+            await run_repo.set_langfuse_observation_id(run.id, observation_id, worker_id=worker_id)
 
 
 async def _project_graph_event(event, *, recorder, adapter, state_signature: str) -> tuple[list[dict], str]:

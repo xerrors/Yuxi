@@ -33,4 +33,4 @@ MinIO 原文件大小低估或缺失时，超限输入在实际读取处被拒�
 
 ## 验证
 
-`backend/test/unit/config/test_preview_owner_boundaries.py` 检查公共文件契约与预览内容准备的静态依赖方向。`backend/test/unit/storage/test_minio_bounded_download.py` 和 `backend/test/unit/knowledge/test_file_preview.py` 验证读入上限及元数据低估的拒绝结果。真实文件和 HTTP 验证见[浏览器 Office 预览](./2026-11-25-browser-office-preview.md)。
+公共文件契约与预览内容准备的两项静态依赖检查原在 `test_preview_owner_boundaries.py`，现已合入 `backend/test/unit/config/test_backend_module_boundaries.py`。`backend/test/unit/storage/test_minio_bounded_download.py` 和 `backend/test/unit/knowledge/test_file_preview.py` 验证读入上限及元数据低估的拒绝结果。真实文件和 HTTP 验证见[浏览器 Office 预览](./2026-11-25-browser-office-preview.md)。

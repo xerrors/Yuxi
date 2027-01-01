@@ -54,6 +54,7 @@ function setup(t, { count = 1, folder = false, kbId = 'kb-test', throwAt } = {})
           },
           abort() {
             this.aborted = true
+            this.abortCount = (this.abortCount || 0) + 1
             this.onabort?.()
           },
           respond(status = 200, body = { file_path: 'minio://test/item' }) {
@@ -162,6 +163,8 @@ test('聚合只统计有效文件，进度封顶，不可计算进度不覆盖�
   assert.equal(h.queue.hasPendingUploads.value, false)
   for (const xhr of h.requests) xhr.respond()
   await setImmediate()
+  assert.deepEqual(h.queue.uploadTaskStatus.value, {})
+  assert.ok(h.requests.every((request) => request.abortCount === 1))
 })
 
 for (const failure of ['http', 'invalid-json', 'network', 'missing-kb']) {
@@ -200,41 +203,49 @@ test('取消排队请求后不发送该文件，取消活动请求释放槽位',
   const handles = []
   for (const file of h.files) handles.push(await h.enqueue(file))
   handles[10].abort()
+  handles[10].abort()
   assert.equal(h.requests.length, 10)
   assert.equal(h.queue.queuedUploadCount.value, 1)
+  handles[0].abort()
   handles[0].abort()
   await setImmediate()
   assert.equal(h.requests.length, 11)
   assert.equal(h.requests[0].aborted, true)
+  assert.equal(h.requests[0].abortCount, 1)
   assert.equal(h.requests[10].body.get('file').name, '11.txt')
   assert.equal(h.queue.failedUploadCount.value, 2)
   for (const xhr of h.requests.slice(1)) xhr.respond()
   await setImmediate()
 })
 
-test('切换模式丢弃待发任务和统计，活动请求仍占并发槽位', async (t) => {
+test('切换模式中止旧上传并释放并发名额，组件卸载和迟到回调不影响新文件', async (t) => {
   const h = setup(t, { count: 12 })
-  for (const file of h.files) await h.enqueue(file)
-  h.fileList.value = []
-  h.queue.reset()
-  await nextTick()
-  assert.equal(h.queue.totalUploadCount.value, 0)
-  assert.deepEqual(h.queue.uploadTaskStatus.value, {})
-  assert.equal(
-    h.requests.some((xhr) => xhr.aborted),
-    false
-  )
-  const fresh = new File(['fresh'], 'fresh.txt')
-  fresh.uid = 'fresh'
-  h.fileList.value = [fresh]
-  await h.enqueue(fresh)
-  assert.equal(h.requests.length, 10)
-  assert.equal(h.queue.queuedUploadCount.value, 1)
+  const handles = h.files.map((file) => h.enqueue(file))
   h.requests[0].respond()
   await setImmediate()
-  assert.equal(h.requests.length, 11)
-  assert.equal(h.requests[10].body.get('file').name, 'fresh.txt')
-  for (const xhr of h.requests.slice(1)) xhr.respond()
+  const oldRequests = h.requests.slice(1)
+  assert.equal(oldRequests.length, 10)
+  assert.equal(h.queue.successUploadCount.value, 1)
+  h.fileList.value = []
+  h.queue.reset()
+  assert.equal(h.queue.totalUploadCount.value, 0)
+  assert.deepEqual(h.queue.uploadTaskStatus.value, {})
+  assert.equal(h.requests[0].aborted, undefined)
+  assert.ok(oldRequests.every((request) => request.abortCount === 1))
+  const fresh = new File(['fresh'], 'fresh.txt')
+  fresh.uid = h.files[1].uid
+  h.fileList.value = [fresh]
+  h.enqueue(fresh)
+  assert.equal(h.requests.length, 12)
+  assert.equal(h.requests[11].body.get('file').name, 'fresh.txt')
+  assert.equal(h.queue.queuedUploadCount.value, 0)
+  for (const handle of handles) handle.abort()
+  for (const xhr of oldRequests) xhr.respond()
+  await setImmediate()
+  assert.ok(oldRequests.every((request) => request.abortCount === 1))
+  assert.equal(h.results.length, 1)
+  assert.equal(h.queue.uploadingUploadCount.value, 1)
+  h.requests[11].respond()
   await setImmediate()
   assert.equal(h.queue.successUploadCount.value, 1)
   assert.equal(h.queue.overallUploadProgress.value, 100)

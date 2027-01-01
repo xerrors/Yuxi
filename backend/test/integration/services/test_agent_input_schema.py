@@ -5,14 +5,8 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.services.agent_input_fixtures import (
-    create_input_schema as _create_schema,
-)
-from test.integration.services.agent_input_fixtures import (
-    drop_input_schema as _drop_schema,
-)
+from test.integration.services.agent_input_fixtures import input_schema
 from yuxi.modules.agents.input_messages import build_chat_input_message, serialize_input_message
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
@@ -28,9 +22,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 async def test_follow_up_claim_fixes_order_and_turn_only_once() -> None:
     """接收不生成消息；消费原子生成有序投影，重投不会重复生成。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         async with sessions() as db:
             item = await AgentInputRepository(db).create(
                 input_id="input-one",
@@ -128,15 +120,11 @@ async def test_follow_up_claim_fixes_order_and_turn_only_once() -> None:
                     )
                     await db.flush()
                     await db.execute(text("SET CONSTRAINTS fk_messages_consumed_input IMMEDIATE"))
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_product_key_active_turn_unique_and_steers_independent() -> None:
     """NULL APP 幂等和活跃 Turn 唯一，引导提交保持独立身份。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, engine, sessions):
         async with sessions() as db:
             await AgentInputReceiptRepository(db).create(
                 receipt_id="receipt-product",
@@ -216,15 +204,11 @@ async def test_product_key_active_turn_unique_and_steers_independent() -> None:
             async with engine.begin() as connection:
                 await connection.execute(text("UPDATE agent_turns SET current_run_id = 'other-run' WHERE id = 'turn-active'"))
                 await connection.execute(text("SET CONSTRAINTS fk_agent_turns_current_run IMMEDIATE"))
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_run_execution_sequence_orders_segments_across_a_turn() -> None:
     """持久执行序号可在断线后按 Thread 找回后续 Run。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         async with sessions() as db:
             session_record_id = await db.scalar(select(text("id")).select_from(text("sessions")))
             turn = await AgentTurnRepository(db).create(turn_id="cursor-turn", thread_id="input-thread", uid="input-user", app_id=None)
@@ -291,15 +275,11 @@ async def test_run_execution_sequence_orders_segments_across_a_turn() -> None:
                 thread_id="input-thread", uid="input-user", app_id=None, after_sequence=first_seq
             )
             assert [run.id for run in subsequent] == ["cursor-second"]
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_parent_and_child_usage_stays_in_its_own_turn() -> None:
     """父子 Turn 分别计数，错 Run 或错 Turn 的文本不得混入。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         async with sessions() as db:
             parent_session = await db.scalar(select(Session).where(Session.thread_id == "input-thread"))
             turn = await AgentTurnRepository(db).create(turn_id="usage-turn", thread_id="input-thread", uid="input-user", app_id=None)
@@ -453,5 +433,3 @@ async def test_parent_and_child_usage_stays_in_its_own_turn() -> None:
             assert sum(message.usage["total_tokens"] for message in child_audits) == 10
             other_audits = await AgentTurnRepository(db).list_model_usage_audits(other_turn.id)
             assert [(message.operation_id, message.usage["total_tokens"]) for message in other_audits] == [("other-final-model", 1800)]
-    finally:
-        await _drop_schema(schema, admin_engine, engine)

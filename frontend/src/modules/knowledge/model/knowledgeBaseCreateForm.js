@@ -1,9 +1,3 @@
-export const createDefaultShareConfig = () => ({
-  version: 2,
-  read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-  manage_scope: null
-})
-
 export const createEmptyKnowledgeBaseForm = (embeddingModel = '') => ({
   name: '',
   description: '',

@@ -114,6 +114,19 @@ export const getMentionDisplayLabel = (type, value, displayLabels = {}) => {
   return String(value ?? '').trim() || type
 }
 
+/** 编辑器和历史消息按同一个稳定标识展示资源名和智能体头像。 */
+export function mentionTokenProps({ type, value, raw }, mention) {
+  const labels = mention?.displayLabels ?? (mention ? buildMentionDisplayLabels(mention) : undefined)
+  const label = getMentionDisplayLabel(type, value, labels)
+  return {
+    type,
+    value,
+    label,
+    title: type === 'session' ? label : raw,
+    agent: type === 'agent' ? mention?.agents?.find((agent) => agent.agent_id === value) : undefined
+  }
+}
+
 export const findActiveMentionQuery = (text = '', rawCaretOffset = 0) => {
   const value = String(text || '')
   const offset = Math.max(0, Math.min(rawCaretOffset, value.length))

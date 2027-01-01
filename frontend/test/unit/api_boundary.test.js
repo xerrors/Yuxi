@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createPinia, setActivePinia } from 'pinia'
+import { watch } from 'vue'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 const storageValues = new Map()
@@ -180,6 +181,58 @@ test('受保护请求的 401 才清理会话并跳转登录页', async () => {
   })
 })
 
+test('换号与退出只发布完整身份，新凭据不能短暂继承原账号的角色或部门', async () => {
+  await withServer(async (server) => {
+    storageValues.clear()
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
+    const user = useUserStore(createPinia())
+    user.applySession({ access_token: 'first', user_id: 1, role: 'admin', department_id: 3 })
+    const permissions = []
+    const accounts = []
+    const stop = watch(() => user.accessIdentity, (identity) => permissions.push(identity), { flush: 'sync' })
+    const unsubscribe = user.onSessionChange(() => accounts.push([user.userId, user.userRole, user.departmentId]))
+    try {
+      user.applySession({ access_token: 'second', user_id: 2, role: 'user', department_id: 4 })
+      assert.throws(() => { user.accessIdentity.role = 'admin' }, TypeError)
+      assert.equal(user.isAdmin, false)
+      user.logout()
+      assert.deepEqual(permissions, [
+        { token: 'second', sessionRevision: 2, role: 'user', departmentId: 4 },
+        { token: '', sessionRevision: 3, role: '', departmentId: null }
+      ])
+      assert.deepEqual(accounts, [[2, 'user', 4], [null, '', null]])
+    } finally {
+      stop()
+      unsubscribe()
+    }
+  })
+})
+
+test('登录响应迟到不能覆盖新身份，首页公开请求不受影响', async (t) => {
+  await withServer(async (server) => {
+    storageValues.clear()
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
+    const { apiGet } = await server.ssrLoadModule('/src/apis/base.js')
+    const user = useUserStore(createPinia())
+    const response = Promise.withResolvers()
+    const calls = []
+    t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+      calls.push({ url, signal })
+      return url === '/api/auth/token' ? response.promise : Response.json({ status: 'ok' })
+    })
+    const login = user.login({ loginId: 'first', password: 'fixture' })
+    const health = apiGet('/api/health', {}, false)
+    user.applySession({ access_token: 'second', user_id: 2, role: 'user' })
+    response.resolve(Response.json({ access_token: 'first', user_id: 1, role: 'user' }))
+    assert.equal(await login, false)
+    assert.equal(user.userId, 2)
+    assert.equal(storageValues.get('user_token'), 'second')
+    assert.equal(calls[0].signal.aborted, true)
+    assert.equal(calls[1].signal, undefined)
+    assert.deepEqual(await health, { status: 'ok' })
+  })
+})
+
 test('旧会话的资料更新与头像响应不改写新账号', async (t) => {
   await withServer(async (server) => {
     storageValues.clear()
@@ -211,6 +264,30 @@ test('旧会话的资料更新与头像响应不改写新账号', async (t) => {
   })
 })
 
+test('退出失败保留原登录，重新登录后旧退出回执不能清除本次身份', async (t) => {
+  await withServer(async (server) => {
+    storageValues.clear()
+    const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
+    const user = useUserStore(createPinia())
+    const { authApi } = await server.ssrLoadModule('/src/apis/auth_api.js')
+    const login = () => user.applySession({ access_token: 'same-token', user_id: 1, role: 'user' })
+    login()
+    t.mock.method(authApi, 'logout', async () => { throw Object.assign(new Error(), { status: 503 }) })
+    await assert.rejects(user.requestLogout(), { status: 503 })
+    assert.equal(user.isLoggedIn, true)
+    const response = Promise.withResolvers()
+    t.mock.method(authApi, 'logout', () => response.promise)
+    const ending = user.requestLogout()
+    login()
+    response.resolve({})
+    assert.equal(await ending, false)
+    assert.equal(storageValues.get('user_token'), 'same-token')
+    assert.equal(await user.requestLogout(), true)
+    assert.equal(user.isLoggedIn, false)
+    assert.equal(storageValues.has('user_token'), false)
+  })
+})
+
 test('旧会话的 401 不影响替换后的凭据，重复 401 只通知一次', async (t) => {
   await withServer(async (server) => {
     storageValues.clear()
@@ -218,7 +295,7 @@ test('旧会话的 401 不影响替换后的凭据，重复 401 只通知一次'
     globalThis.window = { location: { href: '/agent' } }
     const pending = []
     t.mock.method(globalThis, 'fetch', (_url, options) =>
-      new Promise((resolve) => pending.push({ resolve, authorization: options.headers.Authorization }))
+      new Promise((resolve) => pending.push({ resolve, signal: options.signal, authorization: options.headers.Authorization }))
     )
 
     const { apiGet } = await server.ssrLoadModule('/src/apis/base.js')
@@ -271,6 +348,16 @@ test('旧会话的 401 不影响替换后的凭据，重复 401 只通知一次'
     window.location = { pathname: '/login', href: '/login?redirect=/agent' }
     timers[1]()
     assert.equal(window.location.href, '/login?redirect=/agent', '登录页已打开时保留当前表单')
+
+    applySession('same-token', 4)
+    const retainedView = new AbortController()
+    const stale = apiGet('/api/retained-view', { signal: retainedView.signal })
+    applySession('same-token', 4)
+    await reject(4, stale)
+    assert.equal(userStore.userId, 4, '旧请求的 401 不能结束相同账号的新登录')
+    assert.equal(pending[4].signal.aborted, true)
+    assert.equal(retainedView.signal.aborted, false, '生命周期不能撤销视图拥有的信号')
+    assert.equal(timers.length, 2)
   })
 })
 
@@ -308,8 +395,7 @@ test('用户 Store 的 422 传播链不泄露认证头、密码或 Pydantic inpu
       setActivePinia(createPinia())
       const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
       const userStore = useUserStore()
-      userStore.token = secretToken
-      userStore.userId = 1
+      userStore.applySession({ access_token: secretToken, user_id: 1 })
 
       await assert.rejects(
         userStore.createUser({ username: 'new-user', password: secretPassword }),
@@ -357,8 +443,7 @@ test('用户 Store 的普通错误传播链不附着或记录服务端任意响�
       setActivePinia(createPinia())
       const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
       const userStore = useUserStore()
-      userStore.token = secretToken
-      userStore.userId = 1
+      userStore.applySession({ access_token: secretToken, user_id: 1 })
 
       await assert.rejects(
         userStore.createUser({ username: 'new-user', password: secretPassword }),
@@ -492,7 +577,7 @@ test('用户管理分页 API 只请求当前页并编码服务端筛选条件', 
 
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-    useUserStore().userRole = 'superadmin'
+    useUserStore().applySession({ access_token: 'test-token', role: 'superadmin' })
     const { authApi } = await server.ssrLoadModule('/src/apis/auth_api.js')
 
     const page = await authApi.getUsersPage({
@@ -556,7 +641,7 @@ test('四个 API 模块复用查询参数边界并保持 endpoint 问号语义',
 
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-    useUserStore().userRole = 'admin'
+    useUserStore().applySession({ access_token: 'test-token', role: 'admin' })
     const { projectApi } = await server.ssrLoadModule('/src/apis/project_api.js')
     const { searchViewerFiles } = await server.ssrLoadModule('/src/apis/viewer_filesystem.js')
     const { getWorkspaceKnowledgeTree } = await server.ssrLoadModule('/src/apis/workspace_api.js')
@@ -688,7 +773,7 @@ test('工具元数据 API 使用普通用户认证且普通用户可正常请求
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const userStore = useUserStore()
-    userStore.token = 'user-token'
+    userStore.applySession({ access_token: 'user-token' })
     userStore.role = 'user' // 非管理员
 
     const { toolApi } = await server.ssrLoadModule('/src/apis/tool_api.js')
@@ -710,7 +795,7 @@ test('服务端 5xx 文案不泄露部署命令且保留错误状态', async () 
 
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-    useUserStore().token = 'test-token'
+    useUserStore().applySession({ access_token: 'test-token' })
     const { apiGet } = await server.ssrLoadModule('/src/apis/base.js')
 
     await assert.rejects(apiGet('/api/failing'), (error) => {

@@ -416,14 +416,14 @@ defineExpose({ beforeLeave: canDismissEditor })
             :title="job.name"
             :description="job.prompt"
             :default-icon="CalendarClock"
-            :status="{
-              label: statusLabels[scheduleStatus(job)],
-              level: scheduleStatus(job) === 'active' ? 'success' : 'info',
-              showDot: false
-            }"
             class="task-card"
             @click="selectJob(job)"
           >
+            <template #actions>
+              <span class="task-card-status" :class="{ active: scheduleStatus(job) === 'active' }">
+                {{ statusLabels[scheduleStatus(job)] }}
+              </span>
+            </template>
             <template #tags>
               <span class="task-card-schedule">
                 <Clock3 :size="14" aria-hidden="true" />
@@ -580,6 +580,23 @@ defineExpose({ beforeLeave: canDismissEditor })
   position: sticky;
   z-index: 1;
   top: 0;
+}
+
+.task-card-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 4px;
+  background: var(--gray-100);
+  color: var(--gray-600);
+  font-size: 11px;
+  font-weight: 500;
+
+  &.active {
+    background: var(--color-success-50);
+    color: var(--color-success-700);
+  }
 }
 
 .task-card-schedule,

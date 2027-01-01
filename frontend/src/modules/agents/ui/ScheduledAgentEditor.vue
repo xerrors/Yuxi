@@ -385,9 +385,8 @@ function changeFrequency(frequency) {
           <div class="setting-control">
             <ProjectSelectionSection
               v-model="form.project_id"
-              dropdown-align="end"
+              align="end"
               :disabled="saving || sessionBound"
-              auto-label="不使用项目"
               auto-hint="由任务会话自动创建独立工作目录"
               eager-load
               aria-label="任务 Project"
@@ -399,7 +398,7 @@ function changeFrequency(frequency) {
           <div class="setting-control">
             <ModelSelectorComponent
               :model_spec="form.model_spec"
-              dropdown-align="end"
+              align="end"
               clearable
               size="nano"
               display-name="mini"
@@ -411,7 +410,7 @@ function changeFrequency(frequency) {
         <div class="setting-row">
           <span>工具审批</span>
           <div class="setting-control">
-            <ToolApprovalModeSelector v-model="form.tool_approval_mode" dropdown-align="end" />
+            <ToolApprovalModeSelector v-model="form.tool_approval_mode" align="end" />
           </div>
         </div>
       </div>

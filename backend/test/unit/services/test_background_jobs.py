@@ -80,16 +80,12 @@ class FakeRepo:
         self.renew_error: Exception | None = None
         self.release_calls: list[str] = []
 
-    async def create(self, job_id: str, data: dict[str, Any]):
+    async def create_or_get_in_session(self, session, job_id: str, data: dict[str, Any]):
         self.events.append("persist")
         if self.record is not None and self.record.dedupe_key == data.get("dedupe_key"):
             return self.record, False
         self.record = make_record(id=job_id, **data)
         return self.record, True
-
-    async def create_or_get_in_session(self, session, job_id, data):
-        """登记接口复用同一持久测试替身。"""
-        return await self.create(job_id, data)
 
     async def get_by_id(self, job_id: str):
         return self.record if self.record and self.record.id == job_id else None
@@ -483,9 +479,12 @@ async def test_pending_cancel_is_only_an_intent_until_execution_acknowledges(mon
 async def test_registration_and_cancel_do_not_require_a_worker_handler():
     observer = JobTracker()
     observer._repo = FakeRepo()
-    job, created = await observer.register(name="业务动作", job_type="domain-owned", handler_version=99)
+    job, created = await observer.register_in_session(
+        object(), name="业务动作", job_type="domain-owned", payload={}, handler_version=99, timeout_seconds=60
+    )
 
     assert created is True
+    assert job is observer._repo.record
     assert job.type == "domain-owned"
     assert job.handler_version == 99
     assert observer._repo.events == ["persist"]
@@ -581,33 +580,97 @@ def test_document_job_result_keeps_bounded_references_and_counts():
     assert "private-token" not in str(result) and "private-body" not in str(result)
 
 
+@pytest.mark.parametrize("file_ids", ["abc", ["report", None], []])
+@pytest.mark.parametrize("action", ["ingest", "parse", "index"])
+async def test_jobs_reject_invalid_file_scope_before_processing(monkeypatch, file_ids, action):
+    """新任务的范围格式有误时，不处理部分文件，也不从旧字段补选。"""
+    from unittest.mock import AsyncMock
+
+    parse = AsyncMock(return_value={"status": "parsed"})
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", parse)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "file_ids": file_ids, "files": [{"file_id": "legacy"}]},
+        job_id="job-1",
+        worker_id="worker-1",
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    with pytest.raises(ValueError, match="文件范围"):
+        await getattr(knowledge_job_service, f"run_knowledge_{action}")(context)
+    parse.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["parse", "index", "ingest"])
+async def test_permission_loss_ends_entire_batch(monkeypatch, action):
+    """提交人失去管理权后，不能再尝试下一份文件。"""
+    from unittest.mock import AsyncMock
+
+    from yuxi.modules.background_jobs.models import JobPermissionDenied
+
+    denied = AsyncMock(side_effect=JobPermissionDenied("管理权已撤销"))
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", denied)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "file_ids": ["report", "next"], "operator_id": "editor"},
+        job_id="job-1",
+        worker_id="worker-1",
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    with pytest.raises(JobPermissionDenied):
+        await getattr(knowledge_job_service, f"run_knowledge_{action}")(context)
+    denied.assert_awaited_once()
+
+
+async def test_pending_index_cannot_expand_to_indexed_files(monkeypatch):
+    """旧作业保存的状态不能扩大待入库范围。"""
+    from unittest.mock import AsyncMock
+
+    pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
+    context = SimpleNamespace(
+        payload={"kb_id": "kb-1", "scope": "pending", "count": 1, "statuses": ["indexed"], "operator_id": "editor"},
+        set_progress=AsyncMock(),
+        raise_if_cancelled=AsyncMock(),
+        set_result=AsyncMock(),
+    )
+    await knowledge_job_service.run_knowledge_index(context)
+    assert pending.await_args.kwargs["statuses"] == ["parsed", "error_indexing"]
+
+
 @pytest.mark.parametrize("scope", ["files", "pending", "ingest"])
-async def test_missing_embedding_reason_survives_job_result_projection(monkeypatch, scope):
-    """缺少模型的固定业务提示穿过任务执行与观察投影，其他异常仍不公开。"""
+@pytest.mark.parametrize("failure_at", [1, 201])
+async def test_document_failure_reason_survives_job_result_projection(monkeypatch, scope, failure_at):
+    """首项缺少模型、样本以外出现空分块时，摘要都要展示固定业务提示。"""
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
-    from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError
+    from yuxi.modules.knowledge.base import KBEmbeddingModelMissingError, KBEmptyChunksError
 
-    async def index(*_args, **_kwargs):
-        raise KBEmbeddingModelMissingError()
+    files = [f"file-{i + 1}" for i in range(failure_at)]
 
-    async def parse(_kb_id, file_id, **_kwargs):
-        return {"file_id": file_id, "status": "parsed"}
+    async def process(task, *, action, **_kwargs):
+        if action == "parse":
+            return {"file_id": task.file_id, "status": "parsed"}
+        if failure_at == 1:
+            raise KBEmbeddingModelMissingError()
+        if task.file_id == files[-1]:
+            raise KBEmptyChunksError()
+        return {"file_id": task.file_id, "status": "indexed"}
 
     async def pending(_kb_id, *, after_file_id, **_kwargs):
-        return [] if after_file_id else ["file-1"]
+        return [] if after_file_id else files
 
-    monkeypatch.setattr(knowledge_job_service.document_actions, "index_file", index)
-    monkeypatch.setattr(knowledge_job_service.document_actions, "parse_file", parse)
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", process)
     monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     record = make_record(
         type="knowledge_index",
         payload={
             "kb_id": "kb-1",
             "operator_id": "user-1",
-            "file_ids": ["file-1"],
+            "file_ids": files,
             "scope": scope,
             "statuses": ["parsed"],
-            "count": 1,
+            "count": len(files),
             "params": {"auto_index": True},
         },
     )
@@ -620,10 +683,15 @@ async def test_missing_embedding_reason_survives_job_result_projection(monkeypat
 
     observation = BackgroundJobRecord(**vars(record)).to_observation_dict()
     assert observation["status"] == "failed"
-    assert "未配置 Embedding 模型" in observation["error"]
     assert observation["message"] == observation["error"]
-    assert "未配置 Embedding 模型" in observation["result"]["items"][0]["error"]
     assert observation["result"]["failed"] == 1
+    if failure_at == 1:
+        assert "未配置 Embedding 模型" in observation["error"]
+        assert "未配置 Embedding 模型" in observation["result"]["items"][0]["error"]
+    else:
+        assert "分块规则" in observation["error"]
+        assert observation["result"]["result_truncated"]
+        assert [item["file_id"] for item in observation["result"]["items"]] == files[:200]
 
 
 def test_raw_job_errors_stay_private():
@@ -672,11 +740,12 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
         payload["params"] = {"chunk_size": 10}
     calls = []
 
-    async def process(_kb_id, file_id, *, params, **_kwargs):
+    async def process(task, *, params, **_kwargs):
         """在动作拥有的参数领取或执行阶段注入失败。"""
         from yuxi.modules.knowledge.chunking.presets import ChunkConfigError
 
         assert params == payload.get("params", {})
+        file_id = task.file_id
         calls.append(file_id)
         if file_id == "bad" and failure == "params":
             raise ChunkConfigError("参数领取失败")
@@ -687,7 +756,7 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
     async def pending(_kb_id, *, after_file_id, **_kwargs):
         return [] if after_file_id else ["ok", "bad"]
 
-    monkeypatch.setattr(knowledge_job_service.document_actions, f"{action}_file", process)
+    monkeypatch.setattr(knowledge_job_service.document_actions, "process_file", process)
     monkeypatch.setattr(knowledge_job_service.knowledge_documents, "list_document_file_ids_by_statuses", pending)
     handler = knowledge_job_service.run_knowledge_parse if action == "parse" else knowledge_job_service.run_knowledge_index
     record = make_record(type=f"knowledge_{action}", payload=payload)
@@ -706,15 +775,6 @@ async def test_document_job_failure_keeps_details_and_rejects_success(monkeypatc
     assert record.result["items"][1]["status"] == ("failed" if failure else "parsed")
     if failure:
         assert "失败 1 个" in record.error
-
-
-async def test_registration_returns_repository_record_without_state_copy(monkeypatch):
-    """内部返回同一持久实体，时间和状态不经序列化重建。"""
-    repository = FakeRepo()
-    monkeypatch.setattr(job_service, "BackgroundJobRepository", lambda: repository)
-    job, created = await JobTracker().register(name="direct-record", job_type="domain-owned")
-    assert created and job is repository.record
-    assert job.created_at == repository.record.created_at
 
 
 def test_job_summary_does_not_construct_full_result():

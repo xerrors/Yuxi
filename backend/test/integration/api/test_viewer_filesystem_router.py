@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,7 +52,7 @@ async def test_viewer_download_preserves_range_protocol_and_removes_prepared_fil
     transfer_dir = tmp_path / "transfer"
     transfer_dir.mkdir()
     monkeypatch.setattr(filesystem, "user_workspace_dir", lambda _uid: workspace_root)
-    monkeypatch.setattr(viewer.tempfile, "tempdir", str(transfer_dir))
+    monkeypatch.setattr(tempfile, "tempdir", str(transfer_dir))
     monkeypatch.setattr(app, "dependency_overrides", {get_required_user: lambda: user, get_db: object})
     binding = AuthorizedWorkdir(1, "fixture-thread", Workdir.open_existing(user.uid, workdir_path))
 

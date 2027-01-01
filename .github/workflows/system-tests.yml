@@ -80,7 +80,7 @@ jobs:
           docker compose logs api worker --tail 200
           exit 1
       - name: Initialize isolated E2E administrator
-        run: |
+        run: &initialize-e2e-admin |
           curl -fsS -X POST http://localhost:5050/api/auth/initialize \
             -H 'Content-Type: application/json' \
             --data "{\"uid\":\"${E2E_USERNAME}\",\"password\":\"${E2E_PASSWORD}\"}" >/dev/null
@@ -132,7 +132,8 @@ jobs:
       - name: Verify document rollback projections and recovery
         run: |
           docker compose exec -T api uv run --no-sync --no-dev pytest --junitxml=test/ci-reports/system-05.xml --durations=20 \
-            test/integration/graphs/test_file_graph_clear.py -q
+            test/integration/graphs/test_file_graph_clear.py \
+            test/integration/services/test_knowledge_document_protection.py -q
       - name: Make container test reports readable
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" backend/test/ci-reports
@@ -145,7 +146,7 @@ jobs:
           if-no-files-found: warn
       - name: Runtime logs on failure
         if: failure() || cancelled()
-        run: |
+        run: &runtime-diagnostics |
           docker compose logs api worker sandbox-runner milvus graph --tail 200
           docker ps -a --format 'table {{.Names}}\t{{.Status}}'
           docker stats --no-stream
@@ -176,7 +177,7 @@ jobs:
       - name: Start runtime topology
         run: docker compose up -d postgres redis minio milvus graph sandbox-runner api worker
       - name: Wait for Milvus retrieval readiness
-        run: |
+        run: &wait-for-milvus |
           for attempt in $(seq 1 60); do
             if docker compose exec -T milvus curl -fsS http://localhost:9091/healthz >/dev/null; then
               exit 0
@@ -186,7 +187,7 @@ jobs:
           docker compose logs etcd minio milvus --tail 200
           exit 1
       - name: Wait for truthful readiness
-        run: |
+        run: &wait-for-api |
           for attempt in $(seq 1 90); do
             if curl -fsS http://localhost:5050/api/system/ready >/dev/null; then
               exit 0
@@ -197,12 +198,9 @@ jobs:
           docker compose logs api worker --tail 200
           exit 1
       - name: Initialize isolated E2E administrator
-        run: |
-          curl -fsS -X POST http://localhost:5050/api/auth/initialize \
-            -H 'Content-Type: application/json' \
-            --data "{\"uid\":\"${E2E_USERNAME}\",\"password\":\"${E2E_PASSWORD}\"}" >/dev/null
+        run: *initialize-e2e-admin
       - name: Start deterministic OpenAI-compatible replay
-        run: |
+        run: &start-model-replay |
           docker compose exec -d api uv run --no-sync --no-dev python test/support/openai_replay_server.py
           docker compose exec -d api uv run --no-sync --no-dev python -m test.support.cooperation_replay_server
           for attempt in $(seq 1 20); do
@@ -228,14 +226,7 @@ jobs:
           if-no-files-found: warn
       - name: Runtime logs on failure
         if: failure() || cancelled()
-        run: |
-          docker compose logs api worker sandbox-runner milvus graph --tail 200
-          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-          docker stats --no-stream
-          sudo ss -lntup
-          free -h
-          df -h / "$RUNNER_TEMP"
-          sudo dmesg | tail -60
+        run: *runtime-diagnostics
       - name: Stop runtime topology
         if: always()
         run: docker compose down -v
@@ -259,43 +250,13 @@ jobs:
       - name: Start runtime topology
         run: docker compose up -d postgres redis minio milvus graph sandbox-runner api worker
       - name: Wait for Milvus retrieval readiness
-        run: |
-          for attempt in $(seq 1 60); do
-            if docker compose exec -T milvus curl -fsS http://localhost:9091/healthz >/dev/null; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose logs etcd minio milvus --tail 200
-          exit 1
+        run: *wait-for-milvus
       - name: Wait for truthful readiness
-        run: |
-          for attempt in $(seq 1 90); do
-            if curl -fsS http://localhost:5050/api/system/ready >/dev/null; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose ps
-          docker compose logs api worker --tail 200
-          exit 1
+        run: *wait-for-api
       - name: Initialize isolated E2E administrator
-        run: |
-          curl -fsS -X POST http://localhost:5050/api/auth/initialize \
-            -H 'Content-Type: application/json' \
-            --data "{\"uid\":\"${E2E_USERNAME}\",\"password\":\"${E2E_PASSWORD}\"}" >/dev/null
+        run: *initialize-e2e-admin
       - name: Start deterministic OpenAI-compatible replay
-        run: |
-          docker compose exec -d api uv run --no-sync --no-dev python test/support/openai_replay_server.py
-          docker compose exec -d api uv run --no-sync --no-dev python -m test.support.cooperation_replay_server
-          for attempt in $(seq 1 20); do
-            if docker compose exec -T api curl -fsS http://localhost:8765/health >/dev/null && \
-               docker compose exec -T api curl -fsS http://localhost:8766/health >/dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+        run: *start-model-replay
       - name: Verify deterministic Agent lifecycle
         timeout-minutes: 10
         run: CI_TEST_REPORT_DIR=test/ci-reports TEST_USERNAME="$E2E_USERNAME" TEST_PASSWORD="$E2E_PASSWORD" bash backend/test/run_tests.sh e2e-core
@@ -323,14 +284,7 @@ jobs:
           if-no-files-found: warn
       - name: Runtime logs on failure
         if: failure() || cancelled()
-        run: |
-          docker compose logs api worker sandbox-runner milvus graph --tail 200
-          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-          docker stats --no-stream
-          sudo ss -lntup
-          free -h
-          df -h / "$RUNNER_TEMP"
-          sudo dmesg | tail -60
+        run: *runtime-diagnostics
       - name: Stop runtime topology
         if: always()
         run: docker compose down -v
@@ -354,31 +308,11 @@ jobs:
       - name: Start runtime topology
         run: docker compose up -d postgres redis minio milvus graph sandbox-runner api worker
       - name: Wait for Milvus retrieval readiness
-        run: |
-          for attempt in $(seq 1 60); do
-            if docker compose exec -T milvus curl -fsS http://localhost:9091/healthz >/dev/null; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose logs etcd minio milvus --tail 200
-          exit 1
+        run: *wait-for-milvus
       - name: Wait for truthful readiness
-        run: |
-          for attempt in $(seq 1 90); do
-            if curl -fsS http://localhost:5050/api/system/ready >/dev/null; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose ps
-          docker compose logs api worker --tail 200
-          exit 1
+        run: *wait-for-api
       - name: Initialize isolated E2E administrator
-        run: |
-          curl -fsS -X POST http://localhost:5050/api/auth/initialize \
-            -H 'Content-Type: application/json' \
-            --data "{\"uid\":\"${E2E_USERNAME}\",\"password\":\"${E2E_PASSWORD}\"}" >/dev/null
+        run: *initialize-e2e-admin
       - name: Verify optional Knowledge deployment and chat recovery
         timeout-minutes: 8
         run: |
@@ -408,17 +342,7 @@ jobs:
             sleep 2
           done
       - name: Start deterministic OpenAI-compatible replay
-        run: |
-          docker compose exec -d api uv run --no-sync --no-dev python test/support/openai_replay_server.py
-          docker compose exec -d api uv run --no-sync --no-dev python -m test.support.cooperation_replay_server
-          for attempt in $(seq 1 20); do
-            if docker compose exec -T api curl -fsS http://localhost:8765/health >/dev/null && \
-               docker compose exec -T api curl -fsS http://localhost:8766/health >/dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+        run: *start-model-replay
       - name: Verify worker shipping health
         run: docker compose exec -T worker uv run --no-sync --no-dev arq --check yuxi.workers.main.WorkerSettings
       - name: Verify worker can write personal Skill UserWorkspace
@@ -578,14 +502,7 @@ jobs:
           if-no-files-found: warn
       - name: Runtime logs on failure
         if: failure() || cancelled()
-        run: |
-          docker compose logs api worker sandbox-runner milvus graph --tail 200
-          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-          docker stats --no-stream
-          sudo ss -lntup
-          free -h
-          df -h / "$RUNNER_TEMP"
-          sudo dmesg | tail -60
+        run: *runtime-diagnostics
       - name: Stop runtime topology
         if: always()
         run: docker compose -f docker-compose.yml -f backend/test/e2e/web-tools.compose.yml down -v --remove-orphans

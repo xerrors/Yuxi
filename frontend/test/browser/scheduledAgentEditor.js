@@ -65,11 +65,12 @@ async page => {
     const [response] = await Promise.all([
       page.waitForResponse(response => response.request().method() === method &&
         new URL(response.url()).pathname === '/api/scheduled-tasks' + suffix),
-      button.click()
+      // 用回车刷新，避免悬停提示挡住下方的暂停按钮。
+      method === 'GET' ? button.press('Enter') : button.click()
     ])
     await response.finished()
   }
-  const refresh = () => submit(page.getByRole('button', { name: '刷新计划任务', exact: true }), 'GET')
+  const refresh = () => submit(page.getByRole('button', { name: '刷新计划任务', exact: true, disabled: false }), 'GET')
   try {
     await page.setViewportSize({ width: 1600, height: 960 })
     await page.goto(origin + '/agent-manage?tab=schedules')
@@ -79,7 +80,8 @@ async page => {
     check(await name.evaluate(input => input === document.activeElement &&
       input.selectionStart === 0 && input.selectionEnd === input.value.length), '新建时应选中任务名称')
     await name.fill('重试计划')
-    await page.locator('#plan-check-script').fill('agents/tasks/check.sh')
+    const checkScript = page.locator('#plan-check-script')
+    await checkScript.fill('agents/tasks/check.sh')
     await page.getByRole('radio', { name: '单次', exact: true }).check()
     await page.getByLabel('执行日期和时间', { exact: true }).fill('2070-10-10T13:20')
     const deadline = page.getByLabel('结束时间', { exact: true })
@@ -109,14 +111,14 @@ async page => {
     await page.waitForFunction(() => document.getElementById('plan-max-trigger-count')?.value === '3')
     const resave = page.getByRole('button', { name: '重新保存脚本', exact: true })
     await resave.waitFor()
-    const checkScript = page.locator('#plan-check-script')
     await checkScript.fill('agents/tasks/replacement.sh')
     await resave.waitFor({ state: 'hidden' })
     await checkScript.fill('agents/tasks/check.sh')
     await resave.waitFor()
 
     await prompt.fill('')
-    await submit(page.getByRole('button', { name: '暂停', exact: true }), 'PATCH', '/replayed-plan')
+    const pause = page.getByRole('button', { name: '暂停', exact: true })
+    await submit(pause, 'PATCH', '/replayed-plan')
     check(updates.length === 1 && JSON.stringify(updates[0]) === '{"enabled":false}',
       '暂停应只修改已保存计划的开启状态')
     check((await prompt.inputValue()) === '', '暂停不应覆盖非法草稿')
@@ -158,7 +160,6 @@ async page => {
     }
     await refresh()
     await page.waitForFunction(() => document.getElementById('plan-max-trigger-count')?.value === '')
-    const pause = page.getByRole('button', { name: '暂停', exact: true })
     await submit(pause, 'PATCH', '/replayed-plan')
     await pause.waitFor({ state: 'hidden' })
     check(JSON.stringify(updates.at(-1)) === '{"enabled":false}', '已经结束且有自动检查的计划仍可暂停')

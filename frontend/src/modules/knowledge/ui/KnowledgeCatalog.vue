@@ -1,19 +1,9 @@
 <template>
   <div class="knowledge-base-container layout-container">
-    <PageHeader
-      v-if="!props.embedded"
-      title="知识库"
-      :active-key="knowledgeActiveView"
-      :tabs="knowledgeViewItems"
-      :loading="knowledgeBaseState.listLoading"
-      :show-border="true"
-      aria-label="知识库视图切换"
-    />
-
-    <Teleport defer :disabled="!props.embedded" to="#extensions-header-actions">
+    <Teleport defer to="#extensions-header-actions">
       <PageShoulder
         v-model:search="searchQuery"
-        :inline="props.embedded"
+        inline
         search-placeholder="搜索知识库..."
       >
         <template #filters>
@@ -137,14 +127,13 @@
 </template>
 
 <script setup>
-import { ref, onMounted, reactive, watch, computed } from 'vue'
+import { ref, onMounted, reactive, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
+import { copyKnowledgeBaseId, useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 import { Copy, Pencil, Plus, Trash2 } from '@lucide/vue'
 import { message, Modal } from 'ant-design-vue'
 import { knowledgeBaseApi, typeApi } from '@/apis/knowledge_api'
-import PageHeader from '@/shared/ui/PageHeader.vue'
 import PageShoulder from '@/shared/ui/PageShoulder.vue'
 import ResourceEmptyState from '@/shared/ui/ResourceEmptyState.vue'
 import KnowledgeBaseCreateFlowModal from '@/modules/knowledge/ui/KnowledgeBaseCreateFlowModal.vue'
@@ -161,17 +150,7 @@ const route = useRoute()
 const router = useRouter()
 const knowledgeBaseStore = useKnowledgeBaseStore()
 
-const props = defineProps({
-  embedded: { type: Boolean, default: false }
-})
-
-// 使用 store 的状态
 const { knowledgeBases, state: knowledgeBaseState } = storeToRefs(knowledgeBaseStore)
-
-const knowledgeActiveView = 'documents'
-const knowledgeViewItems = [
-  { key: 'documents', label: '文档知识库', path: '/extensions?tab=knowledge' }
-]
 
 const kbTypes = computed(() => Object.keys(supportedKbTypes.value))
 // 查询条件归当前列表 URL 所有，详情返回与刷新沿用同一组筛选。
@@ -290,20 +269,6 @@ const navigateToKnowledgeBase = (knowledgeBase) => {
   router.push({ path: `/extensions/knowledge-bases/${knowledgeBase.kb_id}` })
 }
 
-const copyKnowledgeBaseId = async (knowledgeBase) => {
-  try {
-    await navigator.clipboard.writeText(knowledgeBase.kb_id)
-  } catch {
-    const textArea = document.createElement('textarea')
-    textArea.value = knowledgeBase.kb_id
-    document.body.appendChild(textArea)
-    textArea.select()
-    document.execCommand('copy')
-    document.body.removeChild(textArea)
-  }
-  message.success('知识库 ID 已复制')
-}
-
 const deleteKnowledgeBase = (knowledgeBase) => {
   Modal.confirm({
     title: '删除知识库',
@@ -315,7 +280,7 @@ const deleteKnowledgeBase = (knowledgeBase) => {
       try {
         await knowledgeBaseApi.deleteKnowledgeBase(knowledgeBase.kb_id)
         message.success('知识库已删除')
-        await knowledgeBaseStore.loadKnowledgeBases()
+        await knowledgeBaseStore.loadKnowledgeBases({ refresh: true })
       } catch (error) {
         message.error(error.message || '删除失败')
         throw error
@@ -326,7 +291,7 @@ const deleteKnowledgeBase = (knowledgeBase) => {
 
 const handleKnowledgeBaseAction = (key, knowledgeBase) => {
   if (key === 'copy') {
-    copyKnowledgeBaseId(knowledgeBase)
+    copyKnowledgeBaseId(knowledgeBase.kb_id)
     return
   }
   if (key === 'edit') {
@@ -341,18 +306,11 @@ const handleKnowledgeBaseAction = (key, knowledgeBase) => {
   }
 }
 
-watch(
-  () => route.path,
-  (newPath) => {
-    if (newPath === '/extensions' && route.query.tab === 'knowledge') {
-      knowledgeBaseStore.loadKnowledgeBases()
-    }
-  }
-)
-
 onMounted(() => {
   loadSupportedKbTypes()
-  knowledgeBaseStore.loadKnowledgeBases()
+  knowledgeBaseStore.loadKnowledgeBases().catch((error) => {
+    if (!error.message?.includes('权限')) message.error(error.message || '加载知识库列表失败')
+  })
 })
 
 defineExpose({

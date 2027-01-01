@@ -29,10 +29,10 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Bot, User, Workflow } from '@lucide/vue'
 import { useThemeStore } from '@/shared/model/theme'
-import { defaultStyles, generate, imageUrl } from '@/shared/lib/avatar/generator'
+import { defaultStyles, generatedAvatar } from '@/shared/lib/avatar/generator'
 
 const props = defineProps({
   src: { type: String, default: '' },
@@ -64,20 +64,19 @@ const source = computed(() => {
   const src = String(props.src || '').trim()
   if (src) return { url: src }
   try {
-    return {
-      url: imageUrl(
-        generate(
-          {
-            style: props.style || defaultStyles[props.kind],
-            preset: props.preset || (props.kind === 'agent' ? 'soft' : 'default'),
-            dark: props.dark,
-            shape: props.shape,
-            seed: `${props.kind}:${String(props.seed ?? '').trim() || String(props.name || '').trim() || 'default'}`
-          },
-          themeStore.isDark
-        )
-      )
-    }
+    const style = props.style || defaultStyles[props.kind]
+    // 两种人物头像的纸色和线条固定，切换主题时无需重新生成。
+    const followTheme = props.dark === 'auto' && style !== 'notionists' && style !== 'lorelei'
+    return generatedAvatar(
+      {
+        style,
+        preset: props.preset || (props.kind === 'agent' ? 'soft' : 'default'),
+        dark: props.dark,
+        shape: props.shape,
+        seed: `${props.kind}:${String(props.seed ?? '').trim() || String(props.name || '').trim() || 'default'}`
+      },
+      followTheme && themeStore.isDark
+    )
   } catch (error) {
     return { error }
   }
@@ -100,6 +99,7 @@ const avatarStyle = computed(() => ({
 function handleImageError(event) {
   if (event.target !== imageElement.value) return
   failed.value = true
+  window.addEventListener('online', retryImage, { once: true })
   emit('fallback', { reason: 'image', src: source.value.url })
 }
 /** 网络恢复后只重试失败图片。 */
@@ -110,14 +110,15 @@ function retryImage() {
 }
 watch(
   source,
-  (value) => {
+  (value, _previous, onCleanup) => {
     failed.value = false
+    onCleanup(() => {
+      if (failed.value) window.removeEventListener('online', retryImage)
+    })
     if (value.error) emit('fallback', { reason: 'generation', error: value.error })
   },
   { immediate: true, flush: 'sync' }
 )
-onMounted(() => window.addEventListener('online', retryImage))
-onUnmounted(() => window.removeEventListener('online', retryImage))
 </script>
 
 <style lang="less" scoped>

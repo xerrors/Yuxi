@@ -1,34 +1,26 @@
 <template>
-  <div class="file-tree-wrapper" :class="[treeClass, { compact }]">
+  <div class="file-tree-wrapper" :class="{ compact }">
     <a-tree
       :selected-keys="selectedKeys"
       :expanded-keys="expandedKeys"
       :tree-data="treeData"
       :load-data="loadData ? internalLoadData : undefined"
-      :show-icon="showIcon"
-      :block-node="blockNode"
-      :show-line="showLine"
+      show-icon
+      block-node
+      :show-line="false"
       class="custom-file-tree"
-      @update:selected-keys="handleSelectedUpdate"
-      @update:expanded-keys="handleExpandedUpdate"
-      @select="handleSelect"
+      @update:selected-keys="emit('update:selectedKeys', $event)"
+      @update:expanded-keys="emit('update:expandedKeys', $event)"
+      @select="(keys, info) => emit('select', keys, info)"
     >
-      <!-- Custom Icon Slot -->
-      <template #icon="{ data, expanded }">
-        <slot name="icon" :node="data" :expanded="expanded">
-          <template v-if="data.isLeaf">
-            <FileTypeIcon v-if="useFileIcons" :name="data.key" :size="compact ? 14 : 16" />
-            <FileText v-else :size="compact ? 14 : 16" class="file-icon" />
-          </template>
-          <template v-else>
-            <span
-              v-if="isNodeLoading(data.key)"
-              class="folder-loading-icon"
-              aria-label="正在加载"
-            ></span>
-            <FileTypeIcon v-else is-dir :size="compact ? 16 : 18" />
-          </template>
-        </slot>
+      <template #icon="{ data }">
+        <FileTypeIcon v-if="data.isLeaf" :name="data.key" :size="compact ? 14 : 16" />
+        <span
+          v-else-if="loadingKeys.has(data.key)"
+          class="folder-loading-icon"
+          aria-label="正在加载"
+        ></span>
+        <FileTypeIcon v-else is-dir :size="compact ? 16 : 18" />
       </template>
 
       <!-- Custom Title Slot -->
@@ -50,7 +42,6 @@
 
 <script setup>
 import { ref } from 'vue'
-import { FileText } from '@lucide/vue'
 import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 
 const props = defineProps({
@@ -71,36 +62,10 @@ const props = defineProps({
     type: Array,
     default: () => []
   },
-  showIcon: {
-    type: Boolean,
-    default: true
-  },
-  blockNode: {
-    type: Boolean,
-    default: true
-  },
-  showLine: {
-    type: Boolean,
-    default: false
-  },
-  treeClass: {
-    type: String,
-    default: ''
-  },
-  useFileIcons: {
-    type: Boolean,
-    default: true
-  },
   compact: Boolean
 })
 
-const emit = defineEmits([
-  'update:selectedKeys',
-  'update:expandedKeys',
-  'select',
-  'nodeClick',
-  'toggleFolder'
-])
+const emit = defineEmits(['update:selectedKeys', 'update:expandedKeys', 'select'])
 
 const loadingKeys = ref(new Set())
 
@@ -114,8 +79,6 @@ const setNodeLoading = (key, isLoading) => {
   loadingKeys.value = nextLoadingKeys
 }
 
-const isNodeLoading = (key) => loadingKeys.value.has(key)
-
 const internalLoadData = async (treeNode) => {
   if (!props.loadData) return
 
@@ -128,21 +91,7 @@ const internalLoadData = async (treeNode) => {
   }
 }
 
-const handleSelectedUpdate = (keys) => {
-  emit('update:selectedKeys', keys)
-}
-
-const handleExpandedUpdate = (keys) => {
-  emit('update:expandedKeys', keys)
-}
-
-const handleSelect = (selectedKeys, info) => {
-  emit('select', selectedKeys, info)
-}
-
 const handleNodeClick = (data) => {
-  emit('nodeClick', data)
-
   const isFolder = data.isLeaf === false || (data.children && Array.isArray(data.children))
 
   if (isFolder) {
@@ -157,7 +106,6 @@ const handleNodeClick = (data) => {
     }
 
     emit('update:expandedKeys', newExpandedKeys)
-    emit('toggleFolder', data, newExpandedKeys.indexOf(key) > -1)
   }
 }
 </script>
@@ -280,12 +228,6 @@ const handleNodeClick = (data) => {
   white-space: nowrap;
   font-size: 13px;
   color: var(--gray-800);
-}
-
-.folder-icon {
-  color: var(--main-500);
-  fill: var(--main-500);
-  fill-opacity: 0.2;
 }
 
 .folder-loading-icon {

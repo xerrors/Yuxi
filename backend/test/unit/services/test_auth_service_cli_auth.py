@@ -22,13 +22,8 @@ from yuxi.shared.datetime import utc_now
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 
 
-@pytest.fixture(autouse=True)
-def api_key_derivation_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("API_KEY_DERIVATION_SECRET", "test-api-key-derivation-secret-32-chars")
-
-
 @pytest_asyncio.fixture()
-async def session():
+async def session(api_key_derivation_secret):
     engine = create_utc_sqlite_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

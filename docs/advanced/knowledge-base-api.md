@@ -17,7 +17,7 @@ Yuxi 的知识库有三类对外入口：管理员用 `/api/knowledge/*` 维护�
 
 ## 身份与权限
 
-`share_config` 使用 version 2，分别保存 `read_scope` 和 `manage_scope`，`access_level` 可以是 `global`、`department` 或 `user`，遵循[资源权限的同类型子集规则](../mechanisms/resource-permissions.md#共享资源)。管理范围超出读取范围、缺少 version 2 或读取范围为空返回 `400`；读到非法配置时后端记录日志并拒绝访问。不传 `share_config` 时读取范围是 `global`，管理范围为空。`superadmin` 和所有者可读可管；`admin` 命中读取范围可读，同时命中读取与管理范围才可管；`user` 只在命中读取范围时可读。权限不足返回 `403`，知识库不存在返回 `404`；最终授权在后端执行，前端和 Agent 配置只缩小可见范围。
+`share_config` 使用 version 2，分别保存 `read_scope` 和 `manage_scope`，`access_level` 可以是 `global`、`department` 或 `user`，遵循[资源权限的同类型子集规则](../mechanisms/resource-permissions.md#共享资源)。管理范围超出读取范围、缺少 version 2 或读取范围为空返回 `400`；读到非法配置时后端记录日志并拒绝访问。不传 `share_config` 时读取范围是 `global`，管理范围为空。`superadmin` 和拥有该库的 `admin` 可读可管。其他 `admin` 命中读取范围可读，同时命中读取与管理范围才可管。`user` 只在命中读取范围时可读。权限不足返回 `403`，知识库不存在返回 `404`；最终授权在后端执行，前端和 Agent 配置只缩小可见范围。
 
 API Key 沿用绑定用户的角色和知识库权限：`full` Key 要求绑定用户是 `admin` 或 `superadmin` 且命中该知识库范围，`knowledge` Key 调用管理接口返回 `403`，只能访问五个工具路径和 `/api/mcp`，见[API Key 接入](./api-key-integration.md#权限级别决定可调用的路径)。查询入口按凭据绑定的用户重新解析可见知识库，调用方不能指定别人的身份：凭据缺失或无效返回 `401`，Key 级别不覆盖该路径返回 `403`，用户未绑定部门返回 `400`。
 
@@ -29,7 +29,7 @@ API Key 沿用绑定用户的角色和知识库权限：`full` Key 要求绑定�
 POST /api/knowledge/files/upload?kb_id=<kb-id>
 ```
 
-multipart 字段为 `file`，要求管理员身份，带 `kb_id` 时还要有该知识库的管理权限。单文件上限 100 MB，不支持的扩展名返回 `400`，可用扩展名由 `GET /api/knowledge/files/supported-types` 返回。响应包含 `file_path`、`content_hash`、`size` 和 `filename`，后续导入用 `file_path` 作对象地址、`content_hash` 作内容指纹。
+multipart 字段为 `file`，要求管理员身份，带 `kb_id` 时还要有该知识库的管理权限。单文件上限 100 MiB，不支持的扩展名返回 `400`，可用扩展名由 `GET /api/knowledge/files/supported-types` 返回。响应包含 `file_path`、`content_hash`、`size` 和 `filename`，后续导入用 `file_path` 作对象地址、`content_hash` 作内容指纹。
 
 ### 一体化导入
 
@@ -46,7 +46,7 @@ Content-Type: application/json
 
 `items` 必须是暂存区里的 MinIO 地址，路径在 `{kb_id}/upload/` 或 `unknown/upload/` 下，每个对象都要在 `params.content_hashes` 给出指纹；`params` 必填，`import_id` 可选，`params.content_type` 只能是 `file`。`params.source_paths` 的键是本次 `items` 里的地址，值是还原目录结构用的相对来源路径，单个对象可用 `params.source_path`；引用本次之外的对象、路径不是相对路径或层级过深返回 `422`。
 
-失败状态：知识库不存在返回 `404`，只支持检索时返回 `400`；`items` 为空、含空字符串或非 MinIO 地址，`params` 或 `content_hashes` 不是对象，对象缺少指纹，`content_type` 不是 `file` 返回 `400`；超过 500 个或重复对象、对象不在本知识库暂存区、内容与指纹不一致、`import_id` 超过 128 个字符返回 `422`；相同 `import_id` 配不同请求，或该知识库有排队、运行中的撤销任务返回 `409`。
+失败状态：知识库不存在返回 `404`，只支持检索时返回 `400`；`items` 为空、含空字符串或非 MinIO 地址，`params` 或 `content_hashes` 不是对象，对象缺少指纹，`content_type` 不是 `file` 返回 `400`；超过 500 个或重复对象、对象不在本知识库暂存区、内容与指纹不一致、`import_id` 超过 128 个字符返回 `422`；相同 `import_id` 配不同请求，或新的导入登记与同库写任务冲突时返回 `409`。
 
 响应包含 `import_id`、`status`、`items`、`failed_items`、`added` 和 `failed`，`added` 与 `failed` 是两个数组的长度；`items` 每项带 `index`、`item`、`file_id`、`status` 和 `file_meta`，`failed_items` 每项带 `index`、`item`、`status`、`error` 和 `code`，`error` 是可公开的领域消息。存在待处理文件时响应还带 `job_id`，`status` 为 `queued`，是否全部成功看 `failed`；没有待处理文件时不登记作业，`status` 是 `success`、`partial_failed` 或 `failed`。
 
@@ -55,13 +55,38 @@ Content-Type: application/json
 ### 分步导入
 
 1. 上传原件，保存 `file_path`、`content_hash` 和 `size`。
-2. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/add`，请求体 `{"items":["<file_path>"],"params":{"content_hashes":{"<file_path>":"<content-hash>"}}}`：只创建文件记录，不解析、不索引、不登记作业，校验与一体化入口相同，不检查撤销任务冲突。
+2. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/add`，请求体 `{"items":["<file_path>"],"params":{"content_hashes":{"<file_path>":"<content-hash>"}}}`：只创建文件记录，不解析、不索引、不登记作业，校验和任务冲突规则与一体化入口相同。
 3. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/parse`，请求体是文件 ID 数组或 `{"file_ids":[...],"params":{...}}`，完成后回读文件状态确认是 `parsed`。
 4. `POST /api/knowledge/knowledge-bases/{kb_id}/documents/index`，请求体含 `file_ids` 和可选 `params`，完成后回读文件状态确认是 `indexed`。
 
-`parse` 和 `index` 单次最多 1000 个文件 ID，超出返回 `400`，都会登记作业并返回 `job_id`；有排队或运行中的撤销任务时返回 `409`。按状态处理整批文件用 `/documents/parse-pending` 和 `/documents/index-pending`：待解析状态是 `uploaded`，待入库状态是 `parsed` 和 `error_indexing`，没有待处理文件时返回 `queued_count: 0` 且不登记作业，已有同类任务在执行时复用该作业。
+`parse` 和 `index` 单次最多 1000 个文件 ID，超出返回 `400`，都会登记作业并返回 `job_id`。同库有排队或执行中的写任务时返回 `409`。
+
+`/documents/parse-pending` 处理 `uploaded` 文件，`/documents/index-pending` 处理 `parsed` 和 `error_indexing` 文件。没有待处理文件时返回 `queued_count: 0`，不登记作业。只有同一账号用相同参数重复提交同一种待处理任务，且原作业尚未请求取消，才能复用该作业。
 
 `GET /api/background-jobs/{job_id}` 要求管理员身份，`success` 只表示 worker 已完成编排，最终结论按[知识库机制](../mechanisms/knowledge-base.md#文档状态机)回读文件状态。`chunk_preset_id` 取值来自 `GET /api/knowledge/chunk-presets`，未知值或非字符串返回 `400` 且不登记作业。`POST /api/knowledge/files/fetch-url` 经 URL 白名单校验后返回 `file_path`、`content_hash`、`size` 和 `final_url`，白名单与 SSRF 防护见[文档处理与 OCR](./document-processing.md#从-url-导入网页)；`content_type=url` 直接传给文档导入接口会返回 `400`。
+
+### 重新解析或修改正文
+
+以下路径以 `/api/knowledge/knowledge-bases/{kb_id}/documents/{doc_id}` 为前缀。两种操作都需要管理权限。
+
+- 重新解析原件用 `POST /reparse`，可在请求体的 `params` 中指定解析参数。
+- 修改正文用 `GET /markdown` 读取正文 `content`、修订号 `revision` 和该修订的索引状态 `has_active_chunks`。若值为 `true`，请让用户确认保存会移除索引并暂停已有图谱。用 `POST /markdown` 提交新正文 `content` 和原修订号 `expected_revision`。修订冲突返回 `409`，请保留草稿，重新读取正文和索引状态后再确认。
+
+两个 POST 接口都返回 `job_id`。新版发布前，旧正文和原索引仍可用。任务成功后文件回到 `parsed`，请重新入库。若图谱已暂停，请管理员[重建全库图谱](./knowledge-base-graph.md#构建知识图谱)。
+
+### 删除文件
+
+删除文件或文件夹都用 `DELETE /api/knowledge/knowledge-bases/{kb_id}/documents/batch`。删除无法撤销。删除已有分块会暂停该库的现有图谱，需管理员[重建全库图谱](./knowledge-base-graph.md#构建知识图谱)。
+
+用 `GET /api/knowledge/knowledge-bases/{kb_id}/documents` 读取文件列表。请从每个目标复制以下四个字段，放入 `targets`。根目录下的文件须显式传 `parent_id: null`，子目录下填直属父目录 ID。
+
+```json
+{"targets":[{"file_id":"<file-id>","filename":"周报.md","parent_id":null,"is_folder":false}]}
+```
+
+一次提交同一目录的 1 至 500 份文件，或单独提交一个文件夹（`is_folder: true`）。删除文件夹会删除提交时的整棵子树。`deleted_count` 只统计提交的目标，文件夹计为 1。`stats` 返回删除后的知识库统计。
+
+旧版文件 ID 数组、缺少字段、重复目标或跨目录提交返回 `422`。旧版单删路径 `DELETE /api/knowledge/knowledge-bases/{kb_id}/documents/{doc_id}` 返回 `405`。目标变化、文件正在处理或同库有写任务时返回 `409`，整批不删除。请刷新列表后重新确认。详见[删除与外部清理](../mechanisms/knowledge-base.md#删除与外部清理)。
 
 ## 外部查询接口
 

@@ -16,13 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.filesystem import await_io
 from yuxi.infrastructure.observability.logging import logger
-from yuxi.infrastructure.runtime_settings import get_skill_data_dir, get_skill_projection_dir
+from yuxi.infrastructure.runtime_settings import get_skill_projection_dir
 from yuxi.modules.extensions.skills.models import Skill
 from yuxi.modules.extensions.skills.package import (
     compute_skill_directory_hash,
     copy_skill_tree_no_symlinks,
     is_valid_skill_slug,
-    validated_shared_skill_parts,
+    shared_skill_path,
 )
 from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
@@ -44,12 +44,12 @@ async def refresh_user_skill_projection_async(uid: str) -> dict[str, str]:
         raise ValueError("uid is required to refresh the user Skill projection")
 
     async with pg_manager.get_async_session_context() as db:
-        user = await UserRepository().get_by_uid_with_db(db, normalized_uid)
+        user = await UserRepository(db).get_by_uid(normalized_uid)
         if user is None or bool(user.is_deleted):
             source_dirs: dict[str, str] = {}
         else:
             source_dirs = {
-                item.slug: str(_resolve_shared_skill_dir(item))
+                item.slug: str(shared_skill_path(item.slug, item.dir_path))
                 for item in await lock_accessible_shared_skills_for_projection(db, user)
                 if item.enabled and item.slug
             }
@@ -204,8 +204,3 @@ def _remove_skill_projection_entry(path: Path) -> None:
         shutil.rmtree(path)
     else:
         path.unlink()
-
-
-def _resolve_shared_skill_dir(item: Skill) -> Path:
-    """把已锁定的共享行映射到唯一持久来源。"""
-    return get_skill_data_dir().joinpath(*validated_shared_skill_parts(item.slug, item.dir_path))

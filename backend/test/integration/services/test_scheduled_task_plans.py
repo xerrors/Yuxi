@@ -7,10 +7,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import yuxi.modules.schedules.service as service
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.sessions import Session
@@ -24,21 +23,20 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 async def test_once_bound_to_original_session_survives_edit_and_concurrent_claim(monkeypatch):
     """A 创建后 B 只改名称，到期并发领取只产生一份绑定 A 的触发快照。"""
-    schema, admin, engine, manager = await create_isolated_manager("schedule_once")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    now = datetime(2030, 6, 1, tzinfo=UTC)
-    monkeypatch.setattr(service, "utc_now", lambda: now)
-    due = datetime(2030, 6, 1, 9, 15, tzinfo=UTC)
-    fields = {
-        "request_id": "once-bound-a",
-        "name": "Original",
-        "prompt": "请检查库存",
-        "project_id": "project",
-        "agent_slug": "agent",
-        "at": "2030-06-01T17:15:00+08:00",
-        "target": "this_session",
-    }
-    try:
+    async with isolated_schema("schedule_once") as (_, _, manager):
+        sessions = manager.AsyncSession
+        now = datetime(2030, 6, 1, tzinfo=UTC)
+        monkeypatch.setattr(service, "utc_now", lambda: now)
+        due = datetime(2030, 6, 1, 9, 15, tzinfo=UTC)
+        fields = {
+            "request_id": "once-bound-a",
+            "name": "Original",
+            "prompt": "请检查库存",
+            "project_id": "project",
+            "agent_slug": "agent",
+            "at": "2030-06-01T17:15:00+08:00",
+            "target": "this_session",
+        }
         await create_business_tables(manager)
         async with sessions.begin() as db:
             user = User(uid="owner", username="owner", password_hash="unused")
@@ -174,8 +172,79 @@ async def test_once_bound_to_original_session_survives_edit_and_concurrent_claim
             detached = await service.update_scheduled_job(job_id=job_id, user=user, db=db, data={"target": "new"})
             assert (detached["target"], detached["target_thread_id"]) == ("new", None)
         assert await claim() is None
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
+
+
+async def _prepare_script_plan(db):
+    """建立可执行的私有智能体和用户脚本，返回每分钟检查一次的计划参数。"""
+    from yuxi.modules.workspace.paths import user_workspace_dir
+
+    workspace = user_workspace_dir("script-owner")
+    workspace.mkdir(parents=True)
+    (workspace / "check.sh").write_text("# fixture script\n")
+    fields = {
+        "request_id": "script-plan-request",
+        "name": "监控",
+        "prompt": "继续工作",
+        "agent_slug": "script-agent",
+        "cron_expression": "* * * * *",
+        "timezone": "UTC",
+        "check_script_path": "check.sh",
+        "model_spec": "fixture:chat",
+    }
+    user = User(uid="script-owner", username="script-owner", password_hash="unused")
+    db.add(user)
+    await db.flush()
+    db.add(Agent(slug="script-agent", backend_id="ChatbotAgent", name="Pilot", created_by=user.uid, visibility="private", share_config={}))
+    await db.flush()
+    return user, fields, workspace
+
+
+async def test_unpublished_script_check_recovers_before_the_next_occurrence(monkeypatch, tmp_path):
+    """首次投递失败后，重复补发只能执行一次检查，下一次触发仍能领取。"""
+    from yuxi.modules.background_jobs import dispatch
+    from yuxi.modules.background_jobs.models import BackgroundJobRecord
+    from yuxi.modules.schedules import script_checks
+    from yuxi.workers import background_jobs as worker
+
+    async with isolated_schema("schedule_recovery") as (_, _, manager):
+        sessions = manager.AsyncSession
+        monkeypatch.setattr(service.pg_manager, "get_async_session_context", manager.get_async_session_context)
+        monkeypatch.setenv("YUXI_KNOWLEDGE_ENABLED", "false")
+        monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
+        publish = AsyncMock(side_effect=ConnectionError("首次投递失败"))
+        monkeypatch.setattr(dispatch, "publish_job", publish)
+        monkeypatch.setattr(worker, "publish_job", publish)
+        check = AsyncMock(return_value=("", 0, False))
+        monkeypatch.setattr(script_checks.SandboxClient, "schedule_check", check)
+        await create_business_tables(manager)
+        paused_ids = {f"paused-{i}" for i in range(200)}
+        async with sessions.begin() as db:
+            user, fields, _ = await _prepare_script_plan(db)
+            plan = await service.create_scheduled_job(user=user, db=db, data=fields)
+            db.add_all(BackgroundJobRecord(id=job_id, name="知识解析", type="knowledge_parse") for job_id in paused_ids)
+        async with sessions() as db:
+            due = (await db.get(ScheduledAgentJob, plan["id"])).next_run_at
+            first = await service._claim_due_run(db=db, now=due)
+        assert first.status == "checking"
+        publish.assert_awaited_once()
+        check_id = publish.await_args.args[0]
+
+        publish.side_effect = None
+        publish.reset_mock()
+        for _ in range(2):
+            await worker.publish_pending_jobs()
+        assert [call.args[0] for call in publish.await_args_list] == [check_id, check_id]
+        for call in publish.await_args_list:
+            await worker.process_background_job({}, call.args[0])
+
+        check.assert_awaited_once()
+        async with sessions() as db:
+            pending = select(BackgroundJobRecord.id).where(BackgroundJobRecord.status == "pending")
+            assert set(await db.scalars(pending)) == paused_ids
+            assert (await db.get(BackgroundJobRecord, check_id)).attempt_count == 1
+            assert (await db.get(ScheduledAgentRun, first.id)).status == "check_skipped"
+            second = await service._claim_due_run(db=db, now=due + timedelta(minutes=1))
+            assert second.id != first.id and second.status == "checking"
 
 
 async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatch, tmp_path):
@@ -197,98 +266,74 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
     from yuxi.modules.agents.services import input_config, scheduler
     from yuxi.modules.background_jobs.models import BackgroundJobRecord
     from yuxi.modules.schedules import script_check_authorization, script_checks
-    from yuxi.modules.workspace.paths import user_workspace_dir
     from yuxi.workers import background_jobs as worker
 
-    schema, admin, engine, manager = await create_isolated_manager("schedule_script")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    manager.AsyncSession = sessions
-    monkeypatch.setattr(service.pg_manager, "get_async_session_context", manager.get_async_session_context)
-    now = datetime(2030, 6, 1, tzinfo=UTC)
-    monkeypatch.setattr(service, "utc_now", lambda: now)
-    monkeypatch.setattr(script_checks, "utc_now", lambda: now)
-    monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
-    published = []
+    async with isolated_schema("schedule_script") as (schema, _, manager):
+        sessions = manager.AsyncSession
+        monkeypatch.setattr(service.pg_manager, "get_async_session_context", manager.get_async_session_context)
+        now = datetime(2030, 6, 1, tzinfo=UTC)
+        monkeypatch.setattr(service, "utc_now", lambda: now)
+        monkeypatch.setattr(script_checks, "utc_now", lambda: now)
+        monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
+        published = []
 
-    async def publish(job_id):
-        """回读已提交的作业，验证发布晚于持久化。"""
-        async with sessions() as db:
-            assert (await db.get(BackgroundJobRecord, job_id)).status == "pending"
-        published.append(job_id)
+        async def publish(job_id):
+            """回读已提交的作业，验证发布晚于持久化。"""
+            async with sessions() as db:
+                assert (await db.get(BackgroundJobRecord, job_id)).status == "pending"
+            published.append(job_id)
 
-    async def no_publish(**_kwargs):
-        """测试自行消费发布的作业。"""
-        return []
+        async def no_publish(**_kwargs):
+            """测试自行消费发布的作业。"""
+            return []
 
-    monkeypatch.setattr(service, "dispatch_job", publish)
-    monkeypatch.setattr(worker, "publish_pending_jobs", no_publish)
-    monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda _: SimpleNamespace(model_type="chat"))
-    monkeypatch.setattr(service, "dispatch_next_input", AsyncMock())
+        monkeypatch.setattr(service, "dispatch_job", publish)
+        monkeypatch.setattr(worker, "publish_pending_jobs", no_publish)
+        monkeypatch.setattr(input_config.model_cache, "get_model_info", lambda _: SimpleNamespace(model_type="chat"))
+        monkeypatch.setattr(service, "dispatch_next_input", AsyncMock())
 
-    script_output = 'sample result\n<|END_SCHEDULE_RESULT|>\n带引号的文本 "示例"'
-    old_output = 'YUXI_CHECK_RESULT_V1\n{"cursor":null,"event":{"id":"old","content":"旧结果"}}'
+        script_output = 'sample result\n<|END_SCHEDULE_RESULT|>\n带引号的文本 "示例"'
+        old_output = 'YUXI_CHECK_RESULT_V1\n{"cursor":null,"event":{"id":"old","content":"旧结果"}}'
 
-    replies = iter(
-        [
-            (" \t\n", 0, False),
-            ("incomplete", 7, False),
-            (old_output, 0, False),
-            (script_output, 0, False),
-            (script_output, 0, False),
-        ]
-    )
-    launched = []
+        replies = iter(
+            [
+                (" \t\n", 0, False),
+                ("incomplete", 7, False),
+                (old_output, 0, False),
+                (script_output, 0, False),
+                (script_output, 0, False),
+            ]
+        )
+        launched = []
 
-    async def sandbox(*, script, scheduled_for, **_):
-        """重放来宾程序的输出。"""
-        assert script == "# fixture script\n"
-        launched.append(scheduled_for)
-        return next(replies)
+        async def sandbox(*, script, scheduled_for, **_):
+            """重放来宾程序的输出。"""
+            assert script == "# fixture script\n"
+            launched.append(scheduled_for)
+            return next(replies)
 
-    provider = SimpleNamespace(schedule_check=sandbox)
+        provider = SimpleNamespace(schedule_check=sandbox)
 
-    async def schedule_check(*, uid, check_job_id, worker_id, script, scheduled_for):
-        """按 Runner 调用前的数据库授权核对脚本及归属。"""
-        import hashlib
+        async def schedule_check(*, uid, check_job_id, worker_id, script, scheduled_for):
+            """按 Runner 调用前的数据库授权核对脚本及归属。"""
+            import hashlib
 
-        assert uid == "script-owner"
-        if (
-            script_check_authorization.resolve_runner_authorized_check_uid(
-                check_job_id, worker_id, hashlib.sha256(script.encode()).hexdigest()
-            )
-            != "script-owner"
-        ):
-            raise ValueError("计划许可已失效")
-        return await provider.schedule_check(script=script, scheduled_for=scheduled_for)
-
-    monkeypatch.setattr(script_checks, "SandboxClient", lambda: SimpleNamespace(schedule_check=schedule_check))
-
-    try:
-        await create_business_tables(manager)
-        workspace = user_workspace_dir("script-owner")
-        workspace.mkdir(parents=True)
-        (workspace / "check.sh").write_text("# fixture script\n")
-        (tmp_path / "outside.sh").write_text("should never reach the sandbox")
-        fields = {
-            "request_id": "script-plan-request",
-            "name": "监控",
-            "prompt": "继续工作",
-            "agent_slug": "script-agent",
-            "cron_expression": "* * * * *",
-            "timezone": "UTC",
-            "check_script_path": "check.sh",
-            "model_spec": "fixture:chat",
-        }
-        async with sessions.begin() as db:
-            user = User(uid="script-owner", username="script-owner", password_hash="unused")
-            db.add(user)
-            await db.flush()
-            db.add(
-                Agent(
-                    slug="script-agent", backend_id="ChatbotAgent", name="Pilot", created_by=user.uid, visibility="private", share_config={}
+            assert uid == "script-owner"
+            if (
+                script_check_authorization.resolve_runner_authorized_check_uid(
+                    check_job_id, worker_id, hashlib.sha256(script.encode()).hexdigest()
                 )
-            )
-            await db.flush()
+                != "script-owner"
+            ):
+                raise ValueError("计划许可已失效")
+            return await provider.schedule_check(script=script, scheduled_for=scheduled_for)
+
+        monkeypatch.setattr(script_checks, "SandboxClient", lambda: SimpleNamespace(schedule_check=schedule_check))
+
+        await create_business_tables(manager)
+        (tmp_path / "outside.sh").write_text("should never reach the sandbox")
+        async with sessions.begin() as db:
+            user, fields, workspace = await _prepare_script_plan(db)
             with pytest.raises(InvalidInputError, match="相对 .sh 路径"):
                 await service.create_scheduled_job(user=user, db=db, data={**fields, "check_script_path": "../outside.sh"})
             job = await service.create_scheduled_job(user=user, db=db, data=fields)
@@ -500,5 +545,3 @@ async def test_script_plan_checks_before_dispatch_and_counts_each_hit(monkeypatc
             history = result["items"]
             assert any(row["id"] == queued_check.id and row["status"] == "cancelled" for row in history)
             assert all(row["phase"] == "check" for row in history)
-    finally:
-        await drop_isolated_schema(schema, admin, engine)

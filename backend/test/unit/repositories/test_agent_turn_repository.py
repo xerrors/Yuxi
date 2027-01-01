@@ -1,11 +1,8 @@
 """Turn 用量查询的持久归属边界。"""
 
 import pytest
-import pytest_asyncio
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.support.sqlite import create_utc_sqlite_engine
-from yuxi.infrastructure.postgres.base import Base
+import test.support.sqlite as sqlite
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
@@ -13,18 +10,7 @@ from yuxi.modules.agents.models.turns import AgentTurn
 from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
-
-
-@pytest_asyncio.fixture()
-async def session():
-    """建立包含 Turn、Run 与 Message 约束的 SQLite 单测库。"""
-    engine = create_utc_sqlite_engine()
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as db:
-        yield db
-    await engine.dispose()
+session = sqlite.utc_session
 
 
 async def test_usage_includes_bound_final_output_across_runs_but_excludes_unbound_text(session):

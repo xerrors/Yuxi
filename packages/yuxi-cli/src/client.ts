@@ -2,6 +2,21 @@ import type { Json, Remote, SseEvent } from "./types.js";
 import { YuxiError } from "./types.js";
 import { parseSse } from "./sse.js";
 
+const SESSIONS_PATH = "/v1/agents/sessions";
+
+function sessionPath(id: string): string {
+  return `${SESSIONS_PATH}/${encodeURIComponent(id)}`;
+}
+
+/** 命令回显和查回执都使用 HTTP 请求头实际发送的键，保留键内空格。 */
+export function eventKey(value: string): string {
+  return new Headers({ "Idempotency-Key": value }).get("Idempotency-Key") ?? value;
+}
+
+function jsonPost(body: Json, headers: Record<string, string> = {}): RequestInit {
+  return { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) };
+}
+
 export class Client {
   readonly apiBase: string;
   constructor(
@@ -52,36 +67,29 @@ export class Client {
     return new YuxiError(`${response.status} ${response.statusText}`, response.status);
   }
 
-  health() { return this.request<Json>("/system/health", {}, true); }
-  discovery() { return this.request<Json>("/system/discovery", {}, true); }
-  me() { return this.request<Json>("/auth/me"); }
-  createLoginSession() { return this.request<Json>("/auth/cli/sessions", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } }, true); }
-  exchangeLoginToken(deviceCode: string) { return this.request<Json>("/auth/cli/sessions/token", { method: "POST", body: JSON.stringify({ device_code: deviceCode }), headers: { "Content-Type": "application/json" } }, true); }
-  deleteApiKey(id: string) { return this.request<Json>(`/user/apikey/${encodeURIComponent(id)}`, { method: "DELETE" }); }
-  agents() { return this.request<Json>("/v1/agents"); }
-  agent(id: string) { return this.request<Json>(`/v1/agents/${encodeURIComponent(id)}`); }
-  threads(params = "") { return this.request<Json>(`/v1/agents/sessions${params}`); }
+  health() { return this.request("/system/health", {}, true); }
+  discovery() { return this.request("/system/discovery", {}, true); }
+  me() { return this.request("/auth/me"); }
+  createLoginSession() { return this.request("/auth/cli/sessions", jsonPost({}), true); }
+  exchangeLoginToken(deviceCode: string) { return this.request("/auth/cli/sessions/token", jsonPost({ device_code: deviceCode }), true); }
+  deleteApiKey(id: string) { return this.request(`/user/apikey/${encodeURIComponent(id)}`, { method: "DELETE" }); }
+  agents() { return this.request("/v1/agents"); }
+  agent(id: string) { return this.request(`/v1/agents/${encodeURIComponent(id)}`); }
+  threads(params = "") { return this.request(`${SESSIONS_PATH}${params}`); }
   async createThread(agentId: string, idempotencyKey: string) {
-    const init = {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
-      body: JSON.stringify({ agent_id: agentId }),
-    };
-    try { return await this.request<Json>("/v1/agents/sessions", init); }
+    const init = jsonPost({ agent_id: agentId }, { "Idempotency-Key": idempotencyKey });
+    try { return await this.request(SESSIONS_PATH, init); }
     catch (error) {
-      if (error instanceof YuxiError && error.status && error.status < 500 && error.status !== 429) throw error;
-      return this.request<Json>("/v1/agents/sessions", init);
+      if (error instanceof YuxiError && !error.retryable) throw error;
+      return this.request(SESSIONS_PATH, init);
     }
   }
-  async thread(id: string) {
-    const session = await this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(id)}`);
-    return session;
-  }
-  turn(threadId: string, turnId: string) { return this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}`); }
-  items(id: string, params = "") { return this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(id)}/items${params}`); }
-  turns(id: string, params = "") { return this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(id)}/turns${params}`); }
-  input(id: string, inputId: string) { return this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(id)}/inputs/${encodeURIComponent(inputId)}`); }
-  receipt(id: string, key: string) { return this.request<Json>(`/v1/agents/sessions/${encodeURIComponent(id)}/receipt?${new URLSearchParams({ idempotency_key: key })}`); }
+  async thread(id: string) { return this.request(sessionPath(id)); }
+  turn(threadId: string, turnId: string) { return this.request(`${sessionPath(threadId)}/turns/${encodeURIComponent(turnId)}`); }
+  items(id: string, params = "") { return this.request(`${sessionPath(id)}/items${params}`); }
+  turns(id: string, params = "") { return this.request(`${sessionPath(id)}/turns${params}`); }
+  input(id: string, inputId: string) { return this.request(`${sessionPath(id)}/inputs/${encodeURIComponent(inputId)}`); }
+  receipt(id: string, key: string) { return this.request(`${sessionPath(id)}/receipt?${new URLSearchParams({ idempotency_key: key })}`); }
   /** 直接提交文件引用与完整图片 URL，不经过产品预处理 API。 */
   send(id: string, message: string, key: string, fileIds: string[] = [], imageUrls: string[] = []) {
     return this.event(id, { type: "agent.session.input.message", yuxi: { mode: "follow_up", attachment_file_ids: fileIds }, input: [{ role: "user", content: [{ type: "input_text", text: message }, ...imageUrls.map(image_url => ({ type: "input_image", image_url }))] }] }, key);
@@ -89,21 +97,21 @@ export class Client {
   uploadFile(file: Blob, filename: string) {
     const body = new FormData();
     body.append("file", file, filename);
-    return this.request<Json>("/v1/agents/files", { method: "POST", body });
+    return this.request("/v1/agents/files", { method: "POST", body });
   }
-  file(id: string) { return this.request<Json>(`/v1/agents/files/${encodeURIComponent(id)}`); }
-  deleteFile(id: string) { return this.request<Json>(`/v1/agents/files/${encodeURIComponent(id)}`, { method: "DELETE" }); }
+  file(id: string) { return this.request(`/v1/agents/files/${encodeURIComponent(id)}`); }
+  deleteFile(id: string) { return this.request(`/v1/agents/files/${encodeURIComponent(id)}`, { method: "DELETE" }); }
   /** 未收到响应时查持久回执；未接收则只重放相同意图。 */
   async event(id: string, event: Json, key: string) {
-    const path = `/v1/agents/sessions/${encodeURIComponent(id)}/events`;
-    const init = { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify({ events: [event] }) };
-    try { return await this.request<Json>(path, init); }
+    const path = `${sessionPath(id)}/events`;
+    const init = jsonPost({ events: [event] }, { "Idempotency-Key": key });
+    try { return await this.request(path, init); }
     catch (error) {
-      if (error instanceof YuxiError && error.status && error.status < 500 && error.status !== 429) throw error;
-      try { return await this.receipt(id, key); }
+      if (error instanceof YuxiError && !error.retryable) throw error;
+      try { return await this.receipt(id, eventKey(key)); }
       catch (lookup) {
         if (!(lookup instanceof YuxiError) || lookup.status !== 404) throw lookup;
-        return this.request<Json>(path, init);
+        return this.request(path, init);
       }
     }
   }
@@ -113,7 +121,7 @@ export class Client {
     if (cursor) headers.set("Last-Event-ID", cursor);
     const controller = new AbortController();
     let response: Response;
-    try { response = await this.fetchImpl(`${this.apiBase}/v1/agents/sessions/${encodeURIComponent(id)}/events`, { headers, signal: controller.signal }); }
+    try { response = await this.fetchImpl(`${this.apiBase}${sessionPath(id)}/events`, { headers, signal: controller.signal }); }
     catch (error) { throw new YuxiError(`事件流连接失败: ${error instanceof Error ? error.message : String(error)}`); }
     try {
       if (!response.ok) throw await this.error(response);
@@ -126,9 +134,13 @@ export class Client {
       controller.abort();
     }
   }
+  private knowledgeTool(tool: string, args: Json) {
+    return this.request(`/v1/knowledge/tools/${tool}`, jsonPost(args));
+  }
+
   kbList() { return this.request<Json[]>("/v1/knowledge/tools/list_kbs"); }
-  kbFiles(id: string, query?: string) { return this.request<Json>("/v1/knowledge/tools/search_file", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kb_id: id, query, offset: 0, limit: 100 }) }); }
-  kbQuery(id: string, query: string) { return this.request<Json>("/v1/knowledge/tools/query_kb", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kb_id: id, query_text: query }) }); }
-  kbOpen(kb: string, file: string) { return this.request<Json>("/v1/knowledge/tools/open_kb_document", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kb_id: kb, file_id: file, offset: 0, window_size: 200 }) }); }
-  kbFind(kb: string, file: string, patterns: string[]) { return this.request<Json>("/v1/knowledge/tools/find_kb_document", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kb_id: kb, file_id: file, patterns, use_regex: false, case_sensitive: false, max_windows: 5, window_size: 80 }) }); }
+  kbFiles(id: string, query?: string) { return this.knowledgeTool("search_file", { kb_id: id, query, offset: 0, limit: 100 }); }
+  kbQuery(id: string, query: string) { return this.knowledgeTool("query_kb", { kb_id: id, query_text: query }); }
+  kbOpen(kb: string, file: string) { return this.knowledgeTool("open_kb_document", { kb_id: kb, file_id: file, offset: 0, window_size: 200 }); }
+  kbFind(kb: string, file: string, patterns: string[]) { return this.knowledgeTool("find_kb_document", { kb_id: kb, file_id: file, patterns, use_regex: false, case_sensitive: false, max_windows: 5, window_size: 80 }); }
 }

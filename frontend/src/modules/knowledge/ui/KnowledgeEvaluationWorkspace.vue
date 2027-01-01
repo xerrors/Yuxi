@@ -356,7 +356,7 @@ import ResourceEmptyState from '@/shared/ui/ResourceEmptyState.vue'
 import BenchmarkUploadModal from '@/modules/knowledge/ui/BenchmarkUploadModal.vue'
 import BenchmarkGenerateModal from '@/modules/knowledge/ui/BenchmarkGenerateModal.vue'
 import EvaluationRunCreateModal from '@/modules/knowledge/ui/EvaluationRunCreateModal.vue'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 
 const props = defineProps({
   kbId: { type: String, required: true },
@@ -520,17 +520,7 @@ const downloadDataset = async (dataset) => {
   downloading[dataset.dataset_id] = true
   try {
     const response = await evaluationApi.downloadDataset(dataset.dataset_id)
-    const blob = await response.blob()
-    const filename =
-      parseDownloadFilename(response.headers.get('content-disposition')) || `${dataset.name}.jsonl`
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, `${dataset.name}.jsonl`)
   } catch (error) {
     console.error('下载评估基准失败:', error)
     message.error(error.message || '下载评估基准失败')

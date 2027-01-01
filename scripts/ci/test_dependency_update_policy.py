@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import tempfile
 import unittest
 from pathlib import Path
 from textwrap import dedent
 
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def verify_policy(root: Path) -> list[str]:
+def verify_policy(dependabot: str, workflow: str) -> list[str]:
     """验证依赖更新分组和审计触发边界。"""
     errors: list[str] = []
-    dependabot = (root / ".github/dependabot.yml").read_text(encoding="utf-8")
-    workflow = (root / ".github/workflows/dependency-audit.yml").read_text(
-        encoding="utf-8"
-    )
 
     update_entries = (
         ("uv", "/backend", "/backend"),
@@ -45,7 +39,6 @@ def verify_policy(root: Path) -> list[str]:
     required_paths = (
         '".github/workflows/dependency-audit.yml"',
         '"Makefile"',
-        '"backend/pyproject.toml"',
         '"backend/pyproject.toml"',
         '"backend/uv.lock"',
         '"packages/agent-demo/package.json"',
@@ -92,91 +85,40 @@ def _dependabot_section(content: str, ecosystem: str, directory: str | None = No
 class DependencyUpdatePolicyTest(unittest.TestCase):
     """证明策略缺失时 gate 会在正确原因上失败。"""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        cls.workflow = (ROOT / ".github/workflows/dependency-audit.yml").read_text(encoding="utf-8")
+
     def test_repository_policy_is_valid(self) -> None:
-        self.assertEqual(verify_policy(ROOT), [])
+        self.assertEqual(verify_policy(self.dependabot, self.workflow), [])
 
     def test_docker_version_pr_limit_is_required(self) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            self._copy_policy_files(root)
-            path = root / ".github/dependabot.yml"
-            content = path.read_text(encoding="utf-8")
-            docker_section = _dependabot_section(content, "docker")
-            path.write_text(
-                content.replace(
-                    docker_section,
-                    docker_section.replace(
-                        "open-pull-requests-limit: 0",
-                        "open-pull-requests-limit: 5",
-                    ),
-                    1,
-                ),
-                encoding="utf-8",
-            )
-
-            self.assertIn("docker 必须关闭常规版本 PR", verify_policy(root))
+        section = _dependabot_section(self.dependabot, "docker")
+        opened = section.replace("open-pull-requests-limit: 0", "open-pull-requests-limit: 5")
+        self.assertIn(
+            "docker 必须关闭常规版本 PR",
+            verify_policy(self.dependabot.replace(section, opened, 1), self.workflow),
+        )
 
     def test_dependency_audit_paths_are_required(self) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            self._copy_policy_files(root)
-            path = root / ".github/workflows/dependency-audit.yml"
-            content = path.read_text(encoding="utf-8")
-            path.write_text(
-                content.replace('      - "frontend/pnpm-lock.yaml"\n', "", 1),
-                encoding="utf-8",
-            )
-
-            self.assertIn(
-                'dependency audit 的 push paths 缺少："frontend/pnpm-lock.yaml"',
-                verify_policy(root),
-            )
+        workflow = self.workflow.replace('      - "frontend/pnpm-lock.yaml"\n', "", 1)
+        self.assertIn(
+            'dependency audit 的 push paths 缺少："frontend/pnpm-lock.yaml"',
+            verify_policy(self.dependabot, workflow),
+        )
 
     def test_closed_version_updates_do_not_keep_unused_rules(self) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            self._copy_policy_files(root)
-            path = root / ".github/dependabot.yml"
-            content = path.read_text(encoding="utf-8")
-            path.write_text(
-                content.replace(
-                    "    open-pull-requests-limit: 0\n",
-                    "    open-pull-requests-limit: 0\n    groups:\n      patch:\n        patterns: [\"*\"]\n",
-                    1,
-                ),
-                encoding="utf-8",
-            )
-
-            self.assertIn(
-                "/backend 关闭常规更新后不应保留：groups:",
-                verify_policy(root),
-            )
+        dependabot = self.dependabot.replace(
+            "    open-pull-requests-limit: 0\n",
+            '    open-pull-requests-limit: 0\n    groups:\n      patch:\n        patterns: ["*"]\n',
+            1,
+        )
+        self.assertIn("/backend 关闭常规更新后不应保留：groups:", verify_policy(dependabot, self.workflow))
 
     def test_update_entries_require_a_schedule(self) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            self._copy_policy_files(root)
-            path = root / ".github/dependabot.yml"
-            content = path.read_text(encoding="utf-8")
-            path.write_text(
-                content.replace("    schedule:\n      interval: weekly\n", "", 1),
-                encoding="utf-8",
-            )
-
-            self.assertIn(
-                "/backend 必须保留 weekly schedule",
-                verify_policy(root),
-            )
-
-    @staticmethod
-    def _copy_policy_files(root: Path) -> None:
-        for relative in (
-            ".github/dependabot.yml",
-            ".github/workflows/dependency-audit.yml",
-        ):
-            target = root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text((ROOT / relative).read_text(encoding="utf-8"), encoding="utf-8")
+        dependabot = self.dependabot.replace("    schedule:\n      interval: weekly\n", "", 1)
+        self.assertIn("/backend 必须保留 weekly schedule", verify_policy(dependabot, self.workflow))
 
 
 if __name__ == "__main__":

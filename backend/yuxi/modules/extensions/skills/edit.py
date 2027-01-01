@@ -17,19 +17,19 @@ from yuxi.infrastructure.filesystem import open_directory_fd, open_regular_file_
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.access import (
     get_manageable_skill_or_raise,
-    get_management_readable_skill_or_raise,
-    user_can_access_skill,
+    lock_management_readable_skill,
     user_can_manage_skill,
 )
-from yuxi.modules.extensions.skills.content import commit_skill_content, content_path
+from yuxi.modules.extensions.skills.content import commit_skill_content
 from yuxi.modules.extensions.skills.models import Skill
 from yuxi.modules.extensions.skills.package import (
     TEXT_FILE_EXTENSIONS,
     compute_skill_directory_hash,
+    read_skill_file_bytes,
+    shared_skill_path,
     validated_shared_skill_parts,
     validated_skill_file_parts,
 )
-from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
 
 
@@ -43,7 +43,7 @@ async def edit_shared_skill_file(
     operator: User,
 ) -> tuple[Skill, str]:
     """单文件协议沿用文件修订，内容交给统一提交入口。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug, for_update=True)
+    item = await get_manageable_skill_or_raise(db, operator, slug)
     await commit_skill_content(
         db,
         item=item,
@@ -57,7 +57,7 @@ async def edit_shared_skill_file(
 
 async def read_skill_content(db: AsyncSession, *, slug: str, operator: User) -> dict:
     """在同一内容锁内读取文件树、可编辑文本和整包修订。"""
-    item = await _lock_readable_skill(db, operator, slug)
+    item = await lock_management_readable_skill(db, operator, slug)
     files = {}
     with ExitStack() as resources:
         directory_fd = open_shared_skill_dir(item)
@@ -70,21 +70,19 @@ async def read_skill_content(db: AsyncSession, *, slug: str, operator: User) -> 
                 if node["is_dir"]:
                     read_nodes(node["children"])
                 elif Path(node["path"]).suffix.lower() in TEXT_FILE_EXTENSIONS:
-                    with open_regular_file_fd(directory_fd, tuple(node["path"].split("/"))) as (fd, _):
-                        with os.fdopen(os.dup(fd), "rb") as stream:
-                            raw = stream.read()
+                    raw = read_skill_file_bytes(directory_fd, tuple(node["path"].split("/")))
                     try:
                         files[node["path"]] = raw.decode("utf-8")
                     except UnicodeDecodeError:
                         pass
 
         read_nodes(tree)
-    return {"tree": tree, "files": files, "revision": compute_skill_directory_hash(content_path(item)).hex()}
+    return {"tree": tree, "files": files, "revision": compute_skill_directory_hash(shared_skill_path(item.slug, item.dir_path)).hex()}
 
 
 async def get_skill_tree(db: AsyncSession, *, slug: str, operator: User) -> list[dict[str, object]]:
     """在共享行锁下读取目录树，并拒绝链接及特殊文件。"""
-    item = await _lock_readable_skill(db, operator, slug)
+    item = await lock_management_readable_skill(db, operator, slug)
     skill_fd = open_shared_skill_dir(item)
     try:
         return _build_tree(skill_fd)
@@ -100,15 +98,17 @@ async def read_skill_file(
     operator: User,
 ) -> dict[str, object]:
     """锁定共享来源，读取原始字节及同一版本的索引。"""
-    parts = _skill_path_parts(relative_path, text_only=True)
-    item = await _lock_readable_skill(db, operator, slug)
+    parts = validated_skill_file_parts(relative_path)
+    if Path(parts[-1]).suffix.lower() not in TEXT_FILE_EXTENSIONS:
+        raise ValueError("仅支持编辑文本文件")
+    item = await lock_management_readable_skill(db, operator, slug)
     with ExitStack() as resources:
         skill_fd = open_shared_skill_dir(item)
         resources.callback(os.close, skill_fd)
         try:
             parent_fd = _open_parent_dir(skill_fd, parts)
             resources.callback(os.close, parent_fd)
-            raw, _mode = _read_current_file(parent_fd, parts[-1])
+            raw = read_skill_file_bytes(parent_fd, (parts[-1],))
         except FileNotFoundError as exc:
             raise ValueError(f"文件不存在: {relative_path}") from exc
         except PermissionError as exc:
@@ -142,8 +142,8 @@ async def create_skill_node(
     operator: User,
 ) -> None:
     """节点创建复用完整内容提交。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug, for_update=True)
-    revision = compute_skill_directory_hash(content_path(item)).hex()
+    item = await get_manageable_skill_or_raise(db, operator, slug)
+    revision = compute_skill_directory_hash(shared_skill_path(item.slug, item.dir_path)).hex()
     await commit_skill_content(
         db,
         item=item,
@@ -167,8 +167,8 @@ async def delete_skill_node(
     operator: User,
 ) -> None:
     """节点删除复用完整内容提交。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug, for_update=True)
-    revision = compute_skill_directory_hash(content_path(item)).hex()
+    item = await get_manageable_skill_or_raise(db, operator, slug)
+    revision = compute_skill_directory_hash(shared_skill_path(item.slug, item.dir_path)).hex()
     await commit_skill_content(
         db,
         item=item,
@@ -180,7 +180,7 @@ async def delete_skill_node(
 
 async def export_skill_zip(db: AsyncSession, *, slug: str, operator: User) -> tuple[str, str]:
     """在共享行锁下逐个 no-follow 读取并打包文件。"""
-    item = await _lock_readable_skill(db, operator, slug)
+    item = await lock_management_readable_skill(db, operator, slug)
     if not user_can_manage_skill(operator, item):
         raise ValueError(f"技能 '{slug}' 不存在或无权管理")
     with ExitStack() as resources:
@@ -202,40 +202,14 @@ def open_shared_skill_dir(item: Skill) -> int:
     return open_directory_fd(Path(get_skill_data_dir()), validated_shared_skill_parts(item.slug, item.dir_path))
 
 
-async def _lock_readable_skill(db: AsyncSession, operator: User, slug: str) -> Skill:
-    """锁前筛候选，锁后重新检查读取或管理权限。"""
-    candidate = await get_management_readable_skill_or_raise(db, operator, slug)
-    item = await SkillRepository(db).get_by_slug_for_read(candidate.slug)
-    if item is None or (not user_can_manage_skill(operator, item) and not user_can_access_skill(operator, item)):
-        raise ValueError(f"技能 '{slug}' 不存在或无权访问")
-    return item
-
-
-def _skill_path_parts(relative_path: str, *, text_only: bool = False) -> tuple[str, ...]:
-    """校验共享 Skill 根下的相对路径组件。"""
-    parts = validated_skill_file_parts(relative_path)
-    if text_only and Path(parts[-1]).suffix.lower() not in TEXT_FILE_EXTENSIONS:
-        raise ValueError("仅支持编辑文本文件")
-    return parts
-
-
-def _open_parent_dir(skill_fd: int, parts: tuple[str, ...], *, create: bool = False) -> int:
+def _open_parent_dir(skill_fd: int, parts: tuple[str, ...]) -> int:
     """打开相对父目录，并将链接路径统一映射为输入错误。"""
     try:
-        return open_directory_fd(skill_fd, parts[:-1], create=create)
+        return open_directory_fd(skill_fd, parts[:-1])
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise ValueError("非法路径：不允许符号链接") from exc
         raise
-
-
-def _read_current_file(parent_fd: int, filename: str) -> tuple[bytes, int]:
-    """从可信目录读取普通文件与其权限位。"""
-    with open_regular_file_fd(parent_fd, (filename,)) as (file_fd, file_stat):
-        chunks = []
-        while chunk := os.read(file_fd, 1024 * 1024):
-            chunks.append(chunk)
-    return b"".join(chunks), stat.S_IMODE(file_stat.st_mode)
 
 
 def _build_tree(directory_fd: int, prefix: str = "") -> list[dict[str, object]]:

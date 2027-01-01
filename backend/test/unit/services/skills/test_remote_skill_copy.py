@@ -6,8 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from yuxi.modules.extensions.skills import remote
+from yuxi.modules.extensions.skills import content, remote
 from yuxi.modules.extensions.skills.install_draft import create_remote_skill_draft, load_skill_draft
 from yuxi.modules.extensions.skills.personal import confirm_personal_skill_install_draft
 from yuxi.modules.sandbox import skills as sandbox_skills
@@ -116,9 +117,13 @@ async def test_remote_draft_stages_workspace_files_directly(workspace_root, inst
     assert sorted(entry.name for entry in target.iterdir()) == ["SKILL.md", "assets"]
     assert outside.read_text(encoding="utf-8") == "keep"
     assert list((workspace_root / ".remote-skills").iterdir()) == []
-    [installed] = await confirm_personal_skill_install_draft(draft_id=draft["draft_id"], slugs=["demo"], operator=SimpleNamespace(uid=UID))
-    assert installed["success"], installed
     installed_path = workspace_root / "agents/skills/demo"
+    operator = SimpleNamespace(uid=UID)
+    with pytest.raises(ValueError, match="不可安装"):
+        await confirm_personal_skill_install_draft(draft_id=draft["draft_id"], slugs=["demo", "missing"], operator=operator)
+    assert not installed_path.exists()
+    [installed] = await confirm_personal_skill_install_draft(draft_id=draft["draft_id"], slugs=["demo"], operator=operator)
+    assert installed["success"], installed
     assert (installed_path / "SKILL.md").read_bytes() == staged_md
     assert (installed_path / "assets/icon.bin").read_bytes() == asset
     assert not draft_dir.exists()
@@ -161,6 +166,49 @@ async def test_cancelled_remote_fetch_removes_request_and_unpublished_draft(work
 
     assert list((workspace_root / ".remote-skills").iterdir()) == []
     assert list(drafts_dir.iterdir()) == []
+
+
+async def test_cancelled_skill_install_waits_for_copy_before_cleanup(tmp_path, monkeypatch):
+    """复制尚未创建目标时取消安装，线程退出后不能留下未登记的包。"""
+    monkeypatch.setenv("YUXI_SKILL_DATA_DIR", str(tmp_path))
+    source = tmp_path / "draft"
+    source.mkdir()
+    (source / "SKILL.md").write_text("---\nname: demo\ndescription: Test\n---\n", encoding="utf-8")
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    copy_snapshot = content.copy_skill_snapshot
+
+    def delayed_copy(*args, **kwargs):
+        """让取消请求发生在复制线程第一次写入之前。"""
+        loop.call_soon_threadsafe(started.set)
+        try:
+            assert release.wait(timeout=5)
+            return copy_snapshot(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(content, "copy_skill_snapshot", delayed_copy)
+    async with AsyncSession() as db:
+        task = asyncio.create_task(
+            content.commit_skill_content(
+                db,
+                item=SimpleNamespace(slug="demo", source_type="remote", dir_path=None),
+                operator=SimpleNamespace(uid=UID),
+                expected_revision=None,
+                source=source,
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.wait({task}, timeout=0.1)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(finished.wait(), timeout=5)
+    assert not (tmp_path / "packages" / "demo").exists()
 
 
 async def test_remote_request_setup_failure_removes_partial_directories(workspace_root, install_draft, monkeypatch, tmp_path):
@@ -247,17 +295,20 @@ def test_remote_skill_copy_preserves_preexisting_target(workspace_root, tmp_path
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
-async def test_unavailable_remote_file_only_retries_missing_packages(workspace_root, monkeypatch, tmp_path):
+@pytest.mark.parametrize("partial", [False, True], ids=["missing", "incomplete"])
+async def test_unavailable_remote_file_only_retries_missing_packages(workspace_root, monkeypatch, tmp_path, partial):
     """新版 CLI 可能在落盘前因单包文件不可读而整批退出，已复制的包和单包失败都不重试。"""
     batches = []
 
     async def run(uid, path, *, payload, timeout):
         names = payload["operation"]["names"]
         batches.append(names)
-        if names != ["missing"]:
+        if names != ["missing"] or partial:
             folder = workspace_root / ".remote-skills" / path.rsplit("/", 1)[-1] / ".agents/skills" / names[0]
             folder.mkdir(parents=True)
-            (folder / "SKILL.md").write_text(names[0])
+            # 单包重试已写入根文件，但随后有附件下载失败。
+            content = "---\nname: missing\ndescription: Incomplete\n---\n" if names == ["missing"] else names[0]
+            (folder / "SKILL.md").write_text(content)
         if "missing" in names:
             return {"exit_code": 1, "truncated": False, "output": "[SKILLS_WELLKNOWN_FILE_FETCH_FAILED]"}
         return {"exit_code": 0, "truncated": False, "output": ""}
@@ -267,6 +318,8 @@ async def test_unavailable_remote_file_only_retries_missing_packages(workspace_r
     targets = {name: tmp_path / name for name in ["ready", "missing", "other"]}
     errors = await client.download_skills(UID, "https://example.com/collection", targets)
     assert list(errors) == ["missing"]
+    assert errors["missing"] == "远端 Skill 文件不可用"
+    assert not targets["missing"].exists()
     assert batches == [["ready", "missing", "other"], ["missing"], ["other"]]
     for name in ("ready", "other"):
         assert (targets[name] / "SKILL.md").read_text() == name

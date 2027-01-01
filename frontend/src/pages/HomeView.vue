@@ -58,7 +58,7 @@
             class="header-chat"
             :disabled="openingChat"
             :aria-busy="openingChat"
-            @click="openChat"
+            @click="openChat()"
           >
             {{ openingChat ? '打开中' : '去对话' }}
           </button>
@@ -74,10 +74,12 @@
               ><span>{{ line }}</span></span
             >
           </h1>
-          <form class="entry-shell entry-composer" @submit.prevent="goToChat">
+          <form class="entry-shell entry-composer" @submit.prevent="openChat(prompt.trim())">
             <textarea
+              v-if="canAsk"
               id="home-prompt"
               v-model="prompt"
+              :readonly="openingChat"
               aria-label="问题或任务"
               rows="2"
               placeholder="想问点什么？"
@@ -87,14 +89,15 @@
             ></textarea>
             <div class="entry-toolbar">
               <HomeAgentPreview :paused="inputFocused || Boolean(prompt.trim())" />
-              <div class="entry-actions">
+              <div v-if="canAsk" class="entry-actions">
                 <span class="entry-model">
                   DeepSeek V4.1 Flash<ChevronDown :size="15" aria-hidden="true" />
                 </span>
-                <button type="submit" class="primary-button lucide-icon-btn" aria-label="发送">
+                <button type="submit" :disabled="openingChat" class="primary-button lucide-icon-btn" aria-label="发送">
                   <ArrowUp :size="20" aria-hidden="true" />
                 </button>
               </div>
+              <button v-else type="submit" class="header-chat" :disabled="openingChat">登录后提问</button>
             </div>
           </form>
         </div>
@@ -114,18 +117,26 @@ import { useInfoStore } from '@/modules/settings/model/info'
 import { healthApi } from '@/apis/system_api'
 import KnowledgeFlow from '@/modules/home/ui/KnowledgeFlow.vue'
 import HomeAgentPreview from '@/modules/home/ui/HomeAgentPreview.vue'
-import { entryDraftHandoff } from '@/modules/session/model/thread_draft'
+import { useChatUIStore } from '@/modules/session'
+import { useUserStore } from '@/modules/identity'
 import { useThemeStore } from '@/shared/model/theme'
 
 const router = useRouter()
 const themeStore = useThemeStore()
 const infoStore = useInfoStore()
+const userStore = useUserStore()
+const chatUI = useChatUIStore()
+const canAsk = computed(() => userStore.isLoggedIn && Boolean(userStore.userId))
 const docsUrl = 'https://xerrors.github.io/Yuxi/'
 const isLoading = ref(true)
 const error = ref(null)
 const prompt = ref('')
 const openingChat = ref(false)
 const inputFocused = ref(false)
+userStore.onSessionChange(() => {
+  prompt.value = ''
+  inputFocused.value = false
+})
 const titleLines = computed(() => {
   const title = infoStore.branding.title || ''
   const split = title.indexOf('，')
@@ -146,29 +157,27 @@ async function loadData() {
   }
 }
 
-/** 顶部入口在路由加载期间显示反馈，输入框继续拥有草稿。 */
-async function openChat() {
+/** 只交接主动提交的文字。导航失败时保留首页输入，撤回未交接的草稿。 */
+async function openChat(text = '') {
+  if (openingChat.value) return
   openingChat.value = true
+  const session = userStore.loginSession
+  chatUI.saveEntryDraft(text)
+  let entered = false
   try {
-    await router.push('/agent')
+    entered = !(await router.push('/agent'))
+    if (entered && text && !session.signal.aborted) prompt.value = ''
   } finally {
+    if (!entered && !session.signal.aborted) chatUI.takeEntryDraft()
     openingChat.value = false
   }
-}
-
-/** 文本作为新会话草稿交接，身份校验与登录返回由路由守卫处理。 */
-async function goToChat() {
-  const text = prompt.value.trim()
-  if (text) entryDraftHandoff.save(text)
-  const failure = await router.push('/agent')
-  if (!failure) prompt.value = ''
 }
 
 /** 中文候选词确认和 Shift+Enter 保留输入行为。 */
 function handlePromptKeydown(event) {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return
   event.preventDefault()
-  void goToChat()
+  void openChat(prompt.value.trim())
 }
 onMounted(loadData)
 </script>

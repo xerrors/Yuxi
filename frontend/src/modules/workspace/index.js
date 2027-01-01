@@ -9,6 +9,5 @@ export {
 } from './model/workspaceFolderUpload'
 export { useFilePreviewSession } from './model/filePreviewSession'
 export {
-  filePreviewCacheKey, releaseFilePreviewCacheEntry, releaseFilePreviewCache, pruneFilePreviewCache,
-  reloadPreviewAfterOrderedCacheEntryInvalidation, replacePreviewCacheEntryIfCurrent, settlePreviewCacheLoad
+  filePreviewCacheKey, readFilePreview, releaseFilePreviewCacheEntry, releaseFilePreviewCache
 } from './model/filePreviewCache'

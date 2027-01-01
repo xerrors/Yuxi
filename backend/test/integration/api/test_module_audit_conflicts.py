@@ -65,7 +65,9 @@ async def test_concurrent_knowledge_names_return_one_conflict_and_preserve_winne
 async def test_builtin_skill_visibility_permission_and_toggle_agree(monkeypatch):
     """admin 只读取已启用内置项，superadmin 管理停用项且动作实际落库。"""
     async with isolated_audit_store(monkeypatch) as (_, sessions):
+        actor = User(username="admin", uid="admin", password_hash="fixture", role="admin")
         async with sessions.begin() as db:
+            db.add(actor)
             db.add_all(
                 [
                     Skill(
@@ -81,7 +83,6 @@ async def test_builtin_skill_visibility_permission_and_toggle_agree(monkeypatch)
                     for slug, enabled in (("builtin-enabled", True), ("builtin-disabled", False))
                 ]
             )
-        actor = User(username="admin", uid="admin", role="admin", is_deleted=0)
 
         async def db_dependency():
             """为每次 HTTP 请求提供独立数据库会话。"""
@@ -103,7 +104,9 @@ async def test_builtin_skill_visibility_permission_and_toggle_agree(monkeypatch)
             assert denied.status_code in {403, 404}, denied.text
             async with sessions() as db:
                 assert await db.scalar(select(Skill.enabled).where(Skill.slug == "builtin-disabled")) is False
-            actor.role = "superadmin"
+            async with sessions.begin() as db:
+                db.add(actor)
+                actor.role = "superadmin"
             listing = await client.get("/api/system/skills")
             assert {card["slug"] for card in listing.json()["data"]} == {"builtin-enabled", "builtin-disabled"}
             assert all(card["can_manage"] and card["effective_permission"] == "manage" for card in listing.json()["data"])

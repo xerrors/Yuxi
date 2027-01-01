@@ -54,18 +54,15 @@ async def list_managed_users_page(
         merged_department_ids = set(department_ids or ())
         if department_id is not None:
             merged_department_ids.add(department_id)
-        effective_department_id = None
         effective_department_ids = sorted(merged_department_ids) or None
     else:
         # 非超级管理员的可见范围始终固定为本部门，多选仅作用于角色。
-        effective_department_id = visible_department_id
-        effective_department_ids = None
-        if effective_department_id is None:
+        if visible_department_id is None:
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
+        effective_department_ids = [visible_department_id]
     rows, total = await UserRepository(db).list_page_with_department(
         offset=offset,
         limit=limit,
-        department_id=effective_department_id,
         department_ids=effective_department_ids,
         roles=merged_roles or None,
         search=search,
@@ -96,7 +93,7 @@ async def create_department_with_admin(
         dept_repo = DepartmentRepository(db)
         user_repo = UserRepository(db)
 
-        if await dept_repo.exists_by_name(name):
+        if await dept_repo.get_by_name(name):
             raise InvalidOperationError("部门名称已存在")
 
         if not re.fullmatch(r"[a-zA-Z0-9_]+", admin_uid):
@@ -115,13 +112,13 @@ async def create_department_with_admin(
                 raise InvalidOperationError("手机号已存在")
 
         try:
-            department = await DepartmentRepository(db).create(
+            department = await dept_repo.create(
                 {
                     "name": name,
                     "description": description,
                 }
             )
-            admin = await UserRepository(db).create(
+            admin = await user_repo.create(
                 {
                     "username": admin_uid,
                     "uid": admin_uid,
@@ -183,9 +180,6 @@ async def initialize_system_admin(
 
         await db.commit()
         return DepartmentAdminCreation(department=department, admin=admin)
-    except SystemAlreadyInitializedError:
-        await db.rollback()
-        raise
     except Exception:
         await db.rollback()
         raise
@@ -200,19 +194,12 @@ async def update_department(db: AsyncSession, *, department_id: int, name: str |
         if not department:
             raise ResourceNotFoundError("部门不存在")
 
-        updates = {}
         if name and name != department.name:
-            existing = await repository.get_by_name(name)
-            if existing:
+            if await repository.get_by_name(name):
                 raise InvalidOperationError("部门名称已存在")
-            updates["name"] = name
-
+            department.name = name
         if description is not None:
-            updates["description"] = description
-
-        department = await repository.update(department_id, updates)
-        if department is None:
-            raise ResourceNotFoundError("部门不存在")
+            department.description = description
 
         user_count = await repository.count_users(department_id)
         await db.commit()
@@ -229,17 +216,16 @@ async def update_department(db: AsyncSession, *, department_id: int, name: str |
 async def delete_department(db: AsyncSession, *, department_id: int) -> dict:
     """删除部门"""
     try:
+        await UserRepository(db).lock_identity_changes()
         repository = DepartmentRepository(db)
-        department = await repository.get_by_id(department_id)
-
-        if not department:
-            raise ResourceNotFoundError("部门不存在")
-
-        if department.id == 1:  # 默认部门的ID为1
+        default_id = await repository.get_default_id()
+        if default_id is None:
+            if await repository.get_by_id(department_id) is None:
+                raise ResourceNotFoundError("部门不存在")
+            raise InvalidOperationError("默认部门不存在")
+        if department_id == default_id:
             raise InvalidOperationError("默认部门不允许删除")
-
-        deletion = await repository.delete_and_migrate_users(department_id)
-        if deletion is None:
+        if not await repository.delete_and_migrate_users(department_id, default_id=default_id):
             raise ResourceNotFoundError("部门不存在")
 
         await db.commit()
@@ -260,4 +246,8 @@ async def list_departments(db: AsyncSession) -> list[dict]:
 
 async def get_department_detail(db: AsyncSession, *, department_id: int) -> dict | None:
     """读取单个部门详情；不存在由调用方映射为拒绝。"""
-    return await DepartmentRepository(db).get_with_user_count(department_id)
+    repository = DepartmentRepository(db)
+    department = await repository.get_by_id(department_id)
+    if department is None:
+        return None
+    return {**department.to_dict(), "user_count": await repository.count_users(department_id)}

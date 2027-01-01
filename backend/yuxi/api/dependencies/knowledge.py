@@ -9,18 +9,18 @@ from yuxi.modules.identity.permissions import (
     ResourcePermissionDenied,
     require_knowledge_base_permission,
 )
-from yuxi.modules.knowledge.read_models import KnowledgeBaseDetail
-from yuxi.modules.knowledge.services import bases as knowledge_bases
+from yuxi.modules.knowledge.models import KnowledgeBase
+from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
 
 async def ensure_knowledge_base_permission(
     kb_id: str,
     current_user: User,
     required: ResourcePermission,
-) -> KnowledgeBaseDetail:
-    """加载知识库并校验当前用户的有效资源权限。"""
+) -> KnowledgeBase:
+    """返回通过本次权限检查的库记录，供当前操作判断资源能力。"""
 
-    kb_info = await knowledge_bases.get_knowledge_base_info(kb_id)
+    kb_info = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
     if not kb_info:
         raise HTTPException(status_code=404, detail=f"知识库 {kb_id} 不存在")
 
@@ -31,13 +31,18 @@ async def ensure_knowledge_base_permission(
     return kb_info
 
 
+async def readable_knowledge_base(kb_id: str, current_user: User = Depends(get_admin_user)) -> KnowledgeBase:
+    """检查管理员的读取权限，返回本次请求有权读取的知识库。"""
+    return await ensure_knowledge_base_permission(kb_id, current_user, ResourcePermission.READ)
+
+
 async def require_knowledge_base_read(
     kb_id: str,
     current_user: User = Depends(get_admin_user),
 ) -> User:
     """校验管理员对指定知识库的读取权限。"""
 
-    await ensure_knowledge_base_permission(kb_id, current_user, ResourcePermission.READ)
+    await readable_knowledge_base(kb_id, current_user)
     return current_user
 
 

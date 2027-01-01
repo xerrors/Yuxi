@@ -1,3 +1,6 @@
+from contextlib import asynccontextmanager
+from functools import partial
+
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
 from langchain.agents.middleware import before_model
@@ -16,9 +19,9 @@ from yuxi.modules.agents.runtime.middlewares import (
     SteerMiddleware,
     TokenUsageMiddleware,
     ToolErrorGuardMiddleware,
+    ToolMediaPersistMiddleware,
     create_memory_middleware,
     create_summary_middleware_from_context,
-    create_tool_media_middleware,
 )
 from yuxi.modules.agents.runtime.middlewares.authorization import RuntimeAuthorizationMiddleware
 from yuxi.modules.agents.runtime.middlewares.command import CommandMiddleware
@@ -30,7 +33,7 @@ from yuxi.modules.agents.runtime.workspace_files import create_agent_file_backen
 from yuxi.modules.extensions.plugins.registry import get_plugins
 from yuxi.modules.extensions.skills.runtime import sync_agent_context_skills
 from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
-from yuxi.modules.models.chat import load_chat_model, resolve_chat_model_spec
+from yuxi.modules.models.chat import load_chat_model
 from yuxi.modules.workspace.runtime_paths import runtime_workdir_path
 
 
@@ -40,10 +43,9 @@ async def _build_middlewares(context, file_backend, *, cleanup_model=None):
         # 最外层隔离普通工具异常，保留取消与 interrupt 的传播。
         ToolErrorGuardMiddleware(),
     ]
-    # 图片落盘在 Guard 内层，发布的结果携带保存路径。没有 Workdir 时工厂返回 None。
-    tool_media_middleware = create_tool_media_middleware(context)
-    if tool_media_middleware:
-        middlewares.append(tool_media_middleware)
+    # 清理图不写文件。正常图在 Guard 发布结果前保存图片。
+    if file_backend is not None:
+        middlewares.append(ToolMediaPersistMiddleware(workdir_path=context.workdir_relative_path, backend=file_backend))
     middlewares.append(SteerMiddleware())
 
     token_limit = getattr(context, "tool_token_limit", DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS) * 1024
@@ -111,9 +113,15 @@ class ChatbotAgent(BaseAgent):
             if not getattr(context, "_runtime_prepared", False):
                 raise ValueError("构图需要已准备的 Context")
             await sync_agent_context_skills(context)
-            file_backend = create_agent_file_backend(uid=context.uid, workdir_path=context.workdir_relative_path)
+            file_backend = create_agent_file_backend(
+                uid=context.uid,
+                workdir_path=context.workdir_relative_path,
+                write_lease=partial(
+                    _file_write_lease, uid=context.uid, thread_id=context.thread_id, run_id=context.run_id, worker_id=context.worker_id
+                ),
+            )
             model = load_chat_model(
-                fully_specified_name=resolve_chat_model_spec(context.model),
+                fully_specified_name=context.model,
                 session_id=context.thread_id,
                 uid=context.uid,
                 max_retries=0,
@@ -143,3 +151,13 @@ async def _check_running_session(state, runtime):
     context = runtime.context
     async with pg_manager.get_async_session_context() as db:
         await require_running_session(db, run_id=context.run_id, uid=context.uid, worker_id=context.worker_id)
+
+
+@asynccontextmanager
+async def _file_write_lease(*, uid: str, thread_id: str, run_id: str, worker_id: str):
+    """取消和整树停止先锁会话。按同一顺序锁住会话和 Run，单个文件发布或放弃后释放。"""
+    from yuxi.modules.agents.services.turns import lock_file_writer
+
+    async with pg_manager.get_async_session_context() as db:
+        run = await lock_file_writer(db, uid=uid, thread_id=thread_id, run_id=run_id, worker_id=worker_id)
+        yield run.lease_expires_at

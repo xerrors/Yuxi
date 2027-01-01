@@ -24,7 +24,6 @@ try:
     GUEST = project_root() / "docker/cube"
 except pytest.skip.Exception as exc:
     pytest.skip(str(exc), allow_module_level=True)
-MODULE = GUEST / "browser_view.py"
 # 来宾程序使用 -I，并且只在自身进程中加载同级模块。隔离测试进程的全局搜索路径和模块缓存。
 with patch.object(sys, "path", [str(GUEST), *sys.path]), patch.dict(sys.modules):
     view = importlib.import_module("browser_view")

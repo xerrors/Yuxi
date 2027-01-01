@@ -1,6 +1,6 @@
-import MessageProcessor from '@/modules/session/model/messageProcessor'
-import { normalizeToolCalls } from '@/modules/session/model/toolCallProjection'
-import { collapseRunProcess } from '@/modules/session/model/runProcessGrouping'
+import { MessageProcessor } from './messageProcessor.js'
+import { normalizeToolCalls } from './toolCallProjection.js'
+import { collapseRunProcess } from './runProcessGrouping.js'
 
 /** 将相邻推理和工具调用按顺序归组，正文保持独立。 */
 export const getMessageGroupDisplayItems = (
@@ -10,18 +10,9 @@ export const getMessageGroupDisplayItems = (
   if (!Array.isArray(group?.messages) || group.messages.length === 0) return []
 
   const items = []
-  let pendingToolGroup = null
-
-  const flushToolGroup = () => {
-    if (pendingToolGroup && pendingToolGroup.entries.length > 0) {
-      items.push(pendingToolGroup)
-    }
-    pendingToolGroup = null
-  }
 
   group.messages.forEach((message, index) => {
     if (message.type !== 'ai') {
-      flushToolGroup()
       items.push({
         type: 'message',
         key: message.id || `message-${index}`,
@@ -32,23 +23,19 @@ export const getMessageGroupDisplayItems = (
     }
 
     const { content, reasoningContent } = MessageProcessor.parseAssistantMessageBody(message)
-    const toolCalls = normalizeToolCalls(message.tool_calls)
-
-    /** 为当前连续处理过程保留稳定的分组标识。 */
-    const ensureToolGroup = (segment) => {
-      if (!pendingToolGroup) {
-        pendingToolGroup = {
-          type: 'tool-group',
-          key: `tool-group-${message.id || index}-${segment}`,
-          toolCalls: [],
-          entries: []
-        }
+    // 相邻的推理和工具共用首条记录的分组标识，正文会打断分组。
+    const appendEntry = (entry) => {
+      const previous = items.at(-1)
+      if (previous?.type === 'tool-group') {
+        previous.entries.push(entry)
+        return
       }
-      return pendingToolGroup
+      const segment = entry.type === 'tool' ? 'tools' : 'reasoning'
+      items.push({ type: 'tool-group', key: `tool-group-${message.id || index}-${segment}`, entries: [entry] })
     }
 
     if (reasoningContent) {
-      ensureToolGroup('reasoning').entries.push({
+      appendEntry({
         type: 'reasoning',
         key: `reasoning-${message.id || index}`,
         content: reasoningContent
@@ -56,7 +43,6 @@ export const getMessageGroupDisplayItems = (
     }
 
     if (content || message.error_type || message.extra_metadata?.error_type) {
-      flushToolGroup()
       items.push({
         type: 'message',
         key: message.id || `message-${index}`,
@@ -65,19 +51,10 @@ export const getMessageGroupDisplayItems = (
       })
     }
 
-    if (toolCalls.length > 0) {
-      const group = ensureToolGroup('tools')
-      group.toolCalls.push(...toolCalls)
-      group.entries.push(
-        ...toolCalls.map((toolCall, toolIndex) => ({
-          type: 'tool',
-          key: `tool-${message.id || index}-${toolCall.id || toolIndex}`,
-          toolCall
-        }))
-      )
-    }
+    normalizeToolCalls(message.tool_calls).forEach((toolCall, toolIndex) => {
+      appendEntry({ type: 'tool', key: `tool-${message.id || index}-${toolCall.id || toolIndex}`, toolCall })
+    })
   })
 
-  flushToolGroup()
   return collapseRunProcess(items, collapseIntermediate, runTiming)
 }

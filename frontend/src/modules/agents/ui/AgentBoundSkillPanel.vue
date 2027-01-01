@@ -1,29 +1,39 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { BookOpen, Plus, RefreshCw } from '@lucide/vue'
 import { agentApi } from '@/apis/agent_api'
 import { skillApi } from '@/apis/skill_api'
-import MarkdownPreview from '@/modules/workspace/ui/MarkdownPreview.vue'
+import { createAsyncPanel } from '@/shared/lib/asyncPanel'
+
+const MarkdownPreview = createAsyncPanel(() => import('@/modules/workspace/ui/MarkdownPreview.vue'))
 
 const props = defineProps({
   agentSlug: { type: String, required: true },
+  setBusy: { type: Function, required: true },
   disabled: { type: Boolean, default: false }
 })
-const emit = defineEmits(['navigate', 'busy'])
+const emit = defineEmits(['navigate'])
 const binding = ref(null)
 const content = ref('')
 const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
 const fileInput = ref(null)
+let disposed = false
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    binding.value = await agentApi.getAgentBoundSkill(props.agentSlug)
-    await loadPreview()
+    const data = await agentApi.getAgentBoundSkill(props.agentSlug)
+    if (disposed) return
+    binding.value = data
+    content.value = ''
+    if (data?.skill) {
+      const result = await skillApi.getSkillFile(data.skill.slug, 'SKILL.md')
+      if (!disposed) content.value = result.data.content
+    }
   } catch (cause) {
     error.value = cause.message || '加载专属 Skill 失败'
   } finally {
@@ -31,46 +41,27 @@ async function load() {
   }
 }
 
-async function loadPreview() {
-  content.value = ''
-  if (binding.value?.skill) {
-    const result = await skillApi.getSkillFile(binding.value.skill.slug, 'SKILL.md')
-    content.value = result.data.content
-  }
-}
+const create = () => saveBinding()
+const upload = (file) => saveBinding(file)
 
-async function create() {
-  if (props.disabled || saving.value) return
+/** 创建与导入共用一把锁，编辑器已关闭时不再用新身份读取旧绑定。 */
+async function saveBinding(file) {
+  if (disposed || props.disabled || saving.value) return
+  // 权限变化可能卸载子组件，父表单仍要等这次写请求结束。卸载后的 emit 不会送达。
+  const setBusy = props.setBusy
   saving.value = true
-  emit('busy', true)
+  setBusy(true)
   try {
-    binding.value = await agentApi.createAgentBoundSkill(props.agentSlug)
+    if (file) await agentApi.uploadAgentBoundSkill(props.agentSlug, file)
+    else await agentApi.createAgentBoundSkill(props.agentSlug)
+    if (disposed) return
     await load()
-    message.success('已创建操作指南')
+    if (!disposed) message.success(file ? '专属 Skill 已导入' : '已创建操作指南')
   } catch (cause) {
-    message.error(cause.message || '创建失败')
+    if (!disposed) message.error(cause.message || (file ? '上传失败，请刷新后重试' : '创建失败'))
   } finally {
     saving.value = false
-    emit('busy', false)
-  }
-}
-
-async function upload(file) {
-  if (props.disabled || saving.value) return
-  saving.value = true
-  emit('busy', true)
-  try {
-    binding.value = await agentApi.uploadAgentBoundSkill(
-      props.agentSlug,
-      file
-    )
-    await load()
-    message.success('专属 Skill 已导入')
-  } catch (cause) {
-    message.error(cause.message || '上传失败；请刷新后重试')
-  } finally {
-    saving.value = false
-    emit('busy', false)
+    setBusy(false)
   }
 }
 
@@ -96,6 +87,7 @@ function openDetail() {
 }
 
 onMounted(load)
+onBeforeUnmount(() => { disposed = true })
 </script>
 
 <template>

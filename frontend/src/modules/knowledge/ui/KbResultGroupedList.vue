@@ -30,7 +30,7 @@
     </div>
 
     <div v-else class="no-results">
-      <p>{{ emptyText }}</p>
+      <p>未找到相关知识库内容</p>
     </div>
 
     <KbFileChunksModal
@@ -39,120 +39,75 @@
       @open-document="openDocument(selectedFileGroup, $event)"
     />
 
-    <FileDetailModal
-      v-if="useFileDetail"
+    <KbDocumentModal
+      v-if="selectedDocument"
       v-model:open="documentOpen"
-      :kb-id="selectedDocument.kb_id"
-      :file-id="selectedDocument.file_id"
-      :chunk-id="selectedDocument.chunk_id"
-      :start-line="selectedDocument.start_line"
-      :end-line="selectedDocument.end_line"
+      :document="selectedDocument"
     />
-    <a-modal v-else v-model:open="documentOpen" :title="selectedDocument?.title" :footer="null" :width="900" destroy-on-close>
-      <ExternalDocumentReader
-        v-if="documentOpen && selectedDocument"
-        :kb-id="selectedDocument.kb_id"
-        :file-id="selectedDocument.file_id"
-        :title="selectedDocument.title"
-        :start-line="selectedDocument.start_line"
-        :end-line="selectedDocument.end_line"
-        @close="documentOpen = false"
-      />
-    </a-modal>
   </div>
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { FileText, Eye } from '@lucide/vue'
 import KbFileChunksModal from './KbFileChunksModal.vue'
-import ExternalDocumentReader from '@/modules/knowledge/ui/ExternalDocumentReader.vue'
-import FileDetailModal from '@/modules/knowledge/ui/FileDetailModal.vue'
+import KbDocumentModal from './KbDocumentModal.vue'
 import { groupKnowledgeChunks } from '@/modules/knowledge/model/kbResultGroups.js'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
-import { useUserStore } from '@/modules/identity'
 
 const props = defineProps({
   chunks: {
-    type: [Array, Object],
+    type: Array,
     default: () => []
   },
   showSummary: {
     type: Boolean,
     default: true
-  },
-  emptyText: {
-    type: String,
-    default: '未找到相关知识库内容'
   }
 })
 
 const chunksModalVisible = ref(false)
-const selectedFileGroup = ref(null)
+const selectedFileKey = ref(null)
 const documentOpen = ref(false)
 const selectedDocument = ref(null)
 const knowledgeBaseStore = useKnowledgeBaseStore()
-const userStore = useUserStore()
-// 文件详情使用管理侧内容接口；普通用户沿用与回答引用相同的只读窗口。
-const useFileDetail = computed(() => Boolean(selectedDocument.value?.supports_documents && userStore.isAdmin))
-
-const resolveChunks = (input) => {
-  if (Array.isArray(input)) return input
-  if (!input || typeof input !== 'object') return []
-
-  if (Array.isArray(input.results)) return input.results
-  if (Array.isArray(input.chunks)) return input.chunks
-  if (Array.isArray(input.data?.chunks)) return input.data.chunks
-
-  return []
-}
+const knowledgeEnabled = inject('knowledgeEnabled', ref(true))
 
 const normalizedChunks = computed(() =>
-  resolveChunks(props.chunks)
+  (Array.isArray(props.chunks) ? props.chunks : [])
     .filter((item) => item && typeof item === 'object' && item.content)
     .map((item) => {
       const metadata = item.metadata && typeof item.metadata === 'object' ? item.metadata : {}
-      const kb = knowledgeBaseStore.knowledgeBases.find((kb) => kb.kb_id === item.kb_id)
-        || (knowledgeBaseStore.knowledgeBase?.kb_id === item.kb_id ? knowledgeBaseStore.knowledgeBase : null)
-      const source =
-        metadata.source ||
-        metadata.file_name ||
-        metadata.filename ||
-        metadata.title ||
-        item.file_name ||
-        item.filename ||
-        item.file_id ||
-        item.kb_id ||
-        '未知来源'
-
+      const capabilities = knowledgeBaseStore.getDocumentCapabilities(item)
       return {
         ...item,
         file_id: item.file_id || metadata.file_id || '',
-        supports_document_read: item.supports_document_read ?? kb?.supports_document_read ?? false,
-        supports_documents: item.supports_documents ?? kb?.supports_documents ?? false,
+        supports_document_read: knowledgeEnabled.value === true && capabilities.supports_document_read,
+        supports_documents: capabilities.supports_documents,
         score: typeof item.score === 'number' ? item.score : metadata.score,
         rerank_score:
           typeof item.rerank_score === 'number' ? item.rerank_score : metadata.rerank_score,
         metadata: {
           ...metadata,
-          source,
           chunk_id: metadata.chunk_id || item.id
         }
       }
     })
 )
 
-const fileGroupList = computed(() => {
-  return groupKnowledgeChunks(normalizedChunks.value)
-})
+const fileGroupList = computed(() => groupKnowledgeChunks(normalizedChunks.value))
+const selectedFileGroup = computed(() =>
+  fileGroupList.value.find((group) => group.key === selectedFileKey.value) ?? null
+)
 
 const openFileChunksModal = (fileGroup) => {
-  selectedFileGroup.value = fileGroup
+  selectedFileKey.value = fileGroup.key
   chunksModalVisible.value = true
 }
 
-/** 原文读取需要明确能力与文件身份；后端在每次请求继续执行权限校验。 */
+/** 读取原文需要明确的能力和文件身份，后端负责每次请求的权限校验。 */
 const canReadDocument = (fileGroup) => Boolean(
+  knowledgeEnabled.value === true &&
   fileGroup?.kb_id && fileGroup.file_id && fileGroup.chunks.some((chunk) => chunk.supports_document_read)
 )
 

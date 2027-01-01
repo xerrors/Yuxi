@@ -2,12 +2,12 @@
   <BaseToolCall :tool-call="toolCall" :hide-params="true">
     <template #header>
       <div class="sep-header">
-        <span class="note">{{ operationLabel }}</span>
-        <span class="separator">|</span>
-        <span class="description">{{ headerSummary }}</span>
+        <span class="note">查看知识库列表</span>
+        <span v-if="headerSummary" class="separator">|</span>
+        <span v-if="headerSummary" class="description">{{ headerSummary }}</span>
       </div>
     </template>
-    <template #result="{}">
+    <template v-if="kbList" #result>
       <div class="list-kbs-result">
         <div class="kb-list">
           <div v-for="kb in kbList" :key="kb.name" class="kb-item">
@@ -24,7 +24,7 @@
 import { computed } from 'vue'
 import BaseToolCall from '../BaseToolCall.vue'
 import { getToolCallStatus } from '../toolRegistry'
-import { unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
+import { getToolCallResultContent, unwrapToolResultContent } from '@/modules/session/model/toolCallProjection'
 
 const props = defineProps({
   toolCall: {
@@ -33,19 +33,16 @@ const props = defineProps({
   }
 })
 
-const operationLabel = computed(() => '查看知识库列表')
-
 const kbList = computed(() => {
-  const data = unwrapToolResultContent(props.toolCall.tool_call_result?.content)
-  // MCP 信封解包后是数组；structuredContent 形态挂在 knowledge_bases 键下。
-  if (Array.isArray(data)) return data
-  if (Array.isArray(data?.knowledge_bases)) return data.knowledge_bases
-  return []
+  const data = unwrapToolResultContent(getToolCallResultContent(props.toolCall))
+  const items = Array.isArray(data) ? data : data?.knowledge_bases
+  if (!Array.isArray(items) || items.some((kb) => typeof kb?.name !== 'string')) return null
+  return items
 })
 
 const headerSummary = computed(() => {
-  if (getToolCallStatus(props.toolCall) === 'error') return ''
-  const names = kbList.value.map((kb) => kb?.name).filter(Boolean)
+  if (!kbList.value || getToolCallStatus(props.toolCall) === 'error') return ''
+  const names = kbList.value.map((kb) => kb.name).filter(Boolean)
   if (!names.length) return '暂无知识库'
 
   const previewNames = names.slice(0, 3).join('，')

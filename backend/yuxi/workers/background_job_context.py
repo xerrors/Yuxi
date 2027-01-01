@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from yuxi.modules.background_jobs.repository import BackgroundJobRepository
@@ -19,6 +20,8 @@ class BackgroundJobContext:
         self.worker_id = worker_id
         self.payload = payload or {}
         self.cancellation_reason: str | None = None
+        # 只回收本次执行的临时产物。成功钩子完成后，提交结果可能未知，禁止再回收。
+        self.discard_result: Callable[[], Awaitable[None]] | None = None
         self._cancel_requested = False
         self._last_persisted_progress: float | None = None
         self._last_persisted_message: str | None = None
@@ -67,11 +70,12 @@ class BackgroundJobContext:
             self.cancellation_reason = "lease_lost"
             raise asyncio.CancelledError("BackgroundJob lease was lost")
 
-    async def raise_if_cancelled(self) -> None:
-        owns_lease, cancel_requested = await self._repo.check_control(
-            self.job_id,
-            worker_id=self.worker_id,
-        )
+    async def raise_if_cancelled(self, *, session=None) -> None:
+        """检查租约和用户取消。持有写入事务时可复用其连接。"""
+        if session is None:
+            owns_lease, cancel_requested = await self._repo.check_control(self.job_id, worker_id=self.worker_id)
+        else:
+            owns_lease, cancel_requested = await self._repo.check_control_in_session(session, self.job_id, worker_id=self.worker_id)
         if not owns_lease:
             self.cancellation_reason = "lease_lost"
             raise asyncio.CancelledError("BackgroundJob lease was lost")

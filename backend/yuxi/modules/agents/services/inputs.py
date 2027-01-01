@@ -14,8 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.modules.agents.input_messages import AgentRunInputMessage, serialize_input_message
 from yuxi.modules.agents.models.inputs import AgentInputReceipt, queue_resume_payload
 from yuxi.modules.agents.models.sessions import Session
-from yuxi.modules.agents.receipts import input_intent_hash, require_idempotency_key, require_receipt_replay
-from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+from yuxi.modules.agents.receipts import ReceiptIntent, accepted_input, input_intent_hash, require_idempotency_key
+from yuxi.modules.agents.repositories.attachments import AttachmentRepository, summarize_attachment_statuses
 from yuxi.modules.agents.repositories.cooperation import CooperationRepository
 from yuxi.modules.agents.repositories.definitions import AgentRepository
 from yuxi.modules.agents.repositories.input import AgentInputRepository
@@ -113,7 +113,7 @@ async def create_thread(
         acceptance.materialize_workdir()
         await db.commit()
         await dispatch_next_input(uid=scope.uid, agent_slug=acceptance.agent_slug, thread_id=thread_id)
-    return _accepted(acceptance.receipt)
+    return accepted_input(acceptance.receipt)
 
 
 async def create_thread_in_transaction(
@@ -158,10 +158,9 @@ async def create_thread_in_transaction(
         *([{"mcps": mcps}] if mcps else []),
         *([{"workdir_naming_text": workdir_naming_text}] if workdir_naming_text else []),
     )
-    receipt_repo = AgentInputReceiptRepository(db)
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    intent = ReceiptIntent(idempotency_key, "yuxi.session.create", intent_hash)
+    existing = await intent.replay(db, scope, thread_id)
     if existing is not None:
-        require_receipt_replay(existing, "yuxi.session.create", intent_hash)
         return InputAcceptance(existing)
 
     user = await db.scalar(select(User).where(User.uid == scope.uid, User.is_deleted == 0))
@@ -173,14 +172,8 @@ async def create_thread_in_transaction(
 
     existing_thread = await SessionRepository(db).get_session_by_thread_id(thread_id)
     if existing_thread is not None:
-        existing = await receipt_repo.get_for_scope(
-            uid=scope.uid,
-            app_id=scope.app_id,
-            thread_id=thread_id,
-            idempotency_key=idempotency_key,
-        )
+        existing = await intent.replay(db, scope, thread_id)
         if existing is not None:
-            require_receipt_replay(existing, "yuxi.session.create", intent_hash)
             return InputAcceptance(existing)
         raise StateConflictError("Thread ID 已存在")
     try:
@@ -216,14 +209,8 @@ async def create_thread_in_transaction(
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != "23505":
             raise
-        existing = await receipt_repo.get_for_scope(
-            uid=scope.uid,
-            app_id=scope.app_id,
-            thread_id=thread_id,
-            idempotency_key=idempotency_key,
-        )
+        existing = await intent.replay(db, scope, thread_id)
         if existing is not None:
-            require_receipt_replay(existing, "yuxi.session.create", intent_hash)
             return InputAcceptance(existing)
         raise StateConflictError("Thread 创建冲突") from exc
     if project_id:
@@ -234,9 +221,7 @@ async def create_thread_in_transaction(
             db=db,
             scope=scope,
             agent_session=agent_session,
-            idempotency_key=idempotency_key,
-            event_type="yuxi.session.create",
-            intent_hash=intent_hash,
+            intent=intent,
             mode="follow_up",
             messages=input_messages,
             attachment_file_ids=file_ids,
@@ -248,15 +233,7 @@ async def create_thread_in_transaction(
             origin_metadata=origin_metadata,
         )
     else:
-        receipt = await receipt_repo.create(
-            receipt_id=str(uuid.uuid4()),
-            idempotency_key=idempotency_key,
-            uid=scope.uid,
-            app_id=scope.app_id,
-            thread_id=thread_id,
-            event_type="yuxi.session.create",
-            intent_hash=intent_hash,
-        )
+        receipt = await intent.record(db, scope, thread_id)
     return InputAcceptance(receipt, agent_session.agent_id, implicit_project=project if not project_id else None)
 
 
@@ -297,7 +274,7 @@ async def accept_message(
     if acceptance.agent_slug is not None:
         await db.commit()
         await dispatch_next_input(uid=scope.uid, agent_slug=acceptance.agent_slug, thread_id=thread_id)
-    return _accepted(acceptance.receipt)
+    return accepted_input(acceptance.receipt)
 
 
 async def accept_message_in_transaction(
@@ -335,27 +312,23 @@ async def accept_message_in_transaction(
         list(attachment_file_ids or []),
         *([{"mcps": mcps}] if mcps else []),
     )
-    receipt_repo = AgentInputReceiptRepository(db)
+    intent = ReceiptIntent(idempotency_key, "agent.session.input.message", intent_hash)
     scheduled = source == "scheduled_agent"
     if not scheduled:
-        existing = await receipt_repo.get_for_scope(
-            uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key
-        )
+        existing = await intent.replay(db, scope, thread_id)
         if existing is not None:
-            require_receipt_replay(existing, "agent.session.input.message", intent_hash)
             return InputAcceptance(existing)
 
     agent_session = await require_thread(db=db, scope=scope, thread_id=thread_id, lock=True)
     if scheduled and (agent_session.queue_paused or await CooperationRepository(db).is_tree_stopped(agent_session.tree_root_thread_id)):
         raise InputTemporarilyBlockedError("定时任务等待会话恢复")
-    existing = await receipt_repo.get_for_scope(uid=scope.uid, app_id=scope.app_id, thread_id=thread_id, idempotency_key=idempotency_key)
+    try:
+        existing = await intent.replay(db, scope, thread_id)
+    except StateConflictError as exc:
+        if scheduled:
+            raise StateConflictError("定时触发的幂等键已用于其他会话命令") from exc
+        raise
     if existing is not None:
-        try:
-            require_receipt_replay(existing, "agent.session.input.message", intent_hash)
-        except StateConflictError as exc:
-            if scheduled:
-                raise StateConflictError("定时触发的幂等键已用于其他会话命令") from exc
-            raise
         return InputAcceptance(existing)
 
     await ensure_session_workdir_available(agent_session=agent_session, uid=scope.uid, db=db)
@@ -369,9 +342,7 @@ async def accept_message_in_transaction(
         db=db,
         scope=scope,
         agent_session=agent_session,
-        idempotency_key=idempotency_key,
-        event_type="agent.session.input.message",
-        intent_hash=intent_hash,
+        intent=intent,
         frozen_payload=queue_resume_payload() if resume_queue else None,
         mode=mode,
         messages=messages,
@@ -400,7 +371,7 @@ async def get_receipt_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id
     )
     if receipt is None:
         raise ResourceNotFoundError("回执不存在")
-    return _accepted(receipt)
+    return accepted_input(receipt)
 
 
 async def get_input_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: str, input_id: str) -> dict:
@@ -410,9 +381,14 @@ async def get_input_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: 
     if input_item is None:
         raise ResourceNotFoundError("Input 不存在")
     messages = await AgentInputRepository(db).list_messages(input_id)
-    attachments = await AttachmentRepository(db).for_messages([message.id for message in messages])
     input_attachments = await AttachmentRepository(db).list_for_input(input_id)
-    preparation = await AttachmentRepository(db).statuses_for_inputs([input_id])
+    preparation = summarize_attachment_statuses([input_id], input_attachments)
+    attachments_by_id = {item.id: serialize_attachment(item, thread_id=thread_id) for item in input_attachments}
+    attachments_by_message = {message.id: [] for message in messages}
+    # 输入按附件 ID 排序。消息按上传时间排序，时间相同的附件沿用 ID 顺序。
+    for item in sorted(input_attachments, key=lambda item: item.created_at):
+        if item.message_id in attachments_by_message:
+            attachments_by_message[item.message_id].append(attachments_by_id[item.id])
     return {
         "input_id": input_item.id,
         "thread_id": thread_id,
@@ -423,17 +399,12 @@ async def get_input_snapshot(*, db: AsyncSession, scope: ActorScope, thread_id: 
         "received_seq": input_item.received_seq,
         "messages": input_item.messages,
         "attachment_file_ids": input_item.attachment_file_ids,
-        "attachments": [serialize_attachment(item, thread_id=thread_id) for item in input_attachments],
+        "attachments": list(attachments_by_id.values()),
         "received_at": input_item.created_at,
         "items": [
             item
             for message in messages
-            for item in serialize_public_items(
-                message,
-                None,
-                None,
-                attachments=[serialize_attachment(item, thread_id=thread_id) for item in attachments[message.id]],
-            )
+            for item in serialize_public_items(message, None, None, attachments=attachments_by_message[message.id])
         ],
         **preparation[input_id],
     }
@@ -444,9 +415,7 @@ async def accept_locked(
     db: AsyncSession,
     scope: ActorScope,
     agent_session: Session,
-    idempotency_key: str,
-    event_type: str,
-    intent_hash: str,
+    intent: ReceiptIntent,
     mode: Literal["follow_up", "steer"] | None,
     messages: list[AgentRunInputMessage],
     model_spec: str | None,
@@ -491,7 +460,7 @@ async def accept_locked(
     else:
         if model_spec is not None:
             snapshot["model"] = await resolve_agent_run_model_spec(model_spec, None, db)
-        elif source == "scheduled_agent" and event_type == "agent.session.input.message":
+        elif source == "scheduled_agent" and intent.event_type == "agent.session.input.message":
             try:
                 backend = get_agent_backend(agent_item.backend_id)
             except AgentBackendNotFoundError as exc:
@@ -518,16 +487,7 @@ async def accept_locked(
         origin_metadata=origin_metadata,
     )
 
-    receipt = await AgentInputReceiptRepository(db).create(
-        receipt_id=str(uuid.uuid4()),
-        idempotency_key=idempotency_key,
-        uid=scope.uid,
-        app_id=scope.app_id,
-        thread_id=agent_session.thread_id,
-        event_type=event_type,
-        intent_hash=intent_hash,
-        input_id=input_item.id,
-    )
+    receipt = await intent.record(db, scope, agent_session.thread_id, input_id=input_item.id)
     if input_item.attachment_file_ids:
         await stage_input_attachments(db=db, scope=scope, input_item=input_item, file_ids=input_item.attachment_file_ids)
 
@@ -542,16 +502,4 @@ def _message_intent(message: AgentRunInputMessage) -> dict:
         "image_content": message.image_content,
         "raw_message": message.raw_message(),
         "metadata": message.extra_metadata,
-    }
-
-
-def _accepted(receipt: AgentInputReceipt) -> dict:
-    """返回接收时固定的命令目标，执行归属由 Input 查询。"""
-    return {
-        "event_id": receipt.id,
-        "input_id": receipt.input_id,
-        "thread_id": receipt.thread_id,
-        "turn_id": receipt.turn_id,
-        "run_id": receipt.run_id,
-        "status": "accepted",
     }

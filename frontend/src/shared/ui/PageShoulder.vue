@@ -2,7 +2,6 @@
   <div ref="shoulderRef" class="page-shoulder" :class="{ 'page-shoulder--inline': inline }">
     <div class="page-shoulder-left">
       <a-input
-        v-if="!$slots.search"
         ref="searchInputRef"
         v-model:value="searchModel"
         :placeholder="searchPlaceholder"
@@ -15,7 +14,7 @@
         <template #prefix><Search :size="14" class="text-muted" /></template>
       </a-input>
       <a-button
-        v-if="inline && !$slots.search"
+        v-if="inline"
         ref="searchTriggerRef"
         class="search-trigger lucide-icon-btn"
         :class="{ 'is-expanded': searchExpanded, 'has-query': !!searchModel }"
@@ -25,7 +24,6 @@
       >
         <Search :size="14" />
       </a-button>
-      <slot name="search" />
       <slot name="filters" />
     </div>
     <div v-if="$slots.actions" class="page-shoulder-right">

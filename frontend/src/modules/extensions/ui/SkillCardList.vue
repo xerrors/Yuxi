@@ -45,17 +45,17 @@
             </a-upload>
           </template>
           <template v-else>
-            <a-button size="small" type="link" @click="handleBatchSelectAll">全选</a-button>
-            <a-button size="small" type="link" @click="handleBatchSelectInvert">反选</a-button>
-            <a-button size="small" type="link" @click="handleBatchSelectNone">清空</a-button>
+            <a-button size="small" type="link" @click="selectBatch()">全选</a-button>
+            <a-button size="small" type="link" @click="selectBatch(true)">反选</a-button>
+            <a-button size="small" type="link" @click="selectedCardSlugs.clear()">清空</a-button>
             <a-button
               type="primary"
               danger
-              :disabled="selectedCardSlugs.length === 0"
+              :disabled="selectedCardSlugs.size === 0"
               :loading="loading"
               @click="handleBatchDelete"
             >
-              批量删除 ({{ selectedCardSlugs.length }})
+              批量删除 ({{ selectedCardSlugs.size }})
             </a-button>
             <a-button :disabled="loading" @click="exitBatchDeleteMode">退出管理</a-button>
           </template>
@@ -87,13 +87,13 @@
     <template v-else>
       <template v-for="group in visibleSkillGroups" :key="group.key">
         <div class="extension-section-header">{{ group.title }}</div>
-        <ExtensionCardGrid :min-width="280">
+        <ExtensionCardGrid>
           <div
             v-for="skill in group.skills"
             :key="`${group.key}:${skill.slug || skill.id}`"
             class="card-wrapper"
             :class="{
-              selected: !skill.isSuite && selectedCardSlugs.includes(skill.slug),
+              selected: !skill.isSuite && selectedCardSlugs.has(skill.slug),
               'batch-mode': isBatchDeleteMode && !skill.isSuite
             }"
           >
@@ -101,23 +101,17 @@
               v-if="skill.isSuite"
               :suite="skill"
               :icon-color="getExtensionIconColor(skill.slug || skill.id, themeStore.isDark)"
-              :installed-slugs="[...installedPersonalSkillKeys]"
+              :installed-slugs="installedPersonalSkillKeys"
               @open="openRecommendedSuite"
             />
             <template v-else>
               <a-checkbox
-                v-if="
-                  isBatchDeleteMode &&
-                  canManageSkill(skill) &&
-                  skill.sourceType !== 'builtin' &&
-                  skill.sourceScope !== 'personal'
-                "
-                :checked="selectedCardSlugs.includes(skill.slug)"
-                @change="handleToggleCardSelect(skill.slug)"
+                v-if="isBatchDeleteMode && canBatchDelete(skill)"
+                :checked="selectedCardSlugs.has(skill.slug)"
+                @change="handleToggleCardSelect(skill)"
                 class="card-select-checkbox"
               />
               <InfoCard
-                variant="default"
                 :title="formatExtensionCardTitle(skill.name)"
                 :subtitle="skill.slug"
                 :description="skill.description || '暂无描述'"
@@ -129,7 +123,7 @@
               >
                 <template #actions>
                   <button
-                    v-if="skill.sourceScope !== 'personal'"
+                    v-if="!isBatchDeleteMode && skill.source_scope !== 'personal'"
                     type="button"
                     class="skill-enabled-action"
                     :class="{ enabled: skill.enabled !== false }"
@@ -171,12 +165,7 @@
                 {{ formatExtensionCardTitle(previewSkill.name) }}
               </div>
               <div class="skill-preview-meta">
-                <span
-                  >{{
-                    sourceTypeLabel(previewSkill.sourceType || previewSkill.source_type)
-                  }}
-                  Skill</span
-                >
+                <span>{{ sourceTypeLabel(previewSkill.source_type) }} Skill</span>
                 <span v-if="previewSkill.enabled === false" class="skill-preview-disabled-tag">
                   已禁用
                 </span>
@@ -185,12 +174,12 @@
           </div>
           <div class="skill-preview-actions">
             <a-switch
-              v-if="previewSkill.sourceScope !== 'personal'"
+              v-if="previewSkill.source_scope !== 'personal'"
               :checked="previewSkill.enabled !== false"
               :disabled="!canManageSkill(previewSkill) || isSkillToggling(previewSkill.slug)"
               :loading="isSkillToggling(previewSkill.slug)"
               size="small"
-              @change="handlePreviewToggle"
+              @change="handleToggleSkillEnabled(previewSkill)"
             />
           </div>
         </div>
@@ -221,7 +210,7 @@
           <div class="skill-preview-footer-right">
             <a-button @click="closeSkillPreview">关闭</a-button>
             <a-button
-              v-if="previewSkill.sourceScope !== 'personal'"
+              v-if="previewSkill.source_scope !== 'personal'"
               type="primary"
               class="lucide-icon-btn"
               @click="goToPreviewSkillManagement"
@@ -242,14 +231,18 @@
       <template #selection>
         <div class="remote-install-panel">
           <a-tabs v-model:activeKey="activeTab" class="install-tabs">
-            <!-- Tab 1: 按仓库拉取 -->
-            <a-tab-pane key="repo" tab="按仓库拉取">
+            <a-tab-pane
+              v-for="(list, key) in remoteLists"
+              :key="key"
+              :tab="key === 'repo' ? '按仓库拉取' : '全局搜索发现'"
+            >
               <div class="tab-content-wrapper">
                 <a-form layout="vertical" class="remote-install-form">
                   <div class="repo-input-row">
                     <div class="repo-input-field">
                       <a-input
-                        v-model:value="remoteInstallForm.source"
+                        v-if="key === 'repo'"
+                        v-model:value="list.query"
                         placeholder="来源仓库或合集地址，如 https://modelscope.cn/collections/MiniMax/MiniMax-Office-skills"
                       >
                         <template #suffix>
@@ -302,16 +295,18 @@
                           </a-dropdown>
                         </template>
                       </a-input>
+                      <a-input
+                        v-else
+                        v-model:value="list.query"
+                        placeholder="输入 web、python 等关键字进行全局查找"
+                        @pressEnter="loadRemoteSkills(key)"
+                      />
                     </div>
-                    <a-button
-                      type="primary"
-                      :loading="listingRemoteSkills"
-                      @click="handleListRemoteSkills"
-                    >
-                      拉取技能
+                    <a-button type="primary" :loading="list.loading" @click="loadRemoteSkills(key)">
+                      {{ key === 'repo' ? '拉取技能' : '查找技能' }}
                     </a-button>
                   </div>
-                  <div class="repo-hint-text">
+                  <div v-if="key === 'repo'" class="repo-hint-text">
                     支持 `owner/repo` 或 GitHub URL。可前往
                     <a href="https://skills.sh/" target="_blank" rel="noopener noreferrer"
                       >skills.sh</a
@@ -325,31 +320,32 @@
                     进入详情后从地址栏获取。
                   </div>
 
-                  <!-- 仓库技能多选列表 -->
-                  <div v-if="remoteSkillOptions.length" class="skills-list-section">
-                    <template v-if="hasSingleRepoSkill">
-                      <div class="single-remote-skill-card">
-                        <div class="single-remote-skill-name">{{ singleRepoSkill.name }}</div>
-                        <div class="single-remote-skill-meta">
-                          {{ singleRepoSkill.description || '暂无描述' }}
-                        </div>
+                  <div v-else class="repo-hint-text">
+                    直接输入关键字检索 skills.sh 上的开源 Skills 并批量拉取安装。
+                  </div>
+
+                  <div v-if="list.items.length" class="skills-list-section">
+                    <div v-if="list.items.length === 1" class="single-remote-skill-card">
+                      <div class="single-remote-skill-header">
+                        <div class="single-remote-skill-name">{{ list.items[0].name }}</div>
+                        <a-tag v-if="key === 'search' && list.items[0].installs">
+                          {{ list.items[0].installs }}
+                        </a-tag>
                       </div>
-                    </template>
+                      <div class="single-remote-skill-meta">
+                        {{ key === 'repo' ? list.items[0].description || '暂无描述' : list.items[0].source }}
+                      </div>
+                    </div>
                     <template v-else>
                       <div class="list-operations-bar">
                         <div class="op-buttons">
-                          <a-button size="small" type="link" @click="handleRepoSelectAll"
-                            >全选</a-button
-                          >
-                          <a-button size="small" type="link" @click="handleRepoSelectInvert"
-                            >反选</a-button
-                          >
-                          <a-button size="small" type="link" @click="handleRepoSelectNone"
-                            >清空</a-button
-                          >
+                          <a-button size="small" type="link" @click="list.selectAll()">全选</a-button>
+                          <a-button size="small" type="link" @click="list.selectAll(true)">反选</a-button>
+                          <a-button size="small" type="link" @click="list.selected.clear()">清空</a-button>
                         </div>
                         <a-input
-                          v-model:value="repoFilterKeyword"
+                          v-if="key === 'repo'"
+                          v-model:value="list.filter"
                           placeholder="本地过滤检索..."
                           size="small"
                           style="width: 180px"
@@ -359,118 +355,30 @@
                       <div class="skills-list-viewport">
                         <div class="remote-skills-list-container">
                           <div
-                            v-for="item in filteredRepoSkills"
-                            :key="item.name"
-                            class="remote-skill-row"
-                            :class="{ selected: selectedRepoSkills.includes(item.name) }"
-                            role="checkbox"
-                            tabindex="0"
-                            :aria-checked="selectedRepoSkills.includes(item.name)"
-                            @click="toggleRepoSkillFromRow(item.name)"
-                            @keydown.enter.prevent="toggleRepoSkillFromRow(item.name)"
-                            @keydown.space.prevent="toggleRepoSkillFromRow(item.name)"
-                          >
-                            <a-checkbox
-                              class="remote-row-checkbox"
-                              :checked="selectedRepoSkills.includes(item.name)"
-                              :tabindex="-1"
-                              aria-hidden="true"
-                            />
-                            <div class="remote-skill-row-content">
-                              <span class="skill-item-name">{{ item.name }}</span>
-                              <span class="skill-item-desc">{{
-                                item.description || '暂无描述'
-                              }}</span>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </template>
-                  </div>
-                </a-form>
-              </div>
-            </a-tab-pane>
-
-            <!-- Tab 2: 全局搜索发现 -->
-            <a-tab-pane key="search" tab="全局搜索发现">
-              <div class="tab-content-wrapper">
-                <a-form layout="vertical" class="remote-install-form">
-                  <div class="repo-input-row">
-                    <div class="repo-input-field">
-                      <a-input
-                        v-model:value="searchKeyword"
-                        placeholder="输入 web、python 等关键字进行全局查找"
-                        @pressEnter="handleSearchRemoteSkills"
-                      />
-                    </div>
-                    <a-button
-                      type="primary"
-                      :loading="searchingRemoteSkills"
-                      @click="handleSearchRemoteSkills"
-                    >
-                      查找技能
-                    </a-button>
-                  </div>
-                  <div class="repo-hint-text">
-                    直接输入关键字检索 skills.sh 上的开源 Skills 并批量拉取安装。
-                  </div>
-
-                  <!-- 搜索结果列表 -->
-                  <div v-if="searchedSkills.length" class="skills-list-section">
-                    <template v-if="hasSingleSearchedSkill">
-                      <div class="single-remote-skill-card">
-                        <div class="single-remote-skill-header">
-                          <div class="single-remote-skill-name">
-                            {{ singleSearchedSkill.name }}
-                          </div>
-                          <a-tag v-if="singleSearchedSkill.installs" class="skill-item-installs">
-                            {{ singleSearchedSkill.installs }}
-                          </a-tag>
-                        </div>
-                        <div class="single-remote-skill-meta">
-                          {{ singleSearchedSkill.source }}
-                        </div>
-                      </div>
-                    </template>
-                    <template v-else>
-                      <div class="list-operations-bar">
-                        <div class="op-buttons">
-                          <a-button size="small" type="link" @click="handleSearchSelectAll"
-                            >全选</a-button
-                          >
-                          <a-button size="small" type="link" @click="handleSearchSelectInvert"
-                            >反选</a-button
-                          >
-                          <a-button size="small" type="link" @click="handleSearchSelectNone"
-                            >清空</a-button
-                          >
-                        </div>
-                      </div>
-                      <div class="skills-list-viewport">
-                        <div class="remote-skills-list-container">
-                          <div
-                            v-for="item in searchedSkills"
+                            v-for="item in list.visible"
                             :key="`${item.source}:${item.name}`"
                             class="remote-skill-row"
-                            :class="{ selected: isSearchSkillSelected(item) }"
+                            :class="{ selected: list.selected.has(item) }"
                             role="checkbox"
                             tabindex="0"
-                            :aria-checked="isSearchSkillSelected(item)"
-                            @click="toggleSearchSkillFromRow(item)"
-                            @keydown.enter.prevent="toggleSearchSkillFromRow(item)"
-                            @keydown.space.prevent="toggleSearchSkillFromRow(item)"
+                            :aria-checked="list.selected.has(item)"
+                            @click="list.toggle(item)"
+                            @keydown.enter.prevent="list.toggle(item)"
+                            @keydown.space.prevent="list.toggle(item)"
                           >
                             <a-checkbox
                               class="remote-row-checkbox"
-                              :checked="isSearchSkillSelected(item)"
+                              :checked="list.selected.has(item)"
                               :tabindex="-1"
                               aria-hidden="true"
                             />
                             <div class="remote-skill-row-content">
                               <span class="skill-item-name">{{ item.name }}</span>
-                              <span class="skill-item-desc">{{ item.source }}</span>
+                              <span class="skill-item-desc">
+                                {{ key === 'repo' ? item.description || '暂无描述' : item.source }}
+                              </span>
                             </div>
-                            <span v-if="item.installs" class="skill-install-count">
+                            <span v-if="key === 'search' && item.installs" class="skill-install-count">
                               {{ item.installs }}
                             </span>
                           </div>
@@ -491,11 +399,7 @@
           <a-button @click="closeInstallFlow">取消</a-button>
           <a-button
             type="primary"
-            :disabled="
-              activeTab === 'repo'
-                ? selectedRepoSkills.length === 0
-                : selectedSearchSkills.length === 0
-            "
+            :disabled="!activeList.selected.size || activeList.loading"
             @click="startInstallRemoteSkills"
           >
             解析并确认
@@ -507,7 +411,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -523,18 +427,20 @@ import {
 } from '@lucide/vue'
 import { resolveApiErrorMessage } from '@/apis/base'
 import { skillApi } from '@/apis/skill_api'
+import { createRemoteSkillList, groupRemoteSkills } from '../model/remoteSkillSelection'
 import ExtensionCardGrid from './ExtensionCardGrid.vue'
 import SkillInstallFlowModal from './SkillInstallFlowModal.vue'
 import SkillSuiteCard from './SkillSuiteCard.vue'
 import InfoCard from '@/shared/ui/InfoCard.vue'
 import PageShoulder from '@/shared/ui/PageShoulder.vue'
-import MarkdownPreview from '@/modules/workspace/ui/MarkdownPreview.vue'
+import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import { formatExtensionCardTitle } from '@/modules/extensions/model/extensionDisplayName'
 import { getShareConfigLabel } from '@/modules/agents'
 import { getSkillIcon } from '@/shared/lib/skill_icon_utils'
 import { getExtensionIconColor } from '@/shared/lib/extensionIconColor'
 import { useThemeStore } from '@/shared/model/theme'
 
+const MarkdownPreview = createAsyncPanel(() => import('@/modules/workspace/ui/MarkdownPreview.vue'))
 const themeStore = useThemeStore()
 
 const RECOMMENDED_SUITES = [
@@ -623,12 +529,11 @@ const router = useRouter()
 
 const loading = ref(false)
 const importing = ref(false)
-const listingRemoteSkills = ref(false)
 const searchQuery = ref('')
 
 const isBatchDeleteMode = ref(false)
-const selectedCardSlugs = ref([])
-const togglingSkillSlugs = ref([])
+const selectedCardSlugs = ref(new Set())
+const togglingSkillSlugs = ref(new Set())
 
 const skills = ref([])
 const skillPreviewVisible = ref(false)
@@ -641,32 +546,19 @@ let previewRequestSeq = 0
 const installFlowOpen = ref(false)
 const installFlow = ref(null)
 
-const activeTab = ref('repo') // 'repo' 或 'search'
-
-const remoteInstallForm = reactive({
-  source: 'https://modelscope.cn/collections/MiniMax/MiniMax-Office-skills',
-  skills: []
-})
-const remoteSkillOptions = ref([])
-const repoFilterKeyword = ref('')
-const selectedRepoSkills = ref([])
-const hasSingleRepoSkill = computed(() => remoteSkillOptions.value.length === 1)
-const singleRepoSkill = computed(() => remoteSkillOptions.value[0] || null)
-
-const searchKeyword = ref('')
-const searchingRemoteSkills = ref(false)
-const searchedSkills = ref([])
-const selectedSearchSkills = ref([])
-const hasSingleSearchedSkill = computed(() => searchedSkills.value.length === 1)
-const singleSearchedSkill = computed(() => searchedSkills.value[0] || null)
+const activeTab = ref('repo')
+const remoteLists = {
+  repo: createRemoteSkillList({
+    query: 'https://modelscope.cn/collections/MiniMax/MiniMax-Office-skills'
+  }),
+  search: createRemoteSkillList({ search: true })
+}
+const activeList = computed(() => remoteLists[activeTab.value])
 const remoteSelectionSummary = computed(() => {
-  if (activeTab.value === 'repo') {
-    if (!remoteSkillOptions.value.length) return '请先拉取仓库中的 Skill'
-    return `已选 ${selectedRepoSkills.value.length} / 共发现 ${remoteSkillOptions.value.length} 个 Skill`
-  }
-
-  if (!searchedSkills.value.length) return '请输入关键词查找 Skill'
-  return `已选 ${selectedSearchSkills.value.length} / 共找到 ${searchedSkills.value.length} 个 Skill`
+  const { items, selected } = activeList.value
+  const repo = activeTab.value === 'repo'
+  if (!items.length) return repo ? '请先拉取仓库中的 Skill' : '请输入关键词查找 Skill'
+  return `已选 ${selected.size} / 共${repo ? '发现' : '找到'} ${items.length} 个 Skill`
 })
 
 const repoHistory = ref([])
@@ -686,18 +578,10 @@ const matchesSearch = (skill) => {
   return text.includes(q)
 }
 
-const installedSkillCards = computed(() =>
-  (skills.value || []).map((skill) => ({
-    ...skill,
-    sourceType: skill.source_type || 'upload',
-    sourceScope: skill.source_scope
-  }))
-)
-
 const installedPersonalSkillKeys = computed(() => {
   const keys = new Set()
-  installedSkillCards.value.forEach((skill) => {
-    if (skill.sourceScope !== 'personal') return
+  skills.value.forEach((skill) => {
+    if (skill.source_scope !== 'personal') return
     const identifiers = [skill.slug, skill.name]
     identifiers.forEach((value) => {
       if (value) keys.add(String(value).toLowerCase())
@@ -710,7 +594,7 @@ const recommendedSuiteCards = computed(() =>
   RECOMMENDED_SUITES.map((suite) => ({ ...suite, isSuite: true }))
 )
 
-const filteredInstalledSkills = computed(() => installedSkillCards.value.filter(matchesSearch))
+const filteredInstalledSkills = computed(() => skills.value.filter(matchesSearch))
 const skillGroups = computed(() => [
   {
     key: 'recommended',
@@ -722,120 +606,30 @@ const skillGroups = computed(() => [
     title: '个人技能',
     skills: isBatchDeleteMode.value
       ? []
-      : filteredInstalledSkills.value.filter((skill) => skill.sourceScope === 'personal')
+      : filteredInstalledSkills.value.filter((skill) => skill.source_scope === 'personal')
   },
   {
     key: 'builtin',
     title: '内置',
-    skills: filteredInstalledSkills.value.filter((skill) => skill.sourceType === 'builtin')
+    skills: filteredInstalledSkills.value.filter((skill) => skill.source_type === 'builtin')
   },
   {
     key: 'uploaded',
     title: '共享',
     skills: filteredInstalledSkills.value.filter(
-      (skill) => skill.sourceType !== 'builtin' && skill.sourceScope !== 'personal'
+      (skill) => skill.source_type !== 'builtin' && skill.source_scope !== 'personal'
     )
   }
 ])
 const visibleSkillGroups = computed(() => skillGroups.value.filter((group) => group.skills.length))
-const filteredDeletableSkills = computed(() =>
-  filteredInstalledSkills.value.filter(
-    (skill) =>
-      canManageSkill(skill) && skill.sourceType !== 'builtin' && skill.sourceScope !== 'personal'
-  )
-)
+const canManageSkill = (skill) => !!skill && skill.can_manage !== false
+const canBatchDelete = (skill) =>
+  canManageSkill(skill) && skill.source_type !== 'builtin' && skill.source_scope !== 'personal'
+const filteredDeletableSkills = computed(() => filteredInstalledSkills.value.filter(canBatchDelete))
 const canDeletePreviewSkill = computed(
   () =>
-    !!previewSkill.value &&
-    canManageSkill(previewSkill.value) &&
-    previewSkill.value.sourceType !== 'builtin'
+    canManageSkill(previewSkill.value) && previewSkill.value.source_type !== 'builtin'
 )
-
-// 仓库拉取的技能列表过滤
-const filteredRepoSkills = computed(() => {
-  if (!repoFilterKeyword.value.trim()) return remoteSkillOptions.value
-  const kw = repoFilterKeyword.value.trim().toLowerCase()
-  return remoteSkillOptions.value.filter(
-    (item) =>
-      item.name.toLowerCase().includes(kw) ||
-      (item.description && item.description.toLowerCase().includes(kw))
-  )
-})
-
-// 批量选择/反选/清空管理
-const handleRepoSelectAll = () => {
-  selectedRepoSkills.value = filteredRepoSkills.value.map((item) => item.name)
-}
-const handleRepoSelectNone = () => {
-  selectedRepoSkills.value = []
-}
-const handleRepoSelectInvert = () => {
-  const currentSelected = new Set(selectedRepoSkills.value)
-  const newSelected = []
-  filteredRepoSkills.value.forEach((item) => {
-    if (!currentSelected.has(item.name)) {
-      newSelected.push(item.name)
-    }
-  })
-  selectedRepoSkills.value = newSelected
-}
-
-const handleSearchSelectAll = () => {
-  selectedSearchSkills.value = [...searchedSkills.value]
-}
-const handleSearchSelectNone = () => {
-  selectedSearchSkills.value = []
-}
-const handleSearchSelectInvert = () => {
-  const newSelected = []
-  searchedSkills.value.forEach((item) => {
-    const isSelected = selectedSearchSkills.value.some(
-      (s) => s.name === item.name && s.source === item.source
-    )
-    if (!isSelected) {
-      newSelected.push(item)
-    }
-  })
-  selectedSearchSkills.value = newSelected
-}
-
-const handleToggleRepoSkill = (name, checked) => {
-  if (checked) {
-    if (!selectedRepoSkills.value.includes(name)) {
-      selectedRepoSkills.value.push(name)
-    }
-  } else {
-    selectedRepoSkills.value = selectedRepoSkills.value.filter((n) => n !== name)
-  }
-}
-
-const toggleRepoSkillFromRow = (name) => {
-  handleToggleRepoSkill(name, !selectedRepoSkills.value.includes(name))
-}
-
-const isSearchSkillSelected = (item) =>
-  selectedSearchSkills.value.some(
-    (skill) => skill.name === item.name && skill.source === item.source
-  )
-
-const handleToggleSearchSkill = (item, checked) => {
-  if (checked) {
-    const isExist = selectedSearchSkills.value.some(
-      (s) => s.name === item.name && s.source === item.source
-    )
-    if (!isExist) {
-      selectedSearchSkills.value.push(item)
-    }
-  } else {
-    selectedSearchSkills.value = selectedSearchSkills.value.filter(
-      (s) => !(s.name === item.name && s.source === item.source)
-    )
-  }
-}
-
-const toggleSearchSkillFromRow = (item) => {
-  handleToggleSearchSkill(item, !isSearchSkillSelected(item))
-}
 
 const sourceTypeLabel = (sourceType) => {
   if (sourceType === 'personal') return '个人技能'
@@ -848,7 +642,7 @@ const sourceTypeLabel = (sourceType) => {
 const getSkillShareLabel = (skill) => getShareConfigLabel(skill?.share_config, skill?.share_config_invalid)
 
 const skillCardTags = (skill) => {
-  if (skill.sourceScope === 'personal') {
+  if (skill.source_scope === 'personal') {
     return [
       { name: '个人技能', color: 'gray' },
       ...(skill.overrides_shared ? [{ name: '覆盖共享版本', color: 'orange' }] : [])
@@ -860,10 +654,9 @@ const skillCardTags = (skill) => {
   ]
 }
 
-const canManageSkill = (skill) => skill?.can_manage !== false
-const isSkillToggling = (slug) => togglingSkillSlugs.value.includes(slug)
+const isSkillToggling = (slug) => togglingSkillSlugs.value.has(slug)
 const navigateToDetail = (skill) => {
-  if (skill?.sourceScope === 'personal') return
+  if (skill?.source_scope === 'personal') return
   router.push({ path: `/extensions/skill/${encodeURIComponent(skill.slug)}` })
 }
 
@@ -881,7 +674,7 @@ const openSkillPreview = async (skill) => {
   skillPreviewVisible.value = true
   try {
     const result =
-      skill.sourceScope === 'personal'
+      skill.source_scope === 'personal'
         ? await skillApi.getPersonalSkillFile(skill.slug, 'SKILL.md')
         : await skillApi.getSkillFile(skill.slug, 'SKILL.md')
     if (requestSeq !== previewRequestSeq || previewSkill.value?.slug !== skill.slug) return
@@ -902,56 +695,41 @@ const goToPreviewSkillManagement = () => {
 
 const handleCardClick = (skill) => {
   if (isBatchDeleteMode.value) {
-    handleToggleCardSelect(skill.slug)
+    handleToggleCardSelect(skill)
   } else {
     openSkillPreview(skill)
   }
 }
 
-const handleToggleCardSelect = (slug) => {
-  const target = installedSkillCards.value.find(
-    (skill) => skill.slug === slug && skill.sourceScope !== 'personal'
-  )
-  if (!canManageSkill(target) || target?.sourceType === 'builtin') return
-  const idx = selectedCardSlugs.value.indexOf(slug)
-  if (idx > -1) {
-    selectedCardSlugs.value.splice(idx, 1)
-  } else {
-    selectedCardSlugs.value.push(slug)
-  }
+const handleToggleCardSelect = (skill) => {
+  if (!canBatchDelete(skill)) return
+  if (!selectedCardSlugs.value.delete(skill.slug)) selectedCardSlugs.value.add(skill.slug)
 }
 
 const handleToggleSkillEnabled = async (skill) => {
-  if (!skill || !canManageSkill(skill) || isSkillToggling(skill.slug)) return
+  if (!canManageSkill(skill) || skill.source_scope === 'personal' || isSkillToggling(skill.slug)) return
   const enabled = skill.enabled === false
-  togglingSkillSlugs.value.push(skill.slug)
+  togglingSkillSlugs.value.add(skill.slug)
   try {
     const result = await skillApi.updateSkillEnabled(skill.slug, enabled)
     const updatedSkill = result?.data
-    const index = skills.value.findIndex(
-      (item) => item.slug === skill.slug && item.source_scope !== 'personal'
-    )
+    // 个人技能可与共享技能同名，迟到的共享回执不能替换个人预览及其卸载目标。
+    const matches = (item) => item?.slug === skill.slug && item.source_scope !== 'personal'
+    const index = skills.value.findIndex(matches)
     if (updatedSkill && index > -1) {
       skills.value[index] = updatedSkill
     } else {
       await fetchSkills()
     }
-    if (previewSkill.value?.slug === skill.slug) {
-      previewSkill.value = updatedSkill
-        ? { ...updatedSkill, sourceType: updatedSkill.source_type || 'upload' }
-        : { ...previewSkill.value, enabled }
+    if (matches(previewSkill.value)) {
+      previewSkill.value = updatedSkill || skills.value.find(matches) || { ...previewSkill.value, enabled }
     }
     message.success(`Skill 已${enabled ? '启用' : '禁用'}`)
   } catch (error) {
     message.error(resolveApiErrorMessage(error, '更新 Skill 启用状态失败'))
   } finally {
-    togglingSkillSlugs.value = togglingSkillSlugs.value.filter((slug) => slug !== skill.slug)
+    togglingSkillSlugs.value.delete(skill.slug)
   }
-}
-
-const handlePreviewToggle = () => {
-  if (!previewSkill.value) return
-  handleToggleSkillEnabled(previewSkill.value)
 }
 
 const confirmDeletePreviewSkill = () => {
@@ -961,7 +739,7 @@ const confirmDeletePreviewSkill = () => {
   Modal.confirm({
     title: `卸载 ${target.name || target.slug}`,
     content:
-      target.sourceScope === 'personal'
+      target.source_scope === 'personal'
         ? '卸载后会删除个人 Skill；如有同名共享版本，Agent 将恢复使用共享版本。'
         : '卸载后会删除该 Skill 的数据库记录和本地文件，操作不可恢复。',
     okText: '卸载',
@@ -970,7 +748,7 @@ const confirmDeletePreviewSkill = () => {
     async onOk() {
       deletingPreviewSkill.value = true
       try {
-        if (target.sourceScope === 'personal') {
+        if (target.source_scope === 'personal') {
           await skillApi.deletePersonalSkill(target.slug)
         } else {
           await skillApi.deleteSkill(target.slug)
@@ -988,37 +766,21 @@ const confirmDeletePreviewSkill = () => {
   })
 }
 
-const handleBatchSelectAll = () => {
-  selectedCardSlugs.value = filteredDeletableSkills.value.map((skill) => skill.slug)
-}
-
-const handleBatchSelectNone = () => {
-  selectedCardSlugs.value = []
-}
-
-const handleBatchSelectInvert = () => {
-  const currentSet = new Set(selectedCardSlugs.value)
-  selectedCardSlugs.value = filteredDeletableSkills.value
-    .filter((skill) => !currentSet.has(skill.slug))
-    .map((skill) => skill.slug)
+const selectBatch = (invert = false) => {
+  const slugs = filteredDeletableSkills.value.map((skill) => skill.slug)
+  selectedCardSlugs.value = new Set(
+    invert ? slugs.filter((slug) => !selectedCardSlugs.value.has(slug)) : slugs
+  )
 }
 
 const exitBatchDeleteMode = () => {
   isBatchDeleteMode.value = false
-  selectedCardSlugs.value = []
+  selectedCardSlugs.value.clear()
 }
 
 const handleBatchDelete = () => {
-  const deletableSlugs = selectedCardSlugs.value.filter((slug) => {
-    const target = installedSkillCards.value.find(
-      (skill) => skill.slug === slug && skill.sourceScope !== 'personal'
-    )
-    return (
-      canManageSkill(target) &&
-      target?.sourceType !== 'builtin' &&
-      target?.sourceScope !== 'personal'
-    )
-  })
+  const allowed = new Set(skills.value.filter(canBatchDelete).map((skill) => skill.slug))
+  const deletableSlugs = [...selectedCardSlugs.value].filter((slug) => allowed.has(slug))
   if (deletableSlugs.length === 0) return
 
   Modal.confirm({
@@ -1079,12 +841,9 @@ const openInstallFlow = (flow) => {
 }
 
 const resetRemoteSelection = () => {
-  selectedRepoSkills.value = []
-  selectedSearchSkills.value = []
-  remoteSkillOptions.value = []
-  searchedSkills.value = []
-  repoFilterKeyword.value = ''
-  searchKeyword.value = ''
+  remoteLists.repo.clear()
+  remoteLists.search.clear()
+  remoteLists.search.query = ''
 }
 
 const closeInstallFlow = () => {
@@ -1098,7 +857,7 @@ const openRecommendedSuite = (suite) => {
   openInstallFlow({
     kind: 'suite',
     suite,
-    installedSlugs: [...installedPersonalSkillKeys.value]
+    installedSlugs: installedPersonalSkillKeys.value
   })
 }
 
@@ -1147,33 +906,26 @@ const rememberRemoteSource = (source) => {
   localStorage.setItem('yuxi_remote_repo_history', JSON.stringify(history))
 }
 
-const handleListRemoteSkills = async () => {
-  const source = remoteInstallForm.source.trim()
-  if (!source) {
-    message.warning('请输入来源仓库')
+const loadRemoteSkills = async (key) => {
+  const repo = key === 'repo'
+  const list = remoteLists[key]
+  const input = list.query.trim()
+  if (!input) {
+    message.warning(repo ? '请输入来源仓库' : '请输入搜索关键字')
     return
   }
-  listingRemoteSkills.value = true
   try {
-    const result = await skillApi.listRemoteSkills(source)
-    remoteSkillOptions.value = result?.data || []
-    selectedRepoSkills.value =
-      remoteSkillOptions.value.length === 1 ? [remoteSkillOptions.value[0].name] : []
-    if (!remoteSkillOptions.value.length) {
-      message.warning('未发现可安装的 Skills')
+    const count = await list.load(repo ? skillApi.listRemoteSkills : skillApi.searchRemoteSkills)
+    if (count === undefined) return
+    if (count === 0) {
+      message.warning(repo ? '未发现可安装的 Skills' : '未搜索到相关的 Skills')
       return
     }
-    if (remoteSkillOptions.value.length === 1) {
-      message.success('已发现 1 个 Skill，已自动选中')
-    } else {
-      message.success(`已发现 ${remoteSkillOptions.value.length} 个 Skills`)
-    }
-
-    rememberRemoteSource(source)
+    const found = repo ? '已发现' : '搜索到'
+    message.success(count === 1 ? `${found} 1 个 Skill，已自动选中` : `${found} ${count} 个 Skills`)
+    if (repo) rememberRemoteSource(input)
   } catch (error) {
-    message.error(resolveApiErrorMessage(error, '获取远程 Skills 失败'))
-  } finally {
-    listingRemoteSkills.value = false
+    message.error(resolveApiErrorMessage(error, repo ? '获取远程 Skills 失败' : '搜索远程 Skills 失败'))
   }
 }
 
@@ -1204,83 +956,29 @@ const handleSelectHistory = ({ key }) => {
     clearAllHistory()
     return
   }
-  remoteInstallForm.source = key
-}
-
-const handleSearchRemoteSkills = async () => {
-  const query = searchKeyword.value.trim()
-  if (!query) {
-    message.warning('请输入搜索关键字')
-    return
-  }
-  searchingRemoteSkills.value = true
-  try {
-    const result = await skillApi.searchRemoteSkills(query)
-    searchedSkills.value = result?.data || []
-    selectedSearchSkills.value = searchedSkills.value.length === 1 ? [...searchedSkills.value] : []
-    if (!searchedSkills.value.length) {
-      message.warning('未搜索到相关的 Skills')
-    } else if (searchedSkills.value.length === 1) {
-      message.success('搜索到 1 个 Skill，已自动选中')
-    } else {
-      message.success(`搜索到 ${searchedSkills.value.length} 个 Skills`)
-    }
-  } catch (error) {
-    message.error(resolveApiErrorMessage(error, '搜索远程 Skills 失败'))
-  } finally {
-    searchingRemoteSkills.value = false
-  }
+  remoteLists.repo.query = key
 }
 
 const startInstallRemoteSkills = () => {
-  const requests = []
-  if (activeTab.value === 'repo') {
-    requests.push({
-      source: remoteInstallForm.source.trim(),
-      skills: [...selectedRepoSkills.value],
-      skillDetails: remoteSkillOptions.value
-        .filter((item) => selectedRepoSkills.value.includes(item.name))
-        .map((item) => ({ ...item, slug: item.name }))
-    })
-  } else {
-    const groups = new Map()
-    selectedSearchSkills.value.forEach((item) => {
-      if (!groups.has(item.source)) groups.set(item.source, [])
-      groups.get(item.source).push(item)
-    })
-    groups.forEach((items, source) => {
-      requests.push({
-        source,
-        skills: items.map((item) => item.name),
-        skillDetails: items.map((item) => ({ ...item, slug: item.name }))
-      })
-    })
-  }
-
+  const { selected, loading } = activeList.value
+  if (!selected.size || loading) return
+  const requests = groupRemoteSkills(selected)
   openInstallFlow({
     kind: 'remote',
     title: '远程安装 Skill',
-    description: `${requests.length} 个来源 · ${requests.reduce((total, item) => total + item.skills.length, 0)} 个 Skill`,
+    description: `${requests.length} 个来源 · ${selected.size} 个 Skill`,
     requests
   })
 }
 
-watch(activeTab, () => {
-  selectedRepoSkills.value = []
-  selectedSearchSkills.value = []
-})
+watch(activeList, (list) => list.resetSelection())
 
 onMounted(() => {
   fetchSkills()
   loadHistory()
 })
 
-defineExpose({
-  fetchSkills,
-  handleImportUpload,
-  openRemoteInstallModal: handleOpenRemoteInstall,
-  loading
-})
+defineExpose({ loading })
 </script>
 
 <style lang="less" scoped>
@@ -1336,20 +1034,6 @@ defineExpose({
 .card-wrapper {
   position: relative;
 
-  :deep(.info-card-mini-desc) {
-    display: -webkit-box;
-    min-height: 36px;
-    color: var(--gray-700);
-    white-space: normal;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-  }
-
-  :deep(.info-card-mini .info-card-icon) {
-    align-self: flex-start;
-  }
-
   &.batch-mode {
     :deep(.info-card) {
       cursor: pointer;
@@ -1358,17 +1042,6 @@ defineExpose({
       &:hover {
         border-color: var(--gray-300);
       }
-    }
-
-    :deep(.info-card-status),
-    :deep(.info-card-mini-action) {
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.2s ease;
-    }
-
-    :deep(.info-card-mini .info-card-info) {
-      padding-right: 28px;
     }
   }
 

@@ -29,7 +29,7 @@
               aria-label="复制知识库 ID"
               title="复制知识库 ID"
               class="lucide-icon-btn extension-detail-action"
-              @click="copyKnowledgeBaseId"
+              @click="copyKnowledgeBaseId(knowledgeBase.kb_id)"
             >
               <Copy :size="14" />
               <span>复制 ID</span>
@@ -84,14 +84,14 @@
                   </button>
                   <Transition name="file-action-menu">
                     <div v-if="uploadActionMenuOpen" class="file-action-menu">
-                      <button type="button" class="file-action-menu-item" @click="onUploadAction">
+                      <button type="button" class="file-action-menu-item" @click="showAddFilesModal('file')">
                         <Upload :size="14" />
                         <span>上传文件</span>
                       </button>
                       <button
                         type="button"
                         class="file-action-menu-item"
-                        @click="onUploadFolderAction"
+                        @click="showAddFilesModal('folder')"
                       >
                         <FolderUp :size="14" />
                         <span>上传文件夹</span>
@@ -138,7 +138,6 @@
             :readonly="!canManageKnowledgeBase"
             @search="fileSearchModalVisible = true"
             @view-graph="viewFileGraph"
-            @edit-markdown="editFileMarkdown"
           />
         </div>
       </template>
@@ -149,7 +148,7 @@
           v-show="activeTab === 'query'"
           class="tab-panel query-config-panel"
         >
-          <QuerySection ref="querySectionRef" />
+          <QuerySection />
         </div>
       </template>
 
@@ -186,20 +185,20 @@
     </a-modal>
 
     <FileDetailModal
+      v-if="store.fileDetailFileId"
       v-model:open="store.state.fileDetailModalVisible"
       :kb-id="kbId"
       :file-id="store.fileDetailFileId"
       :editable="canManageKnowledgeBase && isMilvus"
-      v-model:edit-requested="markdownEditRequested"
+      v-model:edit-requested="store.state.markdownEditRequested"
       @saved="handleMarkdownSaved"
-      @closed="closeFileDetail"
+      @closed="store.closeFileDetail"
     />
 
     <FileUploadModal
       v-model:visible="addFilesModalVisible"
       :folder-tree="folderTree"
       :current-folder-id="currentFolderId"
-      :is-folder-mode="isFolderUploadMode"
       :mode="addFilesMode"
       @success="onFileUploadSuccess"
     />
@@ -218,7 +217,7 @@
       width="720px"
       :mask-closable="false"
       wrap-class-name="knowledge-base-edit-modal"
-      @after-close="handleEditModalAfterClose"
+      :after-close="handleEditModalAfterClose"
     >
       <template #footer>
         <a-button key="close" @click="editModalVisible = false">关闭</a-button>
@@ -319,7 +318,7 @@
 
           <a-tab-pane key="permission" tab="权限配置">
             <div class="knowledge-base-edit-tab-content">
-              <a-form-item v-if="canEditShareConfig" name="share_config">
+              <a-form-item v-if="editModalVisible && canManageKnowledgeBase" name="share_config">
                 <a-form-item-rest>
                   <ShareConfigForm
                     ref="shareConfigFormRef"
@@ -329,10 +328,6 @@
                   />
                 </a-form-item-rest>
               </a-form-item>
-              <div v-else-if="knowledgeBase.share_config" class="share-config-readonly">
-                <a-tag :color="shareConfigDisplay.color">{{ shareConfigDisplay.label }}</a-tag>
-                <span class="access-names">{{ shareConfigDisplay.detail }}</span>
-              </div>
             </div>
           </a-tab-pane>
 
@@ -351,9 +346,10 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
+import { useUserStore } from '@/modules/identity'
+import { copyKnowledgeBaseId, useKnowledgeBaseStore } from '@/modules/knowledge'
 import { useBackgroundJobsStore } from '@/modules/background-jobs/model/jobs'
 import {
   BarChart3,
@@ -375,21 +371,20 @@ import { message } from 'ant-design-vue'
 import ExtensionDetailLayout from '@/shared/ui/ExtensionDetailLayout.vue'
 import FileTable from '@/modules/knowledge/ui/FileTable.vue'
 import KnowledgeFileSummary from '@/modules/knowledge/ui/KnowledgeFileSummary.vue'
-import FileDetailModal from '@/modules/knowledge/ui/FileDetailModal.vue'
 import FileUploadModal from '@/modules/knowledge/ui/FileUploadModal.vue'
 import FileSearchModal from '@/modules/knowledge/ui/FileSearchModal.vue'
 import KnowledgeMcpModal from '@/modules/knowledge/ui/KnowledgeMcpModal.vue'
 import QuerySection from '@/modules/knowledge/ui/QuerySection.vue'
 import SearchConfigPanel from '@/modules/knowledge/ui/SearchConfigPanel.vue'
+import { cloneShareConfig, createGlobalReadShareConfig } from '@/modules/agents'
 import AiTextarea from '@/modules/agents/ui/AiTextarea.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
-import { departmentApi } from '@/apis/department_api'
-import { authApi } from '@/apis/auth_api'
 import { useChunkPresetOptions } from '@/modules/knowledge/model/useChunkPresetOptions'
 import { DEFAULT_CHUNK_PRESET_ID } from '@/modules/knowledge/model/chunkUtils'
 import { kbUtils } from '@/modules/knowledge/model/kb_utils'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 
+const FileDetailModal = createAsyncPanel(() => import('@/modules/knowledge/ui/FileDetailModal.vue'))
 const KnowledgeGraphSection = createAsyncPanel(
   () => import('@/modules/knowledge/ui/KnowledgeGraphSection.vue')
 )
@@ -399,6 +394,7 @@ const KnowledgeEvaluationWorkspace = createAsyncPanel(
 
 const route = useRoute()
 const router = useRouter()
+const userStore = useUserStore()
 const store = useKnowledgeBaseStore()
 const jobsStore = useBackgroundJobsStore()
 const {
@@ -410,8 +406,14 @@ const {
 
 const kbId = computed(() => store.kbId)
 const knowledgeBase = computed(() => store.knowledgeBase)
-const canManageKnowledgeBase = computed(() => knowledgeBase.value?.can_manage === true)
-const isCurrentKnowledgeBaseLoaded = computed(() => knowledgeBase.value?.kb_id === kbId.value)
+const detailStatus = ref('loading')
+const detailLoading = computed(() => detailStatus.value === 'loading')
+const isCurrentKnowledgeBaseLoaded = computed(() =>
+  detailStatus.value === 'ready' && knowledgeBase.value?.kb_id === kbId.value
+)
+const canManageKnowledgeBase = computed(() =>
+  isCurrentKnowledgeBaseLoaded.value && knowledgeBase.value?.can_manage === true
+)
 const hasEmbeddingConfigError = computed(
   () => isCurrentKnowledgeBaseLoaded.value && kbUtils.isEmbeddingModelMissing(knowledgeBase.value)
 )
@@ -433,13 +435,17 @@ const tabs = computed(() => {
   if (isMilvus.value) {
     return [
       { key: 'filetable', label: '文件管理', icon: FileText },
-      { key: 'query', label: '检索测试', icon: Search, forceRender: true },
+      {
+        key: 'query', label: '检索测试', icon: Search,
+        // 只有已开启自动生成的库需要在后台观察文件数量变化。
+        forceRender: canManageKnowledgeBase.value && Boolean(knowledgeBase.value.additional_params?.auto_generate_questions)
+      },
       { key: 'graph', label: '知识图谱', icon: Network },
       { key: 'evaluation', label: '评估', icon: BarChart3 }
     ]
   }
 
-  return [{ key: 'query', label: '检索测试', icon: Search, forceRender: true }]
+  return [{ key: 'query', label: '检索测试', icon: Search }]
 })
 
 const visibleTabs = computed(() =>
@@ -487,22 +493,10 @@ const viewFileGraph = (file) => {
   router.push({ query: { ...route.query, section: 'graph', file_id: file.file_id } })
 }
 
-const markdownEditRequested = ref(false)
-/** 管理入口可直接人工创建缺失的 Markdown。 */
-const editFileMarkdown = (file) => {
-  if (!canManageKnowledgeBase.value || !isMilvus.value) return
-  markdownEditRequested.value = true
-  store.openFileDetail(file.file_id)
-}
-/** 关闭后清除本次编辑意图，普通阅读入口仍只展示详情。 */
-const closeFileDetail = () => {
-  markdownEditRequested.value = false
-  store.closeFileDetail()
-}
 /** 只有保存作业成功才重新读取文件列表和统计。 */
 const handleMarkdownSaved = async () => {
   try {
-    await fileTableRef.value?.refresh()
+    await store.refreshFilesAndInfo()
   } catch (error) {
     message.warning(error.message || 'Markdown 已保存，文件列表刷新失败，请手动刷新')
   }
@@ -554,7 +548,6 @@ const confirmBatchIndex = () => {
   }
 }
 
-const querySectionRef = ref(null)
 const searchConfigPanelRef = ref(null)
 
 const addFilesModalVisible = ref(false)
@@ -567,41 +560,23 @@ const onFileSearchSelect = (file) => {
   }
 }
 const currentFolderId = ref(null)
-const isFolderUploadMode = ref(false)
 const addFilesMode = ref('file')
-const isInitialLoad = ref(true)
-const detailLoading = ref(true)
 const fileTableRef = ref(null)
-
-const showAddFilesModal = (options = {}) => {
-  const { isFolder = false, mode = 'file' } = options
-  isFolderUploadMode.value = isFolder
-  addFilesMode.value = mode
-  addFilesModalVisible.value = true
-  currentFolderId.value =
-    fileTableRef.value?.getCurrentFolderId?.() || store.fileBrowser.parentId || null
-}
-
-const showCreateFolderModal = () => {
-  fileTableRef.value?.showCreateFolderModal()
-}
 
 const uploadActionMenuRef = ref(null)
 const uploadActionMenuOpen = ref(false)
 
-const onUploadAction = () => {
+const showAddFilesModal = (mode) => {
   uploadActionMenuOpen.value = false
-  showAddFilesModal()
-}
-
-const onUploadFolderAction = () => {
-  uploadActionMenuOpen.value = false
-  showAddFilesModal({ isFolder: true, mode: 'folder' })
+  if (!canManageKnowledgeBase.value) return
+  currentFolderId.value = store.fileBrowser.parentId
+  addFilesMode.value = mode
+  addFilesModalVisible.value = true
 }
 
 const onCreateFolderAction = () => {
   uploadActionMenuOpen.value = false
-  showCreateFolderModal()
+  fileTableRef.value?.showCreateFolderModal()
 }
 
 const onUploadMenuOutsideClick = (event) => {
@@ -630,119 +605,40 @@ const onFileUploadSuccess = () => {
   jobsStore.loadJobs()
 }
 
-const resetFileSelectionState = () => {
-  store.selectedRowKeys = []
-  store.closeFileDetail()
-  store.resetFileBrowser()
-}
-
 watch(
-  () => route.params.kbId,
-  async (nextKbId) => {
-    isInitialLoad.value = true
-    detailLoading.value = true
-    store.kbId = nextKbId
-    resetFileSelectionState()
-    store.stopAutoRefresh()
+  [() => route.params.kbId, () => userStore.accessIdentity],
+  async ([nextKbId], _, onCleanup) => {
+    // 反复进入同一知识库时，旧请求也不能结束当前加载或触发编辑入口。
+    let current = true
+    onCleanup(() => { current = false })
+    detailStatus.value = 'loading'
     try {
-      await store.getKnowledgeBaseInfo(nextKbId)
-      if (store.knowledgeBase?.kb_id === nextKbId && !kbUtils.supportsKnowledgeBaseDetail(store.knowledgeBase)) {
-        if (route.query.action === 'edit' && canManageKnowledgeBase.value) {
-          showEditModal()
-          return
-        }
+      if (!nextKbId || !userStore.isLoggedIn || !userStore.isAdmin) return
+      const loaded = await store.openKnowledgeBase(nextKbId)
+      if (!current || loaded === false) return
+      detailStatus.value = 'ready'
+      if (isCurrentKnowledgeBaseLoaded.value && !supportsDetail.value) {
+        if (route.query.action === 'edit' && canManageKnowledgeBase.value) return
         await router.replace({ path: '/extensions', query: { tab: 'knowledge' } })
         return
       }
-      store.startAutoRefresh()
     } finally {
-      detailLoading.value = false
+      if (current && detailLoading.value) detailStatus.value = 'error'
     }
   },
   { immediate: true }
-)
-
-const previousFileCount = ref(0)
-
-watch(
-  () => knowledgeBase.value?.stats?.file_count,
-  (newFileCountValue) => {
-    const newFileCount = Number(newFileCountValue || 0)
-    const oldFileCount = previousFileCount.value
-
-    if (isInitialLoad.value) {
-      previousFileCount.value = newFileCount
-      isInitialLoad.value = false
-      return
-    }
-
-    if (newFileCount !== oldFileCount) {
-      if (newFileCount > 0 && canManageKnowledgeBase.value) {
-        setTimeout(async () => {
-          if (querySectionRef.value) {
-            if (knowledgeBase.value.additional_params?.auto_generate_questions) {
-              await querySectionRef.value.generateSampleQuestions(true)
-            }
-          } else {
-            setTimeout(async () => {
-              if (
-                querySectionRef.value &&
-                knowledgeBase.value.additional_params?.auto_generate_questions
-              ) {
-                await querySectionRef.value.generateSampleQuestions(true)
-              }
-            }, 2000)
-          }
-        }, 3000)
-      } else {
-        setTimeout(() => {
-          querySectionRef.value?.clearQuestions()
-        }, 1000)
-      }
-    }
-
-    previousFileCount.value = newFileCount
-  },
-  { deep: false }
 )
 
 const backToKnowledgeBase = () => {
   router.push({ path: '/extensions', query: { tab: 'knowledge' } })
 }
 
-const copyKnowledgeBaseId = async () => {
-  if (!knowledgeBase.value.kb_id) {
-    message.warning('知识库ID为空')
-    return
-  }
-
-  try {
-    await navigator.clipboard.writeText(knowledgeBase.value.kb_id)
-    message.success('知识库ID已复制到剪贴板')
-  } catch {
-    const textArea = document.createElement('textarea')
-    textArea.value = knowledgeBase.value.kb_id
-    document.body.appendChild(textArea)
-    textArea.select()
-    document.execCommand('copy')
-    document.body.removeChild(textArea)
-    message.success('知识库ID已复制到剪贴板')
-  }
-}
-
-const departments = ref([])
-const users = ref([])
 const editModalVisible = ref(false)
 const editModalTab = ref('basic')
 const editSaving = ref(false)
 const editFormRef = ref(null)
 const shareConfigFormRef = ref(null)
-const emptyEditShareConfig = {
-  version: 2,
-  read_scope: { access_level: 'global', department_ids: [], user_uids: [] },
-  manage_scope: null
-}
-const editShareConfig = ref(structuredClone(emptyEditShareConfig))
+const editShareConfig = ref(createGlobalReadShareConfig())
 const emptyEditForm = {
   name: '',
   description: '',
@@ -758,12 +654,18 @@ const emptyEditForm = {
 }
 const editForm = reactive({ ...emptyEditForm })
 
-watch(kbId, () => {
+// 关闭后旧校验或检索保存的回执不能再触发基本信息与权限写入。
+let editRevision = 0
+watch([kbId, () => userStore.accessIdentity, canManageKnowledgeBase], () => {
   editModalVisible.value = false
+}, { flush: 'sync' })
+watch(editModalVisible, (visible) => {
+  if (visible) return
+  editRevision++
   editSaving.value = false
   Object.assign(editForm, emptyEditForm)
-  editShareConfig.value = structuredClone(emptyEditShareConfig)
-})
+  editShareConfig.value = createGlobalReadShareConfig()
+}, { flush: 'sync' })
 
 const rules = {
   name: [{ required: true, message: '请输入知识库名称' }]
@@ -774,69 +676,15 @@ const fileList = computed(() => {
   return (store.documentFiles || []).map((f) => f.filename).filter(Boolean)
 })
 
-const canEditShareConfig = computed(() => canManageKnowledgeBase.value)
-
-const shareConfigDisplay = computed(() => {
-  const shareConfig = knowledgeBase.value?.share_config || {}
-  const readScope = shareConfig.version === 2 ? shareConfig.read_scope : shareConfig
-  const manageScope = shareConfig.manage_scope
-  const describeScope = (scope) => {
-    if (!scope) return '无'
-    if (scope.access_level === 'global') return '全局'
-    if (scope.access_level === 'department') {
-      const names =
-        (scope.department_ids || []).map((id) => getDepartmentName(id)).join('、') || '无'
-      return `${scope.department_ids?.length || 0} 个部门：${names}`
-    }
-    const names = (scope.user_uids || []).map((uid) => getUserName(uid)).join('、') || '无'
-    return `${scope.user_uids?.length || 0} 个用户：${names}`
-  }
-  if (manageScope) {
-    return {
-      color: 'blue',
-      label: '分级共享',
-      detail: `读取：${describeScope(readScope)}；管理：${describeScope(manageScope)}`
-    }
-  }
-  return {
-    color: 'green',
-    label: readScope?.access_level === 'global' ? '全局只读' : '共享只读',
-    detail: `读取：${describeScope(readScope)}`
-  }
-})
-
-const getDepartmentName = (id) => {
-  const dept = departments.value.find((item) => Number(item.id) === Number(id))
-  return dept?.name || `部门${id}`
-}
-
-const getUserName = (uid) => {
-  const user = users.value.find((item) => item.uid === uid)
-  return user?.username || uid
-}
-
-const loadDepartments = async () => {
-  try {
-    const res = await departmentApi.getDepartments()
-    departments.value = res || []
-  } catch {
-    departments.value = []
-  }
-}
-
-const loadUsers = async () => {
-  try {
-    users.value = await authApi.getUserAccessOptions()
-  } catch {
-    users.value = []
-  }
-}
-
 const handleEditModalAfterClose = () => {
-  if (!supportsDetail.value) backToKnowledgeBase()
+  if (!editModalVisible.value && isCurrentKnowledgeBaseLoaded.value && !supportsDetail.value) {
+    backToKnowledgeBase()
+  }
 }
 
 const showEditModal = () => {
+  if (!canManageKnowledgeBase.value) return
+  if (!isConnector.value) void loadChunkPresetOptions()
   editModalTab.value = 'basic'
   editForm.name = knowledgeBase.value.name || ''
   editForm.description = knowledgeBase.value.description || ''
@@ -850,7 +698,7 @@ const showEditModal = () => {
   editForm.notion_token = ''
   editForm.notion_data_source_id = knowledgeBase.value.additional_params?.notion_data_source_id || ''
   editForm.notion_version = knowledgeBase.value.additional_params?.notion_version || '2026-03-11'
-  editShareConfig.value = JSON.parse(JSON.stringify(knowledgeBase.value.share_config || emptyEditShareConfig))
+  editShareConfig.value = cloneShareConfig(knowledgeBase.value.share_config) || createGlobalReadShareConfig()
   editModalVisible.value = true
 }
 
@@ -865,15 +713,17 @@ watch(
 )
 
 const handleEditSubmit = async () => {
+  if (!editModalVisible.value || !canManageKnowledgeBase.value) return
+  const revision = editRevision
   const submittedKbId = kbId.value
   const form = { ...editForm }
-  const shareConfig = JSON.parse(JSON.stringify(editShareConfig.value))
+  const shareConfig = cloneShareConfig(editShareConfig.value)
   const kbType = knowledgeBase.value.kb_type
   const searchConfigPanel = searchConfigPanelRef.value
   editSaving.value = true
   try {
     await editFormRef.value.validate()
-    if (kbId.value !== submittedKbId) return
+    if (revision !== editRevision) return
 
     if (shareConfigFormRef.value) {
       const validation = shareConfigFormRef.value.validate()
@@ -942,7 +792,7 @@ const handleEditSubmit = async () => {
 
     if (searchConfigPanel?.hasChanges?.()) {
       const searchConfigSaved = await searchConfigPanel.save({ notify: false })
-      if (kbId.value !== submittedKbId) return
+      if (revision !== editRevision) return
       if (searchConfigSaved === false) {
         editModalTab.value = 'retrieval'
         return
@@ -951,23 +801,21 @@ const handleEditSubmit = async () => {
 
     await store.updateKnowledgeBaseInfo(submittedKbId, updateData)
   } catch (err) {
-    if (kbId.value !== submittedKbId) return
+    if (revision !== editRevision) return
     editModalTab.value = 'basic'
     console.error('表单验证失败:', err)
   } finally {
-    if (kbId.value === submittedKbId) editSaving.value = false
+    if (revision === editRevision) editSaving.value = false
   }
 }
 
 onMounted(() => {
-  loadChunkPresetOptions()
-  loadDepartments()
-  loadUsers()
   document.addEventListener('click', onUploadMenuOutsideClick)
 })
 
-onUnmounted(() => {
-  store.stopAutoRefresh()
+onBeforeUnmount(() => {
+  editRevision++
+  store.closeKnowledgeBase()
   document.removeEventListener('click', onUploadMenuOutsideClick)
 })
 </script>
@@ -990,6 +838,14 @@ onUnmounted(() => {
   flex: 1;
 }
 
+.panel-section() {
+  display: flex;
+  flex-direction: column;
+  border-radius: 4px;
+  transition: all 0.3s;
+  min-height: 0;
+}
+
 .tab-panel {
   flex: 1;
   min-height: 0;
@@ -998,6 +854,16 @@ onUnmounted(() => {
   flex-direction: column;
   overflow: hidden;
   padding: 16px var(--page-padding);
+
+  :deep(.query-section),
+  :deep(.graph-section) {
+    .panel-section();
+  }
+
+  :deep(.graph-section) {
+    border: 1px solid var(--gray-100);
+    border-radius: 12px;
+  }
 }
 
 .file-panel {
@@ -1015,38 +881,6 @@ onUnmounted(() => {
 
 .evaluation-panel {
   padding: 0;
-}
-
-.file-panel-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-shrink: 0;
-  padding: 10px 12px;
-  background: var(--gray-0);
-  border: 1px solid var(--gray-150);
-  border-radius: 8px;
-}
-
-.file-panel-summary {
-  display: flex;
-  align-items: baseline;
-  min-width: 0;
-  gap: 8px;
-}
-
-.file-panel-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--gray-900);
-  white-space: nowrap;
-}
-
-.file-panel-count {
-  font-size: 12px;
-  color: var(--gray-500);
-  white-space: nowrap;
 }
 
 .file-management-info {
@@ -1173,12 +1007,6 @@ onUnmounted(() => {
   transform: translateY(-6px) scale(0.96);
 }
 
-.file-panel-desc {
-  font-size: 12px;
-  color: var(--gray-500);
-}
-
-
 .knowledge-base-edit-tabs :deep(.ant-tabs-nav) {
   margin-bottom: 20px;
 }
@@ -1203,17 +1031,6 @@ onUnmounted(() => {
 :global(.knowledge-base-edit-modal .ant-modal-body) {
   max-height: min(680px, 70vh);
   overflow-y: auto;
-}
-
-.share-config-readonly {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-
-  .access-names {
-    font-size: 13px;
-    color: var(--gray-600);
-  }
 }
 
 .chunk-preset-label {
@@ -1256,12 +1073,6 @@ onUnmounted(() => {
   font-size: 14px;
 }
 
-.form-item-help-text {
-  margin-left: 8px;
-  color: var(--gray-500);
-  font-size: 12px;
-}
-
 @media (max-width: 1024px) {
   .knowledge-base-edit-tab-content {
     min-height: 320px;
@@ -1277,11 +1088,6 @@ onUnmounted(() => {
     max-width: 100%;
     flex: 0 0 100%;
   }
-
-  .file-panel-toolbar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
 }
 </style>
 
@@ -1290,99 +1096,5 @@ onUnmounted(() => {
   .app-layout:has(.knowledge-base-info-container) {
     min-width: 0;
   }
-}
-
-
-/* 全局样式作为备用方案 */
-.ant-popover .query-params-compact {
-  width: 220px;
-}
-
-.ant-popover .query-params-compact .params-loading {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 80px;
-}
-
-.ant-popover .query-params-compact .params-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-  gap: 10px;
-}
-
-.ant-popover .query-params-compact .param-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
-}
-
-.ant-popover .query-params-compact .param-item label {
-  font-weight: 500;
-  color: var(--gray-700);
-  margin-right: 8px;
-}
-
-/* Improve panel transitions */
-.panel-section {
-  display: flex;
-  flex-direction: column;
-  border-radius: 4px;
-  transition: all 0.3s;
-  min-height: 0;
-
-  &.collapsed {
-    height: 36px;
-    flex: none;
-  }
-
-  .section-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--gray-150);
-    background-color: var(--gray-25);
-
-    .header-left {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
-
-    .section-title {
-      font-size: 14px;
-      font-weight: 500;
-      color: var(--gray-700);
-      margin: 0;
-    }
-
-    .panel-actions {
-      display: flex;
-      gap: 0px;
-    }
-  }
-
-  .content {
-    flex: 1;
-    min-height: 0;
-  }
-}
-
-.query-section,
-.graph-section {
-  .panel-section();
-
-  .content {
-    padding: 8px;
-    flex: 1;
-    overflow: hidden;
-  }
-}
-
-.graph-section {
-  border: 1px solid var(--gray-100);
-  border-radius: 12px;
 }
 </style>

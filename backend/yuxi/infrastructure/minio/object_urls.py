@@ -10,7 +10,12 @@ _KNOWN_BUCKETS = frozenset(MinIOClient.KB_BUCKETS.values()) | MinIOClient.PUBLIC
 
 def is_minio_url(file_path: str) -> bool:
     """检测是否是本系统生成的 MinIO 存储 URL。"""
-    parsed_url = urlparse(file_path)
+    if not isinstance(file_path, str):
+        return False
+    try:
+        parsed_url = urlparse(file_path)
+    except ValueError:
+        return False
     if parsed_url.scheme == "minio":
         return bool(parsed_url.netloc and parsed_url.path.lstrip("/"))
 

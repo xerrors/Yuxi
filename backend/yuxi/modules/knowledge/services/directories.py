@@ -1,10 +1,12 @@
-"""真实目录创建、重命名和移动用例。"""
+"""知识库目录和文件的创建、重命名、移动和删除。"""
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.knowledge.names import normalize_name
 from yuxi.modules.knowledge.repositories.directories import DirectoryRepository
+from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
+from yuxi.modules.knowledge.repositories.job_access import lock_managed_library
 from yuxi.modules.knowledge.services import documents, statistics
-from yuxi.shared.errors import InvalidOperationError, StateConflictError
+from yuxi.shared.errors import InvalidInputError, InvalidOperationError, StateConflictError
 
 
 async def create_folder(kb_id: str, folder_name: str, parent_id: str | None = None, operator_id: str | None = None) -> dict:
@@ -42,18 +44,25 @@ async def change_node(kb_id: str, file_id: str, *, name: str | None = None, pare
     return result
 
 
-async def delete_folder(kb_id: str, folder_id: str) -> None:
-    """原子删除真实子树，并为每个节点登记清理意图。"""
-    from yuxi.modules.knowledge.repositories.files import KnowledgeFileRepository
-
-    repo = DirectoryRepository()
+async def delete_confirmed(kb_id: str, targets: list[dict], operator_id: str) -> dict:
+    """单删、整页多选共用一次确认。目录表示当前整棵子树，出现冲突时整批回滚。"""
+    selected = {target["file_id"]: target for target in targets}
+    if not selected or len(selected) != len(targets):
+        raise InvalidInputError("删除目标不能为空或重复")
+    if len({target["parent_id"] for target in targets}) > 1:
+        raise InvalidInputError("只能批量删除同一目录中的文件")
+    folder = any(target["is_folder"] for target in targets)
+    if folder and len(targets) != 1:
+        raise InvalidInputError("文件夹须单独确认删除")
     async with pg_manager.get_async_session_context() as session:
-        await repo.lock(session, kb_id)
-        folder = await repo.node(session, kb_id, folder_id)
-        if not folder.is_folder:
-            raise InvalidOperationError("目标不是文件夹")
-        for node in await repo.subtree(session, kb_id, folder_id):
-            await KnowledgeFileRepository().mark_deleted_in_session(session, node)
+        kb = await lock_managed_library(session, kb_id, operator_id, lock_directory=True)
+        file_ids = list(selected)
+        if await DirectoryRepository.lock_targets(session, kb_id, file_ids) != selected:
+            raise StateConflictError("文件已移动、改名或删除，请刷新后重试")
+        scope = DirectoryRepository.subtree_ids(kb_id, file_ids[0]) if folder else file_ids
+        await KnowledgeFileRepository.mark_deleted(session, kb_id, scope)
+        stats = await KnowledgeFileRepository().refresh_locked_stats(session, kb)
+    return {"deleted_count": len(file_ids), "stats": stats}
 
 
 async def move_file(kb_id: str, file_id: str, new_parent_id: str | None) -> dict:

@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -12,6 +12,24 @@ from yuxi.modules.agents.models.messages import AUDIT_MESSAGE_TYPES, MODEL_AUDIT
 from yuxi.modules.agents.models.runs import AGENT_RUN_TERMINAL_STATUSES, AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.shared.datetime import utc_now
+
+
+async def insert_running_audit(db: AsyncSession, run: AgentRun, **fields: Any) -> Message:
+    """调用方持有 Run 锁并已检查幂等键。写入时取回数据库归一化后的消息。"""
+    result = await db.execute(
+        insert(Message)
+        .values(
+            session_record_id=run.session_record_id,
+            turn_id=run.turn_id,
+            run_id=run.id,
+            content="",
+            delivery_status="complete",
+            execution_status="running",
+            **fields,
+        )
+        .returning(Message)
+    )
+    return result.scalar_one()
 
 
 def state_proven_model_tool_call_condition():

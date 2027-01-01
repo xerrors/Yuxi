@@ -4,6 +4,7 @@ import { createRenderer, nextTick, ref, ssrContextKey } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { matchedRouteKey, routerKey } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
 
 const cleanups = []
@@ -24,10 +25,12 @@ async function setupForm(detail, isAdmin = true, props = {}) {
   setActivePinia(pinia)
   const server = await createTestServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' })
   currentServer = server
-  const { agentApi, skillApi } = await server.ssrLoadModule('/src/apis/index.js')
-  const original = { getAgentDetail: agentApi.getAgentDetail, getAgentBackendDetail: agentApi.getAgentBackendDetail,
+  const { agentApi } = await server.ssrLoadModule('/src/apis/index.js')
+  const { skillApi } = await server.ssrLoadModule('/src/apis/skill_api.js')
+  const original = { getAgentBackends: agentApi.getAgentBackends, getAgentDetail: agentApi.getAgentDetail, getAgentBackendDetail: agentApi.getAgentBackendDetail,
     createAgent: agentApi.createAgent, updateAgent: agentApi.updateAgent,
     uploadAgentBoundSkill: agentApi.uploadAgentBoundSkill, getAgentBoundSkill: agentApi.getAgentBoundSkill }
+  agentApi.getAgentBackends = async () => ({ backends: [] })
   agentApi.getAgentDetail = async () => detail
   agentApi.getAgentBackendDetail = async () => ({ configurable_items: {
     mcps: { name: 'MCP', kind: 'mcps', type: 'list', supports_all: true, default: 'all', options: [{ key: 'ready', name: '可用' }] },
@@ -49,9 +52,7 @@ async function setupForm(detail, isAdmin = true, props = {}) {
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
   const store = useAgentStore(pinia)
   const user = useUserStore(pinia)
-  user.userRole = isAdmin ? 'superadmin' : 'user'
-  user.uid = 'admin'
-  user.departmentId = 1
+  user.applySession({ access_token: 'test', uid: 'admin', role: isAdmin ? 'superadmin' : 'user', department_id: 1 })
   const oldMessage = { error: message.error, warning: message.warning, success: message.success, info: message.info }
   Object.assign(message, { error: (value) => errors.push(value), warning: (value) => errors.push(value), success: (value) => successes.push(value), info: (value) => errors.push(value) })
   const record = { leaveGuards: new Set() }
@@ -59,7 +60,7 @@ async function setupForm(detail, isAdmin = true, props = {}) {
   const { default: component } = await server.ssrLoadModule('/src/modules/agents/ui/AgentEditModal.vue')
   let form
   const app = renderer.createApp({ setup() {
-    form = component.setup({ backendOptions: [], ...props }, { expose() {}, emit: (name, ...args) => events.push([name, ...args]) })
+    form = component.setup(props, { expose() {}, emit: (name, ...args) => events.push([name, ...args]) })
     return () => null
   } })
   app.use(pinia)
@@ -77,23 +78,82 @@ async function setupForm(detail, isAdmin = true, props = {}) {
     if (previousStorage === undefined) delete globalThis.localStorage
     else globalThis.localStorage = previousStorage
   })
-  return { form, store, user, writes, errors, successes, navigations, events, routeGuards: [...record.leaveGuards], deps: { agentApi, skillApi } }
+  return { form, store, pinia, user, writes, errors, successes, navigations, events, routeGuards: [...record.leaveGuards], deps: { agentApi, skillApi } }
 }
 
 async function setupBoundPanel(form) {
   const { default: component } = await currentServer.ssrLoadModule('/src/modules/agents/ui/AgentBoundSkillPanel.vue')
   let panel
   const app = renderer.createApp({ setup() {
-    panel = component.setup({ agentSlug: 'bound-parent' }, {
-      expose() {}, emit: (event, value) => { if (event === 'busy') form.boundSkillSaving.value = value }
-    })
+    panel = component.setup({
+      agentSlug: 'bound-parent',
+      setBusy: (busy) => { form.boundSkillSaving.value = busy }
+    }, { expose() {} })
     return () => null
   } })
   app.provide(ssrContextKey, {})
   app.mount({ children: [] })
-  cleanups.push(() => app.unmount())
-  return panel
+  let mounted = true
+  const unmount = () => {
+    if (mounted) app.unmount()
+    mounted = false
+  }
+  cleanups.push(unmount)
+  return { panel, unmount }
 }
+
+test('身份变化撤下放弃草稿的确认框，旧确认不再影响新表单', async (t) => {
+  const { form, user } = await setupForm(null)
+  const destroy = t.mock.fn()
+  let confirm
+  t.mock.method(Modal, 'confirm', (options) => {
+    confirm = options.onOk
+    return { destroy }
+  })
+  await form.openCreate()
+  form.agentForm.name = '旧草稿'
+  const closing = form.closeAgentModal()
+  await refreshProfile(currentServer, user, { department_id: 2 })
+  assert.equal(destroy.mock.callCount(), 1)
+  assert.equal(await closing, false)
+  await form.openCreate()
+  confirm()
+  await nextTick()
+  assert.equal(form.showAgentModal.value, true)
+  assert.notEqual(form.agentForm.name, '旧草稿')
+})
+
+test('切换部门或离开管理页后，原确认框不能删除智能体', async (t) => {
+  const { store, user, pinia } = await setupForm(null)
+  const agent = { agent_id: 'owned', name: '资料助手', can_manage: true }
+  t.mock.method(store, 'fetchAgents', async () => {})
+  const remove = t.mock.method(store, 'deleteAgent', async () => {})
+  let confirm
+  t.mock.method(Modal, 'confirm', (options) => {
+    confirm = options.onOk
+    return { destroy() {} }
+  })
+  const { default: component } = await currentServer.ssrLoadModule('/src/modules/agents/ui/AgentManagePanel.vue')
+  let panel
+  const app = renderer.createApp({ setup() {
+    panel = component.setup({}, { expose() {} })
+    return () => null
+  } }).use(pinia).provide(ssrContextKey, {}).provide(routerKey, {})
+  app.mount({ children: [] })
+  store.agents = [agent]
+  panel.deleteAgent(agent)
+  await refreshProfile(currentServer, user, { department_id: 2 })
+  store.agents = [agent]
+  await confirm()
+  assert.equal(remove.mock.callCount(), 0)
+  panel.deleteAgent(agent)
+  await confirm()
+  assert.deepEqual(remove.mock.calls[0].arguments, ['owned'])
+  panel.deleteAgent(agent)
+  app.unmount()
+  await confirm()
+  assert.equal(remove.mock.callCount(), 1)
+})
 
 test('管理员打开坏配置不写入，明确保存以 slug 修复共享范围', async () => {
   const detail = {
@@ -130,9 +190,45 @@ test('普通用户的私有智能体不提交共享配置，也不提供共享�
   assert.equal('publishing' in form, false)
 })
 
+test('只在新建时读可用后端，连点复用请求，关闭或更换部门使旧结果失效', async () => {
+  const detail = { agent_id: 'original', name: '助理', visibility: 'private', can_manage: true }
+  const { form, user, deps, errors } = await setupForm(detail)
+  const reads = []
+  deps.agentApi.getAgentBackends = () => {
+    const read = Promise.withResolvers()
+    reads.push(read)
+    return read.promise
+  }
+  await form.openEdit(detail)
+  await form.closeAgentModal()
+  assert.equal(reads.length, 0)
+  const pending = [form.openCreate(), form.openCreate()]
+  assert.equal(reads.length, 1)
+  await form.closeAgentModal()
+  reads[0].resolve({ backends: [{ backend_id: 'first', can_create: true }] })
+  await Promise.all(pending)
+  assert.equal(form.showAgentModal.value, false)
+  await form.openCreate()
+  assert.equal(form.agentForm.backend_id, 'first')
+  await refreshProfile(currentServer, user, { department_id: 2 })
+  const stale = form.openCreate()
+  await refreshProfile(currentServer, user, { department_id: 3 })
+  const retryable = form.openCreate()
+  reads[1].resolve({ backends: [{ backend_id: 'stale', can_create: true }] })
+  reads[2].reject(new Error('请求失败'))
+  await Promise.all([stale, retryable])
+  assert.equal(form.showAgentModal.value, false)
+  assert.deepEqual(errors, ['请求失败'])
+  const retry = form.openCreate()
+  reads[3].resolve({ backends: [{ backend_id: 'disabled' }, { backend_id: 'last', can_create: true }] })
+  await retry
+  assert.equal(form.agentForm.backend_id, 'last')
+  assert.equal(form.showAgentModal.value, true)
+})
+
 test('管理员创建 Agent 默认个人使用，切换团队共享设置权限范围', async () => {
   const { form } = await setupForm({})
-  form.openCreate()
+  await form.openCreate()
   form.agentForm.name = '资料助手'
   assert.equal(Boolean(form.canEditAgentShareConfig.value), true)
   assert.equal(form.buildAgentPayload().visibility, 'private')
@@ -148,7 +244,7 @@ test('管理员创建 Agent 默认个人使用，切换团队共享设置权限�
   assert.equal('share_config' in form.buildAgentPayload(), false)
   form.agentForm.visibility = 'shared'
   assert.equal(form.buildAgentPayload().share_config.read_scope.access_level, 'global')
-  form.openCreate()
+  await form.openCreate()
   assert.equal(form.buildAgentPayload().visibility, 'private')
   assert.equal('share_config' in form.buildAgentPayload(), false)
 })
@@ -186,7 +282,7 @@ test('已有共享定义只编辑共享范围，普通用户创建始终不发�
   assert.equal(form.canToggleAgentSharing.value, false)
   assert.equal('visibility' in form.buildAgentPayload(), false)
   const { form: privateForm } = await setupForm({}, false)
-  privateForm.openCreate()
+  await privateForm.openCreate()
   assert.equal(Boolean(privateForm.canEditAgentShareConfig.value), false)
   assert.equal(privateForm.buildAgentPayload().visibility, 'private')
   assert.equal('share_config' in privateForm.buildAgentPayload(), false)
@@ -273,7 +369,7 @@ test('编辑另一个智能体保留对话选择，保存仅提交编辑差异�
 
 test('创建提交完整 Context 与专属 ZIP，422 保留草稿而不发送资源定义', async () => {
   const { form, writes, deps } = await setupForm({})
-  form.openCreate()
+  await form.openCreate()
   assert.equal(form.createAdvancedOpen.value, false)
   await form.toggleCreateAdvanced()
   assert.equal(form.createConfigItems.value.mcps.options[0].key, 'ready')
@@ -303,7 +399,7 @@ test('替换身份后，迟到的创建回执不能触发打开新对话', async
   const create = deps.agentApi.createAgent
   const { promise, resolve } = Promise.withResolvers()
   deps.agentApi.createAgent = () => promise
-  form.openCreate()
+  await form.openCreate()
   form.agentForm.slug = 'first-user-agent'
   const pending = form.saveAgent()
   assert.equal(form.saving.value, true)
@@ -319,7 +415,7 @@ test('替换身份后，迟到的创建回执不能触发打开新对话', async
   assert.equal(form.saving.value, false)
 
   deps.agentApi.createAgent = create
-  form.openCreate()
+  await form.openCreate()
   form.agentForm.slug = 'second-user-agent'
   await form.saveAgent()
   assert.equal(events[0][0], 'created')
@@ -328,7 +424,7 @@ test('替换身份后，迟到的创建回执不能触发打开新对话', async
 
 test('等待时不重复创建，未知结果禁止在同一草稿直接重试，明确校验失败可修正', async () => {
   const { form, writes, deps } = await setupForm({ agent_id: 'existing', name: 'Existing', can_manage: true, can_run: true })
-  form.openCreate()
+  await form.openCreate()
   let rejectRequest
   deps.agentApi.createAgent = () => {
     writes.push('sent')
@@ -366,7 +462,7 @@ test('等待时不重复创建，未知结果禁止在同一草稿直接重试�
 
 test('基本信息与高级配置共用一份草稿，等待时不能切换，返回后可直接创建', async () => {
   const { form, writes } = await setupForm({})
-  form.openCreate()
+  await form.openCreate()
   form.agentForm.name = '资料助手'
   form.beforeCreateSkillUpload({ name: 'guide.zip', size: 100 })
   await form.toggleCreateAdvanced()
@@ -390,7 +486,7 @@ test('基本信息与高级配置共用一份草稿，等待时不能切换，�
 for (const invalid of ['name', 'share']) {
   test(`高级区域的${invalid}校验返回基本区域并聚焦`, async () => {
     const { form, writes } = await setupForm({})
-    form.openCreate()
+    await form.openCreate()
     form.agentForm.name = invalid === 'name' ? ' ' : '资料助手'
     if (invalid === 'share') form.agentForm.visibility = 'shared'
     await form.toggleCreateAdvanced()
@@ -412,7 +508,7 @@ for (const invalid of ['name', 'share']) {
 
 test('创建 ZIP 后缀和预算在上传前拒绝，普通用户不提交导入配置', async () => {
   const { form, errors } = await setupForm({}, false)
-  form.openCreate()
+  await form.openCreate()
   form.beforeCreateSkillUpload({ name: 'bad.md', size: 1 })
   form.beforeCreateSkillUpload({ name: 'big.zip', size: 10 * 1024 * 1024 + 1 })
   assert.equal(form.createSkillFile.value, null)
@@ -428,7 +524,7 @@ for (const outcome of ['pending', 'unknown', 'invalid']) {
     const detailReads = []
     deps.agentApi.getAgentDetail = () => new Promise((resolve) => detailReads.push(resolve))
     const opens = [form.openEdit('existing')]
-    form.openCreate()
+    await form.openCreate()
     form.agentForm.name = 'Creation draft'
     form.agentForm.slug = 'creation-draft'
     form.beforeCreateSkillUpload({ name: 'draft.zip', size: 100 })
@@ -436,7 +532,7 @@ for (const outcome of ['pending', 'unknown', 'invalid']) {
     deps.agentApi.createAgent = () => new Promise((_, reject) => { rejectCreation = reject })
     const request = form.saveAgent()
     try {
-      form.openCreate()
+      await form.openCreate()
       opens.push(form.openEdit('another'))
       assert.equal(form.agentForm.name, 'Creation draft')
       assert.equal(detailReads.length, 1)
@@ -447,7 +543,7 @@ for (const outcome of ['pending', 'unknown', 'invalid']) {
         await request
       }
       if (outcome === 'unknown') {
-        form.openCreate()
+        await form.openCreate()
         opens.push(form.openEdit('another'))
         assert.equal(detailReads.length, 1)
       }
@@ -469,7 +565,7 @@ for (const outcome of ['pending', 'unknown', 'invalid']) {
 test('独立 MCP 创建阻止父提交，成功选择后确认放弃 Agent 不发送创建请求', async (t) => {
   t.mock.method(Modal, 'confirm', ({ onOk }) => onOk())
   const { form, writes } = await setupForm({})
-  form.openCreate()
+  await form.openCreate()
   await form.toggleCreateAdvanced()
   form.runtimeConfig.value = { mcps: ['ready'], system_prompt: '保留草稿' }
   form.openMcpCreate()
@@ -487,7 +583,7 @@ test('独立 MCP 创建阻止父提交，成功选择后确认放弃 Agent 不�
 
 test('新资源不把全部模式缩成一个标识，共享 Skill 使用独立共享安装草稿', async () => {
   const { form } = await setupForm({})
-  form.openCreate()
+  await form.openCreate()
   await form.toggleCreateAdvanced()
   form.runtimeConfig.value = { mcps: 'all', skills: [] }
   await form.handleMcpCreated({ slug: 'new-server' })
@@ -502,7 +598,7 @@ test('新资源不把全部模式缩成一个标识，共享 Skill 使用独立�
 
 test('普通用户没有资源创建快捷入口，管理跳转不会丢失创建 Context', async () => {
   const { form, writes, navigations } = await setupForm({}, false)
-  form.openCreate()
+  await form.openCreate()
   assert.deepEqual(form.creatableResourceKinds.value, [])
   form.openMcpCreate()
   assert.equal(form.mcpCreateOpen.value, false)
@@ -520,7 +616,7 @@ test('切换后端与确认放弃后重新打开，旧 Schema 响应不能覆盖
   const { form, deps } = await setupForm({})
   const reads = []
   deps.agentApi.getAgentBackendDetail = (backend) => new Promise((resolve) => reads.push({ backend, resolve }))
-  form.openCreate()
+  await form.openCreate()
   const first = form.toggleCreateAdvanced()
   form.runtimeConfig.value = { system_prompt: '旧后端草稿' }
   form.agentForm.backend_id = 'AnotherTestBackend'
@@ -537,7 +633,7 @@ test('切换后端与确认放弃后重新打开，旧 Schema 响应不能覆盖
   const pending = form.loadCreateConfig()
   await form.closeAgentModal()
   assert.equal(form.createConfigLoading.value, false)
-  form.openCreate()
+  await form.openCreate()
   reads[2].resolve({ configurable_items: { closed: { type: 'str' } } })
   await pending
   assert.deepEqual(form.createConfigItems.value, {})
@@ -551,7 +647,7 @@ test('专属 Skill 写入期间不能提交 Agent、上传头像或离开弹窗'
   form.agentForm.name = '修改名称'
   let rejectUpload
   deps.agentApi.uploadAgentBoundSkill = () => new Promise((_, reject) => { rejectUpload = reject })
-  const panel = await setupBoundPanel(form)
+  const { panel } = await setupBoundPanel(form)
   const pending = panel.upload({ name: 'guide.zip' })
   assert.equal(form.boundSkillSaving.value, true)
   assert.equal(routeGuards[0](), false, '浏览器返回也不能卸载上传组件')
@@ -579,6 +675,59 @@ test('专属 Skill 写入期间不能提交 Agent、上传头像或离开弹窗'
   assert.equal(form.showAgentModal.value, false)
 })
 
+test('部门变化关闭旧编辑页，保存回执只解除忙碌状态，不能再提交旧草稿', async () => {
+  const detail = { agent_id: 'original', name: '原智能体', visibility: 'private', can_manage: true }
+  const { form, user, deps, successes, writes } = await setupForm(detail, true, { inline: true })
+  await form.openEdit(detail)
+  form.agentForm.name = '提交中的修改'
+  const pending = Promise.withResolvers()
+  deps.agentApi.updateAgent = () => pending.promise
+  const saving = form.saveAgent()
+  assert.equal(form.saving.value, true)
+  await refreshProfile(currentServer, user, { department_id: 2 })
+  assert.equal(form.showAgentModal.value, false)
+  assert.equal(form.inlineAgentId.value, '')
+  await form.openCreate()
+  assert.equal(form.showAgentModal.value, false)
+  pending.resolve({ agent: detail })
+  await saving
+  assert.equal(form.saving.value, false)
+  assert.deepEqual(successes, [])
+  await form.saveAgent()
+  assert.deepEqual(writes, [])
+  await form.openCreate()
+  assert.equal(form.showAgentModal.value, true)
+  assert.notEqual(form.agentForm.name, '提交中的修改')
+})
+
+test('专属 Skill 上传期间切换部门，关闭旧面板但保持写锁，完成后不回读旧绑定', async () => {
+  const detail = { agent_id: 'bound-parent', name: '专属指南', visibility: 'private', can_manage: true }
+  const { form, user, deps, successes } = await setupForm(detail)
+  await form.openEdit(detail)
+  const pending = Promise.withResolvers()
+  let reads = 0
+  deps.agentApi.getAgentBoundSkill = async () => {
+    reads += 1
+    return { skill: null }
+  }
+  deps.agentApi.uploadAgentBoundSkill = () => pending.promise
+  const { panel, unmount } = await setupBoundPanel(form)
+  await nextTick()
+  const uploading = panel.upload({ name: 'old.zip' })
+  await refreshProfile(currentServer, user, { department_id: 2 })
+  unmount()
+  await form.openEdit(detail)
+  assert.equal(form.boundSkillSaving.value, true)
+  assert.equal(form.showAgentModal.value, false)
+  pending.resolve({})
+  await uploading
+  assert.equal(reads, 1)
+  assert.deepEqual(successes, [])
+  assert.equal(form.boundSkillSaving.value, false)
+  await form.openEdit(detail)
+  assert.equal(form.showAgentModal.value, true)
+})
+
 test('创建请求与独立资源忙碌时路由不能离开，结束后恢复', async () => {
   const { form, routeGuards } = await setupForm(null)
   await form.openCreate()
@@ -597,7 +746,7 @@ test('退出登录不等待共享 Skill 解析，返回的草稿不会重开弹�
   deps.skillApi.prepareSkillUpload = () => promise
   const loginRoute = { name: 'login' }
 
-  form.openCreate()
+  await form.openCreate()
   const pending = form.beforeSharedSkillUpload({ name: 'guide.zip', size: 100 })
   assert.equal(form.sharedSkillPreparing.value, true)
   assert.equal(routeGuards[0](loginRoute), false)

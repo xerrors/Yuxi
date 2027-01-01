@@ -32,7 +32,7 @@ async function createQueryPanel(t) {
   t.after(() => app.unmount())
   const panel = toRaw(app._instance.setupState)
   panel.queryText.value = '测试问题'
-  return { panel, store, requests }
+  return { panel, store, requests, queryApi }
 }
 
 const chunk = { content: '原文命中', metadata: { file_id: 'file-1', chunk_id: 'chunk-g1' } }
@@ -74,4 +74,57 @@ test('切库与反序响应均不能覆盖当前查询', async (t) => {
   assert.equal(panel.queryResult.value[0].content, '当前库命中')
   assert.equal(panel.selectedChunk.value, null)
   assert.equal(store.state.searchLoading, false)
+})
+
+test('示例问题只显示当前库，切库后取消尚未发出的自动生成', async (t) => {
+  const { store, queryApi, panel } = await createQueryPanel(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const late = Promise.withResolvers()
+  queryApi.getSampleQuestions.mock.mockImplementationOnce(() => late.promise)
+  queryApi.getSampleQuestions.mock.mockImplementation(async () => ({ questions: ['新库问题'] }))
+  const generate = t.mock.method(queryApi, 'generateSampleQuestions', async () => ({ questions: ['自动生成'] }))
+  const detail = (kb_id) => ({
+    kb_id, can_manage: true, kb_type: 'milvus',
+    additional_params: { auto_generate_questions: true }, stats: { file_count: 1 }
+  })
+  store.knowledgeBase = detail('old')
+  await nextTick()
+  store.knowledgeBase.stats.file_count++
+  await nextTick()
+  store.knowledgeBase = detail('new')
+  await nextTick()
+  late.resolve({ questions: ['过期问题'] })
+  await nextTick()
+  t.mock.timers.tick(5000)
+  assert.deepEqual(panel.visibleQueryExamples.value, ['新库问题'])
+  assert.equal(generate.mock.callCount(), 0)
+
+  store.knowledgeBase.stats.file_count++
+  await nextTick()
+  store.knowledgeBase.stats.file_count++
+  await nextTick()
+  t.mock.timers.tick(3000)
+  await nextTick()
+  assert.deepEqual(generate.mock.calls.map(call => call.arguments), [['new', 10]])
+  assert.deepEqual(panel.visibleQueryExamples.value, ['自动生成'])
+})
+
+test('自动生成期间文件继续变化，完成后只补一次最新文件集的示例问题', async (t) => {
+  const { store, queryApi, panel } = await createQueryPanel(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const first = Promise.withResolvers()
+  const generate = t.mock.method(queryApi, 'generateSampleQuestions', async () => ({ questions: ['最新问题'] }))
+  generate.mock.mockImplementationOnce(() => first.promise)
+  Object.assign(store.knowledgeBase, { can_manage: true, additional_params: { auto_generate_questions: true } })
+  for (const count of [1, 2, 3]) {
+    store.knowledgeBase.stats = { file_count: count }
+    await nextTick()
+    t.mock.timers.tick(3000)
+  }
+  assert.equal(generate.mock.callCount(), 1)
+  first.resolve({ questions: ['过期问题'] })
+  await nextTick()
+  await nextTick()
+  assert.equal(generate.mock.callCount(), 2)
+  assert.deepEqual(panel.visibleQueryExamples.value, ['最新问题'])
 })

@@ -1,11 +1,10 @@
 <template>
   <div :id="contentId" :class="{ 'message-preview': collapsible && !expanded }">
     <p ref="body" class="message-text">
-      <MentionTextRenderer
-        :content="content"
-        :display-labels="displayLabels"
-        :agents="mention?.agents || []"
-      />
+      <template v-for="segment in segments" :key="segment.start">
+        <span v-if="segment.kind === 'text'">{{ segment.text }}</span>
+        <MentionToken v-else v-bind="mentionTokenProps(segment, mention)" />
+      </template>
     </p>
   </div>
   <button
@@ -25,15 +24,15 @@
 import { computed, ref, useId } from 'vue'
 import { useElementSize } from '@vueuse/core'
 import { ChevronDown } from '@lucide/vue'
-import { buildMentionDisplayLabels } from '../model/mention_utils'
-import MentionTextRenderer from './MentionTextRenderer.vue'
+import { mentionTokenProps, parseMentionText } from '../model/mention_utils'
+import MentionToken from './MentionToken.vue'
 
 const props = defineProps({
   content: { type: String, default: '' },
   mention: { type: Object, default: null }
 })
 const emit = defineEmits(['toggle'])
-const displayLabels = computed(() => buildMentionDisplayLabels(props.mention || {}))
+const segments = computed(() => parseMentionText(props.content))
 const contentId = useId()
 const expanded = ref(false)
 // 测量未裁剪的正文。超过 18 行后，预览留出两行放按钮，避免折叠后气泡更高。

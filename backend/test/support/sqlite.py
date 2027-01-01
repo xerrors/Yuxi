@@ -2,9 +2,12 @@
 
 from datetime import UTC
 
+import pytest_asyncio
 from sqlalchemy import DateTime
 from sqlalchemy.dialects.sqlite import DATETIME
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from yuxi.infrastructure.postgres.base import Base
 
 
 class UTCDateTime(DATETIME):
@@ -26,3 +29,16 @@ def create_utc_sqlite_engine():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     engine.sync_engine.dialect.colspecs = {**engine.sync_engine.dialect.colspecs, DateTime: UTCDateTime}
     return engine
+
+
+@pytest_asyncio.fixture
+async def utc_session():
+    """每个用例独享内存业务库，提交后保留已加载的对象。"""
+    engine = create_utc_sqlite_engine()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            yield db
+    finally:
+        await engine.dispose()

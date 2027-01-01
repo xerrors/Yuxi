@@ -22,7 +22,7 @@ from test.support.openai_replay_server import send_openai_sse_response, serve_re
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.self_managed_resources, pytest.mark.timeout(180)]
 
 
-async def test_malformed_tool_fails_and_same_session_can_continue(e2e_client, e2e_headers):
+async def test_malformed_tool_fails_and_same_session_can_continue(e2e_client, e2e_headers, service_postgres):
     """独立检查持久终态、checkpoint 原文和下一轮供应商实际接收的协议。"""
     suffix = uuid.uuid4().hex[:8]
     provider_id, slug = f"bad-tool-{suffix}", f"bad-tool-{suffix}"
@@ -123,10 +123,11 @@ async def test_malformed_tool_fails_and_same_session_can_continue(e2e_client, e2
             assert "工具调用失败" in json.dumps(observed[1], ensure_ascii=False)
             assert not any(m.get("role") == "tool" for m in observed[1])
             from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
-            from yuxi.infrastructure.postgres.manager import pg_manager
 
-            pg_manager.initialize()
-            saved = await get_langgraph_checkpointer(pg_manager).aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+            service_postgres.initialize()
+            saved = await get_langgraph_checkpointer(service_postgres).aget_tuple(
+                {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+            )
             messages = saved.checkpoint["channel_values"]["messages"]
             assert any(getattr(m, "invalid_tool_calls", []) for m in messages)
             assert any(getattr(m, "tool_call_id", None) == "bad-json" for m in messages)

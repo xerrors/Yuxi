@@ -3,13 +3,12 @@
     <button
       type="button"
       class="context-usage-ring-btn"
-      :class="[toneClass, { disabled }]"
+      :class="toneClass"
       ref="trigger"
-      :disabled="disabled"
       :aria-controls="panelId"
       :aria-expanded="expanded"
       aria-label="上下文使用情况"
-      @click="handleClick"
+      @click="emit('click', $event)"
     >
       <svg class="context-ring-svg" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
         <circle class="context-ring-bg" cx="8" cy="8" r="6" fill="none" stroke-width="2" />
@@ -53,14 +52,6 @@ const props = defineProps({
   ratio: {
     type: Number,
     default: null
-  },
-  disabled: {
-    type: Boolean,
-    default: false
-  },
-  title: {
-    type: String,
-    default: ''
   }
 })
 
@@ -78,19 +69,7 @@ const dashOffset = computed(() => circumference * (1 - computedRatio.value))
 
 const toneClass = computed(() => getContextUsageTone(computedRatio.value))
 
-const tooltipText = computed(() =>
-  formatContextUsageTooltip({
-    usedTokens: props.usedTokens,
-    limitTokens: props.limitTokens,
-    ratio: props.ratio,
-    customTitle: props.title
-  })
-)
-
-const handleClick = (e) => {
-  if (props.disabled) return
-  emit('click', e)
-}
+const tooltipText = computed(() => formatContextUsageTooltip(props))
 </script>
 
 <style lang="less" scoped>
@@ -111,13 +90,8 @@ const handleClick = (e) => {
     border-color 0.18s ease;
   user-select: none;
 
-  &:hover:not(:disabled) {
+  &:hover {
     background: var(--gray-100);
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.5;
   }
 }
 

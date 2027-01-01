@@ -7,10 +7,6 @@
     </template>
     <template #result="{ resultContent }">
       <div class="calculator-result">
-        <!-- <div class="calc-header">
-          <h4><NumberOutlined /> 计算结果</h4>
-        </div> -->
-
         <div class="calc-display">
           <div class="result-container">
             <div class="result-value">{{ formatNumber(parseData(resultContent)) }}</div>
@@ -66,20 +62,6 @@ const formatNumber = (num) => {
   background: var(--gray-25);
   border-radius: 8px;
 
-  .calc-header {
-    padding: 12px 16px;
-
-    h4 {
-      margin: 0;
-      color: var(--main-color);
-      font-size: 14px;
-      font-weight: 500;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-  }
-
   .calc-display {
     display: flex;
     align-items: center;
@@ -92,12 +74,6 @@ const formatNumber = (num) => {
       gap: 10px;
       flex: 1;
 
-      .result-label {
-        font-size: 13px;
-        color: var(--gray-600);
-        font-weight: 500;
-      }
-
       .result-value {
         font-size: 1rem;
         font-weight: 600;
@@ -105,11 +81,6 @@ const formatNumber = (num) => {
         font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
         word-break: break-all;
       }
-    }
-
-    .result-actions {
-      display: flex;
-      gap: 6px;
     }
   }
 }

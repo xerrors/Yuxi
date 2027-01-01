@@ -48,33 +48,24 @@ async def save_messages_from_langgraph_state(
     try:
         await db.flush()
         locked = await lock_run_lifecycle(db, run_id=run_id, thread_id=thread_id, turn_id=turn_id, allow_steer=complete_run)
-        persisted_run = locked.run
         has_ready_steer = bool(locked.steer_batch)
         continue_after_cancelled_steer = complete_run and steer_before_model and not has_ready_steer
         if continue_after_cancelled_steer:
             complete_run = False
-        locked_run = await run_repo.lock_output_persistence(
-            run_id,
-            worker_id=worker_id,
-            thread_id=thread_id,
-        )
-        if locked_run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
+        run_repo.require_output_owner(locked.run, worker_id=worker_id, thread_id=thread_id)
 
         message_repo = MessageRepository(db)
-        model_audit_repo = ModelMessageAuditRepository(db)
         tool_audit_repo = ToolMessageAuditRepository(db)
-        current_model_audits = await model_audit_repo.list_for_run(run_id)
-        model_operation_ids = {message.operation_id for message in current_model_audits if message.operation_id}
+        current_model_audits = await ModelMessageAuditRepository(db).list_for_run(run_id)
+        model_audits_by_operation = {message.operation_id: message for message in current_model_audits if message.operation_id}
         current_tool_audits = await tool_audit_repo.list_for_run(run_id)
         tool_audits_by_operation = {message.operation_id: message for message in current_tool_audits if message.operation_id}
-        resume_input = await db.get(Message, persisted_run.input_message_id) if persisted_run.input_message_id else None
+        resume_input = await db.get(Message, locked.run.input_message_id) if locked.run.input_message_id else None
         rejected_calls = set((resume_input.extra_metadata or {}).get("rejected_tool_calls", [])) if resume_input else set()
         state_model_messages: dict[str, dict[str, Any]] = {}
         state_tool_messages: dict[str, dict[str, Any]] = {}
-        last_state_ai_id: str | None = None
         last_state_ai: dict | None = None
-        last_ai_message = None
+        last_ai_message: Message | None = None
         for message in state.values.get("messages", []) or []:
             if hasattr(message, "model_dump"):
                 msg_dict = message.model_dump()
@@ -95,10 +86,11 @@ async def save_messages_from_langgraph_state(
             msg_id = getattr(message, "id", None) or msg_dict.get("id")
             if msg_type == "ai":
                 last_state_ai = msg_dict
-                last_state_ai_id = str(msg_id) if msg_id else None
-                if msg_id and str(msg_id) in model_operation_ids:
+                # 末条 AI 必须属于本 Run。未命中时清空候选，不能回退到前一条。
+                last_ai_message = model_audits_by_operation.get(str(msg_id)) if msg_id else None
+                if last_ai_message is not None:
                     # Checkpoint 包含完整历史；相同来源键只对账最后一条 AIMessage。
-                    state_model_messages[str(msg_id)] = msg_dict
+                    state_model_messages[last_ai_message.operation_id] = msg_dict
             elif msg_type == "tool":
                 tool_call_id = str(msg_dict.get("tool_call_id") or "")
                 if tool_call_id in rejected_calls and tool_call_id not in tool_audits_by_operation:
@@ -133,18 +125,10 @@ async def save_messages_from_langgraph_state(
             names = ", ".join(call.get("name") or "unknown" for call in last_state_ai["invalid_tool_calls"])
             raise ValueError(f"工具调用参数无效，任务未完成：{names}。请继续输入并分段重试。")
 
-        reconciled_audits: dict[str, Any] = {}
         for operation_id, msg_dict in state_model_messages.items():
-            reconciled = await _reconcile_model_audit_message(
-                db,
-                run_id=run_id,
-                operation_id=operation_id,
-                msg_dict=msg_dict,
-                trace_info=trace_info,
+            await _reconcile_model_audit_message(
+                db, message=model_audits_by_operation[operation_id], msg_dict=msg_dict, trace_info=trace_info
             )
-            if reconciled is not None:
-                reconciled_audits[operation_id] = reconciled
-        last_ai_message = reconciled_audits.get(last_state_ai_id or "") or last_ai_message
         for tool_call_id, msg_dict in state_tool_messages.items():
             audit = tool_audits_by_operation[tool_call_id]
             if interrupt_run or not _should_reconcile_tool_state(audit, msg_dict):
@@ -157,13 +141,8 @@ async def save_messages_from_langgraph_state(
                 tool_call_id=tool_call_id,
                 msg_dict=msg_dict,
             )
-        if complete_run or interrupt_run:
-            terminal_ai_message = reconciled_audits.get(last_state_ai_id or "")
-            if complete_run and not has_ready_steer and terminal_ai_message is None:
-                raise ValueError("最终 State AIMessage 无法与当前 Run 的 Model lifecycle 事实关联")
-            last_ai_message = terminal_ai_message
         if complete_run and not has_ready_steer and last_ai_message is None:
-            raise ValueError("最终 checkpoint 缺少当前 Run 的 AI 输出")
+            raise ValueError("最终 State AIMessage 无法与当前 Run 的 Model lifecycle 事实关联")
         if last_ai_message is not None:
             has_tool_calls = bool((last_ai_message.extra_metadata or {}).get("tool_calls"))
             should_publish = (
@@ -195,10 +174,7 @@ async def save_messages_from_langgraph_state(
         if next_run_id:
             await deliver(next_run_id)
         return "running" if continue_after_cancelled_steer else terminal_status
-    except asyncio.CancelledError:
-        await db.rollback()
-        raise
-    except Exception:
+    except (asyncio.CancelledError, Exception):
         await db.rollback()
         raise
 
@@ -236,13 +212,7 @@ async def save_partial_message(
             raise ValueError("持久化 AgentRun 部分输出需要当前 worker 和 Turn")
         run_repo = AgentRunRepository(db)
         locked = await lock_run_lifecycle(db, run_id=run_id, thread_id=thread_id, turn_id=turn_id)
-        locked_run = await run_repo.lock_output_persistence(
-            run_id,
-            worker_id=worker_id,
-            thread_id=thread_id,
-        )
-        if locked_run is None:
-            raise ValueError(f"AgentRun 不存在: {run_id}")
+        run_repo.require_output_owner(locked.run, worker_id=worker_id, thread_id=thread_id)
 
         message = await MessageRepository(db).add_message_by_thread_id(
             thread_id=thread_id,
@@ -287,19 +257,11 @@ def _ai_message_content(msg_dict: dict) -> str:
 async def _reconcile_model_audit_message(
     db: AsyncSession,
     *,
-    run_id: str,
-    operation_id: str,
+    message: Message,
     msg_dict: dict,
     trace_info: dict[str, Any] | None,
-) -> Any | None:
-    """用终态 State 补全同一稳定来源键的 Model 审计消息。"""
-    message = await ModelMessageAuditRepository(db).get(
-        run_id=run_id,
-        operation_id=operation_id,
-    )
-    if message is None:
-        return None
-
+) -> None:
+    """用 checkpoint 补全持有 Run 锁时读取的模型审计消息。"""
     content = _ai_message_content(msg_dict)
     metadata = {**dict(message.extra_metadata or {}), **dict(msg_dict)}
     if trace_info:
@@ -312,7 +274,6 @@ async def _reconcile_model_audit_message(
         message.finished_at = utc_now()
         metadata["finished_by_reconcile"] = True
     await db.flush()
-    return message
 
 
 async def _reconcile_tool_error_from_state(

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.infrastructure.runtime_settings import get_skill_data_dir
 from yuxi.modules.extensions.skills.access import (
     get_allowed_skill_access_levels,
-    get_manageable_skill_or_raise,
+    get_skill_or_raise,
     get_skills_root_dir,
     is_builtin_skill,
     normalize_skill_share_config,
@@ -29,6 +29,7 @@ from yuxi.modules.extensions.skills.repository import SkillRepository
 from yuxi.modules.identity.models import User
 from yuxi.modules.identity.permissions.resource_permission import ADMIN_ROLES
 from yuxi.modules.identity.repositories.resource_grants import validate_shared_grants
+from yuxi.modules.identity.repositories.users import UserRepository
 
 
 async def confirm_skill_install_draft(
@@ -84,16 +85,14 @@ async def confirm_skill_install_draft(
     return results
 
 
-async def delete_skill(db: AsyncSession, *, slug: str, operator: User) -> None:
+async def delete_skill(db: AsyncSession, *, slug: str, operator_uid: str) -> None:
     """删除一个可管理的共享 Skill。"""
     repo = SkillRepository(db)
     item = await repo.get_by_slug(slug, for_update=True)
     if not item:
         raise ValueError(f"技能 '{slug}' 不存在")
-    if not user_can_manage_skill(operator, item):
-        raise ValueError(f"技能 '{slug}' 不存在或无权管理")
+    await _require_policy_manager(db, operator_uid, item)
     _ensure_non_builtin(item)
-    reject_bound_skill_policy_change(item)
 
     packages = get_skill_data_dir() / "packages" / slug
     owned = list(packages.iterdir()) if packages.is_dir() else []
@@ -115,14 +114,15 @@ async def delete_skills_batch(db: AsyncSession, *, slugs: list[str], operator: U
     """批量删除多个 skills（单技能独立的子事务与回滚）。"""
     if len(slugs) > 50:
         raise ValueError("批量删除的技能数量不能超过 50 个")
+    # 回滚会让 ORM 对象过期。各项用同一 UID 重读当前授权。
+    operator_uid = operator.uid
     results = []
     for slug in slugs:
         try:
-            await delete_skill(db, slug=slug, operator=operator)
+            await delete_skill(db, slug=slug, operator_uid=operator_uid)
             results.append({"slug": slug, "success": True})
         except Exception as e:
-            if hasattr(db, "rollback"):
-                await db.rollback()
+            await db.rollback()
             results.append({"slug": slug, "success": False, "error": str(e)})
     return results
 
@@ -135,9 +135,12 @@ async def update_skill_share_config(
     operator: User,
 ) -> Skill:
     """更新共享 Skill 授权并刷新已有投影。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug)
+    item = await get_skill_or_raise(db, slug, for_update=True)
+    # 授权名单可能包含其他用户。先与身份修改约定锁序，再锁操作人和名单。
+    if item.bound_agent_id is None:
+        await UserRepository(db).lock_identity_changes(shared=True)
+    operator = await _require_policy_manager(db, operator.uid, item)
     _ensure_non_builtin(item)
-    reject_bound_skill_policy_change(item)
     normalized = normalize_skill_share_config(
         share_config,
         operator_uid=operator.uid,
@@ -153,12 +156,23 @@ async def update_skill_share_config(
 
 async def update_skill_enabled(db: AsyncSession, *, slug: str, enabled: bool, operator: User) -> Skill:
     """更新共享 Skill 启用状态并刷新已有投影。"""
-    item = await get_manageable_skill_or_raise(db, operator, slug)
-    reject_bound_skill_policy_change(item)
+    item = await get_skill_or_raise(db, slug, for_update=True)
+    operator = await _require_policy_manager(db, operator.uid, item)
     repo = SkillRepository(db)
     updated = await repo.update_enabled(item, enabled=enabled, updated_by=operator.uid)
     await commit_skill_policy_and_refresh_projections(db, slug)
     return updated
+
+
+async def _require_policy_manager(db: AsyncSession, uid: str, item: Skill) -> User:
+    """共享设置、启停和删除都先锁 Skill，再确认操作人的当前身份。"""
+    users = UserRepository(db)
+    # 专属 Skill 只区分无权和不支持修改，不反向锁定绑定的操作人。
+    operator = await users.get_by_uid(uid) if item.bound_agent_id is not None else await users.lock_active_human(uid)
+    if operator is None or not user_can_manage_skill(operator, item):
+        raise ValueError(f"技能 '{item.slug}' 不存在或无权管理")
+    reject_bound_skill_policy_change(item)
+    return operator
 
 
 def _ensure_non_builtin(item: Skill) -> None:

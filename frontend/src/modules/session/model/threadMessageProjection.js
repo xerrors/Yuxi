@@ -15,10 +15,10 @@ export function useThreadMessageProjection(threadId) {
   const currentThreadRuns = computed(() => threadRuns.value[threadId.value] || [])
   const runGroups = computed(() => {
     const state = currentThreadState.value
-    const messages = currentThreadMessages.value.map((item) => ({
-      ...item,
-      content: state?.displayText[item.id] ?? item.content
-    }))
+    const messages = currentThreadMessages.value.map((item) => {
+      const content = state?.displayText[item.id]
+      return content == null ? item : { ...item, content }
+    })
     const inputIds = new Set(
       messages.filter((item) => item.type === 'human').map((item) => item.input_id)
     )

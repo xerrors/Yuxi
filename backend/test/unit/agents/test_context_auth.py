@@ -1,36 +1,24 @@
 from __future__ import annotations
 
-import sys
-import types
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.runtime import context as context_module
-from yuxi.modules.knowledge.read_models import KnowledgeBaseSummary
+from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
+from yuxi.modules.agents.runtime.context import BaseContext, filter_config_by_role, normalize_agent_context_config
+from yuxi.modules.extensions.mcp import service as mcp_service
+from yuxi.modules.extensions.skills import runtime as skill_runtime
+from yuxi.modules.extensions.skills.repository import SkillRepository
+from yuxi.modules.extensions.tools import catalog
+from yuxi.modules.identity.repositories.users import UserRepository
+from yuxi.modules.knowledge.mcp import client as knowledge_client
 from yuxi.modules.workspace.paths import ensure_user_workspace
-
-
-def _knowledge_summary(kb_id: str) -> KnowledgeBaseSummary:
-    return KnowledgeBaseSummary(
-        kb_id=kb_id,
-        name=kb_id,
-        description=None,
-        kb_type="milvus",
-        embedding_model_spec=None,
-        llm_model_spec=None,
-        query_params={},
-        additional_params={},
-        share_config={"version": 2, "read_scope": None, "manage_scope": None},
-        created_by=None,
-        created_at=None,
-    )
-
-
-BaseContext = context_module.BaseContext
-filter_config_by_role = context_module.filter_config_by_role
-normalize_agent_context_config = context_module.normalize_agent_context_config
 
 
 def test_summary_default_and_schema_preserve_explicit_overrides():
@@ -56,11 +44,6 @@ def test_tool_approval_is_runtime_only():
     assert context.tool_approval_mode == "always_trust"
 
 
-@dataclass(kw_only=True)
-class ChatBotContext(BaseContext):
-    pass
-
-
 @dataclass
 class SuperAdminOnlyContext(BaseContext):
     secret_setting: str = field(default="hidden", metadata={"name": "Secret", "auth": "superadmin"})
@@ -84,7 +67,7 @@ async def test_saved_restricted_settings_survive_runtime_but_writes_require_role
     normalized = await normalize_agent_context_config(
         {**context, "tools": [], "knowledges": [], "mcps": [], "skills": []},
         db=object(),
-        user=types.SimpleNamespace(role=role),
+        user=SimpleNamespace(role=role),
         context_schema=SuperAdminOnlyContext,
     )
     assert {key: normalized[key] for key in readable} == readable
@@ -174,81 +157,37 @@ def test_filter_config_by_role_keeps_admin_context_values_for_admin():
     }
 
 
+@pytest.fixture
+def no_knowledge_lookup(monkeypatch):
+    """空资源列表和运行配置解析都不应查询知识库权限。"""
+    monkeypatch.setattr(knowledge_client, "knowledge_resource_options", AsyncMock(side_effect=AssertionError("不应查询知识库")))
+
+
 @pytest.mark.asyncio
-async def test_resolve_agent_resource_options_empty_fields_loads_nothing(monkeypatch):
-    async def fail_if_loaded(*_args, **_kwargs):
-        raise AssertionError("empty resource_fields should not load resources")
-
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.knowledge.mcp.client",
-        types.SimpleNamespace(
-            knowledge_resource_options=fail_if_loaded, KnowledgeMCPError=RuntimeError, KnowledgeMCPUnavailable=RuntimeError
-        ),
-    )
-
+async def test_resolve_agent_resource_options_empty_fields_loads_nothing(no_knowledge_lookup):
     assert await context_module.resolve_agent_resource_options(set(), db=object(), user=object()) == {}
 
 
+def _mock_tools_and_skills(monkeypatch):
+    """提供运行时可见的工具和共享 Skill，保留真实的筛选逻辑。"""
+    monkeypatch.setattr(catalog, "get_tool_metadata", lambda category: [{"slug": "ask_user_question"}, {"slug": "web_search"}])
+    skills = [SimpleNamespace(slug=slug, name=slug, description="") for slug in ("skill-a", "skill-b")]
+    monkeypatch.setattr(SkillRepository, "list_enabled_readable", AsyncMock(return_value=skills))
+
+
 @pytest.mark.asyncio
-async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_explicit_lists(monkeypatch):
-    async def fake_get_knowledge_bases_by_user(_user):
-        return [{"key": "kb-a", "name": "kb-a", "description": ""}, {"key": "kb-b", "name": "kb-b", "description": ""}]
+async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_explicit_lists(monkeypatch, no_knowledge_lookup):
+    _mock_tools_and_skills(monkeypatch)
 
-    async def fake_get_all_mcp_servers(_db):
-        return [
-            types.SimpleNamespace(slug="mcp-a", name="MCP A", description="", enabled=True),
-            types.SimpleNamespace(slug="mcp-b", name="MCP B", description="", enabled=True),
-        ]
-
-    async def fake_get_enabled_mcp_servers(*, db, direct_only):
+    async def enabled_servers(*, db, direct_only):
         assert direct_only
-        return [server for server in await fake_get_all_mcp_servers(db) if server.slug == "mcp-a"]
+        return [SimpleNamespace(slug="mcp-a", name="MCP A", description="")]
 
-    async def fake_list_skills(_db, _user):
-        return [
-            types.SimpleNamespace(slug="skill-a", name="Skill A", description=""),
-            types.SimpleNamespace(slug="skill-b", name="Skill B", description=""),
-        ]
-
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.tools.catalog",
-        types.SimpleNamespace(
-            get_tool_metadata=lambda category=None: [
-                {"slug": "ask_user_question", "name": "Ask User", "description": ""},
-                {"slug": "web_search", "name": "Web Search", "description": ""},
-            ]
-        ),
+    monkeypatch.setattr(mcp_service, "get_enabled_mcp_servers", enabled_servers)
+    normalize = partial(
+        normalize_agent_context_config, db=object(), user=SimpleNamespace(uid="u1", role="user"), context_schema=ChatBotContext
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.knowledge.mcp.client",
-        types.SimpleNamespace(
-            knowledge_resource_options=fake_get_knowledge_bases_by_user,
-            KnowledgeMCPError=RuntimeError,
-            KnowledgeMCPUnavailable=RuntimeError,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.mcp.repository",
-        types.SimpleNamespace(get_all_mcp_servers=fake_get_all_mcp_servers),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.mcp.service",
-        types.SimpleNamespace(get_enabled_mcp_servers=fake_get_enabled_mcp_servers),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.skills.repository",
-        types.SimpleNamespace(
-            SkillRepository=lambda db: types.SimpleNamespace(list_enabled_readable=lambda user: fake_list_skills(db, user))
-        ),
-    )
-
-    normalized = await normalize_agent_context_config(
+    normalized = await normalize(
         {
             "tools": "all",
             "knowledges": ["kb-b", "missing", "kb-b"],
@@ -262,9 +201,6 @@ async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_expl
             "summary_l2_trigger_ratio": 0.4,
             "max_execution_steps": 50,
         },
-        db=object(),
-        user=types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0),
-        context_schema=ChatBotContext,
     )
 
     assert normalized["tools"] == ["ask_user_question", "web_search"]
@@ -279,32 +215,16 @@ async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_expl
     assert "summary_l2_trigger_ratio" not in normalized
     assert normalized["max_execution_steps"] == 50
 
-    selected_mcp = await normalize_agent_context_config(
-        {"tools": [], "knowledges": [], "mcps": ["mcp-a", "mcp-b"], "skills": []},
-        db=object(),
-        user=types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0),
-        context_schema=ChatBotContext,
-    )
+    selected_mcp = await normalize({"tools": [], "knowledges": [], "mcps": ["mcp-a", "mcp-b"], "skills": []})
     assert selected_mcp["mcps"] == ["mcp-a"]
 
-    omitted_mcp = await normalize_agent_context_config(
-        {"tools": [], "knowledges": [], "skills": []},
-        db=object(),
-        user=types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0),
-        context_schema=ChatBotContext,
-    )
+    omitted_mcp = await normalize({"tools": [], "knowledges": [], "skills": []})
     assert omitted_mcp["mcps"] == []
 
-    empty_resources_normalized = await normalize_agent_context_config(
-        {"tools": [], "knowledges": [], "mcps": [], "skills": []},
-        db=object(),
-        user=types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0),
-        context_schema=ChatBotContext,
-    )
-
+    empty_resources_normalized = await normalize({"tools": [], "knowledges": [], "mcps": [], "skills": []})
     assert empty_resources_normalized["mcps"] == []
 
-    preloaded_normalized = await normalize_agent_context_config(
+    preloaded_normalized = await normalize(
         {
             "tools": [],
             "knowledges": [],
@@ -312,49 +232,33 @@ async def test_normalize_agent_context_config_defaults_mcps_off_and_filters_expl
             "skills": ["skill-a"],
             "preload_skills": ["skill-b", "skill-a", "skill-a", "missing"],
         },
-        db=object(),
-        user=types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0),
-        context_schema=ChatBotContext,
     )
 
     assert preloaded_normalized["skills"] == ["skill-a"]
     assert preloaded_normalized["preload_skills"] == ["skill-a"]
 
 
+def _mock_runtime_user(monkeypatch, user):
+    """模拟运行前的外部读取，用户仓储仍接收会话。"""
+    lookup = AsyncMock(return_value=user)
+    monkeypatch.setattr(pg_manager, "get_async_session_context", lambda: nullcontext(object()))
+    monkeypatch.setattr(UserRepository, "get_by_uid", lookup)
+    monkeypatch.setattr(context_module, "system_options", SimpleNamespace(get=AsyncMock(return_value={"default_model": "fake-model"})))
+    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: "workspace policy" if user else "")
+    return lookup
+
+
 @pytest.mark.asyncio
-async def test_prepare_agent_runtime_context_filters_resources_and_derives_runtime_scope(monkeypatch):
-    from yuxi.modules.agents.runtime import context as context_module
+async def test_prepare_agent_runtime_context_filters_resources_and_derives_runtime_scope(monkeypatch, no_knowledge_lookup):
+    _mock_tools_and_skills(monkeypatch)
+    lookup = _mock_runtime_user(monkeypatch, SimpleNamespace(role="user", uid="u1", is_deleted=0))
 
-    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: "workspace policy")
-
-    async def fake_get_knowledge_bases_by_user(_user):
-        return [{"key": "kb-a", "name": "kb-a", "description": ""}, {"key": "kb-b", "name": "kb-b", "description": ""}]
-
-    async def fake_get_all_mcp_servers(_db):
-        return [types.SimpleNamespace(slug="mcp-a", name="MCP A", description="", enabled=True)]
-
-    async def fake_get_enabled_mcp_servers(*, db, direct_only):
-        assert direct_only
-        return [server for server in await fake_get_all_mcp_servers(db) if server.slug == "mcp-a"]
-
-    async def fake_list_skills(_db, _user):
-        return [
-            types.SimpleNamespace(slug="skill-a", name="Skill A", description=""),
-            types.SimpleNamespace(slug="skill-b", name="Skill B", description=""),
-        ]
-
-    async def fake_resolve_runtime_skills_for_context(
-        context,
-        *,
-        db=None,
-        user=None,
-        agent=None,
-    ):
-        del db
+    async def resolve_skills(context, *, db, user, agent):
         assert user.uid == "u1"
         assert context.skills == ["skill-a"]
         assert context.preload_skills == ["skill-a"]
         return {
+            "capability_limited": False,
             "context_skills": ["skill-a"],
             "context_preload_skills": ["skill-a"],
             "effective_skills": ["skill-a", "skill-b"],
@@ -363,83 +267,13 @@ async def test_prepare_agent_runtime_context_filters_resources_and_derives_runti
                     "name": "Skill A",
                     "description": "",
                     "path": "/home/user/skills/skill-a/SKILL.md",
-                    "tools": [],
-                    "mcps": [],
                     "skills": ["skill-b"],
                 }
             },
             "preloaded_skills": ["skill-a", "skill-b"],
-            "preloaded_skill_contents": {"skill-a": "# Skill A", "skill-b": "# Skill B"},
         }
 
-    class FakeSessionContext:
-        async def __aenter__(self):
-            return object()
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class FakeSystemOptions:
-        async def get(self, _db=None):
-            return {"default_model": "fake-model"}
-
-    monkeypatch.setattr(context_module, "system_options", FakeSystemOptions())
-
-    class FakeUserRepository:
-        async def get_by_uid_with_db(self, _db, uid):
-            assert uid == "u1"
-            return types.SimpleNamespace(role="user", uid="u1", department_id=None, is_deleted=0)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.skills.runtime",
-        types.SimpleNamespace(
-            resolve_runtime_skills_for_context=fake_resolve_runtime_skills_for_context,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.identity.repositories.users",
-        types.SimpleNamespace(UserRepository=FakeUserRepository),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.infrastructure.postgres.manager",
-        types.SimpleNamespace(pg_manager=types.SimpleNamespace(get_async_session_context=lambda: FakeSessionContext())),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.tools.catalog",
-        types.SimpleNamespace(
-            get_tool_metadata=lambda category=None: [{"slug": "ask_user_question", "name": "Ask User", "description": ""}]
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.knowledge.mcp.client",
-        types.SimpleNamespace(
-            knowledge_resource_options=fake_get_knowledge_bases_by_user,
-            KnowledgeMCPError=RuntimeError,
-            KnowledgeMCPUnavailable=RuntimeError,
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.mcp.repository",
-        types.SimpleNamespace(get_all_mcp_servers=fake_get_all_mcp_servers),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.mcp.service",
-        types.SimpleNamespace(get_enabled_mcp_servers=fake_get_enabled_mcp_servers),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.skills.repository",
-        types.SimpleNamespace(
-            SkillRepository=lambda db: types.SimpleNamespace(list_enabled_readable=lambda user: fake_list_skills(db, user))
-        ),
-    )
+    monkeypatch.setattr(skill_runtime, "resolve_runtime_skills_for_context", resolve_skills)
     context = ChatBotContext(
         uid="u1",
         tools=["ask_user_question", "missing"],
@@ -451,6 +285,7 @@ async def test_prepare_agent_runtime_context_filters_resources_and_derives_runti
 
     prepared = await context_module.prepare_agent_runtime_context(context)
 
+    assert prepared.model == "fake-model"
     assert prepared.tools == ["ask_user_question"]
     assert prepared.knowledges == ["kb-a", "missing"]
     assert prepared.mcps == []
@@ -469,7 +304,7 @@ async def test_prepare_agent_runtime_context_filters_resources_and_derives_runti
         AsyncMock(side_effect=AssertionError("同次执行不得再次规范化")),
     )
     monkeypatch.setattr(
-        sys.modules["yuxi.modules.extensions.skills.runtime"],
+        skill_runtime,
         "resolve_runtime_skills_for_context",
         AsyncMock(side_effect=AssertionError("同次执行不得重新读取 Skill")),
     )
@@ -477,47 +312,12 @@ async def test_prepare_agent_runtime_context_filters_resources_and_derives_runti
     assert "workspace policy" in prompt
     assert await context_module.prepare_agent_runtime_context(prepared) is prepared
     assert prepared.system_prompt == prompt
+    lookup.assert_awaited_once_with("u1")
 
 
 @pytest.mark.asyncio
 async def test_prepare_agent_runtime_context_clears_resources_for_missing_user(monkeypatch):
-    from yuxi.modules.agents.runtime import context as context_module
-
-    monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: "")
-
-    class FakeSessionContext:
-        async def __aenter__(self):
-            return object()
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class FakeSystemOptions:
-        async def get(self, _db=None):
-            return {"default_model": "fake-model"}
-
-    monkeypatch.setattr(context_module, "system_options", FakeSystemOptions())
-
-    class FakeUserRepository:
-        async def get_by_uid_with_db(self, _db, _uid):
-            return None
-
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.extensions.skills.runtime",
-        types.SimpleNamespace(resolve_runtime_skills_for_context=lambda _context, db=None, user=None: None),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.modules.identity.repositories.users",
-        types.SimpleNamespace(UserRepository=FakeUserRepository),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "yuxi.infrastructure.postgres.manager",
-        types.SimpleNamespace(pg_manager=types.SimpleNamespace(get_async_session_context=lambda: FakeSessionContext())),
-    )
-
+    lookup = _mock_runtime_user(monkeypatch, None)
     context = ChatBotContext(
         uid="missing",
         tools=["tool"],
@@ -529,12 +329,11 @@ async def test_prepare_agent_runtime_context_clears_resources_for_missing_user(m
 
     with pytest.raises(PermissionError, match="账号已失效"):
         await context_module.prepare_agent_runtime_context(context)
+    lookup.assert_awaited_once_with("missing")
 
 
 def test_persistent_config_cannot_replace_runtime_identity():
     """接入与执行共用的配置装载只接受可配置字段。"""
-    from yuxi.modules.agents.runtime.context import BaseContext
-
     context = BaseContext(uid="owner", worker_id="worker", turn_id="turn")
     context.update_config({"uid": "forged", "worker_id": "forged", "turn_id": "forged", "model": "chosen:model", "update": None})
     assert context.uid == "owner"
@@ -556,9 +355,6 @@ def test_commands_require_worker_execution_scope():
 @pytest.mark.asyncio
 async def test_normalized_persistent_config_drops_subagent_runtime_flags():
     """状态查询与主动压缩的配置归一化不接受运行标记。"""
-    from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
-    from yuxi.modules.agents.runtime.context import normalize_agent_context_config
-
     normalized = await normalize_agent_context_config(
         {
             "parent_thread_id": "forged",
@@ -576,15 +372,21 @@ async def test_normalized_persistent_config_drops_subagent_runtime_flags():
     assert "is_subagent_runtime" not in normalized
 
 
-@pytest.mark.asyncio
-async def test_all_selection_resolves_new_resources_without_mutating_config(monkeypatch):
-    """all 跟随资源变化，固定列表和空列表保留意图。"""
-    available = ["first"]
+def _mock_resource_options(monkeypatch, available):
+    """每次读取当前列表，以便测试配置与资源变动。"""
 
     async def options(names, **kwargs):
         return {name: [{"key": key} for key in available] for name in names}
 
     monkeypatch.setattr(context_module, "resolve_agent_resource_options", options)
+    return options
+
+
+@pytest.mark.asyncio
+async def test_all_selection_resolves_new_resources_without_mutating_config(monkeypatch):
+    """all 跟随资源变化，固定列表和空列表保留意图。"""
+    available = ["first"]
+    _mock_resource_options(monkeypatch, available)
     config = {"tools": "all", "skills": ["first", "hidden"], "mcps": "all"}
     first = await normalize_agent_context_config(config, db=None, user=None, context_schema=ChatBotContext)
     assert first["tools"] == ["first"]
@@ -607,13 +409,9 @@ def test_update_config_rejects_invalid_resource_input(invalid):
 
 @pytest.mark.asyncio
 async def test_preload_all_follows_enabled_skills_and_keeps_default_off(monkeypatch):
-    """MCP 与预加载同为默认空；预加载全部跟随有效 Skill 范围变化。"""
+    """MCP 和预加载默认为空，预加载全部跟随有效 Skill 范围变化。"""
     available = ["alpha"]
-
-    async def options(names, **kwargs):
-        return {name: [{"key": key} for key in available] for name in names}
-
-    monkeypatch.setattr(context_module, "resolve_agent_resource_options", options)
+    _mock_resource_options(monkeypatch, available)
     defaults = await normalize_agent_context_config({}, db=None, user=None)
     assert defaults["mcps"] == defaults["preload_skills"] == []
     config = {"skills": "all", "preload_skills": "all", "mcps": "all"}
@@ -640,14 +438,9 @@ class ResourceFieldContext(BaseContext):
 @pytest.mark.asyncio
 async def test_resource_field_declarations_drive_write_runtime_and_schema(monkeypatch):
     """新增声明自动参与写入校验和展开，普通列表保持原样。"""
-    from types import SimpleNamespace
-
     from yuxi.modules.agents.services.configuration import merge_agent_config_json, prepare_agent_config_write
 
-    async def options(names, **kwargs):
-        return {name: [{"key": "visible"}] for name in names}
-
-    monkeypatch.setattr(context_module, "resolve_agent_resource_options", options)
+    options = _mock_resource_options(monkeypatch, ["visible"])
     monkeypatch.setattr("yuxi.modules.agents.services.configuration.resolve_agent_resource_options", options)
     context = ResourceFieldContext()
     with pytest.raises(ValueError, match="selected_tools"):
@@ -711,7 +504,6 @@ async def test_workspace_prompt_excludes_memory_from_shared_context(
     (agents_dir / "MEMORY.md").write_text("长期记忆", encoding="utf-8")
 
     context = BaseContext(thread_id="thread-1", uid="user-1")
-    context.update_config({})
     await context_module._append_workspace_agent_prompt(context)
 
     assert context.system_prompt == (
@@ -725,7 +517,7 @@ async def test_workspace_prompt_appends_only_available_agent_context(monkeypatch
     """运行快照保留系统提示词，工作区内容只追加到同一 Context。"""
     monkeypatch.setattr(context_module, "_load_workspace_agent_context", lambda uid: workspace_text)
     context = BaseContext(thread_id="thread-1", uid="user-1")
-    context.update_config({"system_prompt": "快照中的系统提示词", "temperature": 0.1})
+    context.update_config({"system_prompt": "快照中的系统提示词"})
     await context_module._append_workspace_agent_prompt(context)
     assert context.system_prompt == "快照中的系统提示词" + (f"\n\n{workspace_text}" if workspace_text else "")
     assert context.thread_id == "thread-1" and context.uid == "user-1"
@@ -734,10 +526,7 @@ async def test_workspace_prompt_appends_only_available_agent_context(monkeypatch
 @pytest.mark.asyncio
 async def test_refresh_does_not_pair_replaced_bound_skill_with_old_body(monkeypatch):
     """专属 Skill 同名替换后，新身份必须对应新正文。"""
-    from yuxi.modules.agents.runtime import context as context_module
-    from yuxi.modules.extensions.skills import runtime as skill_runtime
-
-    context = context_module.BaseContext()
+    context = BaseContext()
     context.skill_runtime_snapshot = {
         "skill_metadata": {"bound": {"source_scope": "agent_bound", "source_identity": "old"}},
         "preloaded_skill_contents": {"bound": "old body"},
@@ -753,10 +542,7 @@ async def test_refresh_does_not_pair_replaced_bound_skill_with_old_body(monkeypa
     async def normalize(selections, **_kwargs):
         return selections
 
-    async def resolve(*_args, **_kwargs):
-        return replacement
-
     monkeypatch.setattr(context_module, "normalize_agent_context_config", normalize)
-    monkeypatch.setattr(skill_runtime, "resolve_runtime_skills_for_context", resolve)
+    monkeypatch.setattr(skill_runtime, "resolve_runtime_skills_for_context", AsyncMock(return_value=replacement))
     await context_module.refresh_agent_context_resources(context, db=None, user=None)
     assert context.skill_runtime_snapshot["preloaded_skill_contents"]["bound"] == "new body"

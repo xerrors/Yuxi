@@ -39,6 +39,7 @@ class PreviewResult:
     message: str | None = None
     truncated: bool = False
     limit: int | None = None
+    revision: str | None = None
 
     def payload(self) -> dict:
         """返回文本或不支持预览使用的数据。"""
@@ -49,6 +50,7 @@ class PreviewResult:
             "message": self.message,
             "truncated": self.truncated,
             "limit": self.limit,
+            **({"revision": self.revision} if self.revision is not None else {}),
         }
 
 

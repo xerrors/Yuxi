@@ -219,6 +219,37 @@ const markdownSourceLines = (md) => {
   }
 }
 
+/** 估算可见文字的单行宽度（em），最多计算四行、每行 24 个汉字。 */
+function estimateTableTextWidth(children) {
+  let width = 0
+  for (const child of children) {
+    if (child.type === 'html_inline') continue
+    for (const char of child.content) {
+      width += char.codePointAt(0) > 127 ? 1 : 0.5
+      if (width >= 96) return 96
+    }
+  }
+  return width
+}
+
+/** 宽表独立滚动，保留原表格的行号、引用和对齐方式。 */
+const markdownTables = (md) => {
+  md.renderer.rules.table_open = (tokens, index, options, env, renderer) =>
+    `<div class="markdown-table-scroll" tabindex="0" role="group" aria-label="表格">${renderer.renderToken(tokens, index, options)}`
+  md.renderer.rules.table_close = () => '</table></div>\n'
+  const renderCell = (tokens, index, options, env, renderer) => {
+    const width = estimateTableTextWidth(tokens[index + 1].children)
+    if (width > 10) {
+      tokens[index].attrSet('class', 'markdown-cell-wrap')
+      const alignment = tokens[index].attrGet('style')
+      tokens[index].attrSet('style', `${alignment ? alignment + ';' : ''}--markdown-text-width:${width}em`)
+    }
+    return renderer.renderToken(tokens, index, options)
+  }
+  md.renderer.rules.th_open = renderCell
+  md.renderer.rules.td_open = renderCell
+}
+
 const highlightCode = (highlighter, theme) => (code, lang) => {
   const language = normalizeCodeLanguage(lang)
   const loaded = highlighter.getLoadedLanguages()
@@ -239,6 +270,7 @@ export const createMarkdownRenderer = ({ themeName, highlighter } = {}) =>
     .use(markdownKatexPlugin, { throwOnError: false, errorColor: '#cc0000', trust: false })
     .use(taskLists, { enabled: false, label: false, labelAfter: false })
     .use(markdownItFrontmatterCard)
+    .use(markdownTables)
     .use(markdownSourceLines)
 
 const markdown = createMarkdownRenderer()
@@ -303,10 +335,4 @@ export async function renderMarkdownBlocks(
     console.error('Failed to render markdown:', error)
     return [{ key: 'text-0', html: `<pre>${escapeHtml(content)}</pre>` }]
   }
-}
-
-/** 普通预览只返回清理后的 HTML，忽略消息专用的组件开关。 */
-export async function renderMarkdown(content, options) {
-  const blocks = await renderMarkdownBlocks(content, { ...options, widgets: false })
-  return blocks[0]?.html ?? ''
 }

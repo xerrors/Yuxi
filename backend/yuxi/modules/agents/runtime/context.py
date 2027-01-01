@@ -544,7 +544,7 @@ async def prepare_agent_runtime_context(
     async with pg_manager.get_async_session_context() as db:
         if not str(getattr(context, "model", "") or "").strip():
             setattr(context, "model", (await system_options.get(db))["default_model"])
-        user = await UserRepository().get_by_uid_with_db(db, uid)
+        user = await UserRepository(db).get_by_uid(uid)
         if user is None or user.is_deleted:
             raise PermissionError("执行账号已失效")
 

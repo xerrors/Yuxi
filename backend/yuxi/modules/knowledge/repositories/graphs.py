@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import case, delete, exists, func, literal, or_, select, union_all, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.knowledge.file_status import FileStatus
 from yuxi.modules.knowledge.models import (
+    KnowledgeBase,
     KnowledgeChunk,
     KnowledgeFile,
     KnowledgeGraphEntity,
@@ -20,8 +21,18 @@ from yuxi.modules.knowledge.models import (
     KnowledgeGraphTripleMention,
 )
 from yuxi.modules.knowledge.repositories.chunks import KnowledgeChunkRepository
-from yuxi.modules.knowledge.repositories.projections import acquire_knowledge_projection_lock
+from yuxi.modules.knowledge.repositories.job_access import CheckGraphAccess
 from yuxi.shared.errors import InvalidOperationError, ResourceNotFoundError, StateConflictError
+
+
+async def has_published_graph(kb_id: str) -> bool:
+    """判断能否启用图谱增强，不持有锁。实际图查询由 read_snapshot 固定快照。"""
+    async with pg_manager.get_async_session_context() as session:
+        return await session.scalar(_snapshot_status_query(kb_id)) == "ready"
+
+
+def _snapshot_status_query(kb_id: str):
+    return select(KnowledgeBase.graph_status).where(KnowledgeBase.kb_id == kb_id, KnowledgeBase.deleted_at.is_(None))
 
 
 class KnowledgeGraphRepository:
@@ -35,19 +46,37 @@ class KnowledgeGraphRepository:
 
     # ─── 构建状态读取与统计 ────────────────────────────────────────
 
+    @staticmethod
+    def require_current_snapshot(status: str) -> None:
+        """图谱失效后，只有全库重建可以恢复查询和增量写入。"""
+        if status not in {"ready", "empty"}:
+            raise StateConflictError("图谱已暂停，请重建全库图谱。普通检索仍可用。")
+
+    @staticmethod
+    async def lock_snapshot_status(session: AsyncSession, kb_id: str) -> str | None:
+        """持有共享行锁至调用方事务结束，防止查询或回收期间切换图谱。"""
+        return await session.scalar(_snapshot_status_query(kb_id).with_for_update(read=True))
+
+    @asynccontextmanager
+    async def read_snapshot(self, kb_id: str):
+        """在一次图查询期间固定快照，空库不触发外部查询。"""
+        async with pg_manager.get_async_session_context() as session:
+            status = await self.lock_snapshot_status(session, kb_id)
+            if status is None:
+                raise ResourceNotFoundError("知识库不存在")
+            self.require_current_snapshot(status)
+            yield session, status == "ready"
+
     @asynccontextmanager
     async def file_graph_snapshot(self, kb_id: str, file_id: str):
         """锁定文件代次，并以同一 SQL 快照读取结构分块及实体、三元组来源。"""
-        async with pg_manager.get_async_session_context() as session:
-            # 与构建、清理保持投影锁在前、文件行锁在后的顺序，且不额外占用连接。
-            await acquire_knowledge_projection_lock(session, kb_id, shared=True)
-            file = await session.scalar(
-                select(KnowledgeFile)
-                .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.deleted_at.is_(None))
-                .with_for_update(read=True)
-            )
+        async with self.read_snapshot(kb_id) as (session, ready):
+            file = await self._lock_file(session, kb_id, file_id)
             if not file or file.is_folder:
                 yield None
+                return
+            if not ready:
+                yield [], [], []
                 return
             queries = []
             for kind, model, id_column in (
@@ -78,43 +107,33 @@ class KnowledgeGraphRepository:
                 chunk_ids.add(chunk_id)
             yield entity_mentions, triple_mentions, list(chunk_ids)
 
-    @asynccontextmanager
-    async def file_build_scope(self, kb_id: str, file_id: str, generation: int):
-        """持有投影锁和文件读锁，防止构建期间文件代次切换。"""
-        async with pg_manager.get_async_session_context() as session:
-            await acquire_knowledge_projection_lock(session, kb_id, shared=True)
-            file = await session.scalar(
-                select(KnowledgeFile)
-                .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.deleted_at.is_(None))
-                .with_for_update(read=True)
-            )
-            if file is None or file.is_folder or file.active_generation != generation:
-                raise ValueError("文件不存在、不可构建或文件代次已改变")
-            count = await session.scalar(
-                select(func.count())
-                .select_from(KnowledgeChunk)
-                .where(KnowledgeChunk.kb_id == kb_id, KnowledgeChunk.file_id == file_id, KnowledgeChunk.generation == generation)
-            )
-            if not count:
-                raise ValueError("文件当前没有可构建的分块")
-            yield
+    async def lock_file_for_clear(self, session: AsyncSession, kb_id: str, file_id: str, generation: int) -> None:
+        """提交后目标文件可能已删除或切换代次，写入前锁住当前文件并复核范围。"""
+        file = await self._lock_file(session, kb_id, file_id)
+        if file is None:
+            raise ResourceNotFoundError("文件不存在或不属于该知识库")
+        if file.active_generation != generation:
+            raise StateConflictError("文件代次已改变，请刷新后重试")
+        self.require_clearable_file(file)
 
-    @asynccontextmanager
-    async def file_clear_scope(self, kb_id: str, file_id: str, generation: int):
-        """清理独占投影并锁住目标文件，拒绝排队期间发生的删除和代次替换。"""
-        async with pg_manager.get_async_session_context() as session:
-            await acquire_knowledge_projection_lock(session, kb_id)
-            file = await session.scalar(
-                select(KnowledgeFile)
-                .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.deleted_at.is_(None))
-                .with_for_update(read=True)
-            )
-            if file is None:
-                raise ResourceNotFoundError("文件不存在或不属于该知识库")
-            self.require_clearable_file(file)
-            if file.active_generation != generation:
-                raise StateConflictError("文件代次已改变，请刷新后重新清除图谱")
-            yield
+    @staticmethod
+    async def _lock_file(session: AsyncSession, kb_id: str, file_id: str) -> KnowledgeFile | None:
+        """查看或撤销文件的图谱贡献前，取得同一库内有效文件的共享锁。"""
+        return await session.scalar(
+            select(KnowledgeFile)
+            .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.deleted_at.is_(None))
+            .with_for_update(read=True)
+        )
+
+    async def publish_snapshot(self, session: AsyncSession, kb: KnowledgeBase) -> None:
+        """持有库锁时核对全部可见分块，未完成不能发布。"""
+        query = select(func.count(), func.count().filter(KnowledgeChunk.graph_indexed.is_not(True))).where(
+            KnowledgeChunk.kb_id == kb.kb_id, KnowledgeChunkRepository.visible_scope()
+        )
+        count, pending = (await session.execute(query)).one()
+        if kb.graph_status != "stale" or pending:
+            raise StateConflictError("图谱未构建完成，请重建全库图谱")
+        kb.graph_status = "ready" if count else "empty"
 
     @staticmethod
     def require_clearable_file(file) -> None:
@@ -125,22 +144,9 @@ class KnowledgeGraphRepository:
         if file.status not in {FileStatus.PARSED, FileStatus.INDEXED, FileStatus.ERROR_INDEXING, "done", "failed"}:
             raise StateConflictError("文件当前状态不能清除图谱，请等待处理完成")
 
-    @staticmethod
-    def _vector_file_scope(model, file_id: str | None):
-        """按当前文件分块的提及定位共享实体或三元组。"""
-        if file_id is None:
-            return True
-        mention = KnowledgeGraphEntityMention if model is KnowledgeGraphEntity else KnowledgeGraphTripleMention
-        record_id = model.entity_id if model is KnowledgeGraphEntity else model.triple_id
-        mention_id = mention.entity_id if model is KnowledgeGraphEntity else mention.triple_id
-        return exists().where(
-            mention_id == record_id,
-            mention.file_id == file_id,
-            KnowledgeChunk.chunk_id == mention.chunk_id,
-            KnowledgeChunkRepository.visible_scope(),
-        )
-
-    async def visible_graph_ids(self, kb_id: str, chunk_ids: list[str], entity_ids: list[str]) -> tuple[set[str], set[str]]:
+    async def visible_graph_ids(
+        self, kb_id: str, chunk_ids: list[str], entity_ids: list[str], *, session: AsyncSession
+    ) -> tuple[set[str], set[str]]:
         """图谱响应仅保留仍有 active 文件依据的节点和边。"""
         chunk_query = select(KnowledgeChunk.chunk_id).where(
             KnowledgeChunk.kb_id == kb_id,
@@ -158,39 +164,30 @@ class KnowledgeGraphRepository:
             )
             .distinct()
         )
-        async with pg_manager.get_async_session_context() as session:
-            # 入参为空时跳过查询，避免发出空 IN 条件的 SQL。
-            chunks = set(await session.scalars(chunk_query)) if chunk_ids else set()
-            entities = set(await session.scalars(entity_query)) if entity_ids else set()
-            return chunks, entities
+        chunks = set(await session.scalars(chunk_query)) if chunk_ids else set()
+        entities = set(await session.scalars(entity_query)) if entity_ids else set()
+        return chunks, entities
 
-    async def count_by_kb_id(self, kb_id: str) -> tuple[int, int]:
-        """返回知识库的实体与三元组总量。"""
-        async with pg_manager.get_async_session_context() as session:
-            entity_count = await session.scalar(
-                select(func.count()).select_from(KnowledgeGraphEntity).where(KnowledgeGraphEntity.kb_id == kb_id)
-            )
-            triple_count = await session.scalar(
-                select(func.count()).select_from(KnowledgeGraphTriple).where(KnowledgeGraphTriple.kb_id == kb_id)
-            )
-            return int(entity_count or 0), int(triple_count or 0)
-
-    async def count_vector_statuses_by_kb_id(self, kb_id: str, *, file_id: str | None = None) -> dict[str, int]:
-        """统计实体与三元组的向量状态计数，键覆盖全部已知状态。"""
-        # 预置四个已知状态键让调用方可直接索引；未知状态经 get 容错累计，不因缺键失败。
+    async def graph_counts(self, session: AsyncSession, kb_id: str) -> tuple[int, int, dict[str, int]]:
+        """每类记录只统计一次，实体和三元组总量取各向量状态之和。"""
         counts = {"pending": 0, "processing": 0, "indexed": 0, "failed": 0}
+        totals = []
+        for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
+            rows = await session.execute(
+                select(model.vector_status, func.count()).where(model.kb_id == kb_id).group_by(model.vector_status)
+            )
+            total = 0
+            for status, count in rows:
+                counts[status] = counts.get(status, 0) + count
+                total += count
+            totals.append(total)
+        return totals[0], totals[1], counts
+
+    async def count_vector_statuses_by_kb_id(self, kb_id: str) -> dict[str, int]:
+        """构建过程中读取当前向量队列的进度。"""
         async with pg_manager.get_async_session_context() as session:
-            for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
-                rows = (
-                    await session.execute(
-                        select(model.vector_status, func.count())
-                        .where(model.kb_id == kb_id, self._vector_file_scope(model, file_id))
-                        .group_by(model.vector_status)
-                    )
-                ).all()
-                for status, count in rows:
-                    counts[str(status)] = counts.get(str(status), 0) + int(count or 0)
-        return counts
+            _, _, counts = await self.graph_counts(session, kb_id)
+            return counts
 
     # ─── 投影写入：结构 upsert → 向量认领回填 → 两阶段收尾 ────────
 
@@ -202,8 +199,9 @@ class KnowledgeGraphRepository:
         chunk_id: str,
         entities: list[dict[str, Any]],
         triples: list[dict[str, Any]],
+        check_access: CheckGraphAccess,
     ) -> None:
-        """写入单个 chunk 抽取出的实体、三元组及其提及投影。"""
+        """写入分块实体、三元组和提及，同一事务内发布结构并复核执行权。"""
         async with pg_manager.get_async_session_context() as session:
             if entities:
                 # content 只是向量载荷输入，实体表没有该列。
@@ -269,6 +267,13 @@ class KnowledgeGraphRepository:
                     .on_conflict_do_nothing(index_elements=["triple_id", "chunk_id"])
                 )
 
+            await session.execute(
+                update(KnowledgeChunk)
+                .where(KnowledgeChunk.chunk_id == chunk_id)
+                .values(graph_structure_indexed=True, ent_ids=[entity["entity_id"] for entity in entities])
+            )
+            await check_access(session)
+
     async def claim_vector_records(
         self,
         *,
@@ -276,7 +281,7 @@ class KnowledgeGraphRepository:
         record_type: str,
         limit: int,
         lease_seconds: int,
-        file_id: str | None = None,
+        check_access: CheckGraphAccess,
     ) -> tuple[str, list[dict[str, Any]]]:
         """按租约认领一批待向量化记录，返回锁 token 与向量化载荷。"""
         model, id_field = self._vector_model(record_type)
@@ -293,7 +298,7 @@ class KnowledgeGraphRepository:
                 (
                     await session.execute(
                         select(model)
-                        .where(model.kb_id == kb_id, claimable, self._vector_file_scope(model, file_id))
+                        .where(model.kb_id == kb_id, claimable)
                         .order_by(model.id.asc())
                         .limit(max(limit, 1))
                         .with_for_update(skip_locked=True)
@@ -310,6 +315,9 @@ class KnowledgeGraphRepository:
                 record.vector_lock_token = token
                 record.vector_last_error = None
             payloads = [self._vector_payload(record_type, record, id_field) for record in records]
+            if records:
+                await session.flush()
+                await check_access(session)
         return token, payloads
 
     async def mark_vector_records_indexed(
@@ -318,6 +326,7 @@ class KnowledgeGraphRepository:
         record_type: str,
         record_ids: list[str],
         lock_token: str,
+        check_access: CheckGraphAccess,
     ) -> None:
         """向量写入成功：置为 indexed 并释放租约。"""
         if not record_ids:
@@ -335,6 +344,7 @@ class KnowledgeGraphRepository:
                     vector_lock_token=None,
                 )
             )
+            await check_access(session)
 
     async def mark_vector_records_failed(
         self,
@@ -370,7 +380,7 @@ class KnowledgeGraphRepository:
                 )
             )
 
-    async def finalize_graph_indexed_chunks(self, kb_id: str, *, file_id: str | None = None) -> int:
+    async def finalize_graph_indexed_chunks(self, kb_id: str, *, check_access: CheckGraphAccess) -> int:
         """把结构已写入且关联向量全部 indexed 的 chunk 推进为 graph_indexed。"""
         # 收尾条件经提及表关联：任一提及该 chunk 的实体或三元组仍未 indexed，chunk 就不能进入终态。
         entity_not_indexed = exists().where(
@@ -389,7 +399,6 @@ class KnowledgeGraphRepository:
                 .where(
                     KnowledgeChunk.kb_id == kb_id,
                     KnowledgeChunkRepository.visible_scope(),
-                    *([KnowledgeChunk.file_id == file_id] if file_id is not None else []),
                     KnowledgeChunk.graph_structure_indexed.is_(True),
                     KnowledgeChunk.graph_indexed.is_not(True),
                     ~entity_not_indexed,
@@ -397,200 +406,45 @@ class KnowledgeGraphRepository:
                 )
                 .values(graph_indexed=True)
             )
+            await check_access(session)
             return int(result.rowcount or 0)
 
-    async def retry_failed_file_vectors(self, kb_id: str, file_id: str) -> int:
-        """重试当前文件提及的失败向量，共享记录也按文件来源纳入。"""
-        total = 0
-        async with pg_manager.get_async_session_context() as session:
-            for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
-                result = await session.execute(
-                    update(model)
-                    .where(model.kb_id == kb_id, model.vector_status == "failed", self._vector_file_scope(model, file_id))
-                    .values(
-                        vector_status="pending",
-                        vector_attempt_count=0,
-                        vector_last_error=None,
-                        vector_next_retry_at=None,
-                        vector_locked_until=None,
-                        vector_lock_token=None,
-                    )
-                )
-                total += int(result.rowcount or 0)
-        return total
+    # ─── 清理：向量对账重置与整库删除 ─────────────────────
 
-    # ─── 清理：向量对账重置与文件/知识库级删除 ─────────────────────
-
-    async def reconcile_vector_records(self, kb_id: str, *, all_vectors: bool) -> int:
+    async def reconcile_vector_records(self, session: AsyncSession, kb_id: str, *, all_vectors: bool) -> int:
         """重置向量记录等待重新索引；all_vectors 时同时撤回 chunk 的 graph_indexed。"""
         now = datetime.now(UTC)
         total = 0
-        async with pg_manager.get_async_session_context() as session:
-            for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
-                condition = model.kb_id == kb_id
-                if not all_vectors:
-                    # 只重排 failed 与租约过期的 processing，不打断在途批次。
-                    condition = condition & or_(
-                        model.vector_status == "failed",
-                        ((model.vector_status == "processing") & (model.vector_locked_until < now)),
-                    )
-                result = await session.execute(
-                    update(model)
-                    .where(condition)
-                    .values(
-                        vector_status="pending",
-                        vector_attempt_count=0,
-                        vector_last_error=None,
-                        vector_next_retry_at=None,
-                        vector_locked_until=None,
-                        vector_lock_token=None,
-                    )
+        for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
+            condition = model.kb_id == kb_id
+            if not all_vectors:
+                # 只重排 failed 与租约过期的 processing，不打断在途批次。
+                condition = condition & or_(
+                    model.vector_status == "failed",
+                    ((model.vector_status == "processing") & (model.vector_locked_until < now)),
                 )
-                total += int(result.rowcount or 0)
-            # 撤回第二阶段标记让构建重新收尾；graph_structure_indexed 保留，抽取与结构写入不重跑。
-            if all_vectors:
-                await session.execute(update(KnowledgeChunk).where(KnowledgeChunk.kb_id == kb_id).values(graph_indexed=False))
+            result = await session.execute(
+                update(model)
+                .where(condition)
+                .values(
+                    vector_status="pending",
+                    vector_attempt_count=0,
+                    vector_last_error=None,
+                    vector_next_retry_at=None,
+                    vector_locked_until=None,
+                    vector_lock_token=None,
+                )
+            )
+            total += int(result.rowcount or 0)
+        # 撤回第二阶段标记让构建重新收尾；graph_structure_indexed 保留，抽取与结构写入不重跑。
+        if all_vectors:
+            await session.execute(update(KnowledgeChunk).where(KnowledgeChunk.kb_id == kb_id).values(graph_indexed=False))
         return total
 
-    async def file_entity_sources(self, file_id: str, *, generation: int | None, additional_entity_ids: list[str]) -> list[dict[str, Any]]:
-        """为受影响共享实体选取仍可见的提及来源，禁止复用被撤销文件覆盖的聚合属性。"""
-        removed_chunks = select(KnowledgeChunk.chunk_id).where(KnowledgeChunk.file_id == file_id)
-        if generation is not None:
-            removed_chunks = removed_chunks.where(KnowledgeChunk.generation == generation)
-        affected = select(KnowledgeGraphEntityMention.entity_id).where(KnowledgeGraphEntityMention.chunk_id.in_(removed_chunks))
-        async with pg_manager.get_async_session_context() as session:
-            rows = await session.execute(
-                select(
-                    KnowledgeGraphEntity.entity_id,
-                    KnowledgeGraphEntity.normalized_name,
-                    KnowledgeGraphEntityMention.chunk_id,
-                    KnowledgeChunk.extraction_result,
-                )
-                .join(KnowledgeGraphEntityMention, KnowledgeGraphEntityMention.entity_id == KnowledgeGraphEntity.entity_id)
-                .join(KnowledgeChunk, KnowledgeChunk.chunk_id == KnowledgeGraphEntityMention.chunk_id)
-                .where(
-                    or_(KnowledgeGraphEntity.entity_id.in_(affected), KnowledgeGraphEntity.entity_id.in_(additional_entity_ids)),
-                    ~KnowledgeChunk.chunk_id.in_(removed_chunks),
-                    KnowledgeChunkRepository.visible_scope(),
-                )
-                .order_by(KnowledgeGraphEntity.entity_id, KnowledgeChunk.chunk_id)
-            )
-            return [dict(row._mapping) for row in rows]
-
-    async def delete_orphan_records(self, *, entity_ids: list[str], triple_ids: list[str]) -> None:
-        """先提交历史无引用记录的撤销，Neo4j 保留文件归属直到外部清理成功。"""
-        async with pg_manager.get_async_session_context() as session:
-            await self._delete_orphan_records(session, entity_ids=entity_ids, triple_ids=triple_ids)
-
-    @asynccontextmanager
-    async def delete_file_references(
-        self,
-        file_id: str,
-        *,
-        generation: int | None = None,
-        clear_extraction_result: bool = False,
-        restored_entities: list[dict] | None = None,
-        additional_entity_ids: list[str] | None = None,
-        additional_triple_ids: list[str] | None = None,
-    ) -> AsyncIterator[tuple[list[str], list[str], list[str]]]:
-        """清理指定代次关联；外部删除失败时回滚，保留重试依据。"""
-        entity_scope = KnowledgeGraphEntityMention.file_id == file_id
-        triple_scope = KnowledgeGraphTripleMention.file_id == file_id
-        chunk_query = select(KnowledgeChunk.chunk_id).where(KnowledgeChunk.file_id == file_id)
-        if generation is not None:
-            # 指定代次时，提及清理范围与返回给调用方的 chunk 清单都按该代次收窄。
-            chunk_query = chunk_query.where(KnowledgeChunk.generation == generation)
-            entity_scope &= KnowledgeGraphEntityMention.chunk_id.in_(chunk_query)
-            triple_scope &= KnowledgeGraphTripleMention.chunk_id.in_(chunk_query)
-        async with pg_manager.get_async_session_context() as session:
-            chunk_ids = list((await session.execute(chunk_query)).scalars())
-            affected_entity_ids = list(
-                (await session.execute(select(KnowledgeGraphEntityMention.entity_id).where(entity_scope).distinct())).scalars().all()
-            )
-            affected_triple_ids = list(
-                (await session.execute(select(KnowledgeGraphTripleMention.triple_id).where(triple_scope).distinct())).scalars().all()
-            )
-
-            # 历史上 Chunk 可能先被删除，Neo4j 文件来源补足已被级联删除的提及归属。
-            affected_entity_ids = list(set(affected_entity_ids) | set(additional_entity_ids or []))
-            affected_triple_ids = list(set(affected_triple_ids) | set(additional_triple_ids or []))
-
-            # 先删提及再在同一事务内判定孤儿；孤儿三元组先于孤儿实体删除，
-            # 否则刚被清空的边会把本应删除的实体继续钉在图里。
-            await session.execute(delete(KnowledgeGraphTripleMention).where(triple_scope))
-            await session.execute(delete(KnowledgeGraphEntityMention).where(entity_scope))
-
-            orphan_entity_ids, orphan_triple_ids = await self._delete_orphan_records(
-                session, entity_ids=affected_entity_ids, triple_ids=affected_triple_ids
-            )
-
-            # 事务跨 yield 保持打开：外部 Neo4j/Milvus 清理失败时异常抛回本上下文，PG 删除整体回滚。
-            yield orphan_entity_ids, orphan_triple_ids, chunk_ids
-            for entity in restored_entities or []:
-                await session.execute(
-                    update(KnowledgeGraphEntity)
-                    .where(KnowledgeGraphEntity.entity_id == entity["entity_id"])
-                    .values(name=entity["name"], attributes=entity["attributes"])
-                )
-            if clear_extraction_result:
-                await session.execute(
-                    update(KnowledgeChunk)
-                    .where(KnowledgeChunk.file_id == file_id)
-                    .values(
-                        graph_structure_indexed=False,
-                        graph_indexed=False,
-                        extraction_result=None,
-                        graph_extraction_details={"status": "pending", "attempt_count": 0},
-                        ent_ids=None,
-                        tags=None,
-                    )
-                )
-
-    async def delete_by_kb_id(self, kb_id: str) -> None:
-        """删除知识库全部图谱投影；先删提及和三元组再删实体，满足外键约束。"""
-        async with pg_manager.get_async_session_context() as session:
-            await session.execute(delete(KnowledgeGraphTripleMention).where(KnowledgeGraphTripleMention.kb_id == kb_id))
-            await session.execute(delete(KnowledgeGraphEntityMention).where(KnowledgeGraphEntityMention.kb_id == kb_id))
-            await session.execute(delete(KnowledgeGraphTriple).where(KnowledgeGraphTriple.kb_id == kb_id))
-            await session.execute(delete(KnowledgeGraphEntity).where(KnowledgeGraphEntity.kb_id == kb_id))
-
-    # ─── 内部辅助 ──────────────────────────────────────────────────
-
-    @staticmethod
-    async def _delete_orphan_records(session, *, entity_ids: list[str], triple_ids: list[str]) -> tuple[list[str], list[str]]:
-        """仅回收候选中的无来源三元组，再按提及和剩余关系端点判定实体孤儿。"""
-        orphan_triple_ids = []
-        if triple_ids:
-            has_mentions = exists().where(KnowledgeGraphTripleMention.triple_id == KnowledgeGraphTriple.triple_id)
-            retained = set(
-                await session.scalars(
-                    select(KnowledgeGraphTriple.triple_id).where(KnowledgeGraphTriple.triple_id.in_(triple_ids), has_mentions)
-                )
-            )
-            # PG 已不存在的来源候选仍需清理外部向量，不能因先前重试已删行而漏掉。
-            orphan_triple_ids = sorted(set(triple_ids) - retained)
-            if orphan_triple_ids:
-                await session.execute(delete(KnowledgeGraphTriple).where(KnowledgeGraphTriple.triple_id.in_(orphan_triple_ids)))
-        orphan_entity_ids = []
-        if entity_ids:
-            has_mentions = exists().where(KnowledgeGraphEntityMention.entity_id == KnowledgeGraphEntity.entity_id)
-            has_triples = exists().where(
-                or_(
-                    KnowledgeGraphTriple.source_entity_id == KnowledgeGraphEntity.entity_id,
-                    KnowledgeGraphTriple.target_entity_id == KnowledgeGraphEntity.entity_id,
-                )
-            )
-            retained = set(
-                await session.scalars(
-                    select(KnowledgeGraphEntity.entity_id).where(
-                        KnowledgeGraphEntity.entity_id.in_(entity_ids), or_(has_mentions, has_triples)
-                    )
-                )
-            )
-            orphan_entity_ids = sorted(set(entity_ids) - retained)
-            if orphan_entity_ids:
-                await session.execute(delete(KnowledgeGraphEntity).where(KnowledgeGraphEntity.entity_id.in_(orphan_entity_ids)))
-        return orphan_entity_ids, orphan_triple_ids
+    async def delete_by_kb_id(self, session: AsyncSession, kb_id: str) -> None:
+        """删除整库图谱关联，分块与抽取结果由调用方决定是否保留。"""
+        for model in (KnowledgeGraphTripleMention, KnowledgeGraphEntityMention, KnowledgeGraphTriple, KnowledgeGraphEntity):
+            await session.execute(delete(model).where(model.kb_id == kb_id))
 
     @staticmethod
     def _vector_model(record_type: str):

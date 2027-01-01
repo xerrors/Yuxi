@@ -1,5 +1,6 @@
 """知识解析、评估与图谱读取的独立回归案例。"""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,7 +14,23 @@ from yuxi.modules.knowledge.evaluation.metrics import EvaluationMetricsCalculato
 from yuxi.modules.knowledge.evaluation.service import EvaluationService
 from yuxi.modules.knowledge.graphs import service as graph_module
 from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
+from yuxi.modules.knowledge.implementations.feishu import FeishuKB
+from yuxi.modules.knowledge.repositories.job_access import DocumentTask
 from yuxi.shared.datetime import utc_now
+
+
+async def test_read_only_connector_rejects_chunk_deletion(tmp_path):
+    """文档清理能力在只读连接器上必须明确拒绝。"""
+    connector = FeishuKB(str(tmp_path))
+    with pytest.raises(ValueError, match="只读"):
+        await connector.delete_file_chunks_only("library", "report")
+
+
+@pytest.mark.parametrize(("job_id", "worker_id"), [("", "worker"), ("job", ""), ("", "")])
+def test_document_task_needs_job_and_worker(job_id, worker_id):
+    """无执行身份的写入必须在读取或修改文件前被拒绝。"""
+    with pytest.raises(ValueError, match="作业或执行者"):
+        DocumentTask(kb_id="kb", file_id="report", job_id=job_id, worker_id=worker_id)
 
 
 @pytest.mark.parametrize("miss_first", [True, False])
@@ -54,6 +71,7 @@ async def test_graph_storage_failure_is_not_an_empty_success(monkeypatch, method
     """查询存储不可用时保留失败语义。"""
     monkeypatch.setattr(graph_module, "run_neo4j_query_io", AsyncMock(side_effect=ConnectionError("graph unavailable")))
     service = KnowledgeGraphService()
+    monkeypatch.setattr(service.graph_repo, "read_snapshot", lambda *_: nullcontext((None, True)))
     with pytest.raises(ConnectionError, match="graph unavailable"):
         await getattr(service, method)("kb", **kwargs)
 
@@ -70,7 +88,7 @@ async def test_shared_entity_removes_every_display_name_from_invisible_source():
         },
         "kb",
     )
-    result = await service._filter_visible_subgraph("kb", {"nodes": [node], "edges": []})
+    result = await service._filter_visible_subgraph("kb", {"nodes": [node], "edges": []}, session=None)
     assert result["nodes"][0]["name"] == "acme corp"
     assert result["nodes"][0]["normalized"]["name"] == "acme corp"
     assert "source_chunk_id" not in result["nodes"][0]["properties"]

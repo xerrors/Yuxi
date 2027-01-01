@@ -1,5 +1,5 @@
 <template>
-  <div class="workspace-view layout-container">
+  <div :key="userStore.sessionRevision" class="workspace-view layout-container">
     <input
       ref="uploadInputRef"
       class="upload-input"
@@ -20,10 +20,10 @@
       v-model:open="fileSearchOpen"
       :modes="['file']"
       default-mode="file"
-      :file-search="searchWorkspace"
+      :file-search="searchWorkspaceFiles"
       file-placeholder="搜索个人空间文件..."
       file-scope-hint="仅搜索个人空间，不包含知识库文件。"
-      @select-file="handleFileSearchSelect"
+      @select-file="returnToFiles(handleFileSearchSelect, $event)"
     />
 
     <SidebarPageLayout>
@@ -69,7 +69,7 @@
           :loading="loadingTree"
           :readonly="isKnowledgeSource"
           :root-label="selectedKnowledgeBase?.name || '全部文件'"
-          :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : workspaceBreadcrumbItems"
+          :breadcrumb-items="isKnowledgeSource ? knowledgeBreadcrumbItems : null"
           :pagination="isKnowledgeSource ? knowledgePagination : null"
           :uploadable="personalUploadEnabled"
           @select-entry="handleSelectEntry"
@@ -83,17 +83,17 @@
           @upload-drop="handleDropUpload"
         >
           <template #actions>
-            <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="openAgentsGuideModal">
+            <a-button v-if="isAgentsWorkspacePath" class="workspace-toolbar-icon lucide-icon-btn" title="Agents 目录说明" aria-label="Agents 目录说明" @click="agentsGuideModalVisible = true">
               <CircleHelp :size="16" />
             </a-button>
             <WorkspaceActions :uploading="uploadingFile" :writable="personalUploadEnabled" v-on="toolbarEvents" />
           </template>
         </WorkspaceFileList>
         <WorkspacePreviewPane
-          v-if="previewFile" :file="previewFile" :file-path="selectedPreviewPath"
+          v-if="previewFile" ref="previewPane" :file="displayedPreviewFile" :file-path="selectedPreviewPath"
           :active="inWorkspace && !devicesActive"
           :editable="previewEditable" :saving="savingPreviewFile"
-          @close="returnFromPreview" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
+          @close="returnToFiles(returnFromPreview)" @download="downloadEntry(selectedEntry)" @save="handleSavePreviewFile"
         />
       </div>
     </SidebarPageLayout>
@@ -119,7 +119,7 @@
       title="Agents 目录说明"
       okText="我知道了"
       :cancelButtonProps="{ style: { display: 'none' } }"
-      @ok="closeAgentsGuideModal"
+      @ok="agentsGuideModalVisible = false"
     >
       <div class="agents-guide-content">
         <p>
@@ -150,7 +150,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import { CircleHelp } from '@lucide/vue'
@@ -158,7 +158,6 @@ import SidebarPageLayout from '@/shared/ui/SidebarPageLayout.vue'
 import WorkspaceActions from '@/modules/workspace/ui/WorkspaceActions.vue'
 import WorkspaceOverview from '@/modules/workspace/ui/WorkspaceOverview.vue'
 import WorkspaceFileList from '@/modules/workspace/ui/WorkspaceFileList.vue'
-import WorkspacePreviewPane from '@/modules/workspace/ui/WorkspacePreviewPane.vue'
 import WorkspaceSidebar from '@/modules/workspace/ui/WorkspaceSidebar.vue'
 import {
   WORKSPACE_UPLOAD_MAX_FILES,
@@ -186,10 +185,11 @@ import {
 } from '@/apis/workspace_api'
 import GlobalSearchModal from '@/modules/session/ui/GlobalSearchModal.vue'
 import { normalizePreviewResponse } from '@/shared/lib/file_preview'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 
 const WorkspaceDevices = createAsyncPanel(() => import('@/modules/workspace/ui/WorkspaceDevices.vue'))
+const WorkspacePreviewPane = createAsyncPanel(() => import('@/modules/workspace/ui/WorkspacePreviewPane.vue'))
 
 const userStore = useUserStore()
 const route = useRoute()
@@ -202,20 +202,24 @@ const devicesActive = computed(
 const devicesVisited = ref(devicesActive.value)
 const filesVisited = ref(!devicesActive.value)
 
-// 首次访问时按需加载，切换后保留两侧尚未保存的草稿。
+// 按需加载两个面板，设备页保留自己的环境变量编辑。
 watch([inWorkspace, devicesActive], ([current, active]) => {
   if (!current) return
   if (active) devicesVisited.value = true
   else filesVisited.value = true
 })
 
-/** 返回文件区并保留本次选择，让浏览器返回键可以回到设备页。 */
+const previewPane = ref(null)
+/** 侧栏切换、搜索和关闭预览共用离开确认。退出登录走独立的强制清理。 */
 const returnToFiles = async (select, ...args) => {
+  const session = userStore.sessionRevision
+  if (previewPane.value && !(await previewPane.value.confirmLeave())) return
+  if (session !== userStore.sessionRevision) return
   if (devicesActive.value) {
     const query = { ...route.query }
     delete query.tab
     await router.push({ path: route.path, query })
-    if (devicesActive.value) return
+    if (devicesActive.value || session !== userStore.sessionRevision) return
   }
   await select(...args)
 }
@@ -224,8 +228,6 @@ const activeSourceKey = ref('overview')
 const overviewRef = ref(null)
 const currentPath = ref('/')
 const fileSearchOpen = ref(false)
-
-const searchWorkspace = (query) => searchWorkspaceFiles(query)
 
 // 搜索命中后切到文件所在目录并打开预览
 const handleFileSearchSelect = async (entry) => {
@@ -241,13 +243,14 @@ const handleFileSearchSelect = async (entry) => {
 const openFileByPath = async (path) => {
   if (!path) return
   const parentPath = String(path).replace(/\/[^/]+$/, '') || '/'
-  await selectWorkspacePath(parentPath)
-  if (activeSourceKey.value !== 'personal' || currentPath.value !== parentPath) return
-  const matched = entries.value.find((item) => item.path === String(path))
+  const session = userStore.sessionRevision
+  const directoryEntries = await selectWorkspacePath(parentPath)
+  if (!directoryEntries || session !== userStore.sessionRevision) return
+  const matched = directoryEntries.find((item) => item.path === String(path))
   if (!matched) return
   await loadWorkspacePreview(matched)
   // 消费本次打开请求，同一路径在预览收起后也可以再次打开。
-  if (inWorkspace.value && route.query.open === path) {
+  if (session === userStore.sessionRevision && inWorkspace.value && route.query.open === path) {
     const query = { ...route.query }
     delete query.open
     if (query.tab === 'devices') delete query.tab
@@ -255,7 +258,6 @@ const openFileByPath = async (path) => {
   }
 }
 const knowledgeBreadcrumbItems = ref([])
-const workspaceBreadcrumbItems = ref(null)
 const entries = ref([])
 const selectedEntry = ref(null)
 const selectedPaths = ref([])
@@ -279,11 +281,9 @@ const deletingPaths = ref([])
 const previewRequestId = ref(0)
 const AGENTS_WORKSPACE_PATH = '/agents'
 const knowledgeFileBrowser = reactive({
-  parentId: null,
   page: 1,
   pageSize: 100,
-  total: 0,
-  hasMore: false
+  total: 0
 })
 
 const isKnowledgeSource = computed(() => activeSourceKey.value.startsWith('knowledge-base:'))
@@ -301,7 +301,22 @@ const isAgentsWorkspacePath = computed(
     comparablePath(currentPath.value) === AGENTS_WORKSPACE_PATH
 )
 const personalUploadEnabled = computed(() => activeSourceKey.value === 'personal')
-const previewEditable = computed(() => !isKnowledgeSource.value && selectedEntry.value?.source !== 'artifact' && !selectedEntry.value?.readonly)
+const displayedPreviewFile = computed(() => {
+  const file = previewFile.value
+  if (!file?.revision || file.truncated || typeof file.content !== 'string') return file
+  return { ...file, content: file.content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n') }
+})
+const previewEditable = computed(() => {
+  const file = displayedPreviewFile.value
+  return (
+    !isKnowledgeSource.value &&
+    selectedEntry.value?.source !== 'artifact' &&
+    !selectedEntry.value?.readonly &&
+    file?.status === 'ready' &&
+    !file.truncated &&
+    Boolean(file.revision)
+  )
+})
 const uploadTarget = computed(() => activeSourceKey.value === 'overview' ? '/' : currentPath.value)
 const selectedPreviewPath = computed(() =>
   selectedEntry.value?.source === 'knowledge' || selectedEntry.value?.source === 'artifact'
@@ -321,10 +336,65 @@ const selectedEntries = computed(() => {
   return entries.value.filter((entry) => selectedPathSet.has(entry.path))
 })
 
-const revokePreviewObjectUrl = () => {
-  if (!previewObjectUrl.value) return
-  window.URL.revokeObjectURL(previewObjectUrl.value)
-  previewObjectUrl.value = ''
+let previewTrigger = null
+
+const loadWorkspacePreview = (entry) => loadPreview(entry, () => openWorkspaceFile(entry.path))
+
+const loadKnowledgePreview = (entry) => loadPreview(entry, () => getWorkspaceKnowledgeFileContent(entry.kb_id, entry.file_id))
+
+const loadArtifactPreview = (entry) => loadPreview({
+  ...entry,
+  source: 'artifact',
+  resourceBaseUrl: threadApi.getThreadArtifactUrl(entry.thread_id, entry.path)
+}, () => threadApi.previewThreadArtifact(entry.thread_id, entry.path))
+
+/** 按来源读取预览，快速切换时只发布当前请求的内容。 */
+const loadPreview = async (entry, fetchResponse, pendingRequestId) => {
+  const requestId = pendingRequestId ?? startPreviewRequest(entry)
+  try {
+    const response = await fetchResponse()
+    if (!isCurrentPreviewEntry(requestId, entry)) return
+    const file = await normalizePreviewResponse(response, entry)
+    applyPreviewFile(requestId, entry, file)
+  } catch (error) {
+    if (!isCurrentPreviewEntry(requestId, entry)) return
+    console.warn('加载文件预览失败:', error)
+    previewFile.value = buildPreviewErrorFile(entry, error)
+    message.error(error?.message || '加载文件预览失败')
+  }
+}
+
+const startPreviewRequest = (entry) => {
+  if (!previewFile.value) previewTrigger = document.activeElement
+  const requestId = previewRequestId.value + 1
+  previewRequestId.value = requestId
+  selectedEntry.value = entry
+  revokePreviewObjectUrl()
+  previewFile.value = buildPreviewLoadingFile(entry)
+  return requestId
+}
+
+const applyPreviewFile = (requestId, entry, file) => {
+  if (!isCurrentPreviewEntry(requestId, entry)) {
+    if (file.previewUrl) {
+      window.URL.revokeObjectURL(file.previewUrl)
+    }
+    return
+  }
+
+  if (file.previewUrl) {
+    revokePreviewObjectUrl()
+    previewObjectUrl.value = file.previewUrl
+  }
+  previewFile.value = file
+}
+
+const isCurrentPreviewEntry = (requestId, entry) => {
+  if (previewRequestId.value !== requestId) return false
+  if (entry.source === 'knowledge') {
+    return selectedEntry.value?.file_id === entry.file_id
+  }
+  return selectedEntry.value?.path === entry.path
 }
 
 const buildPreviewLoadingFile = (entry) => ({
@@ -348,65 +418,11 @@ const buildPreviewErrorFile = (entry, error) => ({
   previewUrl: ''
 })
 
-let previewTrigger = null
-const startPreviewRequest = (entry) => {
-  if (!previewFile.value) previewTrigger = document.activeElement
-  const requestId = previewRequestId.value + 1
-  previewRequestId.value = requestId
-  selectedEntry.value = entry
-  revokePreviewObjectUrl()
-  previewFile.value = buildPreviewLoadingFile(entry)
-  return requestId
+const revokePreviewObjectUrl = () => {
+  if (!previewObjectUrl.value) return
+  window.URL.revokeObjectURL(previewObjectUrl.value)
+  previewObjectUrl.value = ''
 }
-
-const isCurrentPreviewEntry = (requestId, entry) => {
-  if (previewRequestId.value !== requestId) return false
-  if (entry.source === 'knowledge') {
-    return selectedEntry.value?.file_id === entry.file_id
-  }
-  return selectedEntry.value?.path === entry.path
-}
-
-const applyPreviewFile = (requestId, entry, file) => {
-  if (!isCurrentPreviewEntry(requestId, entry)) {
-    if (file.previewUrl) {
-      window.URL.revokeObjectURL(file.previewUrl)
-    }
-    return
-  }
-
-  if (file.previewUrl) {
-    revokePreviewObjectUrl()
-    previewObjectUrl.value = file.previewUrl
-  }
-  previewFile.value = file
-}
-
-/** 按来源读取预览，快速切换时只发布当前请求的内容。 */
-const loadPreview = async (entry, fetchResponse) => {
-  const requestId = startPreviewRequest(entry)
-  try {
-    const response = await fetchResponse()
-    if (!isCurrentPreviewEntry(requestId, entry)) return
-    const file = await normalizePreviewResponse(response, entry)
-    applyPreviewFile(requestId, entry, file)
-  } catch (error) {
-    if (!isCurrentPreviewEntry(requestId, entry)) return
-    console.warn('加载文件预览失败:', error)
-    previewFile.value = buildPreviewErrorFile(entry, error)
-    message.error(error?.message || '加载文件预览失败')
-  }
-}
-
-const loadWorkspacePreview = (entry) => loadPreview(entry, () => openWorkspaceFile(entry.path))
-
-const loadKnowledgePreview = (entry) => loadPreview(entry, () => getWorkspaceKnowledgeFileContent(entry.kb_id, entry.file_id))
-
-const loadArtifactPreview = (entry) => loadPreview({
-  ...entry,
-  source: 'artifact',
-  resourceBaseUrl: threadApi.getThreadArtifactUrl(entry.thread_id, entry.path)
-}, () => threadApi.previewThreadArtifact(entry.thread_id, entry.path))
 
 const syncSelectedPaths = () => {
   const entryPathSet = new Set(entries.value.map((entry) => entry.path))
@@ -425,10 +441,10 @@ const handleSelectionModeChange = (enabled) => {
 }
 
 let directoryRequestId = 0
+/** 只返回本次成功载入的目录，过期的搜索请求不能借用新会话的同名文件。 */
 const loadWorkspaceEntries = async (path = '/') => {
   const requestId = ++directoryRequestId
   currentPath.value = path
-  workspaceBreadcrumbItems.value = buildWorkspaceBreadcrumbItems()
   loadingTree.value = true
   try {
     const response = await getWorkspaceTree(path)
@@ -439,6 +455,7 @@ const loadWorkspaceEntries = async (path = '/') => {
     if (!selectedPaths.value.length) {
       selectionMode.value = false
     }
+    return entries.value
   } catch (error) {
     if (requestId !== directoryRequestId) return
     entries.value = []
@@ -447,20 +464,6 @@ const loadWorkspaceEntries = async (path = '/') => {
   } finally {
     if (requestId === directoryRequestId) loadingTree.value = false
   }
-}
-
-const buildWorkspaceBreadcrumbItems = () => {
-  const segments = comparablePath(currentPath.value).split('/').filter(Boolean)
-  if (!segments.length) return null
-  return segments.reduce(
-    (items, segment) => {
-      const parentPath = items[items.length - 1].path
-      const path = parentPath === '/' ? `/${segment}` : `${parentPath}/${segment}`
-      items.push({ name: segment, path })
-      return items
-    },
-    [{ name: '全部文件', path: '/' }]
-  )
 }
 
 const loadKnowledgeEntries = async (
@@ -488,11 +491,9 @@ const loadKnowledgeEntries = async (
     ]
     currentPath.value = knowledgeBreadcrumbItems.value.at(-1)?.path || '/'
     Object.assign(knowledgeFileBrowser, {
-      parentId: response.parent_id || parentId || null,
       page: response.page || page,
       pageSize: response.page_size || pageSize,
-      total: response.total || 0,
-      hasMore: Boolean(response.has_more)
+      total: response.total || 0
     })
     syncSelectedPaths()
     if (!selectedPaths.value.length) {
@@ -509,12 +510,12 @@ const loadKnowledgeEntries = async (
 }
 
 let knowledgeListRequestId = 0
-/** 返回缓存页面时重新核对当前用户可浏览的文档库。 */
-const loadKnowledgeBases = async () => {
+/** 首次进入和权限变更可与导航共用请求。返回缓存页面或手动刷新时重新核对。 */
+const loadKnowledgeBases = async ({ share = false } = {}) => {
   const requestId = ++knowledgeListRequestId
   knowledgeListStatus.value = 'loading'
   try {
-    const response = await knowledgeBaseApi.getAccessibleKnowledgeBases()
+    const response = await knowledgeBaseApi.getAccessibleKnowledgeBases(share ? userStore.accessIdentity : undefined)
     if (requestId !== knowledgeListRequestId) return
     knowledgeBases.value = response.knowledge_bases.filter(kb => kb.supports_documents !== false)
     knowledgeListStatus.value = 'ready'
@@ -530,23 +531,32 @@ const loadKnowledgeBases = async () => {
   }
 }
 
-const selectOverview = () => {
+/** 回到概览或离开知识库时清空目录，旧请求不能再填回文件。 */
+const clearDirectory = () => {
   ++directoryRequestId
   loadingTree.value = false
-  closePreview()
-  activeSourceKey.value = 'overview'
   selectedKnowledgeBase.value = null
+  entries.value = []
+  currentPath.value = '/'
+  knowledgeBreadcrumbItems.value = []
+  Object.assign(knowledgeFileBrowser, { page: 1, total: 0 })
+  selectionMode.value = false
   clearWorkspaceSelection()
+}
+
+const selectOverview = () => {
+  closePreview()
+  clearDirectory()
+  activeSourceKey.value = 'overview'
   overviewRef.value?.refresh()
 }
 
-const selectWorkspacePath = async (path) => {
+const selectWorkspacePath = (path) => {
+  if (selectedKnowledgeBase.value) clearDirectory()
   activeSourceKey.value = 'personal'
-  selectedKnowledgeBase.value = null
-  knowledgeBreadcrumbItems.value = []
   closePreview()
   clearWorkspaceSelection()
-  await loadWorkspaceEntries(path)
+  return loadWorkspaceEntries(path)
 }
 
 const selectKnowledgeBreadcrumb = async (item, index) => {
@@ -569,8 +579,10 @@ const handleListBreadcrumbClick = async ({ item, index }) => {
   await selectWorkspacePath(item?.path || '/')
 }
 
-const selectKnowledgeBase = async (knowledgeBase) => {
-  if (knowledgeBase?.supports_documents === false) return
+const selectKnowledgeBase = async (target) => {
+  // 从设备页返回需要等待导航，期间权限可能已变。
+  const knowledgeBase = knowledgeBases.value.find(kb => kb.kb_id === target?.kb_id)
+  if (!knowledgeBase) return
   closePreview()
   clearWorkspaceSelection()
   selectedKnowledgeBase.value = knowledgeBase
@@ -608,28 +620,11 @@ const handleKnowledgePageChange = async ({ page, pageSize }) => {
   })
 }
 
-const openWorkspaceDirectory = async (entry) => {
-  closePreview()
-  clearWorkspaceSelection()
-  await loadWorkspaceEntries(entry.path)
-}
-
-const handleSelectEntry = async (entry) => {
+const handleSelectEntry = (entry) => {
   if (entry.is_dir) {
-    if (isKnowledgeSource.value) {
-      await openKnowledgeDirectory(entry)
-      return
-    }
-    await openWorkspaceDirectory(entry)
-    return
+    return isKnowledgeSource.value ? openKnowledgeDirectory(entry) : selectWorkspacePath(entry.path)
   }
-
-  if (isKnowledgeSource.value) {
-    await loadKnowledgePreview(entry)
-    return
-  }
-
-  await loadWorkspacePreview(entry)
+  return isKnowledgeSource.value ? loadKnowledgePreview(entry) : loadWorkspacePreview(entry)
 }
 
 const closePreview = () => {
@@ -647,28 +642,46 @@ const returnFromPreview = async () => {
   previewTrigger = null
 }
 
-const handleSavePreviewFile = async (content) => {
+/** 每种写入只允许一次在途操作。登录变化或组件卸载后，旧回执不能更新界面。 */
+const beginFileOperation = (pending) => {
+  const session = userStore.sessionRevision
+  pending.value = true
+  return () => pending.value && session === userStore.sessionRevision
+}
+
+const handleSavePreviewFile = async (draft) => {
   if (!previewEditable.value) {
     message.warning('当前文件为只读，无法保存')
     return
   }
   if (!selectedEntry.value?.path || savingPreviewFile.value) return
 
-  savingPreviewFile.value = true
+  const isCurrent = beginFileOperation(savingPreviewFile)
+  const entry = selectedEntry.value
+  const requestId = previewRequestId.value
   try {
-    const entry = selectedEntry.value
-    const requestId = previewRequestId.value
-    const response = await saveWorkspaceFileContent(entry.path, content)
-    if (!isCurrentPreviewEntry(requestId, entry)) return
+    // 编辑框统一使用 LF，保存时还原原件的 UTF-8 签名和行尾。
+    const original = previewFile.value.content
+    const bom = original.startsWith('\uFEFF') ? '\uFEFF' : ''
+    const newline = original.match(/\r\n?|\n/)?.[0] ?? '\n'
+    const content = bom + draft.replace(/\r\n?|\n/g, newline)
+    const response = await saveWorkspaceFileContent(entry.path, content, previewFile.value.revision)
+    if (!isCurrent() || !isCurrentPreviewEntry(requestId, entry)) return
     if (response.entry) selectedEntry.value = response.entry
-    previewFile.value = { ...previewFile.value, content }
+    previewFile.value = {
+      ...previewFile.value,
+      content,
+      revision: response.revision,
+      editLimitReached: response.revision === null
+    }
     if (activeSourceKey.value === 'personal') await loadWorkspaceEntries(currentPath.value)
-    message.success('文件保存成功')
+    if (isCurrent()) message.success('文件保存成功')
   } catch (error) {
+    if (!isCurrent() || !isCurrentPreviewEntry(requestId, entry)) return
     console.warn('保存个人空间文件失败:', error)
     message.error(error?.message || '文件保存失败')
   } finally {
-    savingPreviewFile.value = false
+    if (isCurrent()) savingPreviewFile.value = false
   }
 }
 
@@ -678,12 +691,12 @@ const openCreateDirectoryModal = () => {
   createDirectoryModalVisible.value = true
 }
 
-const openAgentsGuideModal = () => {
-  agentsGuideModalVisible.value = true
-}
+/** 知识库与个人空间可能有同名路径，写入回执只更新原来的个人目录。 */
+const isCurrentPersonalDirectory = (path) =>
+  activeSourceKey.value === 'personal' && currentPath.value === path
 
-const closeAgentsGuideModal = () => {
-  agentsGuideModalVisible.value = false
+const refreshIfCurrentDirectory = async (path) => {
+  if (isCurrentPersonalDirectory(path)) await loadWorkspaceEntries(path)
 }
 
 const createDirectory = async () => {
@@ -694,30 +707,49 @@ const createDirectory = async () => {
     return
   }
 
-  creatingDirectory.value = true
+  const isCurrent = beginFileOperation(creatingDirectory)
   try {
     const target = uploadTarget.value
     await createWorkspaceDirectory(target, directoryName)
-    if (activeSourceKey.value === 'personal' && currentPath.value === target) await loadWorkspaceEntries(target)
+    if (!isCurrent()) return
+    await refreshIfCurrentDirectory(target)
+    if (!isCurrent()) return
     createDirectoryModalVisible.value = false
     newDirectoryName.value = ''
     message.success('文件夹创建成功')
   } catch (error) {
+    if (!isCurrent()) return
     console.warn('创建文件夹失败:', error)
     message.error(error?.message || '创建文件夹失败')
   } finally {
-    creatingDirectory.value = false
+    if (isCurrent()) creatingDirectory.value = false
   }
 }
 
-const openUploadFilePicker = () => {
-  if (isKnowledgeSource.value || uploadingFile.value)
-    return
-  if (uploadInputRef.value) {
-    uploadInputRef.value.value = ''
-    uploadInputRef.value.click()
-  }
+const openUploadPicker = (input) => {
+  if (isKnowledgeSource.value || uploadingFile.value || !input) return
+  input.value = ''
+  input.click()
 }
+
+/** 每批上传都会读取当前凭据，更换登录会话后不能再发送下一批。 */
+const beginUpload = () => {
+  uploadError.value = ''
+  return beginFileOperation(uploadingFile)
+}
+
+// 静态确认框独立于页面挂载，登录会话结束时也要关闭，避免旧确认删除新账号的同名文件。
+let deleteDialog
+const invalidateFileOperations = () => {
+  creatingDirectory.value = false
+  savingPreviewFile.value = false
+  uploadingFile.value = false
+  uploadError.value = ''
+  deletingPaths.value = []
+  deleteDialog?.destroy()
+  deleteDialog = null
+}
+onBeforeUnmount(invalidateFileOperations)
 
 const handleUploadInputChange = async (event) => {
   const files = Array.from(event.target?.files || [])
@@ -728,32 +760,34 @@ const handleUploadInputChange = async (event) => {
     return
   }
 
-  uploadingFile.value = true
-  uploadError.value = ''
+  const isCurrent = beginUpload()
   try {
     const target = uploadTarget.value
     await uploadWorkspaceFiles(target, files)
-    if (activeSourceKey.value === 'personal' && currentPath.value === target) await loadWorkspaceEntries(target)
+    if (!isCurrent()) return
+    await refreshIfCurrentDirectory(target)
+    if (!isCurrent()) return
     message.success(`${files.length} 个文件上传成功`)
   } catch (error) {
+    if (!isCurrent()) return
     console.warn('上传文件失败:', error)
     const hint = error?.status === 400 ? ' 请检查是否存在同名文件，重命名后再上传。' : ''
     uploadError.value = `${files.map((file) => file.name).join('、')} 上传失败：${error?.message || '请重试'}。${hint}`
     message.error(uploadError.value)
   } finally {
-    uploadingFile.value = false
-    event.target.value = ''
+    if (isCurrent()) {
+      uploadingFile.value = false
+      event.target.value = ''
+    }
   }
 }
 
-const openUploadFolderPicker = () => {
-  if (isKnowledgeSource.value || uploadingFile.value)
-    return
-  if (folderUploadInputRef.value) {
-    folderUploadInputRef.value.value = ''
-    folderUploadInputRef.value.click()
-  }
-}
+const uploadFolderBatch = (parentPath, batch) =>
+  uploadWorkspaceFiles(
+    parentPath,
+    batch.map((entry) => entry.file),
+    batch.map((entry) => entry.relativePath)
+  )
 
 const formatFolderUploadFailure = (failed, batchCount, uploadedCount) => {
   const names = failed.batch
@@ -781,37 +815,32 @@ const handleDropUpload = async (roots) => {
   }
 
   const parentPath = uploadTarget.value
-  uploadingFile.value = true
-  uploadError.value = ''
+  const isCurrent = beginUpload()
   let uploadedCount = 0
-  const emptyDirectoryNames = []
   try {
     if (plainFiles.length) {
       await uploadWorkspaceFiles(parentPath, plainFiles)
+      if (!isCurrent()) return
       uploadedCount += plainFiles.length
     }
     for (const directory of directories) {
       const entries = await traverseDirectoryEntry(directory.entry)
-      if (!entries.length) {
-        emptyDirectoryNames.push(directory.name)
-        continue
-      }
+      if (!isCurrent()) return
+      if (!entries.length) continue
       validateFolderUploadEntries(entries)
       for (const batch of buildFolderUploadBatches(entries)) {
-        await uploadWorkspaceFiles(
-          parentPath,
-          batch.map((entry) => entry.file),
-          batch.map((entry) => entry.relativePath)
-        )
+        await uploadFolderBatch(parentPath, batch)
+        if (!isCurrent()) return
         uploadedCount += batch.length
       }
     }
     if (uploadedCount) {
       message.success(`${uploadedCount} 个文件上传成功`)
-    } else if (emptyDirectoryNames.length) {
+    } else {
       message.info('拖拽内容里没有可上传的文件；空文件夹不会被上传')
     }
   } catch (error) {
+    if (!isCurrent()) return
     console.warn('拖拽上传失败:', error)
     const subject = plainFiles.length && !uploadedCount ? plainFiles.map((file) => file.name).join('、') : '拖拽内容'
     const hint =
@@ -823,10 +852,10 @@ const handleDropUpload = async (roots) => {
     uploadError.value = `${subject} 上传失败：${error?.message || '请重试'}。${hint}`
     message.error(uploadError.value)
   } finally {
-    uploadingFile.value = false
-    if (activeSourceKey.value === 'personal' && currentPath.value === parentPath) {
+    if (isCurrent()) {
+      uploadingFile.value = false
       // 部分成功也要回读最终状态，不能依赖成功分支。
-      await loadWorkspaceEntries(parentPath).catch(() => {})
+      await refreshIfCurrentDirectory(parentPath)
     }
   }
 }
@@ -857,27 +886,23 @@ const handleFolderUploadInputChange = async (event) => {
   }
 
   const parentPath = uploadTarget.value
-  uploadingFile.value = true
-  uploadError.value = ''
+  const isCurrent = beginUpload()
   let uploadedCount = 0
   let failed = null
   try {
     for (const [index, batch] of batches.entries()) {
+      if (!isCurrent()) return
       try {
-        await uploadWorkspaceFiles(
-          parentPath,
-          batch.map((entry) => entry.file),
-          batch.map((entry) => entry.relativePath)
-        )
+        await uploadFolderBatch(parentPath, batch)
         uploadedCount += batch.length
       } catch (error) {
         failed = { index, batch, error }
         break
       }
     }
-    if (activeSourceKey.value === 'personal' && currentPath.value === parentPath) {
-      await loadWorkspaceEntries(parentPath)
-    }
+    if (!isCurrent()) return
+    await refreshIfCurrentDirectory(parentPath)
+    if (!isCurrent()) return
     if (failed) {
       uploadError.value = formatFolderUploadFailure(failed, batches.length, uploadedCount)
       message.error(uploadError.value)
@@ -885,18 +910,20 @@ const handleFolderUploadInputChange = async (event) => {
       message.success(`${uploadedCount} 个文件上传成功`)
     }
   } finally {
-    uploadingFile.value = false
-    input.value = ''
+    if (isCurrent()) {
+      uploadingFile.value = false
+      input.value = ''
+    }
   }
 }
 
 const confirmDeleteEntries = (targetEntries) => {
   const validEntries = (targetEntries || []).filter(Boolean)
-  if (!validEntries.length) return
+  if (!validEntries.length || deleteDialog) return
 
   const isBatch = validEntries.length > 1
   const firstEntry = validEntries[0]
-  Modal.confirm({
+  const dialog = Modal.confirm({
     title: isBatch
       ? `确认删除选中的 ${validEntries.length} 项？`
       : firstEntry.is_dir
@@ -909,30 +936,46 @@ const confirmDeleteEntries = (targetEntries) => {
     okText: '删除',
     okType: 'danger',
     cancelText: '取消',
-    onOk: () => deleteEntries(validEntries)
+    afterClose() {
+      if (deleteDialog === dialog) deleteDialog = null
+    },
+    onOk() {
+      if (deleteDialog === dialog) return deleteEntries(validEntries)
+    }
   })
+  deleteDialog = dialog
+}
+
+/** 删除期间可以继续浏览。原目录需要刷新，已删目录中的用户需要回到父目录。 */
+const refreshAfterDeletion = async (directory, paths) => {
+  if (activeSourceKey.value !== 'personal') return
+  const wasDeleted = (path) => paths.some(target => isSameOrChildPath(path, target))
+  if (wasDeleted(currentPath.value)) return selectWorkspacePath(directory)
+  if (currentPath.value !== directory) return
+
+  if (selectedEntry.value && wasDeleted(selectedEntry.value.path)) closePreview()
+  clearWorkspaceSelection()
+  await loadWorkspaceEntries(directory)
 }
 
 const deleteEntries = async (targetEntries) => {
-  const paths = targetEntries.map((entry) => entry.path)
-  deletingPaths.value = paths
+  // 确认框可能先于请求关闭。用本批路径区分已发出的删除请求与新会话。
+  deletingPaths.value = targetEntries.map((entry) => entry.path)
+  const paths = deletingPaths.value
+  const directory = currentPath.value
   try {
     await Promise.all(paths.map((path) => deleteWorkspacePath(path)))
-    if (
-      selectedEntry.value &&
-      paths.some((path) => isSameOrChildPath(selectedEntry.value.path, path))
-    ) {
-      closePreview()
-    }
-    clearWorkspaceSelection()
-    await loadWorkspaceEntries(currentPath.value)
+    if (deletingPaths.value !== paths) return
+    await refreshAfterDeletion(directory, paths)
+    if (deletingPaths.value !== paths) return
     message.success(paths.length > 1 ? '选中项删除成功' : '删除成功')
   } catch (error) {
+    if (deletingPaths.value !== paths) return
     console.warn('删除个人空间文件失败:', error)
     message.error(error?.message || '删除失败')
-    await loadWorkspaceEntries(currentPath.value)
+    await refreshIfCurrentDirectory(directory)
   } finally {
-    deletingPaths.value = []
+    if (deletingPaths.value === paths) deletingPaths.value = []
   }
 }
 
@@ -946,18 +989,7 @@ const downloadEntry = async (entry) => {
         : entry.source === 'artifact'
           ? await threadApi.downloadThreadArtifact(entry.thread_id, entry.path)
           : await downloadWorkspaceFile(entry.path)
-    const blob = await response.blob()
-    const contentDisposition =
-      response.headers.get('Content-Disposition') || response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || entry.name || 'download'
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, entry.name || 'download')
   } catch (error) {
     console.warn('下载文件失败:', error)
     message.error(error?.message || '下载文件失败')
@@ -966,14 +998,14 @@ const downloadEntry = async (entry) => {
 
 const toolbarEvents = {
   search: () => { fileSearchOpen.value = true },
-  'upload-file': openUploadFilePicker,
-  'upload-folder': openUploadFolderPicker,
+  'upload-file': () => openUploadPicker(uploadInputRef.value),
+  'upload-folder': () => openUploadPicker(folderUploadInputRef.value),
   'create-directory': openCreateDirectoryModal
 }
 
 let workspaceMounted = false
 onMounted(() => {
-  loadKnowledgeBases()
+  loadKnowledgeBases({ share: true })
   nextTick(() => { workspaceMounted = true })
 })
 
@@ -990,10 +1022,13 @@ onActivated(async () => {
     return
   }
   if (activeSourceKey.value !== 'personal') return
-  await loadWorkspaceEntries(currentPath.value)
-  if (!entry || selectedEntry.value !== entry) return
-  if (entries.value.some(item => item.path === entry.path)) {
-    await loadPreview(entry, () => getWorkspaceFileContent(entry.path))
+  if (!entry) return loadWorkspaceEntries(currentPath.value)
+  // 目录和原件共用一次预览请求，等待目录时不能编辑上次的内容。
+  const requestId = startPreviewRequest(entry)
+  const files = await loadWorkspaceEntries(currentPath.value)
+  if (!isCurrentPreviewEntry(requestId, entry)) return
+  if (files?.some(item => item.path === entry.path)) {
+    await loadPreview(entry, () => getWorkspaceFileContent(entry.path), requestId)
   } else {
     closePreview()
   }
@@ -1002,6 +1037,29 @@ onActivated(async () => {
 watch(() => inWorkspace.value && route.query.open, (path) => {
   if (path) openFileByPath(path)
 }, { immediate: true })
+
+// 重新登录时销毁子视图中的草稿，清空页面持有的目录、请求和弹窗。
+watch(() => userStore.sessionRevision, () => {
+  invalidateFileOperations()
+  closePreview()
+  clearDirectory()
+  activeSourceKey.value = 'overview'
+  fileSearchOpen.value = false
+  createDirectoryModalVisible.value = false
+  newDirectoryName.value = ''
+}, { flush: 'sync' })
+
+// 账户刷新可能连续更新角色和部门。先清除旧库内容，合并本轮授权读取，保留个人文件草稿。
+watch(() => userStore.accessIdentity, async () => {
+  const requestId = ++knowledgeListRequestId
+  knowledgeBases.value = []
+  knowledgeListStatus.value = 'loading'
+  if (selectedKnowledgeBase.value) selectOverview()
+  await nextTick()
+  if (requestId === knowledgeListRequestId && inWorkspace.value && userStore.isLoggedIn) {
+    await loadKnowledgeBases({ share: true })
+  }
+}, { flush: 'sync' })
 
 onUnmounted(closePreview)
 </script>

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from sqlalchemy import func, select
 
 from test.integration.services.agent_input_fixtures import (
+    settle_run,
     SCOPE,
 )
 from test.integration.services.agent_input_fixtures import (
@@ -41,7 +42,6 @@ from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services import checkpoint_messages as messages
 from yuxi.modules.agents.services import input_config, inputs, runs, scheduler, threads, turns
-from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.modules.workspace.services import projects
 from yuxi.shared.errors import DomainError, StateConflictError
@@ -129,6 +129,32 @@ async def test_http_input_snapshot_respects_thread_status(sessions, status):
     async with sessions() as db:
         assert (await SessionRepository(db).get_session_by_thread_id("input-thread")).status == status
         assert (await db.get(AgentInput, accepted["input_id"])).status == "pending"
+
+
+async def test_session_items_read_each_visible_run_once(sessions):
+    """同页合批消息共用一份 Run，空页无需查附件和输入归属。"""
+    from unittest.mock import patch
+
+    from yuxi.modules.agents.repositories.attachments import AttachmentRepository
+    from yuxi.modules.agents.services import public_items
+
+    first, second = await _send(sessions, "first"), await _send(sessions, "second")
+    async with sessions() as db:
+        accepted = await threads.continue_queue(db=db, scope=SCOPE, thread_id="input-thread", idempotency_key="consume-batch")
+        with patch.object(public_items, "serialize_public_run", wraps=public_items.serialize_public_run) as serialize:
+            page = await public_items.list_session_items(db=db, scope=SCOPE, thread_id="input-thread")
+        assert [item["yuxi"]["input_id"] for item in page["data"]] == [second["input_id"], first["input_id"]]
+        [run] = page["yuxi"]["runs"]
+        assert run["id"] == accepted["run_id"] and run["input_ids"] == [first["input_id"], second["input_id"]]
+        serialize.assert_called_once()
+        with (
+            patch.object(AttachmentRepository, "for_messages") as attachments,
+            patch.object(AgentInputRepository, "input_ids_for_runs") as ids,
+        ):
+            empty = await public_items.list_session_items(db=db, scope=SCOPE, thread_id="input-thread", after=page["last_id"])
+        assert empty["data"] == empty["yuxi"]["runs"] == []
+        attachments.assert_not_awaited()
+        ids.assert_not_awaited()
 
 
 async def test_missing_workdir_blocks_continue_and_promote_but_allows_cancel(sessions):
@@ -281,7 +307,7 @@ async def test_promote_after_completion_opens_next_turn(sessions):
         db.add(output)
         await db.flush()
         run.output_message_id = output.id
-        await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+        await settle_run(db=db, run=run, worker_id="owner", status="completed")
         run.runtime_cleanup_pending = False
         await db.commit()
         accepted = await threads.promote_input(
@@ -540,7 +566,7 @@ async def test_safe_handoff_consumes_batch_in_same_turn_with_current_config(sess
         assert await SessionCommandRepository(db).register(
             current.uid, current.app_id, current.thread_id, "a" * 32, current.id, "owner", "true", 30
         )
-        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed")
         assert settled.status == "yielded" and settled.next_run_id
         await db.commit()
     async with sessions() as db:
@@ -567,7 +593,7 @@ async def test_steer_successor_waits_for_legacy_run_cleanup(sessions):
     await _send(sessions, "steer-after-runtime")
     async with sessions() as db:
         run = await db.get(AgentRun, current.id)
-        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+        settled = await settle_run(db=db, run=run, worker_id="owner", status="completed")
         run.runtime_cleanup_pending = True
         await db.commit()
     successor_id = settled.next_run_id
@@ -594,7 +620,7 @@ async def test_terminal_failure_preserves_steer_for_explicit_continue(sessions, 
         await SessionRepository(db).lock_session_by_thread_id("input-thread")
         run = await db.get(AgentRun, current.id)
         if status == "failed":
-            await settle_run(db=db, run=run, worker_id="owner", status=status, token_usage=None)
+            await settle_run(db=db, run=run, worker_id="owner", status=status)
         else:
             await turns.cancel_turn(
                 db=db,
@@ -747,11 +773,57 @@ async def test_steer_before_first_model_is_saved_as_yielded_not_failed(sessions,
             assert (await db.get(Message, old.output_message_id)).content == "original task done"
 
 
+async def test_checkpoint_rechecks_lease_after_locking_cached_run(sessions):
+    """等待结算前读到的租约已过期，旧执行者不能保存正常或错误输出。"""
+    from yuxi.shared.datetime import utc_now
+
+    current = await _start(sessions)
+    async with sessions() as db:
+        cached = await db.get(AgentRun, current.id)
+        async with sessions() as other:
+            run = await other.get(AgentRun, current.id)
+            run.lease_expires_at = utc_now()
+            await other.commit()
+        assert cached.lease_expires_at > run.lease_expires_at
+        params = dict(thread_id=current.thread_id, db=db, run_id=current.id, turn_id=current.turn_id, worker_id="owner")
+        with pytest.raises(ValueError, match="lease owner"):
+            await messages.save_messages_from_langgraph_state(state=SimpleNamespace(values={"messages": []}), **params)
+        assert await messages.save_partial_message(error_message="stale", **params) is None
+    async with sessions() as db:
+        run = await db.get(AgentRun, current.id)
+        assert run.status == "running" and run.output_message_id is None
+        assert not await db.scalar(select(Message.id).where(Message.run_id == current.id, Message.role == "assistant"))
+
+
+async def test_checkpoint_rejects_foreign_final_ai_instead_of_publishing_previous_message(sessions):
+    """末条 AI 缺少本 Run 的来源时，前一条命中的审计也要回滚。"""
+    from langchain.messages import AIMessage
+
+    from yuxi.modules.agents.repositories.model_audit import ModelMessageAuditRepository
+    from yuxi.shared.datetime import utc_now
+
+    current = await _start(sessions)
+    owner = dict(thread_id=current.thread_id, run_id=current.id, worker_id="owner")
+    async with sessions() as db:
+        await ModelMessageAuditRepository(db).start(**owner, operation_id="current", sequence=0, started_at=utc_now())
+        await db.commit()
+        state = SimpleNamespace(values={"messages": [AIMessage(id="current", content="draft"), AIMessage(id="foreign", content="old")]})
+        with pytest.raises(ValueError, match="最终 State AIMessage 无法与当前 Run"):
+            await messages.save_messages_from_langgraph_state(state=state, db=db, turn_id=current.turn_id, complete_run=True, **owner)
+    async with sessions() as db:
+        [audit] = await ModelMessageAuditRepository(db).list_for_run(current.id)
+        run = await db.get(AgentRun, current.id)
+        assert audit.execution_status == "running" and audit.content == ""
+        assert run.status == "running" and run.output_message_id is None
+        assert (await db.get(AgentTurn, current.turn_id)).result_run_id is None
+
+
 async def test_cancelled_steer_continuation_preserves_wire_ids_and_audit_order(sessions, monkeypatch):
     """图段重置 seq 后，真实投影 ID 唯一且 PG 审计仍按原执行顺序返回。"""
     from unittest.mock import AsyncMock
 
     from langchain.messages import AIMessage
+    from sqlalchemy import event as sql_event
 
     from test.support.agent_stream_fixtures import native
     from yuxi.modules.agents.input_messages import restore_chat_input_message
@@ -822,9 +894,17 @@ async def test_cancelled_steer_continuation_preserves_wire_ids_and_audit_order(s
         return SimpleNamespace(slug="main", name="test", backend_id="ChatbotAgent"), source, context, agent_session
 
     monkeypatch.setattr(execution, "_resolve_agent_runtime", resolve)
-    monkeypatch.setattr(execution, "_build_langfuse_run_context", lambda **kwargs: LangfuseRunContext())
+    monkeypatch.setattr(execution, "build_run_context", lambda **kwargs: LangfuseRunContext())
     monkeypatch.setattr(execution, "_flush_langfuse_best_effort", AsyncMock())
     async with sessions() as db:
+        audit_reads = []
+
+        @sql_event.listens_for(db.sync_session, "do_orm_execute")
+        def record_audit_read(state):
+            """只统计结算事务内按操作标识读取审计的查询。"""
+            if state.is_select and "messages.operation_id" in str(state.statement.whereclause):
+                audit_reads.append(state.statement)
+
         projected = await AgentInputRepository(db).list_messages("input-0")
         input_messages = [
             restore_chat_input_message(
@@ -840,21 +920,17 @@ async def test_cancelled_steer_continuation_preserves_wire_ids_and_audit_order(s
                 adapter=execution.OpenAIEventAdapter(
                     run_id=current.id, thread_id="input-thread", turn_id=current.turn_id, worker_id="owner"
                 ),
-                agent_slug="main",
+                run=current,
+                worker_id="owner",
+                model_request_recorder=execution.FirstModelRequestRecorder(),
                 input_messages=input_messages,
-                thread_id="input-thread",
-                meta={
-                    "run_id": current.id,
-                    "turn_id": current.turn_id,
-                    "worker_id": "owner",
-                    "input_ids": ["input-0"],
-                },
                 current_user=SimpleNamespace(uid=SCOPE.uid),
                 db=db,
                 prepared_execution=SimpleNamespace(context=context),
             )
         ]
     assert events[-1].status == "completed"
+    assert len(audit_reads) == 2  # 两段 checkpoint 分别包含 2、3 条模型消息，每段只读一次。
     deltas = [event for event in events if isinstance(event, dict) and event["type"] == "agent.session.turn.output_text.delta"]
     assert [event["delta"] for event in deltas] == ["first", "second", "final"]
     assert len({event["event_id"] for event in deltas}) == 3
@@ -864,6 +940,7 @@ async def test_cancelled_steer_continuation_preserves_wire_ids_and_audit_order(s
         audits = await ModelMessageAuditRepository(db).list_for_run(current.id)
         assert [audit.operation_id for audit in audits] == ["model-one", "model-two", "model-three"]
         assert [audit.sequence for audit in audits] == [0, 10, 14]
+        assert all(audit.extra_metadata["state_reconciled"] for audit in audits)
         turn = await db.get(AgentTurn, current.turn_id)
         run = await db.get(AgentRun, current.id)
         assert turn.result_run_id == run.id and run.status == "completed"
@@ -894,7 +971,7 @@ async def test_completion_winning_thread_lock_still_accepts_steer(sessions):
             db.add(output)
             await db.flush()
             await AgentRunRepository(db).set_output_message(run.id, output.id, worker_id="owner")
-            settled = await settle_run(db=db, run=run, worker_id="owner", status="completed", token_usage=None)
+            settled = await settle_run(db=db, run=run, worker_id="owner", status="completed")
             assert settled.status == "completed"
             run.runtime_cleanup_pending = False
             await db.commit()

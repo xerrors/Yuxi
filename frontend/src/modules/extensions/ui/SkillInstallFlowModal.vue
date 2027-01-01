@@ -295,9 +295,6 @@ const StatusItemList = defineComponent({
 })
 
 const suiteSkills = computed(() => props.flow?.suite?.skills || [])
-const installedSet = computed(
-  () => new Set((props.flow?.installedSlugs || []).map((slug) => String(slug).toLowerCase()))
-)
 const currentStep = computed(
   () => ({ selecting: 0, preparing: 1, reviewing: 2, installing: 3, result: 3 })[phase.value]
 )
@@ -372,7 +369,7 @@ const cloneShareConfig = (config) => ({
       : null
 })
 
-const isInstalled = (slug) => installedSet.value.has(String(slug).toLowerCase())
+const isInstalled = (slug) => props.flow?.installedSlugs?.has(String(slug).toLowerCase())
 const selectAllAvailable = () => {
   selectedSlugs.value = suiteSkills.value
     .filter((skill) => !isInstalled(skill.slug))

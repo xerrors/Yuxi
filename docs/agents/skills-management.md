@@ -161,6 +161,6 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm --no-dep
   apply /migration/agent-plugins
 ```
 
-应用命令先在锁内复核源数据、Skill 内容、部署声明和审阅计划，再转换受影响的 Skill、智能体和会话配置，完成目标版本需要的业务表结构升级，并在同一数据库事务中登记 business 3。历史 Input、Run manifest、Skill 历史版本和个人 MCP 凭证都保留，会话协作插件沿用原有选择。
+应用命令先在锁内复核源数据、Skill 内容、部署声明和审阅计划，再转换受影响的 Skill、智能体和会话配置，在同一数据库事务中升级业务表和知识库清理记录，登记两个域的版本。历史 Input、Run manifest、Skill 历史版本和个人 MCP 凭证都保留，会话协作插件沿用原有选择。
 
-应用完成后回读域版本，应为 business 3 / knowledge 2。该版本可以重复执行 `apply`。按[迁移后恢复服务](../advanced/deployment.md#迁移后恢复服务)启动目标版本，用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前的成套备份和旧代码。
+应用完成后回读域版本，应为 business 4 / knowledge 3。该版本可以重复执行 `apply`。按[迁移后恢复服务](../advanced/deployment.md#迁移后恢复服务)启动目标版本，用原账号核对会话、知识访问、所选插件和 MCP 开关。若需回退，恢复维护前的成套备份和旧代码。

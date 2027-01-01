@@ -4,33 +4,20 @@ Integration tests for evaluation router endpoints.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
-
-import asyncio
-
 import pytest_asyncio
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
-from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.background_jobs.models import BackgroundJobRecord
+from yuxi.modules.background_jobs.service import job_tracker
 from yuxi.modules.knowledge.evaluation.service import EvaluationService
 from yuxi.modules.knowledge.models import EvaluationRun, KnowledgeBase
 from yuxi.modules.knowledge.repositories.evaluation import EvaluationRepository
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def reset_evaluation_pool():
-    """每个用例绑定当前事件循环的连接池，并在结束时释放。"""
-    await pg_manager.close()
-    pg_manager.initialize()
-    try:
-        yield
-    finally:
-        await pg_manager.close()
 
 
 async def _upload_test_dataset(test_client, admin_headers: dict[str, str], kb_id: str) -> tuple[str, str]:
@@ -84,13 +71,12 @@ async def test_download_dataset_not_found(test_client, admin_headers):
 
 
 @pytest.mark.parametrize("foreign_run", [False, True], ids=["missing", "foreign"])
-async def test_evaluation_results_reject_job_fallback(test_client, admin_headers, knowledge_base_resource, foreign_run):
+async def test_evaluation_results_reject_job_fallback(test_client, admin_headers, knowledge_base_resource, foreign_run, postgres_sessions):
     """缺失或跨库运行返回 404，同名作业不能代替评估结果。"""
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     foreign_kb_id = f"pytest_visibility_{uuid.uuid4().hex}"
-    pg_manager.initialize()
     try:
-        async with pg_manager.get_async_session_context() as session:
+        async with postgres_sessions.begin() as session:
             session.add(
                 BackgroundJobRecord(
                     id=run_id,
@@ -112,20 +98,23 @@ async def test_evaluation_results_reject_job_fallback(test_client, admin_headers
         assert response.status_code == 404, response.text
         assert response.json() == {"detail": f"Run not found for {run_id}"}
     finally:
-        async with pg_manager.get_async_session_context() as session:
+        async with postgres_sessions.begin() as session:
             await session.execute(delete(BackgroundJobRecord).where(BackgroundJobRecord.id == run_id))
             await session.execute(delete(KnowledgeBase).where(KnowledgeBase.kb_id == foreign_kb_id))
 
 
-async def _create_failed_dataset(*, kb_id: str, dataset_id: str, name: str) -> None:
-    """通过当前事务入口创建可恢复的失败数据集。"""
-    async with pg_manager.get_async_session_context() as session:
+@pytest_asyncio.fixture
+async def failed_dataset(knowledge_base_resource, job_connections):
+    """两个恢复入口共用失败数据集。公开作业摘要不含 payload，清理时按库和数据集查找。"""
+    kb_id = knowledge_base_resource["kb_id"]
+    dataset_id = f"dataset_{uuid.uuid4().hex}"
+    async with job_connections.get_async_session_context() as session:
         await EvaluationRepository.create_dataset_in_session(
             session,
             {
                 "dataset_id": dataset_id,
                 "kb_id": kb_id,
-                "name": name,
+                "name": "Pytest Resume Dataset",
                 "description": "for resume integration test",
                 "item_count": 0,
                 "has_gold_chunks": True,
@@ -145,58 +134,41 @@ async def _create_failed_dataset(*, kb_id: str, dataset_id: str, name: str) -> N
                 "created_by": "admin",
             },
         )
+    yield kb_id, dataset_id
 
-
-async def test_resume_dataset_generation_enqueues_job(test_client, admin_headers, knowledge_base_resource):
-    dataset_id = f"dataset_{uuid.uuid4().hex[:8]}"
-    await _create_failed_dataset(
-        kb_id=knowledge_base_resource["kb_id"],
-        dataset_id=dataset_id,
-        name="Pytest Resume Dataset",
-    )
-
-    try:
-        response = await test_client.post(
-            f"/api/evaluation/knowledge-bases/{knowledge_base_resource['kb_id']}/datasets/{dataset_id}/resume",
-            headers=admin_headers,
+    async with job_connections.get_async_session_context() as session:
+        job_ids = await session.scalars(
+            select(BackgroundJobRecord.id).where(
+                BackgroundJobRecord.type == "dataset_generation",
+                BackgroundJobRecord.payload["kb_id"].as_string() == kb_id,
+                BackgroundJobRecord.payload["dataset_id"].as_string() == dataset_id,
+            )
         )
-        assert response.status_code == 200, response.text
-        payload = response.json()
-        assert payload.get("message") == "success"
-        assert payload.get("data", {}).get("job_id")
-        assert payload.get("data", {}).get("message") == "评估数据集生成任务已恢复"
-    finally:
-        from yuxi.modules.background_jobs.service import job_tracker
-
-        # Best-effort cleanup of any job enqueued during the test
-        jobs = (await job_tracker.list_jobs()).get("jobs", [])
-        for job in jobs:
-            if (job.get("payload") or {}).get("dataset_id") == dataset_id:
-                await job_tracker.delete_job(job["id"])
-                break
+    for job_id in job_ids:
+        await job_tracker.cancel_job(job_id)
+        async with asyncio.timeout(60):
+            while not await job_tracker.delete_job(job_id):
+                if await job_tracker.get_job(job_id) is None:
+                    break
+                await asyncio.sleep(0.2)
 
 
-async def test_resume_dataset_generation_concurrent_calls_share_job(knowledge_base_resource):
-    """并发恢复调用共享同一任务（真实 DB + 真实 job_tracker，测试进程未启动 worker，任务保持 pending，时序确定）。"""
-    dataset_id = f"dataset_{uuid.uuid4().hex[:8]}"
-    await _create_failed_dataset(
-        kb_id=knowledge_base_resource["kb_id"],
-        dataset_id=dataset_id,
-        name="Pytest Resume Concurrent Dataset",
+async def test_resume_dataset_generation_enqueues_job(test_client, admin_headers, failed_dataset):
+    kb_id, dataset_id = failed_dataset
+    response = await test_client.post(
+        f"/api/evaluation/knowledge-bases/{kb_id}/datasets/{dataset_id}/resume",
+        headers=admin_headers,
     )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload.get("message") == "success"
+    assert payload.get("data", {}).get("job_id")
+    assert payload.get("data", {}).get("message") == "评估数据集生成任务已恢复"
 
-    try:
-        service = EvaluationService()
-        results = await asyncio.gather(
-            service.resume_dataset_generation(knowledge_base_resource["kb_id"], dataset_id, "admin"),
-            service.resume_dataset_generation(knowledge_base_resource["kb_id"], dataset_id, "admin"),
-        )
-        job_ids = {result["job_id"] for result in results}
-        assert len(job_ids) == 1
-    finally:
-        from yuxi.modules.background_jobs.service import job_tracker
 
-        jobs = (await job_tracker.list_jobs()).get("jobs", [])
-        for job in jobs:
-            if (job.get("payload") or {}).get("dataset_id") == dataset_id:
-                await job_tracker.delete_job(job["id"])
+async def test_resume_dataset_generation_concurrent_calls_share_job(failed_dataset):
+    """两个并发恢复调用只产生一个作业。"""
+    kb_id, dataset_id = failed_dataset
+    service = EvaluationService()
+    results = await asyncio.gather(*(service.resume_dataset_generation(kb_id, dataset_id, "admin") for _ in range(2)))
+    assert len({result["job_id"] for result in results}) == 1

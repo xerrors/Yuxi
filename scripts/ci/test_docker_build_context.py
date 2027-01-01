@@ -1,13 +1,43 @@
 """在宿主通过真实 BuildKit 验证私有输入的构建隔离。"""
 
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+INIT_TEMPORARIES = (
+    ".env.init.abcdefgh/config",
+    ".env.prod.init.abcdefgh/original",
+    ".env.init.0123456789abcdef0123456789abcdef",
+)
+
 
 class DockerBuildContextTests(unittest.TestCase):
     """合成凭据只存在于临时上下文，不读取部署数据。"""
+
+    def test_git_excludes_configuration_copies_during_initialization(self):
+        """初始化进程尚未清理时，原件和候选配置也不能进入版本库。"""
+        with tempfile.TemporaryDirectory(prefix="yuxi-ignore-") as directory:
+            root = Path(directory)
+            rules = Path(__file__).resolve().parents[2] / ".gitignore"
+            (root / ".gitignore").write_bytes(rules.read_bytes())
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            ignored = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"core.excludesFile={os.devnull}",
+                    "check-ignore",
+                    "--no-index",
+                    *INIT_TEMPORARIES,
+                    ".env.template",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertCountEqual(ignored.stdout.splitlines(), INIT_TEMPORARIES)
 
     def test_private_inputs_are_excluded_and_missing_guard_admits_them(self):
         """实际 COPY 必须拒绝私有文件，移除排除规则后负控成功。"""
@@ -21,6 +51,7 @@ class DockerBuildContextTests(unittest.TestCase):
             for filename in (
                 ".env",
                 ".env.prod",
+                *INIT_TEMPORARIES,
                 "backend/test/.env.test",
                 ".yuxi/runtime-secret",
                 ".yuxi-identity/test-signing-key.pem",

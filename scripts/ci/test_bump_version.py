@@ -14,6 +14,9 @@ class BumpVersionScriptTests(unittest.TestCase):
         script.parent.mkdir(parents=True)
         shutil.copy2(Path(__file__).resolve().parents[1] / "bump-version.sh", script)
 
+        compose_images = "".join(
+            f"image: ${{COMPOSE_PROJECT_NAME:-yuxi}}-{name}:${{YUXI_VERSION:-0.7.2.beta1}}\n" for name in ("api", "api", "api", "frontend")
+        )
         fixtures = {
             ".env.template": "# SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.7.2.beta1\n",
             "backend/pyproject.toml": 'version = "0.7.2.beta1"\n',
@@ -22,21 +25,8 @@ class BumpVersionScriptTests(unittest.TestCase):
             "backend/yuxi/modules/sandbox/container/settings.py": 'image = "yuxi-sandbox:0.7.2.beta1"\n',
             "docker/sandbox-runner.yml": "image: &image ${SANDBOX_CONTAINER_IMAGE:-yuxi-sandbox:${YUXI_VERSION:-0.7.2.beta1}}\n",
             "backend/test/e2e/web-tools.compose.yml": "image: ${COMPOSE_PROJECT_NAME:-yuxi}-api:${YUXI_VERSION:-0.7.2.beta1}\n",
-            "docker-compose.yml": "\n".join(
-                f"image: ${{COMPOSE_PROJECT_NAME:-yuxi}}-{name}:${{YUXI_VERSION:-0.7.2.beta1}}"
-                for name in (
-                    "api",
-                    "api",
-                    "api",
-                    "frontend",
-                )
-            )
-            + "\n",
-            "docker-compose.prod.yml": "\n".join(
-                f"image: ${{COMPOSE_PROJECT_NAME:-yuxi}}-{name}:${{YUXI_VERSION:-0.7.2.beta1}}"
-                for name in ("api", "api", "api", "frontend")
-            )
-            + "\n",
+            "docker-compose.yml": compose_images,
+            "docker-compose.prod.yml": compose_images,
             "README.md": (
                 "当前仓库默认配置对应 `v0.7.2.beta1`。\n"
                 "当前候选源码版本为 `v0.7.2.beta1`。\n"
@@ -67,6 +57,11 @@ class BumpVersionScriptTests(unittest.TestCase):
             path.write_text(content)
         return script
 
+    @staticmethod
+    def _run_bump(script: Path, *args: str) -> None:
+        """确认临时仓库中的版本更新，脚本失败时中止用例。"""
+        subprocess.run(["bash", str(script), *args], input="y\n", text=True, check=True, capture_output=True)
+
     def test_release_bump_updates_current_references_only(self) -> None:
         """候选版本升级应更新候选引用并保留正式入口与历史记录。"""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -88,13 +83,7 @@ class BumpVersionScriptTests(unittest.TestCase):
             deployment = root / "docs/advanced/deployment.md"
             stable_deploy = "稳定版首次部署使用 `v0.7.1` 和 `yuxi-sandbox:0.7.1`。\n"
             deployment.write_text(stable_deploy + deployment.read_text())
-            subprocess.run(
-                ["bash", str(script), "0.7.2.beta2"],
-                input="y\n",
-                text=True,
-                check=True,
-                capture_output=True,
-            )
+            self._run_bump(script, "0.7.2.beta2")
 
             current_paths = [
                 ".env.template",
@@ -130,6 +119,41 @@ class BumpVersionScriptTests(unittest.TestCase):
             self.assertIn("当前候选为 `0.7.2.beta2`", changelog)
             self.assertNotIn("## v0.7.2.beta2", changelog)
 
+    def test_candidate_bump_preserves_published_tag_links(self) -> None:
+        """当前候选与已发布标签写在同一行时，只更新当前候选。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            script = self._create_fixture(root)
+            notes = root / "docs/develop-guides/releases/0.7.2.md"
+            changelog = root / "docs/develop-guides/changelog.md"
+            published = (
+                "[v0.7.2.beta0](https://github.com/xerrors/Yuxi/blob/v0.7.2.beta0/docs/develop-guides/releases/0.7.2.md) · "
+                "[v0.7.2.beta1](https://github.com/xerrors/Yuxi/blob/v0.7.2.beta1/docs/develop-guides/releases/0.7.2.md)\n"
+            )
+            notes.write_text("已发布候选见对应标签文档。" + published)
+            changelog.write_text("当前候选为 `v0.7.2.beta1`。" + published)
+            tag_url = "https://github.com/xerrors/Yuxi/releases/tag/v0.7.2.beta1"
+            fix_branch = "git checkout v0.7.2.beta1-fix\n"
+            trials = {
+                "README.md": f"试用 [v0.7.2.beta1]({tag_url}) 时，将克隆命令中的标签改为 `v0.7.2.beta1`。\n" + fix_branch,
+                "README.en.md": f"To try the [v0.7.2.beta1 prerelease]({tag_url}), use `v0.7.2.beta1` as the clone tag.\n",
+            }
+            for path, trial in trials.items():
+                (root / path).write_text((root / path).read_text() + trial)
+
+            self._run_bump(script, "0.7.2.beta2")
+
+            for path, trial in trials.items():
+                content = (root / path).read_text()
+                self.assertIn(trial, content)
+                self.assertIn("git clone --branch v0.7.2.beta2 ", content)
+            self.assertEqual(notes.read_text(), "已发布候选见对应标签文档。" + published)
+            self.assertEqual(changelog.read_text(), "当前候选为 `v0.7.2.beta2`。" + published)
+            self.assertEqual(
+                (root / "backend/pyproject.toml").read_text(),
+                'version = "0.7.2.beta2"\n',
+            )
+
     def test_first_candidate_keeps_the_current_stable_version_in_docs(self) -> None:
         """从正式版开启首个候选时，现行正式版引用保持原值。"""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -140,13 +164,7 @@ class BumpVersionScriptTests(unittest.TestCase):
             stable_docs = "本文使用正式版 `v0.7.1`。\ngit clone --branch v0.7.1 --depth 1 https://github.com/xerrors/Yuxi.git\n"
             readme.write_text(stable_docs)
 
-            subprocess.run(
-                ["bash", str(script), "0.7.2.beta1"],
-                input="y\n",
-                text=True,
-                check=True,
-                capture_output=True,
-            )
+            self._run_bump(script, "0.7.2.beta1")
 
             self.assertEqual(readme.read_text(), stable_docs)
 
@@ -160,13 +178,7 @@ class BumpVersionScriptTests(unittest.TestCase):
             upgrade_source = "原地升级以正式 `v0.7.1` 为起点，见[旧版说明](../develop-guides/releases/0.7.1.md)。\ngit checkout v0.7.1\n"
             deployment.write_text(upgrade_source + deployment.read_text())
 
-            subprocess.run(
-                ["bash", str(script), "0.7.2"],
-                input="y\n",
-                text=True,
-                check=True,
-                capture_output=True,
-            )
+            self._run_bump(script, "0.7.2")
 
             self.assertIn(upgrade_source, deployment.read_text())
             self.assertIn("export SANDBOX_CONTAINER_IMAGE=yuxi-sandbox:0.7.2\n", deployment.read_text())
@@ -177,13 +189,7 @@ class BumpVersionScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             script = self._create_fixture(root)
-            subprocess.run(
-                ["bash", str(script), "--dev", "0.7.2.dev2"],
-                input="y\n",
-                text=True,
-                check=True,
-                capture_output=True,
-            )
+            self._run_bump(script, "--dev", "0.7.2.dev2")
 
             self.assertIn(
                 'version = "0.7.2.dev2"',

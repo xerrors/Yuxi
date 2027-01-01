@@ -19,7 +19,6 @@
             :alt="userStore.displayName"
             class="avatar-image"
           />
-          <!-- <div class="user-role-badge" :class="userRoleClass"></div> -->
         </div>
         <div v-if="showRole" class="user-name" :title="userStore.displayName">
           {{ userStore.displayName }}
@@ -43,7 +42,7 @@
                   {{ userStore.isEnterpriseAccount ? '企业账号' : `ID: ${userStore.uid}` }}
                 </span>
                 <span class="user-menu-separator" aria-hidden="true">·</span>
-                <span class="user-menu-role">{{ userRoleText }}</span>
+                <span class="user-menu-role">{{ getRoleDisplayName(userStore.userRole) }}</span>
               </div>
             </div>
           </a-menu-item>
@@ -72,7 +71,7 @@
             </template>
             <span class="menu-text">给个 Star / 提个 Issue</span>
           </a-menu-item>
-          <a-menu-item key="theme" @click="toggleTheme">
+          <a-menu-item key="theme" @click="themeStore.toggleTheme()">
             <template #icon>
               <Sun v-if="themeStore.themeMode === 'light'" :size="16" />
               <Moon v-else-if="themeStore.themeMode === 'dark'" :size="16" />
@@ -85,7 +84,7 @@
             <template #icon><Terminal :size="16" /></template>
             <span class="menu-text">调试面板（非生产环境）</span>
           </a-menu-item>
-          <a-menu-item key="setting" @click="goToSetting">
+          <a-menu-item key="setting" @click="openProfile">
             <template #icon><Settings :size="16" /></template>
             <span class="menu-text">设置</span>
           </a-menu-item>
@@ -96,7 +95,6 @@
         </a-menu>
       </template>
     </a-dropdown>
-    <a-button v-else-if="showButton" type="primary" @click="goToLogin"> 登录 </a-button>
 
     <!-- 调试面板 Modal -->
     <DebugComponent v-model:show="infoStore.showDebugModal" />
@@ -104,9 +102,8 @@
 </template>
 
 <script setup>
-import { computed, inject, ref, useSlots } from 'vue'
+import { inject, ref, useSlots } from 'vue'
 import { useRouter } from 'vue-router'
-import { authApi } from '@/apis/auth_api'
 import { useUserStore } from '@/modules/identity'
 import { useInfoStore } from '@/modules/settings/model/info'
 import DebugComponent from '@/modules/settings/ui/DebugComponent.vue'
@@ -114,6 +111,7 @@ import { message } from 'ant-design-vue'
 import { BookOpen, Sun, Moon, Monitor, LogOut, Settings, Terminal } from '@lucide/vue'
 import { useThemeStore } from '@/shared/model/theme'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
+import { getRoleDisplayName } from '../model/userRoles'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -126,54 +124,22 @@ function handleMenuClick({ key }) {
   if (key !== 'theme') menuOpen.value = false
 }
 
-// Inject settings modal methods
 const { openSettingsModal } = inject('settingsModal', {})
 
 defineProps({
   showRole: {
     type: Boolean,
     default: false
-  },
-  showButton: {
-    type: Boolean,
-    default: false
-  }
-})
-
-// 用户角色显示文本
-const userRoleText = computed(() => {
-  switch (userStore.userRole) {
-    case 'superadmin':
-      return '超级管理员'
-    case 'admin':
-      return '管理员'
-    case 'user':
-      return '普通用户'
-    default:
-      return '未知角色'
   }
 })
 
 // 退出登录
 const logout = async () => {
-  const requestToken = userStore.token
   try {
-    await authApi.logout()
+    if (await userStore.requestLogout()) await router.replace('/login')
   } catch (error) {
-    if (error.status !== 401) {
-      if (userStore.token === requestToken) message.error(error.message || '退出未完成，请重试')
-      return
-    }
+    message.error(error.message || '退出未完成，请重试')
   }
-  // 当前会话的 401 可能已由请求层清理，仍可以进入登录页。
-  if (userStore.token && userStore.token !== requestToken) return
-  if (userStore.token) userStore.logout()
-  await router.replace('/login')
-}
-
-// 前往登录页
-const goToLogin = () => {
-  router.push('/login')
 }
 
 const openDocs = () => {
@@ -184,22 +150,7 @@ const openGitHub = () => {
   window.open('https://github.com/xerrors/Yuxi', '_blank', 'noopener,noreferrer')
 }
 
-const toggleTheme = () => {
-  themeStore.toggleTheme()
-}
-
-// 前往设置页
-const goToSetting = () => {
-  if (openSettingsModal) {
-    openSettingsModal('account')
-  }
-}
-
-const openProfile = () => {
-  if (openSettingsModal) {
-    openSettingsModal('account')
-  }
-}
+const openProfile = () => openSettingsModal?.('account')
 </script>
 
 <style lang="less" scoped>
@@ -274,28 +225,6 @@ const openProfile = () => {
   }
 }
 
-.user-role-badge {
-  position: absolute;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  right: 0;
-  bottom: 0;
-  border: 2px solid var(--gray-0);
-
-  &.superadmin {
-    background-color: var(--color-warning-500);
-  }
-
-  &.admin {
-    background-color: var(--color-info-500); /* 蓝色，管理员 */
-  }
-
-  &.user {
-    background-color: var(--color-success-500); /* 绿色，普通用户 */
-  }
-}
-
 .user-account-menu {
   width: 260px;
   max-width: calc(100vw - 24px);
@@ -343,25 +272,6 @@ const openProfile = () => {
   flex-shrink: 0;
   font-size: 12px;
   color: var(--gray-500);
-}
-
-.login-icon {
-  width: 30px;
-  height: 30px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  border-radius: 50%;
-  transition:
-    background-color 0.2s,
-    color 0.2s;
-  color: var(--gray-900);
-
-  &:hover {
-    background-color: var(--main-10);
-    color: var(--main-color);
-  }
 }
 
 :deep(.ant-dropdown-menu) {

@@ -2,22 +2,22 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { authApi } from '@/apis/auth_api'
 import { configureApiAuth } from '@/apis/auth_context'
+import { createLoginLifecycle } from './loginSession'
 
 export const useUserStore = defineStore('user', () => {
   // 状态
-  const token = ref(globalThis.localStorage?.getItem('user_token') || '')
-  const sessionRevision = ref(0)
-  const userId = ref(null)
+  const {
+    token, userId, userRole, departmentId, accessIdentity, loginSession, sessionRevision,
+    setIdentity, onSessionChange, onAccountChange
+  } = createLoginLifecycle(globalThis.localStorage?.getItem('user_token') || '')
   const username = ref('')
   const uid = ref('')
   const phoneNumber = ref('')
   const avatar = ref('')
-  const userRole = ref('')
-  const departmentId = ref(null)
   const departmentName = ref('')
 
   // 计算属性
-  const isLoggedIn = computed(() => !!token.value)
+  const isLoggedIn = computed(() => loginSession.value.authenticated)
   const isEnterpriseAccount = computed(() => uid.value.startsWith('oidc:'))
   // 开户随机后缀用于唯一性；资料与菜单共享同一可读名称。
   const displayName = computed(() =>
@@ -26,60 +26,49 @@ export const useUserStore = defineStore('user', () => {
   const isAdmin = computed(() => userRole.value === 'admin' || userRole.value === 'superadmin')
   const isSuperAdmin = computed(() => userRole.value === 'superadmin')
 
-  // 动作
-  /** 统一应用认证响应，保持响应式会话与持久 token 同步。 */
-  function applySession(data) {
-    localStorage.setItem('user_token', data.access_token)
-    token.value = data.access_token
-    userId.value = data.user_id ?? data.uid ?? null
-    username.value = data.username
+  function updateIdentity(data, id, nextToken) {
+    username.value = data.username ?? ''
     uid.value = data.uid ?? ''
     phoneNumber.value = data.phone_number || ''
     avatar.value = data.avatar || ''
-    userRole.value = data.role
-    departmentId.value = data.department_id || null
     departmentName.value = data.department_name || ''
-    sessionRevision.value += 1
+    setIdentity({ id, role: data.role ?? '', department: data.department_id || null, nextToken })
   }
 
-  async function login(credentials) {
-    try {
-      const data = await authApi.login(credentials)
+  /** 统一应用认证响应，保持响应式会话与持久 token 同步。 */
+  function applySession(data) {
+    localStorage.setItem('user_token', data.access_token)
+    updateIdentity(data, data.user_id ?? data.uid ?? null, data.access_token)
+  }
+
+  /** 登录和首次初始化共用身份交接。等待期间发生退出或换号就放弃跳转。 */
+  async function authenticate(request, credentials) {
+    const session = loginSession.value
+    const applied = await session.run(() => request(credentials, session.signal), (data) => {
       applySession(data)
       return true
-    } catch (error) {
-      console.error('登录错误:', error)
-      throw error
-    }
+    })
+    return Boolean(applied)
   }
+  const login = (credentials) => authenticate(authApi.login, credentials)
+  const initialize = (admin) => authenticate(authApi.initialize, admin)
 
+  /** 结束本页登录。另一个标签页已写入新凭据时保留它。 */
   function logout() {
     const previousToken = token.value
-    // 清除状态
-    token.value = ''
-    userId.value = null
-    username.value = ''
-    uid.value = ''
-    phoneNumber.value = ''
-    avatar.value = ''
-    userRole.value = ''
-    departmentId.value = null
-    departmentName.value = ''
-    sessionRevision.value += 1
-
-    // 另一个标签页可能已经写入替代会话。
+    updateIdentity({}, null, '')
     if (localStorage.getItem('user_token') === previousToken) localStorage.removeItem('user_token')
   }
 
-  async function initialize(admin) {
-    try {
-      const data = await authApi.initialize(admin)
-      applySession(data)
-      return true
-    } catch (error) {
-      console.error('初始化管理员错误:', error)
-      throw error
-    }
+  function expireOrThrow(error) {
+    if (error.status !== 401) throw error
+    logout()
+  }
+
+  /** 主动退出要等服务端确认。旧登录的回执不能让当前用户跳回登录页。 */
+  async function requestLogout() {
+    await loginSession.value.run(() => authApi.logout(), logout, expireOrThrow)
+    return !isLoggedIn.value
   }
 
   async function checkFirstRun() {
@@ -136,66 +125,41 @@ export const useUserStore = defineStore('user', () => {
     }
   }
 
-  // 上传头像
+  /** 写入回执仍交给调用方，只允许发起者更新页面资料。 */
   async function uploadAvatar(file) {
-    const requestToken = token.value
-    try {
-      const data = await authApi.uploadAvatar(file)
-      if (token.value === requestToken) avatar.value = data.avatar_url
-      return data
-    } catch (error) {
-      console.error('头像上传错误:', error)
-      throw error
-    }
+    const publish = loginSession.value.guard((data) => { avatar.value = data.avatar_url })
+    const data = await authApi.uploadAvatar(file)
+    publish(data)
+    return data
   }
 
-  // 获取当前用户信息
-  async function getCurrentUser() {
-    const requestToken = token.value
-    try {
-      const userData = await authApi.getCurrentUser()
-      if (token.value !== requestToken) return
-
-      // 更新本地状态
-      userId.value = userData.id
-      username.value = userData.username
-      uid.value = userData.uid
-      phoneNumber.value = userData.phone_number || ''
-      avatar.value = userData.avatar || ''
-      userRole.value = userData.role
-      departmentId.value = userData.department_id || null
-      departmentName.value = userData.department_name || ''
-
+  function getCurrentUser() {
+    return loginSession.value.run(() => authApi.getCurrentUser(), (userData) => {
+      updateIdentity(userData, userData.id)
       return userData
-    } catch (error) {
-      console.error('获取用户信息错误:', error)
-      throw error
-    }
+    })
   }
 
-  // 更新个人资料
+  /** 有凭据而账号信息未加载时恢复身份。临时失败由路由保留重试入口。 */
+  function restoreSession() {
+    if (!isLoggedIn.value || userId.value) return
+    return getCurrentUser().catch(loginSession.value.guard(expireOrThrow))
+  }
+
   async function updateProfile(profileData) {
-    const requestToken = token.value
-    try {
-      const userData = await authApi.updateProfile(profileData)
-      if (token.value !== requestToken) return userData
-      if (typeof userData.username === 'string') {
-        username.value = userData.username
-      }
-      if (typeof userData.phone_number !== 'undefined') {
-        phoneNumber.value = userData.phone_number || ''
-      }
-
-      return userData
-    } catch (error) {
-      console.error('更新个人资料错误:', error)
-      throw error
-    }
+    const publish = loginSession.value.guard((data) => {
+      if (typeof data.username === 'string') username.value = data.username
+      if (typeof data.phone_number !== 'undefined') phoneNumber.value = data.phone_number || ''
+    })
+    const data = await authApi.updateProfile(profileData)
+    publish(data)
+    return data
   }
 
   return {
     // 状态
     token,
+    loginSession,
     sessionRevision,
     userId,
     username,
@@ -208,6 +172,7 @@ export const useUserStore = defineStore('user', () => {
 
     // 计算属性
     isLoggedIn,
+    accessIdentity,
     isEnterpriseAccount,
     displayName,
     isAdmin,
@@ -215,8 +180,12 @@ export const useUserStore = defineStore('user', () => {
 
     // 方法
     applySession,
+    onSessionChange,
+    onAccountChange,
     login,
     logout,
+    requestLogout,
+    restoreSession,
     initialize,
     checkFirstRun,
     getAuthHeaders,
@@ -232,6 +201,7 @@ export const useUserStore = defineStore('user', () => {
 
 configureApiAuth({
   getToken: () => useUserStore().token,
+  getSessionSignal: () => useUserStore().loginSession.signal,
   isAdmin: () => useUserStore().isAdmin,
   isSuperAdmin: () => useUserStore().isSuperAdmin,
   onUnauthorized: () => {

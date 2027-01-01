@@ -65,6 +65,36 @@ async def test_shared_transfer_requires_superadmin_and_active_admin_recipient(ac
     assert response.status_code == 200 and response.json()["agent"]["can_manage"]
 
 
+async def test_transfer_waits_for_member_change_without_locking_actor(actors):
+    """成员修改先锁接收人，再锁操作人。转交等待期间不能占住操作人。"""
+    from yuxi.modules.identity.models import IDENTITY_CHANGE_LOCK_KEY
+
+    client, db = actors["client"], actors["db"]
+    actor, recipient = (actors["identities"][key] for key in ("admin0", "admin1"))
+    agent = await create_agent(actors, actor, visibility="shared", share_config=SHARED)
+    await db.execute("UPDATE users SET role='superadmin' WHERE id=$1", actor["id"])
+    path = f"/api/system/resources/agent/{agent['slug']}/owner"
+    pending = None
+    try:
+        async with db.transaction():
+            await db.execute("SELECT pg_advisory_xact_lock($1)", IDENTITY_CHANGE_LOCK_KEY)
+            await db.execute("SELECT id FROM users WHERE id=$1 FOR UPDATE", recipient["id"])
+            pending = asyncio.create_task(client.put(path, headers=actor["headers"], json={"owner_uid": recipient["uid"]}))
+            async with asyncio.timeout(5):
+                while not await db.fetchval(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE relation='agents'::regclass AND granted "
+                    "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                ):
+                    assert not pending.done()
+                    await asyncio.sleep(0.01)
+            await db.execute("SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT", actor["id"])
+    finally:
+        if pending is not None:
+            response = await asyncio.wait_for(pending, 5)
+    assert response.status_code == 200, response.text
+    assert await db.fetchval("SELECT created_by FROM agents WHERE slug=$1", agent["slug"]) == recipient["uid"]
+
+
 async def test_ordinary_shared_knowledge_and_skill_creation_is_rejected_without_records(actors):
     """普通用户的共享建设写入失败后没有数据库定义。"""
     client, db = actors["client"], actors["db"]

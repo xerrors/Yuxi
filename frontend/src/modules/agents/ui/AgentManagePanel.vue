@@ -1,13 +1,13 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { Trash2, SquarePen, Bot, ChevronRight, Copy } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 
-import { agentApi } from '@/apis/agent_api'
 import AgentEditModal from '@/modules/agents/ui/AgentEditModal.vue'
 import { isBuiltinAgent, useAgentStore } from '@/modules/agents/model/agent'
+import { useUserStore } from '@/modules/identity'
 import AgentManageFilters from '@/modules/agents/ui/AgentManageFilters.vue'
 import AgentManageHeader from '@/modules/agents/ui/AgentManageHeader.vue'
 import AgentManageSplit from '@/modules/agents/ui/AgentManageSplit.vue'
@@ -15,7 +15,6 @@ import InfoCard from '@/shared/ui/InfoCard.vue'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
 import ExtensionCardGrid from '@/modules/extensions/ui/ExtensionCardGrid.vue'
-import { normalizeAgentBackendOption } from '@/modules/agents/model/agentConfigUtils'
 import { filterAndSortAgents } from '@/modules/agents/model/agentOrder'
 import { getShareConfigLabel } from '@/modules/agents/model/shareConfig'
 
@@ -23,12 +22,12 @@ const props = defineProps({
   focusAgent: { type: String, default: '' }
 })
 const agentStore = useAgentStore()
+const userStore = useUserStore()
 const { agents, isLoadingAgents: agentLoading } = storeToRefs(agentStore)
 const router = useRouter()
 const searchQuery = ref('')
 const visibilityFilter = ref('all')
 
-const agentBackendOptions = ref([])
 const agentPanelRef = ref(null)
 const agentEditModalRef = ref(null)
 const toolbarRef = ref(null)
@@ -73,18 +72,6 @@ const getAgentShareLabel = (agent) =>
     ? '私有'
     : getShareConfigLabel(agent?.share_config, agent?.share_config_invalid)
 
-// ============ Agent Operations ============
-const loadAgentBackends = async () => {
-  try {
-    const response = await agentApi.getAgentBackends()
-    agentBackendOptions.value = (response.backends || [])
-      .filter((backend) => backend.can_create)
-      .map(normalizeAgentBackendOption)
-  } catch (error) {
-    message.error(error.message || '加载智能体后端失败')
-  }
-}
-
 const refreshAgents = async () => {
   try {
     await agentStore.fetchAgents({ notify: false })
@@ -96,7 +83,7 @@ const refreshAgents = async () => {
 /** 创建沿用弹窗，先处理当前编辑草稿。 */
 const openCreateAgentModal = async () => {
   const editor = agentEditModalRef.value
-  if (await editor?.close()) editor.openCreate()
+  if (await editor?.close()) await editor.openCreate()
 }
 
 /** 读取下一个智能体时保留当前详情与列表。 */
@@ -127,26 +114,42 @@ const openAgentChat = (agent) => {
   router.push({ name: 'AgentComp', query: { agent_id: agent.agent_id } })
 }
 
-const deleteAgent = async (agent) => {
+// 静态确认框不随页面卸载，访问身份改变后即使还能管理同名智能体也要重新确认。
+let deleteDialog
+function cancelDelete() {
+  deleteDialog?.destroy()
+  deleteDialog = null
+}
+watch(() => userStore.accessIdentity, cancelDelete, { flush: 'sync' })
+onBeforeUnmount(cancelDelete)
+
+const deleteAgent = (agent) => {
   if (isBuiltinAgent(agent)) {
     message.warning('内置智能体不能删除')
     return
   }
-  Modal.confirm({
+  const dialog = Modal.confirm({
     title: `删除 ${agent.name}`,
     content: '删除后不可恢复，已绑定该智能体的历史对话仍保留原始绑定信息。',
     okText: '删除',
     okType: 'danger',
     cancelText: '取消',
+    afterClose() {
+      if (deleteDialog === dialog) deleteDialog = null
+    },
     async onOk() {
+      if (deleteDialog !== dialog) return
+      const current = agents.value.find((item) => item.agent_id === agent.agent_id)
+      if (!canManageAgent(current) || isBuiltinAgent(current)) return
       try {
         await agentStore.deleteAgent(agent.agent_id)
-        message.success('智能体已删除')
+        if (deleteDialog === dialog) message.success('智能体已删除')
       } catch (error) {
-        message.error(error.message || '删除智能体失败')
+        if (deleteDialog === dialog) message.error(error.message || '删除智能体失败')
       }
     }
   })
+  deleteDialog = dialog
 }
 
 watch(
@@ -157,7 +160,7 @@ watch(
 )
 
 onMounted(async () => {
-  await Promise.all([loadAgentBackends(), refreshAgents()])
+  await refreshAgents()
   if (props.focusAgent) await openAgentEditor(props.focusAgent)
 })
 </script>
@@ -290,7 +293,6 @@ onMounted(async () => {
       <template #detail>
         <AgentEditModal
           ref="agentEditModalRef"
-          :backend-options="agentBackendOptions"
           inline
           @detail-closed="restoreListFocus"
         />

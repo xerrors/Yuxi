@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { before, after } from 'node:test'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { routerKey } from 'vue-router'
 import { createPinia, setActivePinia, disposePinia } from 'pinia'
 import { message } from 'ant-design-vue'
 import { createTestServer } from '../helpers/createTestServer.js'
@@ -15,12 +16,13 @@ before(async () => {
   setActivePinia(pinia)
   server = await createTestServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom',
     plugins: [{ name: 'resource-api-boundaries', enforce: 'pre', load(id) {
+      if (id.endsWith('/src/shared/model/theme.js')) return 'export const useThemeStore = () => ({ isDark: false })'
       if (id.endsWith('/src/apis/skill_api.js')) return 'export const skillApi = new Proxy({}, { get: (_, key) => globalThis.__resourceTest.skillApi?.[key] })'
       if (id.endsWith('/src/apis/mcp_api.js')) return 'export const mcpApi = new Proxy({}, { get: (_, key) => globalThis.__resourceTest.mcpApi?.[key] })'
     } }]
   })
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-  useUserStore(pinia).userRole = 'admin'
+  useUserStore(pinia).applySession({ access_token: 'test-token', role: 'admin' })
 })
 after(async () => {
   await server?.close()
@@ -42,7 +44,7 @@ async function setupModal(file, props, dependencies) {
     modal = component.setup(props, { expose() {}, emit: (...args) => events.push(args) })
     return () => h('div')
   } })
-  app.use(pinia)
+  app.use(pinia).provide(routerKey, {})
   await renderToString(app)
   return { modal, events }
 }
@@ -147,4 +149,28 @@ test('独立 MCP 发布等待时禁止重复提交与关闭，成功才返回资
   await request
   assert.equal(modal.formLoading.value, false)
   assert.deepEqual(events, [['update:open', false], ['submitted', { slug: 'query', enabled: true }]])
+})
+
+test('停用共享技能的回执不能覆盖同名个人技能的预览和卸载目标', async () => {
+  const update = Promise.withResolvers()
+  const shared = { slug: 'guide', name: '共享指南', source_scope: 'shared', enabled: true }
+  const personal = { slug: 'guide', name: '个人指南', source_scope: 'personal' }
+  const { modal: list } = await setupModal('SkillCardList', {}, {
+    skillApi: {
+      listSkillCards: async () => ({ data: [shared, personal] }),
+      getPersonalSkillFile: async () => ({ data: { content: '个人内容' } }),
+      updateSkillEnabled: () => update.promise
+    },
+    message: { success() {} }
+  })
+  await list.fetchSkills()
+  const [sharedCard, personalCard] = list.filteredInstalledSkills.value
+  const pending = list.handleToggleSkillEnabled(sharedCard)
+  await list.openSkillPreview(personalCard)
+  update.resolve({ data: { ...shared, enabled: false } })
+  await pending
+
+  assert.equal(list.filteredInstalledSkills.value[0].enabled, false)
+  assert.equal(list.previewSkill.value.source_scope, 'personal')
+  assert.equal(list.skillPreviewMarkdown.value, '个人内容')
 })

@@ -16,9 +16,8 @@ import pytest_asyncio
 import uvicorn
 from fastapi import FastAPI
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.api.dependencies.auth import get_db, get_required_user, get_superadmin_user
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.extensions.mcp import mcp as management_router
@@ -68,130 +67,133 @@ def nested_errors(error):
 @pytest_asyncio.fixture
 async def isolated_mcp(monkeypatch):
     """每例仅创建并回收自己的 Schema、HTTP 服务与合成用户。"""
-    schema, admin, engine, _ = await create_isolated_manager("pytest_mcp_delegation")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    http_server = None
-    task = None
-    sock = None
-    try:
-        async with engine.begin() as connection:
-            for model in [Department, User, MCPServer, MCPConnection, KnowledgeBase]:
-                await connection.run_sync(model.__table__.create)
-        async with sessions() as db:
-            department = Department(name="isolated-mcp-delegation")
-            db.add(department)
-            await db.flush()
-            reader = User(
-                uid="delegation-reader", username="delegation-reader", password_hash="!disabled", role="user", department_id=department.id
-            )
-            owner = User(
-                uid="delegation-admin",
-                username="delegation-admin",
-                password_hash="!disabled",
-                role="superadmin",
-                department_id=department.id,
-            )
-            db.add_all([reader, owner])
-            await db.flush()
-            db.add(
-                KnowledgeBase(
-                    kb_id="delegation-kb",
-                    name="Synthetic isolated source",
-                    kb_type="milvus",
-                    created_by=owner.uid,
-                    share_config=read_scope(reader.uid),
-                )
-            )
-            await db.commit()
-
-        @asynccontextmanager
-        async def session_context():
-            """把真实业务读取绑定到本例独立 Schema。"""
+    async with isolated_schema("pytest_mcp_delegation") as (_, engine, manager):
+        sessions = manager.AsyncSession
+        http_server = None
+        task = None
+        sock = None
+        try:
+            async with engine.begin() as connection:
+                for model in [Department, User, MCPServer, MCPConnection, KnowledgeBase]:
+                    await connection.run_sync(model.__table__.create)
             async with sessions() as db:
-                yield db
+                department = Department(name="isolated-mcp-delegation")
+                db.add(department)
+                await db.flush()
+                reader = User(
+                    uid="delegation-reader",
+                    username="delegation-reader",
+                    password_hash="!disabled",
+                    role="user",
+                    department_id=department.id,
+                )
+                owner = User(
+                    uid="delegation-admin",
+                    username="delegation-admin",
+                    password_hash="!disabled",
+                    role="superadmin",
+                    department_id=department.id,
+                )
+                db.add_all([reader, owner])
+                await db.flush()
+                db.add(
+                    KnowledgeBase(
+                        kb_id="delegation-kb",
+                        name="Synthetic isolated source",
+                        kb_type="milvus",
+                        created_by=owner.uid,
+                        share_config=read_scope(reader.uid),
+                    )
+                )
                 await db.commit()
 
-        monkeypatch.setattr(pg_manager, "get_async_session_context", session_context)
+            @asynccontextmanager
+            async def session_context():
+                """把真实业务读取绑定到本例独立 Schema。"""
+                async with sessions() as db:
+                    yield db
+                    await db.commit()
 
-        knowledge = create_knowledge_mcp()
+            monkeypatch.setattr(pg_manager, "get_async_session_context", session_context)
 
-        @asynccontextmanager
-        async def lifespan(app):
-            """启动真实 MCP transport 生命周期。"""
-            async with knowledge.manager.run():
-                yield
+            knowledge = create_knowledge_mcp()
 
-        app = FastAPI(routes=[knowledge.route], lifespan=lifespan)
-        app.include_router(management_router, prefix="/api")
-        app.include_router(public_knowledge_router, prefix="/api")
-        app.add_exception_handler(DomainError, domain_error_handler)
-        app.dependency_overrides[get_required_user] = lambda: reader
-        requests = []
+            @asynccontextmanager
+            async def lifespan(app):
+                """启动真实 MCP transport 生命周期。"""
+                async with knowledge.manager.run():
+                    yield
 
-        @app.middleware("http")
-        async def record_outbound(request, call_next):
-            """仅记录路径，用于证明拒绝发生在实际出站之前。"""
-            payload = await request.json() if request.method == "POST" and request.url.path == "/api/mcp" else {}
-            requests.append({"path": request.url.path, "method": payload.get("method"), "params": payload.get("params", {})})
-            return await call_next(request)
+            app = FastAPI(routes=[knowledge.route], lifespan=lifespan)
+            app.include_router(management_router, prefix="/api")
+            app.include_router(public_knowledge_router, prefix="/api")
+            app.add_exception_handler(DomainError, domain_error_handler)
+            app.dependency_overrides[get_required_user] = lambda: reader
+            requests = []
 
-        async def management_db():
-            """管理 HTTP 也使用本例数据库。"""
-            async with sessions() as db:
-                yield db
+            @app.middleware("http")
+            async def record_outbound(request, call_next):
+                """仅记录路径，用于证明拒绝发生在实际出站之前。"""
+                payload = await request.json() if request.method == "POST" and request.url.path == "/api/mcp" else {}
+                requests.append({"path": request.url.path, "method": payload.get("method"), "params": payload.get("params", {})})
+                return await call_next(request)
 
-        app.dependency_overrides[get_db] = management_db
-        app.dependency_overrides[get_superadmin_user] = lambda: owner
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        base_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        url = base_url + "/api/mcp"
-        monkeypatch.setattr("yuxi.modules.knowledge.mcp.client.KNOWLEDGE_MCP_URL", url)
-        knowledge_server = service.BUILTIN_MCP_SERVERS["knowledge"]
-        monkeypatch.setitem(
-            service.BUILTIN_MCP_SERVERS, "knowledge", replace(knowledge_server, manifest={**knowledge_server.manifest, "url": url})
-        )
-        http_server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
-        task = asyncio.create_task(http_server.serve(sockets=[sock]))
-        async with asyncio.timeout(10):
-            while not http_server.started:
-                if task.done():
-                    await task
-                await asyncio.sleep(0.01)
-        async with sessions() as db:
-            row = MCPServer(
-                code_owned=True,
-                slug="knowledge",
-                name="Knowledge",
-                transport="streamable_http",
-                url=url,
-                auth_mode="delegation",
-                enabled=1,
-                created_by="system",
-                updated_by="system",
+            async def management_db():
+                """管理 HTTP 也使用本例数据库。"""
+                async with sessions() as db:
+                    yield db
+
+            app.dependency_overrides[get_db] = management_db
+            app.dependency_overrides[get_superadmin_user] = lambda: owner
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            base_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+            url = base_url + "/api/mcp"
+            monkeypatch.setattr("yuxi.modules.knowledge.mcp.client.KNOWLEDGE_MCP_URL", url)
+            knowledge_server = service.BUILTIN_MCP_SERVERS["knowledge"]
+            monkeypatch.setitem(
+                service.BUILTIN_MCP_SERVERS, "knowledge", replace(knowledge_server, manifest={**knowledge_server.manifest, "url": url})
             )
-            db.add(row)
-            await db.commit()
-        runtime = SimpleNamespace(uid=reader.uid, knowledges="all", run_id="independent-run")
-        yield SimpleNamespace(
-            app=app,
-            sessions=sessions,
-            engine=engine,
-            reader=reader,
-            owner=owner,
-            runtime=runtime,
-            row=row,
-            requests=requests,
-            base_url=base_url,
-        )
-    finally:
-        if http_server:
-            http_server.should_exit = True
-        if task:
-            await asyncio.wait_for(task, 10)
-        if sock:
-            sock.close()
-        await drop_isolated_schema(schema, admin, engine)
+            http_server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
+            task = asyncio.create_task(http_server.serve(sockets=[sock]))
+            async with asyncio.timeout(10):
+                while not http_server.started:
+                    if task.done():
+                        await task
+                    await asyncio.sleep(0.01)
+            async with sessions() as db:
+                row = MCPServer(
+                    code_owned=True,
+                    slug="knowledge",
+                    name="Knowledge",
+                    transport="streamable_http",
+                    url=url,
+                    auth_mode="delegation",
+                    enabled=1,
+                    created_by="system",
+                    updated_by="system",
+                )
+                db.add(row)
+                await db.commit()
+            runtime = SimpleNamespace(uid=reader.uid, knowledges="all", run_id="independent-run")
+            yield SimpleNamespace(
+                app=app,
+                sessions=sessions,
+                engine=engine,
+                reader=reader,
+                owner=owner,
+                runtime=runtime,
+                row=row,
+                requests=requests,
+                base_url=base_url,
+            )
+        finally:
+            if http_server:
+                http_server.should_exit = True
+            if task:
+                await asyncio.wait_for(task, 10)
+            if sock:
+                sock.close()
 
 
 async def runtime_tools(context, *, selection="all"):
@@ -373,11 +375,12 @@ async def test_mcp_document_pages_use_current_permission_and_bounded_wire_payloa
     from yuxi.infrastructure.minio import get_minio_client
     from yuxi.infrastructure.minio.client import MinIOClient
     from yuxi.modules.knowledge.mcp.auth import create_knowledge_token
-    from yuxi.modules.knowledge.models import KnowledgeFile
+    from yuxi.modules.knowledge.models import KnowledgeChunk, KnowledgeFile
 
     context = isolated_mcp
     async with context.engine.begin() as connection:
         await connection.run_sync(KnowledgeFile.__table__.create)
+        await connection.run_sync(KnowledgeChunk.__table__.create)
     lines = [f"line-{index} " + "多字节正文" * 500 for index in range(8)]
     store = get_minio_client()
     bucket = MinIOClient.KB_BUCKETS["parsed"]

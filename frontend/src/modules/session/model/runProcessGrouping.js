@@ -71,8 +71,9 @@ export const collapseRunProcess = (items, enabled = false, runTiming = null) => 
     return items
   }
 
+  // 仅有推理时保留原分组，不再套一层处理过程。
   const hasMessagesOrTools = processItems.some(
-    (item) => item.type === 'message' || (item.type === 'tool-group' && item.toolCalls.length > 0)
+    (item) => item.type === 'message' || item.entries.some((entry) => entry.type === 'tool')
   )
   if (!hasMessagesOrTools) return items
 
@@ -103,7 +104,7 @@ export const isRunGroupSettled = (runGroups, group, isProcessing = false) => {
 }
 
 /** 为没有普通消息的 Run 提供可观察状态。 */
-export const formatEmptyRunStatus = (status) => ({
+const formatEmptyRunStatus = (status) => ({
   pending: '等待运行',
   running: '正在处理',
   cancel_requested: '取消中',

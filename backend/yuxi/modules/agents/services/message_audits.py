@@ -70,14 +70,7 @@ def _serialize_run_trace(run: AgentRun) -> dict[str, Any]:
         "run_id": run.id,
         "turn_id": run.turn_id,
         "status": run.status,
-        "timing": build_agent_run_timing(
-            created_at=run.created_at,
-            started_at=run.started_at,
-            prepared_at=run.prepared_at,
-            first_output_at=run.first_output_at,
-            finished_at=run.finished_at,
-            first_model_request_at=getattr(run, "first_model_request_at", None),
-        ),
+        "timing": build_agent_run_timing(run),
     }
 
 

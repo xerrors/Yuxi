@@ -9,16 +9,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.services.agent_input_fixtures import SCOPE, create_input_schema, drop_input_schema, start_input_run
+from test.integration.services.agent_input_fixtures import SCOPE, input_schema, start_input_run
 from test.integration.support.module_audit import isolated_audit_store
 from yuxi.infrastructure.redis import create_arq_redis_pool
 from yuxi.modules.agents.models.inputs import AgentInput
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.models.turns import AgentTurn
-from yuxi.modules.identity.models import User
+from yuxi.modules.identity.models import Department, User
 from yuxi.modules.schedules import service
 from yuxi.modules.schedules.models import ScheduledAgentJob, ScheduledAgentRun
 from yuxi.modules.workspace.models import Project
@@ -35,26 +34,36 @@ async def test_scheduled_dispatch_distinguishes_domain_rejection_from_transient_
     monkeypatch.setattr(service, "utc_now", lambda: now)
     async with isolated_audit_store(monkeypatch) as (_, sessions):
         async with sessions() as db:
-            db.add(User(uid="scheduled-domain-user", username="scheduled-domain-user", password_hash="fixture", role="user"))
-            await db.flush()
-            db.add(
-                Project(
-                    id="scheduled-domain-project",
-                    uid="scheduled-domain-user",
-                    selection_status="selectable",
-                    directory_mode="managed",
-                    workdir_path="projects/test",
-                )
+            user = User(
+                uid="scheduled-domain-user",
+                username="scheduled-domain-user",
+                password_hash="fixture",
+                role="user",
+                department=Department(name="计划任务测试"),
             )
+            db.add(user)
+            await db.flush()
+            # 绑定已有会话，派发时复核原智能体是否仍可用。
+            project = Project(
+                id="scheduled-domain-project",
+                uid=user.uid,
+                selection_status="selectable",
+                directory_mode="managed",
+                workdir_path="projects/test",
+            )
+            thread = Session(thread_id="bound-thread", uid=user.uid, project=project, agent_id="missing-agent")
+            db.add(thread)
             await db.flush()
             db.add(
                 ScheduledAgentJob(
                     id="domain-job",
-                    uid="scheduled-domain-user",
+                    uid=user.uid,
+                    target="this_session",
+                    reuse_thread_id=thread.thread_id,
                     creation_request_id="domain-create-job",
                     creation_intent_hash="0" * 64,
-                    project_id="scheduled-domain-project",
-                    agent_slug="missing-agent",
+                    project_id=project.id,
+                    agent_slug=thread.agent_id,
                     name="领域错误测试",
                     prompt="hello",
                     cron_expression="* * * * *",
@@ -68,11 +77,12 @@ async def test_scheduled_dispatch_distinguishes_domain_rejection_from_transient_
                     id="domain-run",
                     job_id="domain-job",
                     input_id="uncreated-input",
-                    thread_id="uncreated-thread",
+                    target="this_session",
+                    thread_id=thread.thread_id,
                     occurrence_key="domain-occurrence",
                     scheduled_for=utc_now(),
-                    project_id="scheduled-domain-project",
-                    agent_slug="missing-agent",
+                    project_id=project.id,
+                    agent_slug=thread.agent_id,
                     session_title="领域错误测试",
                     prompt="hello",
                     tool_approval_mode="default",
@@ -128,58 +138,56 @@ async def test_arq_worker_persists_domain_rejection_without_http_prefix(monkeypa
     monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
     workdir = user_workspace_dir(SCOPE.uid) / "projects/input-project"
     workdir.mkdir(parents=True)
-    schema, admin, engine = await create_input_schema()
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    queue = f"pytest_domain_worker_{uuid.uuid4().hex}"
-    redis = await create_arq_redis_pool()
-    process = None
-    try:
-        run = await start_input_run(sessions, running=False)
-        if deleted:
-            async with sessions() as db:
-                agent_session = await db.scalar(select(Session).where(Session.thread_id == "input-thread"))
-                agent_session.status = "deleted"
-                await db.commit()
-        else:
-            workdir.rmdir()
+    async with input_schema() as (schema, _, sessions):
+        queue = f"pytest_domain_worker_{uuid.uuid4().hex}"
+        redis = await create_arq_redis_pool()
+        process = None
+        try:
+            run = await start_input_run(sessions, running=False)
+            if deleted:
+                async with sessions() as db:
+                    agent_session = await db.scalar(select(Session).where(Session.thread_id == "input-thread"))
+                    agent_session.status = "deleted"
+                    await db.commit()
+            else:
+                workdir.rmdir()
 
-        job = await redis.enqueue_job("process_agent_run", run.id, _queue_name=queue, _job_id=f"{queue}:run")
-        assert job is not None
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            _WORKER_SCRIPT,
-            env={**os.environ, "YUXI_TEST_SCHEMA": schema, "YUXI_TEST_QUEUE": queue},
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
-        assert process.returncode == 0, output.decode()
+            job = await redis.enqueue_job("process_agent_run", run.id, _queue_name=queue, _job_id=f"{queue}:run")
+            assert job is not None
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                _WORKER_SCRIPT,
+                env={**os.environ, "YUXI_TEST_SCHEMA": schema, "YUXI_TEST_QUEUE": queue},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+            assert process.returncode == 0, output.decode()
 
-        async with sessions() as observer:
-            persisted = await observer.get(AgentRun, run.id)
-            turn = await observer.get(AgentTurn, run.turn_id)
-            original_input = await observer.get(AgentInput, "input-0")
-            assert persisted.status == "failed"
-            assert persisted.error_type == "invalid_runtime_scope"
-            assert persisted.error_message == message
-            assert persisted.finished_at is not None
-            assert turn.status == "failed"
-            assert turn.current_run_id == persisted.id
-            assert turn.result_run_id is None
-            assert persisted.output_message_id is None
-            assert original_input.status == "consumed"
-            assert original_input.consumed_run_id == persisted.id
-        assert workdir.exists() is deleted
-    finally:
-        if process is not None and process.returncode is None:
-            process.kill()
-            await process.wait()
-        keys = [key async for key in redis.scan_iter(match=f"*{queue}*")]
-        if keys:
-            await redis.delete(*keys)
-        await redis.aclose()
-        await drop_input_schema(schema, admin, engine)
+            async with sessions() as observer:
+                persisted = await observer.get(AgentRun, run.id)
+                turn = await observer.get(AgentTurn, run.turn_id)
+                original_input = await observer.get(AgentInput, "input-0")
+                assert persisted.status == "failed"
+                assert persisted.error_type == "invalid_runtime_scope"
+                assert persisted.error_message == message
+                assert persisted.finished_at is not None
+                assert turn.status == "failed"
+                assert turn.current_run_id == persisted.id
+                assert turn.result_run_id is None
+                assert persisted.output_message_id is None
+                assert original_input.status == "consumed"
+                assert original_input.consumed_run_id == persisted.id
+            assert workdir.exists() is deleted
+        finally:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            keys = [key async for key in redis.scan_iter(match=f"*{queue}*")]
+            if keys:
+                await redis.delete(*keys)
+            await redis.aclose()
 
 
 _WORKER_SCRIPT = """

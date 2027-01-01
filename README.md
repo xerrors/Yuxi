@@ -42,7 +42,7 @@ cd Yuxi
 docker compose --profile container up --build -d
 ```
 
-以上命令对应稳定版标签。使用当前开发源码时，在 `.env` 中选择 `SANDBOX_BACKEND`，执行 `docker compose up -d` 即可。
+以上命令对应稳定版标签。当前开发源码的初始化脚本需要宿主机安装 Python 3.9 或更新版本。脚本创建 `.env`，已有文件只做校验。按[快速开始](docs/intro/quick-start.md)选择 `SANDBOX_BACKEND`，执行 `docker compose up -d`。
 
 Windows PowerShell 用户将 `./scripts/init.sh` 换成 `.\scripts\init.ps1`。
 

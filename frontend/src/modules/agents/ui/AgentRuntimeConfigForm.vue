@@ -731,17 +731,6 @@ defineExpose({ closeSelectionModal })
     padding: 10px 12px 8px;
     min-width: 360px;
 
-    .agent-info {
-      .agent-basic-info {
-        .agent-description {
-          margin: 0 0 12px 0;
-          font-size: 14px;
-          color: var(--gray-700);
-          line-height: 1.5;
-        }
-      }
-    }
-
     .config-form-content {
       margin-bottom: 20px;
 

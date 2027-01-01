@@ -103,10 +103,12 @@ class ContainerPermissionTests(unittest.TestCase):
     ):
         """真实 Compose 准备根目录，保留历史文件，写入受阻时失败。"""
         with tempfile.TemporaryDirectory(prefix="yuxi-storage-permissions-") as directory:
-            state = Path(directory) / "state"
+            # macOS 的 /var 是符号链接。Compose 和 docker run 需要挂载同一个实际目录。
+            root = Path(directory).resolve()
+            state = root / "state"
             state.mkdir()
             project = "yuxi-permissions-" + uuid.uuid4().hex[:10]
-            env = Path(directory) / "fixture.env"
+            env = root / "fixture.env"
             values = {
                 "COMPOSE_PROJECT_NAME": project,
                 "YUXI_STATE_DIR": str(state),
@@ -136,7 +138,7 @@ class ContainerPermissionTests(unittest.TestCase):
                 os.environ,
                 {
                     "COMPOSE_PROJECT_NAME": project + "-wrong",
-                    "YUXI_STATE_DIR": str(Path(directory) / "unrelated-state"),
+                    "YUXI_STATE_DIR": str(root / "unrelated-state"),
                     "YUXI_ENV_FILE": str(env),
                 },
             )
@@ -177,7 +179,7 @@ class ContainerPermissionTests(unittest.TestCase):
                     inspected.stdout.splitlines(),
                     ["1000:1000 700"] * 3 + ["999:999 755"] * 2 + ["1234:1235 711", "1234:1235 600", "sentinel"],
                 )
-                readonly = Path(directory) / "readonly.json"
+                readonly = root / "readonly.json"
                 readonly.write_text(
                     json.dumps(
                         {

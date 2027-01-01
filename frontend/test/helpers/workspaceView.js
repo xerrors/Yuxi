@@ -8,8 +8,12 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
     [name, Object.getOwnPropertyDescriptor(globalThis, name)]
   ))
   let server, app, mounted = false
-  t.after(async () => {
+  const unmount = () => {
     if (mounted) app.unmount()
+    mounted = false
+  }
+  t.after(async () => {
+    unmount()
     try {
       await server?.close()
     } finally {
@@ -23,26 +27,35 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
   const replacements = []
   const boundary = {
     route,
+    user: reactive({ isLoggedIn: true, sessionRevision: 1, accessIdentity: { role: 'admin', departmentId: 1 } }),
     router: { replace: async (location) => { replacements.push(location); route.query = location.query } },
     getWorkspaceTree: async () => ({ entries: [{ path, name: 'MEMORY.md', is_dir: false }] }),
+    uploadWorkspaceFiles: async () => ({}),
+    deleteWorkspacePath: async () => ({}),
     getAccessibleKnowledgeBases: async () => ({ knowledge_bases: [] }),
+    getWorkspaceKnowledgeTree: async () => ({ entries: [] }),
+    getWorkspaceKnowledgeFileContent: async () => ({}),
     getWorkspaceFileContent: async () => ({}),
     openWorkspaceFile: async () => ({}),
+    saveWorkspaceFileContent: async () => ({}),
     previewThreadArtifact: async () => ({}),
     normalizePreviewResponse: async () => ({ path, content: '# MEMORY', previewType: 'text' })
   }
   globalThis.__workspaceViewBoundary = boundary
   const exports = {
     router: 'export const useRoute = () => globalThis.__workspaceViewBoundary.route; export const useRouter = () => globalThis.__workspaceViewBoundary.router',
-    user: 'export const useUserStore = () => ({})',
+    user: 'export const useUserStore = () => globalThis.__workspaceViewBoundary.user',
     workspace: `export const getWorkspaceTree = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceTree(...args);
       export const openWorkspaceFile = (...args) => globalThis.__workspaceViewBoundary.openWorkspaceFile(...args);
       export const getWorkspaceFileContent = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceFileContent(...args);
-      export const createWorkspaceDirectory = () => {}; export const deleteWorkspacePath = () => {};
+      export const createWorkspaceDirectory = () => {};
+      export const deleteWorkspacePath = (...args) => globalThis.__workspaceViewBoundary.deleteWorkspacePath(...args);
       export const downloadWorkspaceFile = () => {}; export const downloadWorkspaceKnowledgeFile = () => {};
-      export const getWorkspaceKnowledgeFileContent = () => {}; export const getWorkspaceKnowledgeTree = () => {};
-      export const saveWorkspaceFileContent = () => {}; export const searchWorkspaceFiles = () => {};
-      export const uploadWorkspaceFiles = () => {}`,
+      export const getWorkspaceKnowledgeFileContent = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceKnowledgeFileContent(...args);
+      export const getWorkspaceKnowledgeTree = (...args) => globalThis.__workspaceViewBoundary.getWorkspaceKnowledgeTree(...args);
+      export const saveWorkspaceFileContent = (...args) => globalThis.__workspaceViewBoundary.saveWorkspaceFileContent(...args);
+      export const searchWorkspaceFiles = () => {};
+      export const uploadWorkspaceFiles = (...args) => globalThis.__workspaceViewBoundary.uploadWorkspaceFiles(...args)`,
     preview: 'export const normalizePreviewResponse = (...args) => globalThis.__workspaceViewBoundary.normalizePreviewResponse(...args)'
   }
   server = await createTestServer({
@@ -87,5 +100,5 @@ export async function mountWorkspaceView(t, { path = '/agents/MEMORY.md' } = {})
   app.mount({})
   mounted = true
   const state = toRaw(app._instance.setupState)
-  return { state, route, replacements, instance: app._instance, component, boundary }
+  return { state, route, replacements, instance: app._instance, component, boundary, unmount }
 }

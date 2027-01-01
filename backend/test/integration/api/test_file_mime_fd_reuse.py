@@ -5,8 +5,8 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import update
-from test.live_api_cleanup import make_test_session_title
 
+from test.live_api_cleanup import make_test_session_title
 from yuxi.infrastructure.minio import ObjectSizeLimitError, get_minio_client
 from yuxi.modules.knowledge.models import KnowledgeFile
 from yuxi.shared.files import MAX_FILE_PREVIEW_BYTES
@@ -98,7 +98,8 @@ async def test_knowledge_original_download_preserves_mime_and_source_bytes(test_
         assert added.status_code == 200, added.text
         payload = added.json()
         assert payload["status"] == "success", payload
-        file_id = payload["items"][0]["file_id"]
+        meta = payload["items"][0]["file_meta"]
+        file_id = meta["file_id"]
         downloaded = await test_client.get(
             "/api/workspace/knowledge/download", params={"kb_id": kb_id, "file_id": file_id}, headers=admin_headers
         )
@@ -108,8 +109,11 @@ async def test_knowledge_original_download_preserves_mime_and_source_bytes(test_
         assert await storage.adownload_file(bucket, name) == content
     finally:
         if file_id:
-            removed = await test_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}/documents/{file_id}", headers=admin_headers)
-            assert removed.status_code in {200, 404}, removed.text
+            target = {key: meta[key] for key in ("file_id", "filename", "parent_id", "is_folder")}
+            removed = await test_client.request(
+                "DELETE", f"/api/knowledge/knowledge-bases/{kb_id}/documents/batch", json={"targets": [target]}, headers=admin_headers
+            )
+            assert removed.status_code == 200, removed.text
         await storage.adelete_file(bucket, name)
 
 
@@ -154,7 +158,8 @@ async def test_knowledge_preview_rejects_large_object_despite_understated_metada
         assert added.status_code == 200, added.text
         added_payload = added.json()
         assert added_payload["status"] == "success", added_payload
-        file_id = added_payload["items"][0]["file_id"]
+        meta = added_payload["items"][0]["file_meta"]
+        file_id = meta["file_id"]
 
         # 正常导入会读取实际大小，在数据库中构造旧版记录的低估值。
         async with postgres_sessions() as session:
@@ -179,6 +184,9 @@ async def test_knowledge_preview_rejects_large_object_despite_understated_metada
         assert await storage.adownload_file(bucket, object_name) == content
     finally:
         if file_id:
-            removed = await test_client.delete(f"/api/knowledge/knowledge-bases/{kb_id}/documents/{file_id}", headers=admin_headers)
-            assert removed.status_code in {200, 404}, removed.text
+            target = {key: meta[key] for key in ("file_id", "filename", "parent_id", "is_folder")}
+            removed = await test_client.request(
+                "DELETE", f"/api/knowledge/knowledge-bases/{kb_id}/documents/batch", json={"targets": [target]}, headers=admin_headers
+            )
+            assert removed.status_code == 200, removed.text
         await storage.adelete_file(bucket, object_name)

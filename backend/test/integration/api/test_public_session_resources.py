@@ -5,7 +5,7 @@ import uuid
 import pytest
 from sqlalchemy import select
 
-from test.integration.api.helpers import delete_created_threads
+from test.integration.api.helpers import delete_created_threads, pause_after_queueing
 from test.live_api_cleanup import make_test_session_title
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.sessions import Session
@@ -149,8 +149,8 @@ async def test_session_resource_operations_preserve_identity_and_activity(test_c
         await delete_created_threads(*session_ids)
 
 
-async def test_merged_steer_receipts_advance_session_activity(test_client, standard_user):
-    """同一 pending Input 的第二次接收仍推进活动时间，列表与详情一致。"""
+async def test_merged_steer_receipts_advance_session_activity(test_client, standard_user, postgres_sessions):
+    """两条排队消息各有回执，列表和详情都采用后一次接收时间。"""
     import os
     from datetime import UTC, datetime, timedelta
 
@@ -166,24 +166,24 @@ async def test_merged_steer_receipts_advance_session_activity(test_client, stand
     session_id = created.json()["id"]
     conn = await asyncpg.connect(os.environ["POSTGRES_URL"].replace("+asyncpg", ""))
     try:
-        await conn.execute("UPDATE sessions SET queue_paused=true WHERE thread_id=$1", session_id)
         receipts = []
-        for text in ("first steer", "second steer"):
-            response = await test_client.post(
-                f"/api/v1/agents/sessions/{session_id}/events",
-                json={
-                    "events": [
-                        {
-                            "type": "agent.session.input.message",
-                            "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}],
-                            "yuxi": {"mode": "steer"},
-                        }
-                    ]
-                },
-                headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
-            )
-            assert response.status_code == 202, response.text
-            receipts.append(response.json())
+        async with pause_after_queueing(postgres_sessions, session_id):
+            for text in ("first steer", "second steer"):
+                response = await test_client.post(
+                    f"/api/v1/agents/sessions/{session_id}/events",
+                    json={
+                        "events": [
+                            {
+                                "type": "agent.session.input.message",
+                                "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}],
+                                "yuxi": {"mode": "steer"},
+                            }
+                        ]
+                    },
+                    headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+                )
+                assert response.status_code == 202, response.text
+                receipts.append(response.json())
         assert receipts[0]["input_id"] != receipts[1]["input_id"]
         assert receipts[0]["event_id"] != receipts[1]["event_id"]
         first_at = datetime.now(UTC) + timedelta(seconds=10)

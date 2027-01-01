@@ -5,18 +5,16 @@ const IDLE_QUEUE_SNAPSHOT = Object.freeze({
   queue_paused: false
 })
 
-export function useAgentThreadState({
-  chatState,
-  onBeforeResetThread = null,
-  onBeforeCleanupThread = null
-}) {
-  const resetThreadUiState = (threadState) => {
-    if (!threadState) return
-    threadState.pendingInputId = null
-    threadState.activeReasoning = null
-    threadState.hiddenReasoningParts.clear()
-  }
+/** 同一会话的所有排队输入共用一个轮询和取消信号。 */
+export function stopInputQueueMonitor(threadState) {
+  const monitor = threadState?.inputQueueMonitor
+  if (!monitor) return
+  clearTimeout(monitor.timer)
+  monitor.controller?.abort()
+  threadState.inputQueueMonitor = null
+}
 
+export function useAgentThreadState({ chatState, flushThread }) {
   const getThreadState = (threadId) => {
     if (!threadId) return null
     if (!chatState.threadStates[threadId]) {
@@ -62,11 +60,10 @@ export function useAgentThreadState({
     return chatState.threadStates[threadId]
   }
 
-  const abortAllInputMonitors = (threadState) => {
-    if (!threadState) return
-    clearTimeout(threadState.inputQueueMonitor?.timer)
-    threadState.inputQueueMonitor?.controller?.abort()
-    threadState.inputQueueMonitor = null
+  const stopRunObservation = (threadId, threadState) => {
+    flushThread?.(threadId)
+    threadState.runStreamAbortController?.abort()
+    clearTimeout(threadState.runReconnectTimer)
   }
 
   const cleanupThreadState = (threadId) => {
@@ -74,15 +71,8 @@ export function useAgentThreadState({
     const threadState = chatState.threadStates[threadId]
     if (!threadState) return
 
-    if (typeof onBeforeCleanupThread === 'function') {
-      onBeforeCleanupThread(threadId)
-    }
-
-    if (threadState.runStreamAbortController) {
-      threadState.runStreamAbortController.abort()
-    }
-    clearTimeout(threadState.runReconnectTimer)
-    abortAllInputMonitors(threadState)
+    stopRunObservation(threadId, threadState)
+    stopInputQueueMonitor(threadState)
     delete chatState.threadStates[threadId]
   }
 
@@ -90,22 +80,15 @@ export function useAgentThreadState({
     const threadState = getThreadState(threadId)
     if (!threadState) return
 
-    if (typeof onBeforeResetThread === 'function') {
-      onBeforeResetThread(threadId)
-    }
-
-    if (threadState.runStreamAbortController) {
-      threadState.runStreamAbortController.abort()
-      threadState.runStreamAbortController = null
-    }
-    clearTimeout(threadState.runReconnectTimer)
+    stopRunObservation(threadId, threadState)
+    threadState.runStreamAbortController = null
     threadState.runReconnectTimer = null
-    if (!preserveInputMonitors) {
-      abortAllInputMonitors(threadState)
-    }
+    if (!preserveInputMonitors) stopInputQueueMonitor(threadState)
 
     threadState.optimisticInputs = {}
-    resetThreadUiState(threadState)
+    threadState.pendingInputId = null
+    threadState.activeReasoning = null
+    threadState.hiddenReasoningParts.clear()
   }
 
   return {

@@ -1,6 +1,6 @@
 <template>
-  <div class="agent-composer" :class="{ 'has-extra': showExtra && $slots.extra }">
-    <div v-if="showExtra && $slots.extra" class="composer-extra-region" aria-label="对话上下文">
+  <div class="agent-composer" :class="{ 'has-extra': $slots.extra }">
+    <div v-if="$slots.extra" class="composer-extra-region" aria-label="对话上下文">
       <slot name="extra"></slot>
     </div>
 
@@ -9,7 +9,7 @@
     <MessageInputComponent
       ref="inputRef"
       :model-value="modelValue"
-      @update:modelValue="updateValue"
+      @update:modelValue="emit('update:modelValue', $event)"
       :is-loading="isLoading"
       :disabled="disabled"
       :send-button-disabled="sendButtonDisabled"
@@ -18,7 +18,7 @@
       :mention="mention"
       :thread-id="threadId"
       enable-uploads
-      @upload-attachment="handleAttachmentUpload"
+      @upload-attachment="emit('upload-attachment', $event ?? [])"
       @add-images="openImagePicker"
       @send="handleSend"
       @keydown="handleKeyDown"
@@ -68,7 +68,7 @@
                 class="attachment-remove-btn"
                 type="button"
                 :aria-label="`移除附件 ${attachment.name}`"
-                @click.stop="handleAttachmentRemoved(attachment)"
+                @click.stop="emit('remove-attachment', attachment.raw)"
               >
                 <X :size="14" />
               </button>
@@ -117,7 +117,6 @@ const props = defineProps({
   sendLabel: { type: String, default: '' },
   mention: { type: Object, default: () => null },
   threadId: { type: String, default: '' },
-  showExtra: { type: Boolean, default: false },
   attachments: {
     type: Array,
     default: () => []
@@ -127,7 +126,6 @@ const props = defineProps({
 const emit = defineEmits([
   'update:modelValue',
   'send',
-  'keydown',
   'upload-attachment',
   'remove-attachment'
 ])
@@ -140,13 +138,6 @@ const nextLocalId = () => `image-${(localIdSeed += 1)}`
 const placeholder = '问点什么？使用 @ 可以引用设备、对话、文件等。'
 
 const previewAttachments = computed(() => normalizeAttachmentPreviews(props.attachments))
-const updateValue = (val) => {
-  emit('update:modelValue', val)
-}
-
-const handleAttachmentUpload = (files = []) => {
-  emit('upload-attachment', files)
-}
 
 /** 并行上传一批图片文件，成功的逐张进列表。 */
 const uploadImageFiles = async (files = []) => {
@@ -178,12 +169,6 @@ const uploadImageFiles = async (files = []) => {
   )
 }
 
-/** 菜单选图：关掉选项面板后与粘贴/拖拽同路。 */
-const handleImageFilesSelected = (files = []) => {
-  inputRef.value?.closeOptions()
-  uploadImageFiles(files)
-}
-
 /** 粘贴：载荷是剪贴板里的全部图片（原先只取第一张）。 */
 const handlePastedImages = async (files = []) => {
   if (props.disabled) return
@@ -198,7 +183,7 @@ const handleDroppedFiles = (files = []) => {
     uploadImageFiles(images)
   }
   if (others.length) {
-    handleAttachmentUpload(others)
+    emit('upload-attachment', others)
   }
 }
 
@@ -214,7 +199,8 @@ const openImagePicker = () => {
 const handleImagePickerChange = (event) => {
   const files = Array.from(event.target.files || [])
   event.target.value = ''
-  handleImageFilesSelected(files)
+  inputRef.value?.closeOptions()
+  uploadImageFiles(files)
 }
 
 const handleImageRemoved = (index) => {
@@ -225,10 +211,6 @@ const handleImageRemoved = (index) => {
 // 避免旧图片被悄悄丢弃；用户可重新选择新图片。
 const restoreImages = (images = []) => {
   currentImages.value = images.map((image) => ({ ...image, localId: nextLocalId() }))
-}
-
-const handleAttachmentRemoved = (attachment) => {
-  emit('remove-attachment', attachment.raw)
 }
 
 const handleSend = (mode) => {
@@ -265,8 +247,6 @@ const handleKeyDown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     handleSend()
-  } else {
-    emit('keydown', e)
   }
 }
 

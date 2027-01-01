@@ -65,11 +65,11 @@
       <div class="config-dropdown-divider"></div>
 
       <div class="config-dropdown-actions">
-        <button type="button" class="config-dropdown-item action-item" @click="openAgentManagement">
+        <button type="button" class="config-dropdown-item action-item" @click="openAgentManagement('edit')">
           <Settings2 :size="15" class="config-dropdown-item-icon" />
           <span class="config-dropdown-item-label">编辑智能体</span>
         </button>
-        <button type="button" class="config-dropdown-item action-item" @click="openCreateAgent">
+        <button type="button" class="config-dropdown-item action-item" @click="openAgentManagement('create')">
           <Plus :size="15" class="config-dropdown-item-icon" />
           <span class="config-dropdown-item-label">新建智能体</span>
         </button>
@@ -80,22 +80,20 @@
     :is="AgentEditModal"
     v-if="AgentEditModal"
     ref="agentEditModalRef"
-    :backend-options="agentBackendOptions"
     @created="handleAgentCreated"
   />
 </template>
 
 <script setup>
-import { computed, nextTick, ref, shallowRef } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { Settings2, Check, Plus } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
-import { agentApi } from '@/apis/agent_api'
+import { useUserStore } from '@/modules/identity'
 import ActionDropdown from '@/shared/ui/ActionDropdown.vue'
 import ActionTrigger from '@/shared/ui/ActionTrigger.vue'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { isBuiltinAgent, useAgentStore } from '@/modules/agents/model/agent'
-import { normalizeAgentBackendOption } from '@/modules/agents/model/agentConfigUtils'
 
 const AgentEditModal = shallowRef(null)
 const props = defineProps({
@@ -105,6 +103,7 @@ const props = defineProps({
   startNewSession: { type: Function, required: true }
 })
 const agentStore = useAgentStore()
+const userStore = useUserStore()
 const { agents, selectedAgentId: defaultAgentId, isLoadingConfig } = storeToRefs(agentStore)
 const selectedAgentId = computed(() => props.agentId || defaultAgentId.value)
 const agentEditModalRef = ref(null)
@@ -138,24 +137,20 @@ const filteredAgentOptions = computed(() => {
 })
 
 const agentDropdownOpen = ref(false)
-const agentBackendOptions = ref([])
-const agentBackendsLoaded = ref(false)
+let pendingOpen = null
 
-/** 编辑弹窗与后端选项只在用户打开时加载。 */
-const loadAgentBackends = async () => {
-  if (agentBackendsLoaded.value) return
-  const [response, { default: Editor }] = await Promise.all([
-    agentApi.getAgentBackends(),
-    import('./AgentEditModal.vue')
-  ])
-  agentBackendOptions.value = (response.backends || []).filter((backend) => backend.can_create).map(normalizeAgentBackendOption)
-  AgentEditModal.value = Editor
-  agentBackendsLoaded.value = true
-  await nextTick()
+/** 组件下载和详情读取都可能跨过一次切换，只取消尚未打开的操作。 */
+function cancelOpening() {
+  if (!pendingOpen) return
+  pendingOpen = null
+  void agentEditModalRef.value?.close()
 }
+watch([selectedAgentId, () => userStore.accessIdentity], cancelOpening, { flush: 'sync' })
+onDeactivated(cancelOpening)
+onBeforeUnmount(cancelOpening)
 
 const handleAgentSwitch = async (agentId, hasActiveThread, isCreatingThread) => {
-  if (!agentId || agentId === selectedAgentId.value) return
+  if (!agentId || (agentId === selectedAgentId.value && !isLoadingConfig.value)) return
   if (isCreatingThread) {
     message.info('正在创建新对话，请稍候')
     return
@@ -165,8 +160,9 @@ const handleAgentSwitch = async (agentId, hasActiveThread, isCreatingThread) => 
     return
   }
   try {
+    cancelOpening()
     await agentStore.selectAgent(agentId)
-    agentDropdownOpen.value = false
+    if (defaultAgentId.value === agentId) agentDropdownOpen.value = false
   } catch (error) {
     console.error('切换智能体出错:', error)
     message.error('切换智能体失败')
@@ -180,27 +176,32 @@ const handleAgentCreated = async (agent) => {
   await props.startNewSession()
 }
 
-const openCreateAgent = async () => {
+const openAgentManagement = async (mode) => {
   agentDropdownOpen.value = false
-  try {
-    await loadAgentBackends()
-    agentEditModalRef.value?.openCreate()
-  } catch (error) {
-    message.error(error.message || '打开新建智能体弹窗失败')
-  }
-}
-
-const openAgentManagement = async () => {
-  agentDropdownOpen.value = false
-  if (!selectedAgentId.value) {
+  const agentId = selectedAgentId.value
+  if (mode === 'edit' && !agentId) {
     message.warning('请先选择智能体')
     return
   }
+  const request = {}
+  pendingOpen = request
   try {
-    await loadAgentBackends()
-    await agentEditModalRef.value?.openEdit(selectedAgentId.value)
+    if (!AgentEditModal.value) {
+      const { default: Editor } = await import('./AgentEditModal.vue')
+      if (pendingOpen !== request) return
+      AgentEditModal.value = Editor
+      await nextTick()
+    }
+    if (pendingOpen !== request) return
+    const editor = agentEditModalRef.value
+    if (mode === 'create') await editor?.openCreate()
+    else await editor?.openEdit(agentId)
   } catch (error) {
-    message.error(error.message || '打开智能体配置失败')
+    if (pendingOpen === request) {
+      message.error(error.message || (mode === 'create' ? '打开新建智能体弹窗失败' : '打开智能体配置失败'))
+    }
+  } finally {
+    if (pendingOpen === request) pendingOpen = null
   }
 }
 </script>

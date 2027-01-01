@@ -1,11 +1,12 @@
 """Turn 引用所需的最终回答和检索消息查询。"""
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.messages import TOOL_AUDIT_MESSAGE_TYPE, Message
 from yuxi.modules.agents.models.runs import AgentRun
 from yuxi.modules.agents.models.turns import AgentTurn
+from yuxi.shared.errors import ResourceNotFoundError
 
 
 class TurnReferenceRepository:
@@ -15,24 +16,30 @@ class TurnReferenceRepository:
         """绑定用例事务。"""
         self.db = db
 
-    async def get_result(self, *, turn_id: str, thread_id: str, uid: str, app_id: str | None):
-        """仅返回 completed Turn 明确绑定的顶层最终回答。"""
+    async def get_result(self, *, turn_id: str, thread_id: str, uid: str, app_id: str | None) -> Message | None:
+        """作用域内缺少 Turn 时拒绝读取。已有 Turn 没有最终回答时返回空。"""
         result = await self.db.execute(
-            select(Message, AgentRun)
-            .join(AgentRun, AgentRun.output_message_id == Message.id)
-            .join(AgentTurn, AgentTurn.result_run_id == AgentRun.id)
+            select(AgentTurn.id, Message)
+            .select_from(AgentTurn)
+            .outerjoin(
+                AgentRun,
+                and_(AgentTurn.status == "completed", AgentTurn.result_run_id == AgentRun.id, AgentRun.turn_id == AgentTurn.id),
+            )
+            .outerjoin(
+                Message,
+                and_(AgentRun.output_message_id == Message.id, Message.turn_id == AgentTurn.id, Message.run_id == AgentRun.id),
+            )
             .where(
                 AgentTurn.id == turn_id,
                 AgentTurn.thread_id == thread_id,
                 AgentTurn.uid == uid,
                 AgentTurn.app_id == app_id,
-                AgentTurn.status == "completed",
-                AgentRun.turn_id == AgentTurn.id,
-                Message.turn_id == AgentTurn.id,
-                Message.run_id == AgentRun.id,
             )
         )
-        return result.one_or_none()
+        row = result.one_or_none()
+        if row is None:
+            raise ResourceNotFoundError("Turn 不存在")
+        return row[1]
 
     async def try_lock(self, turn_id: str) -> bool:
         """用事务级锁拒绝同轮重复模型调用，连接关闭时自动释放。"""

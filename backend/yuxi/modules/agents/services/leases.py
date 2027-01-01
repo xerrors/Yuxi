@@ -7,6 +7,7 @@ from datetime import datetime
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
+from yuxi.modules.agents.repositories.dispatch import AgentRunDispatchRepository
 from yuxi.modules.agents.repositories.runs import TERMINAL_RUN_STATUSES, AgentRunRepository
 from yuxi.modules.agents.services.event_writer import publish_run_settlement
 from yuxi.modules.agents.services.run_lifecycle import (
@@ -25,13 +26,16 @@ WORKER_ID = f"worker-{uuid.uuid4().hex}"
 
 
 async def mark_run_running(run_id: str, worker_id: str) -> bool:
+    """尝试领取 Run。收到通知却仍需排队时，清除投递记录，让调度器下轮再发。"""
     async with pg_manager.get_async_session_context() as db:
         repo = AgentRunRepository(db)
-        _, acquired = await repo.mark_running(
+        run, acquired = await repo.mark_running(
             run_id,
             worker_id=worker_id,
             lease_seconds=RUN_LEASE_SECONDS,
         )
+        if not acquired and run is not None and run.status == "pending":
+            await AgentRunDispatchRepository(db).clear_for_redispatch(run_id)
         return acquired
 
 

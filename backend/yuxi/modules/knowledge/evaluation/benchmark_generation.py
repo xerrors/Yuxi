@@ -378,13 +378,18 @@ async def select_graph_enhanced_chunks(
     无实体种子或扩展无进展时返回 None，本次尝试按失败计入预算重试。
     """
     if context_count <= 1:
-        return [anchor_chunk]
+        from yuxi.modules.knowledge.repositories.graphs import has_published_graph
 
-    from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
+        # 单分块不调用 PPR，仍须复核作业排队期间图谱是否失效。
+        if not await has_published_graph(kb_id):
+            raise ValueError("图谱已暂停，请重建全库图谱")
+        return [anchor_chunk]
 
     anchor_entity_ids = _chunk_entity_ids(anchor_chunk)
     if not anchor_entity_ids:
         return None
+
+    from yuxi.modules.knowledge.graphs.service import KnowledgeGraphService
 
     graph_service = KnowledgeGraphService()
     selected = [anchor_chunk]

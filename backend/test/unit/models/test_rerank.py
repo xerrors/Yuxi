@@ -41,13 +41,14 @@ async def test_complete_response_preserves_document_order_and_numeric_strings(re
         ],
     )
 
-    scores = await reranker._batch_rerank("query", ["A", "B", "C"], max_length=128)
+    scores = await reranker.acompute_score(["query", ["A", "B", "C"]], max_length=128, normalize=False)
 
     assert scores == [-2.0, 0.4, 0.9]
     payload = reranker.session.post.call_args.kwargs["json"]
     if isinstance(reranker, DashscopeReranker):
         assert payload["input"]["documents"] == ["A", "B", "C"]
         assert payload["parameters"]["top_n"] == 3
+        assert "max_chunks_per_doc" not in payload["parameters"]
     else:
         assert payload["documents"] == ["A", "B", "C"]
         assert "max_chunks_per_doc" not in payload
@@ -67,7 +68,7 @@ async def test_incomplete_or_duplicate_response_is_rejected(reranker, results):
     _respond_with(reranker, results)
 
     with pytest.raises(ValueError, match="Rerank response"):
-        await reranker._batch_rerank("query", ["A", "B"], max_length=128)
+        await reranker._batch_rerank("query", ["A", "B"])
 
 
 @pytest.mark.parametrize("index", [-1, 2, True, False, "0", 0.0, None])
@@ -75,7 +76,7 @@ async def test_invalid_index_is_rejected(reranker, index):
     _respond_with(reranker, [{"index": index, "relevance_score": 0.9}])
 
     with pytest.raises(ValueError, match="Rerank response"):
-        await reranker._batch_rerank("query", ["A"], max_length=128)
+        await reranker._batch_rerank("query", ["A"])
 
 
 @pytest.mark.parametrize("entry", [None, "not-an-object", {}, {"relevance_score": 0.9}, {"index": 0}])
@@ -83,7 +84,7 @@ async def test_invalid_entry_or_missing_field_is_rejected(reranker, entry):
     _respond_with(reranker, [entry])
 
     with pytest.raises(ValueError, match="Rerank response"):
-        await reranker._batch_rerank("query", ["A"], max_length=128)
+        await reranker._batch_rerank("query", ["A"])
 
 
 @pytest.mark.parametrize("score", [None, True, False, "invalid", float("nan"), float("inf"), -float("inf"), "NaN", "inf"])
@@ -91,7 +92,7 @@ async def test_invalid_score_is_rejected(reranker, score):
     _respond_with(reranker, [{"index": 0, "relevance_score": score}])
 
     with pytest.raises(ValueError, match="Rerank response"):
-        await reranker._batch_rerank("query", ["A"], max_length=128)
+        await reranker._batch_rerank("query", ["A"])
 
 
 @pytest.mark.parametrize("normalize", [False, True])
@@ -151,6 +152,6 @@ async def test_default_request_does_not_send_length_as_chunk_limit(reranker):
 
 
 async def test_empty_input_does_not_request_provider(reranker):
-    assert await reranker._batch_rerank("query", [], max_length=128) == []
+    assert await reranker._batch_rerank("query", []) == []
     assert await reranker.acompute_score(["query", []]) == []
     reranker.session.post.assert_not_called()

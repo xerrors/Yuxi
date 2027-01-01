@@ -37,7 +37,7 @@ async def get_graphs(current_user: User = Depends(get_admin_user)):
                 }
             )
         return {"success": True, "data": graphs}
-    except HTTPException:
+    except (HTTPException, DomainError):
         raise
     except Exception as e:
         logger.exception(f"Failed to list graphs: {e}")
@@ -83,7 +83,7 @@ async def get_graph_labels(
         service = await _get_graph_service(kb_id)
         labels = await service.get_labels()
         return {"success": True, "data": {"labels": labels}}
-    except HTTPException:
+    except (HTTPException, DomainError):
         raise
     except Exception as e:
         logger.error(f"Failed to get labels: {e}")
@@ -100,7 +100,7 @@ async def get_graph_stats(
         service = await _get_graph_service(kb_id)
         stats_data = await service.get_stats()
         return {"success": True, "data": stats_data}
-    except HTTPException:
+    except (HTTPException, DomainError):
         raise
     except Exception as e:
         logger.error(f"Failed to get stats: {e}")

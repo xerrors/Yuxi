@@ -24,10 +24,6 @@ class DirectoryRepository:
             raise ResourceNotFoundError("知识库不存在")
         return kb
 
-    async def lock_import(self, session: AsyncSession, operator_id: str, identity: str) -> None:
-        """跨知识库串行化同一操作者的导入身份。"""
-        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"knowledge-import:{operator_id}:{identity}"))))
-
     async def manifest_keys(self, session: AsyncSession, paths: list[str]) -> list[str]:
         """在写入前批量生成与名称索引同规则的清单键。"""
         return list(
@@ -56,13 +52,10 @@ class DirectoryRepository:
             if not node.is_folder:
                 raise InvalidOperationError("目标不是文件夹")
 
-    async def named(
-        self, session: AsyncSession, kb_id: str, parent_id: str | None, name: str, exclude_id: str | None = None
-    ) -> KnowledgeFile | None:
+    async def named(self, session: AsyncSession, kb_id: str, parent_id: str | None, name: str) -> KnowledgeFile | None:
         """名称比较与唯一索引使用同一 PostgreSQL 表达式。"""
         return await session.scalar(
             select(KnowledgeFile).where(
-                KnowledgeFile.file_id != exclude_id if exclude_id else True,
                 KnowledgeFile.kb_id == kb_id,
                 KnowledgeFile.parent_id.is_not_distinct_from(parent_id),
                 KnowledgeFile.deleted_at.is_(None),
@@ -95,11 +88,9 @@ class DirectoryRepository:
         await self.flush(session)
         return node
 
-    async def available_name(
-        self, session: AsyncSession, kb_id: str, parent_id: str | None, requested: str, exclude_id: str | None = None
-    ) -> str:
+    async def available_name(self, session: AsyncSession, kb_id: str, parent_id: str | None, requested: str) -> str:
         """在持有目录树锁的事务内选择最小可用叶子名。"""
-        if await self.named(session, kb_id, parent_id, requested, exclude_id=exclude_id) is None:
+        if await self.named(session, kb_id, parent_id, requested) is None:
             return requested
         suffixed_name(requested, 1)  # 先验证扩展名保留后仍有主名预算。
         stem, extension = splitext(requested)
@@ -110,7 +101,7 @@ class DirectoryRepository:
                 SELECT normalize(lower(normalize(btrim(filename), NFC)), NFC) AS key
                 FROM knowledge_files
                 WHERE kb_id = :kb_id AND parent_id IS NOT DISTINCT FROM CAST(:parent_id AS text)
-                  AND deleted_at IS NULL AND (CAST(:exclude_id AS text) IS NULL OR file_id <> :exclude_id)
+                  AND deleted_at IS NULL
             ), candidates AS (
                 SELECT n, left(:stem, :max_name_length - length(:extension) - length(' (' || n || ')'))
                        || ' (' || n || ')' || :extension AS name
@@ -129,7 +120,6 @@ class DirectoryRepository:
                 {
                     "kb_id": kb_id,
                     "parent_id": parent_id,
-                    "exclude_id": exclude_id,
                     "stem": stem,
                     "extension": extension,
                     "max_name_length": MAX_NAME_LENGTH,
@@ -140,45 +130,39 @@ class DirectoryRepository:
             raise InvalidInputError("扩展名过长，无法分配冲突后缀")
         return candidate
 
-    async def subtree(self, session: AsyncSession, kb_id: str, file_id: str) -> list[KnowledgeFile]:
-        """在持有树锁时锁定整个有效子树，删除期间不接受新后代。"""
-        tree = (
-            select(KnowledgeFile.file_id)
-            .where(
-                KnowledgeFile.kb_id == kb_id,
-                KnowledgeFile.file_id == file_id,
-                KnowledgeFile.deleted_at.is_(None),
-            )
-            .cte("directory_subtree", recursive=True)
-        )
-        tree = tree.union_all(
-            select(KnowledgeFile.file_id).where(
-                KnowledgeFile.kb_id == kb_id,
-                KnowledgeFile.parent_id == tree.c.file_id,
-                KnowledgeFile.deleted_at.is_(None),
-            )
-        )
-        return list(
-            (
-                await session.scalars(
-                    select(KnowledgeFile)
-                    .where(
-                        KnowledgeFile.file_id.in_(select(tree.c.file_id)),
-                    )
-                    .order_by(KnowledgeFile.file_id)
-                    .with_for_update()
-                )
-            ).all()
-        )
+    @staticmethod
+    def subtree_ids(kb_id: str, folder_id: str):
+        """调用方持有目录树锁。用数据库子查询限定有效子树，不把所有文件加载到进程。"""
+        live = KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None)
+        tree = select(KnowledgeFile.file_id).where(*live, KnowledgeFile.file_id == folder_id).cte("directory_subtree", recursive=True)
+        tree = tree.union(select(KnowledgeFile.file_id).where(*live, KnowledgeFile.parent_id == tree.c.file_id))
+        return select(tree.c.file_id)
 
-    async def receipt(self, session: AsyncSession, operator_id: str, import_id: str) -> KnowledgeImport | None:
-        """已删除节点的回执仍参与重试判定。"""
-        return await session.scalar(
+    @staticmethod
+    async def lock_targets(session: AsyncSession, kb_id: str, file_ids: list[str]) -> dict[str, dict]:
+        """锁定本库有效节点，按文件 ID 返回删除确认所需的字段。"""
+        rows = await session.execute(
+            select(KnowledgeFile.file_id, KnowledgeFile.filename, KnowledgeFile.parent_id, KnowledgeFile.is_folder)
+            .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id.in_(file_ids), KnowledgeFile.deleted_at.is_(None))
+            .order_by(KnowledgeFile.file_id)
+            .with_for_update()
+        )
+        return {row["file_id"]: dict(row) for row in rows.mappings()}
+
+    async def import_response(self, session: AsyncSession, operator_id: str, import_id: str, fingerprint: str) -> dict | None:
+        """预检和登记先锁同一导入标识，避免读到作业却错过它的回执。"""
+        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"knowledge-import:{operator_id}:{import_id}"))))
+        receipt = await session.scalar(
             select(KnowledgeImport).where(
                 KnowledgeImport.operator_id == operator_id,
                 KnowledgeImport.import_id == import_id,
             )
         )
+        if receipt is None:
+            return None
+        if receipt.fingerprint != fingerprint:
+            raise StateConflictError("导入标识已用于不同请求", code="import_conflict")
+        return receipt.response
 
     async def flush(self, session: AsyncSession) -> None:
         """只将指定名称索引冲突翻译为领域错误。"""

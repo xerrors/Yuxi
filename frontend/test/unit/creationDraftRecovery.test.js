@@ -20,6 +20,8 @@ async function mountCreation(t, path, props = {}) {
   setActivePinia(pinia)
   const { typeApi } = await server.ssrLoadModule('/src/apis/knowledge_api.js')
   t.mock.method(typeApi, 'getChunkPresets', async () => ({ chunk_presets: [] }))
+  const { agentApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
+  t.mock.method(agentApi, 'getAgentBackends', async () => ({ backends: [] }))
   const { useAgentStore } = await server.ssrLoadModule('/src/modules/agents/model/agent.js')
   const agentStore = useAgentStore()
   agentStore.selectedAgentId = 'fixture-agent'
@@ -43,7 +45,7 @@ async function mountCreation(t, path, props = {}) {
 
 test('新建智能体的未修改表单直接关闭，草稿取消放弃保持输入，确认才关闭', async (t) => {
   const { state: s, confirmations } = await mountCreation(t, '/src/modules/agents/ui/AgentEditModal.vue')
-  s.openCreate()
+  await s.openCreate()
   await s.closeAgentModal()
   assert.equal(s.showAgentModal.value, false)
   assert.equal(confirmations.length, 0)
@@ -52,7 +54,7 @@ test('新建智能体的未修改表单直接关闭，草稿取消放弃保持�
     () => { s.createContext.value = { temperature: 0.2 } },
     () => { s.createSkillFile.value = { name: 'draft.zip', size: 10 } }
   ]) {
-    s.openCreate()
+    await s.openCreate()
     mutate()
     const before = s.snapshotCreateDraft()
     let closing = s.closeAgentModal()
@@ -67,7 +69,7 @@ test('新建智能体的未修改表单直接关闭，草稿取消放弃保持�
     await closing
     assert.equal(s.showAgentModal.value, false)
   }
-  s.openCreate()
+  await s.openCreate()
   s.agentForm.name = 'saving'
   s.saving.value = true
   await s.closeAgentModal()

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
+import { createPinia, disposePinia } from 'pinia'
+import { refreshProfile } from '../helpers/refreshProfile.js'
 import { createTestServer } from '../helpers/createTestServer.js'
-import { createSSRApp, h } from 'vue'
+import { createRenderer, createSSRApp, h, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
 /** 提供可控的慢请求，验证真实组件的可观察状态。 */
@@ -30,8 +33,6 @@ test('模型弹层的加载、关闭和失败重试', async (t) => {
         load(id) {
           if (id.endsWith('/src/apis/system_api.js'))
             return 'export const modelProviderApi = globalThis.__modelSelectorApi'
-          if (id.endsWith('/src/modules/identity/model/user.js'))
-            return 'export const useUserStore = () => ({ isAdmin: false })'
           if (id.endsWith('/src/modules/settings/model/modelMetadata.js'))
             return `
           export const loadModelMetadataCatalog = () => globalThis.__modelSelectorCatalog.promise
@@ -53,19 +54,34 @@ test('模型弹层的加载、关闭和失败重试', async (t) => {
     const { default: ModelSelector } = await server.ssrLoadModule(
       '/src/modules/agents/ui/ModelSelectorComponent.vue'
     )
-    const setup = async (overrides = {}) => {
+    const withUser = (app) => {
+      const pinia = createPinia()
+      t.after(() => disposePinia(pinia))
+      return app.use(pinia)
+    }
+    const setup = async (overrides = {}, mountedTest) => {
       let component
-      await renderToString(
-        createSSRApp({
-          setup() {
-            component = ModelSelector.setup(
-              { disabled: false, size: 'nano', model_spec: '', modelType: 'chat', ...overrides },
-              { expose() {}, emit() {} }
-            )
-            return () => h('div')
-          }
+      const root = {
+        setup() {
+          component = ModelSelector.setup(
+            { disabled: false, size: 'nano', model_spec: '', modelType: 'chat', ...overrides },
+            { expose() {}, emit() {} }
+          )
+          return () => h('div')
+        }
+      }
+      if (mountedTest) {
+        // 身份切换和目录检查依赖客户端的挂载与监听。
+        const renderer = createRenderer({
+          createElement: () => ({}), insert() {}, remove() {}, parentNode: () => null
         })
-      )
+        const app = withUser(renderer.createApp(root))
+        app.provide(ssrContextKey, { modules: new Set() })
+        app.mount({})
+        mountedTest.after(() => app.unmount())
+      } else {
+        await renderToString(withUser(createSSRApp(root)))
+      }
       return component
     }
 
@@ -132,25 +148,109 @@ test('模型弹层的加载、关闭和失败重试', async (t) => {
         assert.equal(disabled.loadingV2Models.value, false)
       }
     })
-    await t.test('表单包装器保留 update:value 与 change 的选择结果', async () => {
-      for (const name of ['EmbeddingModelSelector', 'RerankModelSelector']) {
-        const { default: Wrapper } = await server.ssrLoadModule(`/src/modules/settings/ui/${name}.vue`)
+    await t.test('嵌入模型检查随部门切换和菜单关闭停止，旧状态不覆盖新结果', async (t) => {
+      const old = deferred()
+      const closing = deferred()
+      const checks = []
+      globalThis.__modelSelectorApi.getModelStatusBySpec = (spec) => {
+        checks.push(spec)
+        if (checks.length === 1) return old.promise
+        if (checks.length === 3) return closing.promise
+        return Promise.resolve({ data: { status: 'available' } })
+      }
+      const component = await setup({ modelType: 'embedding' }, t)
+      const open = async (...specs) => {
+        request = deferred()
+        component.handleOpenChange(true)
+        request.resolve({ success: true, data: { fixture: { models: specs.map(spec => ({ spec })) } } })
+        await setImmediate()
+      }
+      await open('shared', 'previous-only')
+      await refreshProfile(server, component.userStore, { department_id: 2 })
+      await setImmediate()
+      assert.equal(component.dropdownOpen.value, false)
+      await open('shared')
+      old.resolve({ data: { status: 'unavailable' } })
+      await setImmediate()
+      assert.equal(component.getStatusClass('shared'), 'available')
+      assert.deepEqual(checks, ['shared', 'shared'])
+
+      await open('shared', 'next')
+      closing.resolve({ data: { status: 'unavailable' } })
+      component.handleOpenChange(false)
+      await setImmediate()
+      assert.deepEqual(checks, ['shared', 'shared', 'shared'])
+    })
+    await t.test('手动刷新返回时切换身份，不为新身份发起旧菜单的读取', async (t) => {
+      const component = await setup({ modelType: 'rerank' }, t)
+      const api = globalThis.__modelSelectorApi
+      const refresh = deferred()
+      const reads = t.mock.method(api, 'getV2Models', async () => ({ success: true, data: models }))
+      t.mock.method(api, 'refreshModelCache', () => refresh.promise)
+      component.handleOpenChange(true)
+      await setImmediate()
+      const pending = component.refreshCache()
+      refresh.resolve({ success: true })
+      component.userStore.applySession({ access_token: 'new-session', department_id: 2 })
+      await pending
+      assert.equal(reads.mock.callCount(), 1)
+      assert.deepEqual(component.v2Models.value, {})
+    })
+    await t.test('嵌入和重排序模型表单保留 update:value 与 change 的选择结果', async () => {
+      const { default: FormModelSelector } = await server.ssrLoadModule(
+        '/src/modules/settings/ui/FormModelSelector.vue'
+      )
+      for (const modelType of ['embedding', 'rerank']) {
         const events = []
-        let component
-        await renderToString(
-          createSSRApp({
-            setup() {
-              component = Wrapper.setup({}, { expose() {}, emit: (...event) => events.push(event) })
-              return () => h('div')
-            }
-          })
-        )
-        component.handleSelect('fixture:selected')
+        let selector
+        const app = createSSRApp(FormModelSelector, {
+          modelType,
+          'onUpdate:value': (value) => events.push(['update:value', value]),
+          onChange: (value) => events.push(['change', value])
+        })
+        for (const tag of ['a-button', 'a-spin', 'a-input', 'a-dropdown']) {
+          app.component(tag, { render: () => null })
+        }
+        app.mixin({
+          created() {
+            if (this.$.type === ModelSelector) selector = this.$
+          }
+        })
+        await renderToString(withUser(app))
+        assert.equal(selector.props.modelType, modelType)
+        selector.setupState.handleSelectV2Model('fixture:selected')
         assert.deepEqual(events, [
           ['update:value', 'fixture:selected'],
           ['change', 'fixture:selected']
         ])
       }
+    })
+
+    await t.test('选中模型复用展开时读取的别名，再次打开和手动刷新各读取一次', async (t) => {
+      const component = await setup({ modelType: 'rerank' })
+      const spec = 'fixture:rerank'
+      let alias = '初始别名'
+      const reads = t.mock.method(globalThis.__modelSelectorApi, 'getV2Models', async () => ({
+        success: true, data: { fixture: { models: [{ spec, display_name: alias }] } }
+      }))
+      component.handleOpenChange(true)
+      await component.fetchV2Models()
+      component.handleSelectV2Model(spec)
+      component.props.model_spec = spec
+      await component.syncResolvedModelAlias()
+      assert.equal(component.displayModelText.value, alias)
+      assert.equal(reads.mock.callCount(), 1)
+
+      alias = '改名'
+      component.handleOpenChange(true)
+      await component.fetchV2Models()
+      assert.equal(component.displayModelText.value, alias)
+      assert.equal(reads.mock.callCount(), 2)
+
+      alias = '刷新后'
+      await component.refreshCache()
+      assert.equal(component.displayModelText.value, alias)
+      assert.equal(reads.mock.callCount(), 3)
     })
 
     await t.test('切换模型时丢弃旧目录返回的别名', async () => {

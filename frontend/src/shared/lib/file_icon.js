@@ -20,22 +20,6 @@ const videoIcon = new URL('../../assets/icons/files/video.svg', import.meta.url)
 const webIcon = new URL('../../assets/icons/files/web.svg', import.meta.url).href
 const wordIcon = new URL('../../assets/icons/files/word.svg', import.meta.url).href
 const folderIcon = new URL('../../assets/icons/files/folder.svg', import.meta.url).href
-const folderAgentIcon = new URL('../../assets/icons/files/folder-agent.svg', import.meta.url).href
-const folderEnterpriseIcon = new URL('../../assets/icons/files/folder-enterprise.svg', import.meta.url).href
-const folderFavoriteIcon = new URL('../../assets/icons/files/folder-favorite.svg', import.meta.url).href
-const folderKnowledgeIcon = new URL('../../assets/icons/files/folder-knowledge.svg', import.meta.url).href
-const folderPersonalIcon = new URL('../../assets/icons/files/folder-personal.svg', import.meta.url).href
-const folderTrashIcon = new URL('../../assets/icons/files/folder-trash.svg', import.meta.url).href
-
-export const FOLDER_ICONS = {
-  default: folderIcon,
-  agent: folderAgentIcon,
-  enterprise: folderEnterpriseIcon,
-  favorite: folderFavoriteIcon,
-  knowledge: folderKnowledgeIcon,
-  personal: folderPersonalIcon,
-  trash: folderTrashIcon
-}
 
 const EXTENSION_ICONS = {
   // 文档
@@ -180,10 +164,9 @@ const getExtension = (name) => {
  * @param {string} name 文件名或路径（目录可以 `/` 结尾）
  * @param {object} [options]
  * @param {boolean} [options.isDir] 是否为目录
- * @param {string} [options.folderVariant] 文件夹图标变体：default | agent | enterprise | favorite | knowledge | personal | trash
  */
-export const resolveFileIconUrl = (name, { isDir = false, folderVariant = 'default' } = {}) => {
+export const resolveFileIconUrl = (name, { isDir = false } = {}) => {
   const isDirectory = isDir || String(name || '').endsWith('/')
-  if (isDirectory) return FOLDER_ICONS[folderVariant] || FOLDER_ICONS.default
+  if (isDirectory) return folderIcon
   return EXTENSION_ICONS[getExtension(name)] || fileIcon
 }

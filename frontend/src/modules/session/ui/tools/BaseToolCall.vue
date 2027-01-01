@@ -8,15 +8,14 @@
       class="tool-header"
       :role="summaryOnly ? undefined : 'button'"
       :tabindex="summaryOnly ? undefined : 0"
-      :aria-expanded="summaryOnly || headerAction ? undefined : isExpanded"
-      :title="!summaryOnly && headerAction ? '打开详情面板' : undefined"
+      :aria-expanded="summaryOnly ? undefined : isExpanded"
       @click="toggleExpand"
       @keydown.enter.self="toggleExpand"
       @keydown.space.self.prevent="toggleExpand"
     >
       <!-- 图标与标题共用父级颜色，调用状态只改变图形与文字。 -->
       <span class="tool-status-icon" :class="`tool-status-icon--${effectiveStatus}`">
-        <slot name="icon" :status="effectiveStatus">
+        <slot name="icon">
           <Loader
             v-if="effectiveStatus === 'running' && appearance !== 'timeline-preview'"
             size="15"
@@ -33,11 +32,9 @@
         </slot>
       </span>
 
-      <!-- Content Area with Slots -->
       <div class="tool-header-content">
-        <!-- Generic Header Slot (Overrides specific slots if provided) -->
         <template v-if="$slots.header">
-          <slot name="header" :tool-call="toolCall" :tool-name="toolName"></slot>
+          <slot name="header" />
           <span v-if="effectiveStatus === 'error'" class="tool-incomplete-label">{{ errorLabel }}</span>
           <span v-else-if="effectiveStatus === 'incomplete'" class="tool-incomplete-label">{{ incompleteLabel }}</span>
           <span v-else-if="effectiveStatus === 'waiting'" class="tool-incomplete-label"
@@ -45,51 +42,34 @@
           >
         </template>
 
-        <!-- Specific State Slots (Fallback) -->
+        <template v-else-if="effectiveStatus === 'completed'">
+          工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 执行完成
+        </template>
+        <template v-else-if="effectiveStatus === 'error'">
+          工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 执行失败
+          <span v-if="toolCall.error_message">（{{ toolCall.error_message }}）</span>
+        </template>
+        <span v-else-if="effectiveStatus === 'waiting'">
+          工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 等待协作
+        </span>
+        <span v-else-if="effectiveStatus === 'incomplete'">
+          工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; {{ incompleteLabel }}
+        </span>
         <template v-else>
-          <slot
-            name="header-success"
-            v-if="effectiveStatus === 'completed'"
-            :tool-name="toolName"
-            :result-content="resultContent"
-          >
-            工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 执行完成
-          </slot>
-
-          <slot
-            name="header-error"
-            v-else-if="effectiveStatus === 'error'"
-            :tool-name="toolName"
-            :error-message="toolCall.error_message"
-          >
-            工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 执行失败
-            <span v-if="toolCall.error_message">（{{ toolCall.error_message }}）</span>
-          </slot>
-
-          <span v-else-if="effectiveStatus === 'waiting'">
-            工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; 等待协作
-          </span>
-          <span v-else-if="effectiveStatus === 'incomplete'">
-            工具&nbsp; <span class="tool-name">{{ toolName }}</span> &nbsp; {{ incompleteLabel }}
-          </span>
-
-          <slot name="header-running" v-else :tool-name="toolName">
-            正在调用工具: &nbsp; <span class="tool-name">{{ toolName }}</span>
-          </slot>
+          正在调用工具: &nbsp; <span class="tool-name">{{ toolName }}</span>
         </template>
       </div>
 
       <!-- Fixed Expand Icon -->
       <span v-if="!summaryOnly" class="tool-expand-icon">
-        <ChevronRight v-if="headerAction" size="14" aria-hidden="true" />
-        <ChevronsDownUp v-else-if="isExpanded" size="14" aria-hidden="true" />
+        <ChevronsDownUp v-if="isExpanded" size="14" aria-hidden="true" />
         <ChevronsUpDown v-else size="14" aria-hidden="true" />
       </span>
     </div>
 
     <!-- Content Area -->
     <CollapseTransition>
-      <div v-if="!summaryOnly && !headerAction && isExpanded" class="tool-content" :class="{ 'has-command': command }">
+      <div v-if="!summaryOnly && isExpanded" class="tool-content" :class="{ 'has-command': command }">
         <div v-if="command" class="shell-panel">
           <span class="shell-label">Shell</span>
           <details class="shell-command">
@@ -100,8 +80,8 @@
           </details>
         </div>
         <!-- Params Slot -->
-        <div v-if="!command && hasParams && !hideParams" class="tool-params">
-          <slot name="params" :tool-call="toolCall" :args="formattedArgs">
+        <div v-if="!command && !hideParams && hasParams" class="tool-params">
+          <slot name="params" :args="formattedArgs">
             <div class="tool-params-content">
               <strong>参数: </strong>
               <span>{{ formattedArgs }}</span>
@@ -119,13 +99,13 @@
         >
           <div v-if="hasToolError" class="tool-error-result">
             <!-- 插槽只覆盖错误正文，工具失败状态仍由基础卡片拥有。 -->
-            <slot name="error-result" :result-content="resultContent">
+            <slot name="error-result">
               <ToolResultContent
                 :content="hasResult ? resultContent : toolCall.error_message || '工具执行失败'"
               />
             </slot>
           </div>
-          <slot v-else name="result" :tool-call="toolCall" :result-content="resultContent">
+          <slot v-else name="result" :result-content="resultContent">
             <div class="tool-result-content" :data-tool-call-id="toolCall.id">
               <!-- Default rendering -->
               <div class="tool-result-renderer">
@@ -146,7 +126,6 @@
 <script setup>
 import { ref, computed } from 'vue'
 import {
-  ChevronRight,
   ChevronDown,
   Clock,
   Loader,
@@ -156,14 +135,12 @@ import {
   CheckCircle
 } from '@lucide/vue'
 import { useAgentStore } from '@/modules/agents'
-import { storeToRefs } from 'pinia'
 import CollapseTransition from '@/shared/ui/CollapseTransition.vue'
 import ToolResultContent from './ToolResultContent.vue'
 import {
   getToolCallId,
   getToolIcon,
   getToolName,
-  findToolInList,
   getToolCallStatus
 } from './toolRegistry'
 import { getToolCallResultContent } from '@/modules/session/model/toolCallProjection'
@@ -173,7 +150,6 @@ const props = defineProps({
   command: { type: String, default: '' },
   incompleteLabel: { type: String, default: '已中断' },
   errorLabel: { type: String, default: '执行失败' },
-  headerAction: { type: Function, default: null },
   // 仅展示动作摘要的工具没有展开入口，完整回执由消息调试面板承载。
   summaryOnly: { type: Boolean, default: false },
   toolCall: {
@@ -205,17 +181,12 @@ const props = defineProps({
 })
 
 const agentStore = useAgentStore()
-const { availableTools, toolMetadata } = storeToRefs(agentStore)
 
 const isExpanded = ref(props.defaultExpanded)
 const isTimeline = computed(() => ['timeline', 'timeline-preview'].includes(props.appearance))
 
 const toggleExpand = () => {
   if (props.summaryOnly) return
-  if (props.headerAction) {
-    props.headerAction()
-    return
-  }
   isExpanded.value = !isExpanded.value
 }
 
@@ -228,24 +199,8 @@ const effectiveStatus = computed(() => {
   return props.status || toolStatus.value
 })
 
-// Tool Name Logic
-// 展示优先级：完整工具元数据中的 display name > 前端兜底名称映射 > 工具 id
 const toolId = computed(() => getToolCallId(props.toolCall))
-
-const toolName = computed(() => {
-  const tool = findToolInList(toolId.value, toolMetadataList.value)
-  return tool?.name && tool.name !== toolId.value ? tool.name : getToolName(toolId.value)
-})
-
-const toolMetadataList = computed(() =>
-  toolMetadata.value.length
-    ? toolMetadata.value
-    : availableTools.value
-      ? Object.values(availableTools.value)
-      : []
-)
-
-// Tool Icon Mapping
+const toolName = computed(() => getToolName(toolId.value, agentStore))
 const toolIcon = computed(() => props.icon || getToolIcon(toolId.value))
 
 // Args Logic

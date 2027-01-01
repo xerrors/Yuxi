@@ -39,8 +39,6 @@ async def update_profile(db: AsyncSession, *, current_user: User, username: str 
 
             current_user.phone_number = phone_number
 
-        await user_repository.save(current_user)
-
         await db.commit()
 
         return current_user.to_dict()
@@ -65,7 +63,6 @@ async def change_password(db: AsyncSession, *, current_user: User, current_passw
             raise InvalidInputError("原密码不正确", code="incorrect_current_password")
 
         user.password_hash = AuthUtils.hash_password(new_password)
-        await repository.save(user)
         await db.commit()
     except BaseException:
         await db.rollback()
@@ -108,10 +105,9 @@ async def create_user(
 
         if current_user.role == "superadmin":
             if department_id is None:
-                dept_repo = DepartmentRepository(db)
-                departments = await dept_repo.list_departments()
-                default_dept = next((d for d in departments if d.name == "默认部门"), None)
-                department_id = default_dept.id if default_dept else None
+                department_id = await DepartmentRepository(db).get_default_id()
+                if department_id is None:
+                    raise InvalidOperationError("默认部门不存在")
         else:
             if current_user.department_id is None:
                 raise InvalidOperationError("管理员必须属于部门才能创建用户")
@@ -200,8 +196,6 @@ async def update_user(
 
             user.department_id = department_id
 
-        await user_repository.save(user)
-
         await db.commit()
 
         return user.to_dict()
@@ -256,7 +250,6 @@ async def upload_avatar(db: AsyncSession, *, current_user: User, content: bytes)
             too_large_message="文件大小不能超过5MB",
         )
         current_user.avatar = avatar_url
-        await UserRepository(db).save(current_user)
         await db.commit()
         return avatar_url
     except BaseException:
@@ -264,9 +257,9 @@ async def upload_avatar(db: AsyncSession, *, current_user: User, content: bytes)
         raise
 
 
-async def is_first_run() -> bool:
+async def is_first_run(db: AsyncSession) -> bool:
     """系统是否尚未创建任何用户。"""
-    return await UserRepository().is_first_run()
+    return await UserRepository(db).is_first_run()
 
 
 async def get_department_name(db: AsyncSession, *, current_user: User) -> str | None:
@@ -311,15 +304,14 @@ async def list_access_options(
     selected = [str(uid).strip() for uid in (include_uids or []) if str(uid).strip()]
     if limit == 0:
         users_with_department = []
-    elif keyword or roles:
-        users_with_department = await repository.search_access_options(search=keyword or None, roles=roles, limit=limit)
     else:
-        users_with_department = await repository.list_with_department(skip=skip, limit=limit)
+        users_with_department = await repository.list_with_department(
+            search=keyword or None, roles=roles, skip=0 if keyword or roles else skip, limit=limit
+        )
     present = {user.uid for user, _ in users_with_department}
     missing = [uid for uid in selected if uid not in present]
     if missing:
-        extra = await repository.search_access_options(include_uids=missing, limit=len(missing))
-        users_with_department = users_with_department + extra
+        users_with_department.extend(await repository.list_with_department(include_uids=missing, limit=len(missing)))
     return [
         {
             "uid": user.uid,

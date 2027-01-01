@@ -66,7 +66,7 @@ test('知识库文件夹移动与重命名 API 使用管理端 PUT 契约', asyn
   try {
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
-    useUserStore().userRole = 'superadmin'
+    useUserStore().applySession({ access_token: 'test-token', role: 'superadmin' })
     const { documentApi } = await server.ssrLoadModule('/src/apis/knowledge_api.js')
     await documentApi.renameFolder('kb-1', 'folder-1', '新名称')
     await documentApi.moveDocument('kb-1', 'file-1', 'folder-2')

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import re
 import uuid
-from contextlib import asynccontextmanager
 
-import asyncpg
 import pytest
+
 from test.e2e.e2e_helpers import (
     archive_public_thread,
     public_message,
@@ -16,28 +14,11 @@ from test.e2e.e2e_helpers import (
     wait_for_consumed_input,
     wait_for_terminal_turn,
 )
+from test.integration.api.helpers import database_connection, default_agent_slug
 from test.live_api_cleanup import make_test_resource_id, make_test_session_title
 from yuxi.modules.workspace.paths import ensure_user_workspace, user_workspace_dir
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
-
-
-@asynccontextmanager
-async def _database_connection():
-    """为当前测试 loop 创建独立 PostgreSQL 连接。"""
-    dsn = os.environ["POSTGRES_URL"].replace("+asyncpg", "")
-    connection = await asyncpg.connect(dsn)
-    try:
-        yield connection
-    finally:
-        await connection.close()
-
-
-async def _default_agent_slug(test_client, headers: dict[str, str]) -> str:
-    response = await test_client.get("/api/agent", headers=headers)
-    assert response.status_code == 200, response.text
-    agent = next(item for item in response.json()["agents"] if item.get("is_default"))
-    return str(agent.get("slug") or agent["agent_id"])
 
 
 async def _upload_file(test_client, headers, parent_path: str, filename: str):
@@ -60,7 +41,7 @@ async def test_session_workdir_visible_and_ancestor_delete_allowed(test_client, 
     headers = standard_user["headers"]
     create_headers = {**headers, "Idempotency-Key": str(uuid.uuid4())}
     body = {
-        "agent_id": await _default_agent_slug(test_client, admin_headers),
+        "agent_id": await default_agent_slug(test_client, admin_headers),
         "title": make_test_session_title("open-display"),
         "workdir_naming_text": "Draft quarterly report",
     }
@@ -73,12 +54,10 @@ async def test_session_workdir_visible_and_ancestor_delete_allowed(test_client, 
     assert replay.json()["yuxi"]["project_id"] == response.json()["yuxi"]["project_id"]
     assert replay.json()["yuxi"]["receipt"] == response.json()["yuxi"]["receipt"]
 
-    conflict = await test_client.post(
-        "/api/agent/threads", headers=create_headers, json={**body, "workdir_naming_text": "Changed draft"}
-    )
+    conflict = await test_client.post("/api/agent/threads", headers=create_headers, json={**body, "workdir_naming_text": "Changed draft"})
     assert conflict.status_code == 409, conflict.text
 
-    async with _database_connection() as db:
+    async with database_connection() as db:
         row = await db.fetchrow(
             "SELECT p.id AS project_id, p.workdir_path FROM sessions c JOIN projects p ON p.id = c.project_id AND p.uid = c.uid "
             "WHERE c.thread_id = $1",
@@ -103,7 +82,7 @@ async def test_session_workdir_visible_and_ancestor_delete_allowed(test_client, 
     assert reopened.status_code == 200, reopened.text
     assert reopened.json()["yuxi"]["project_id"] == row["project_id"]
     assert reopened.json()["yuxi"]["title"] == new_title
-    async with _database_connection() as db:
+    async with database_connection() as db:
         assert await db.fetchval("SELECT workdir_path FROM projects WHERE id = $1", row["project_id"]) == workdir
 
     uploaded = await _upload_file(test_client, headers, date_layer, loose_name)
@@ -137,7 +116,7 @@ async def test_session_workdir_visible_and_ancestor_delete_allowed(test_client, 
     candidates = await test_client.get("/api/projects/history-candidates", params={"q": new_title}, headers=headers)
     assert candidates.status_code == 200, candidates.text
     assert candidates.json()["items"] == []
-    async with _database_connection() as db:
+    async with database_connection() as db:
         assert await db.fetchval("SELECT workdir_path FROM projects WHERE id = $1", row["project_id"]) == workdir
         assert await db.fetchval("SELECT status FROM sessions WHERE thread_id = $1", thread_id) == "active"
 
@@ -160,11 +139,11 @@ async def test_session_workdir_parent_conflict_does_not_create_binding(test_clie
         response = await test_client.post(
             "/api/v1/agents/sessions",
             headers={**standard_user["headers"], "Idempotency-Key": str(uuid.uuid4())},
-            json={"agent_id": await _default_agent_slug(test_client, admin_headers), "title": make_test_session_title("parent-conflict")},
+            json={"agent_id": await default_agent_slug(test_client, admin_headers), "title": make_test_session_title("parent-conflict")},
         )
         assert response.status_code == 409, response.text
         assert response.json()["detail"] == "工作目录的父路径已被占用"
-        async with _database_connection() as db:
+        async with database_connection() as db:
             assert await db.fetchval("SELECT COUNT(*) FROM projects WHERE uid = $1", uid) == 0
             assert await db.fetchval("SELECT COUNT(*) FROM sessions WHERE uid = $1", uid) == 0
         if parent_kind == "symlink":
@@ -193,7 +172,7 @@ async def test_linked_workdir_delete_makes_all_bound_sessions_unavailable(test_c
     assert project_response.status_code == 200, project_response.text
     project = project_response.json()
 
-    slug = await _default_agent_slug(test_client, headers)
+    slug = await default_agent_slug(test_client, headers)
     threads = []
     for naming_text in ("First shared draft", "Second shared draft"):
         response = await test_client.post(
@@ -208,7 +187,7 @@ async def test_linked_workdir_delete_makes_all_bound_sessions_unavailable(test_c
         )
         assert response.status_code == 201, response.text
         threads.append(response.json()["id"])
-    async with _database_connection() as db:
+    async with database_connection() as db:
         rows = await db.fetch(
             "SELECT c.thread_id, p.workdir_path FROM sessions c JOIN projects p ON p.id = c.project_id WHERE c.thread_id = ANY($1::text[])",
             threads,
@@ -255,7 +234,7 @@ async def test_reopen_legacy_workdir_and_send_message_preserves_binding(
             "/api/v1/agents/sessions",
             headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
             json={
-                "agent_id": await _default_agent_slug(test_client, admin_headers),
+                "agent_id": await default_agent_slug(test_client, admin_headers),
                 "title": make_test_session_title("legacy-workdir"),
                 "agent": {"model": f"{provider_id}:deterministic-chat"},
             },
@@ -268,7 +247,7 @@ async def test_reopen_legacy_workdir_and_send_message_preserves_binding(
         binding_sql = (
             "SELECT p.id, p.workdir_path FROM sessions c JOIN projects p ON p.id = c.project_id AND p.uid = c.uid WHERE c.thread_id = $1"
         )
-        async with _database_connection() as db, db.transaction():
+        async with database_connection() as db, db.transaction():
             row = await db.fetchrow(binding_sql, thread_id)
             project_id = row["id"]
             legacy_path = path_template.format(short_id=project_id[:id_length])
@@ -304,7 +283,7 @@ async def test_reopen_legacy_workdir_and_send_message_preserves_binding(
         receipt = accepted.json()
         consumed = await wait_for_consumed_input(test_client, headers, receipt)
         turn_id = consumed["turn_id"]
-        async with _database_connection() as db:
+        async with database_connection() as db:
             assert tuple(await db.fetchrow(binding_sql, thread_id)) == (project_id, legacy_path)
             inputs = await db.fetch(
                 "SELECT id, status, messages->0->'content'->0->>'text' FROM agent_inputs WHERE thread_id = $1",
@@ -327,12 +306,8 @@ async def test_reopen_legacy_workdir_and_send_message_preserves_binding(
         assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "session_workdir_unavailable"
         history = await test_client.get(f"{session_url}/items", headers=headers)
         assert history.status_code == 200, history.text
-        assert any(
-            part.get("text") == message
-            for item in history.json()["data"]
-            for part in item.get("content", [])
-        )
-        async with _database_connection() as db:
+        assert any(part.get("text") == message for item in history.json()["data"] for part in item.get("content", []))
+        async with database_connection() as db:
             assert await db.fetchval("SELECT COUNT(*) FROM agent_inputs WHERE thread_id = $1", thread_id) == 1
             assert tuple(await db.fetchrow(binding_sql, thread_id)) == (project_id, legacy_path)
         assert not legacy_dir.exists()
@@ -340,7 +315,7 @@ async def test_reopen_legacy_workdir_and_send_message_preserves_binding(
         try:
             if thread_id:
                 if turn_id is None:
-                    async with _database_connection() as db:
+                    async with database_connection() as db:
                         turn_id = await db.fetchval("SELECT turn_id FROM agent_inputs WHERE thread_id = $1", thread_id)
                 await archive_public_thread(test_client, headers, thread_id, turn_id=turn_id)
         finally:

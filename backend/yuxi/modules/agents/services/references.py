@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+from functools import cached_property
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
@@ -14,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.repositories.references import TurnReferenceRepository
-from yuxi.modules.agents.repositories.turn import AgentTurnRepository
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.thread_access import require_thread
 from yuxi.modules.agents.tool_results import normalize_tool_result
@@ -26,7 +26,7 @@ from yuxi.modules.knowledge.mcp.references import (
 from yuxi.modules.models.chat import load_chat_model
 from yuxi.modules.system.options import system_options
 from yuxi.shared.datetime import format_utc_datetime, utc_now
-from yuxi.shared.errors import ContentTooLargeError, OperationTimeoutError, ResourceNotFoundError, StateConflictError, UpstreamError
+from yuxi.shared.errors import ContentTooLargeError, OperationTimeoutError, StateConflictError, UpstreamError
 
 WEB_REFERENCE_TOOLS = frozenset({"web_search", "web_fetch"})
 
@@ -50,16 +50,16 @@ class ReferenceMatches(BaseModel):
 
 async def get_turn_references(*, db: AsyncSession, scope: ActorScope, thread_id: str, turn_id: str) -> dict:
     """读取当前可见来源与已经持久化的引用结果。"""
-    message, _run, sources = await _load_reference_input(db, scope, thread_id, turn_id)
+    message, sources = await _load_reference_input(db, scope, thread_id, turn_id)
     if message is None:
         return {"turn_id": turn_id, "available": False, "sources": [], "references": None}
-    saved = (message.extra_metadata or {}).get("references")
+    answer = _ReferenceAnswer(message.content)
     return {
         "turn_id": turn_id,
         "output_message_id": message.id,
-        "available": bool(sources and reference_answer_lines(message.content)),
+        "available": bool(sources and answer.candidates),
         "sources": sources,
-        "references": _visible_references(saved, sources, message.content),
+        "references": _visible_references(message, sources, answer),
     }
 
 
@@ -72,18 +72,18 @@ async def annotate_turn_references(*, db: AsyncSession, scope: ActorScope, threa
     if not await repo.try_lock(turn_id):
         raise StateConflictError("本轮正在标注来源，请稍后读取结果", code="references_busy")
 
-    message, run, sources = await _load_reference_input(db, scope, thread_id, turn_id)
+    message, sources = await _load_reference_input(db, scope, thread_id, turn_id)
     if message is None or not message.content.strip():
         raise StateConflictError("本轮尚无已完成的最终回答", code="answer_not_completed")
 
-    saved = (message.extra_metadata or {}).get("references")
-    if saved and saved.get("answer_hash") == _answer_hash(message.content):
-        return _visible_references(saved, sources, message.content)
+    answer = _ReferenceAnswer(message.content)
+    saved = _visible_references(message, sources, answer)
+    if saved is not None:
+        return saved
     if not sources:
         raise StateConflictError("本轮没有可用的检索内容", code="reference_sources_empty")
 
-    answer_lines = reference_answer_lines(message.content)
-    if not answer_lines:
+    if not answer.candidates:
         raise StateConflictError("本轮没有可标注的文字、图片或表格", code="reference_answer_empty")
 
     options = await system_options.get(db)
@@ -91,7 +91,7 @@ async def annotate_turn_references(*, db: AsyncSession, scope: ActorScope, threa
 
     prompt = json.dumps(
         {
-            "answer": answer_lines,
+            "answer": answer.candidates,
             "sources": [{"id": source["id"], "content": source["content"]} for source in sources],
         },
         ensure_ascii=False,
@@ -119,7 +119,7 @@ async def annotate_turn_references(*, db: AsyncSession, scope: ActorScope, threa
                     ("human", prompt),
                 ]
             )
-        references = validate_reference_matches(response.text, message.content, sources)
+        references = _validate_reference_matches(response.text, answer, sources)
     except (ValidationError, ValueError) as exc:
         raise UpstreamError("来源标注返回无效结果，请重试", code="references_invalid") from exc
     except TimeoutError as exc:
@@ -132,9 +132,9 @@ async def annotate_turn_references(*, db: AsyncSession, scope: ActorScope, threa
 
     result = {
         "turn_id": turn_id,
-        "result_run_id": run.id,
+        "result_run_id": message.run_id,
         "output_message_id": message.id,
-        "answer_hash": _answer_hash(message.content),
+        "answer_hash": answer.digest,
         "model_spec": model_spec,
         "created_at": format_utc_datetime(utc_now()),
         "usage": response.usage_metadata,
@@ -199,39 +199,56 @@ def collect_reference_sources(messages: list[Message], visible_kb_ids: set[str])
     return sources
 
 
-def reference_answer_lines(answer: str) -> list[dict]:
-    """仅保留正文、图片和表格的原始行号，跳过代码、公式和组件。"""
-    parser = MarkdownIt("commonmark").enable("table").use(dollarmath_plugin, double_inline=True).use(front_matter_plugin)
-    parser.block.ruler.at("math_block", _reference_math_block, {"alt": ["paragraph", "reference", "blockquote", "list"]})
-    tokens = parser.parse(answer)
-    allowed = set()
-    for index, token in enumerate(tokens):
-        if token.type not in {"paragraph_open", "table_open"} or token.map is None:
-            continue
-        if token.type == "paragraph_open":
-            children = tokens[index + 1].children or []
-            if any(child.type == "html_inline" for child in children):
+class _ReferenceAnswer:
+    """一次请求只解析一次回答。模型输入、范围校验和已存标注共用原始行号。"""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    @cached_property
+    def digest(self) -> str:
+        return hashlib.sha256(self.text.encode()).hexdigest()
+
+    @cached_property
+    def lines(self) -> list[str]:
+        return self.text.splitlines()
+
+    @property
+    def allowed(self) -> set[int]:
+        """标注范围可以跨过空行，不能跨过代码、公式或组件。"""
+        return {row["line"] for row in self.candidates} | {i for i, line in enumerate(self.lines, 1) if not line.strip()}
+
+    @cached_property
+    def candidates(self) -> list[dict]:
+        parser = MarkdownIt("commonmark").enable("table").use(dollarmath_plugin, double_inline=True).use(front_matter_plugin)
+        parser.block.ruler.at("math_block", _reference_math_block, {"alt": ["paragraph", "reference", "blockquote", "list"]})
+        tokens = parser.parse(self.text)
+        allowed = set()
+        for index, token in enumerate(tokens):
+            if token.type not in {"paragraph_open", "table_open"} or token.map is None:
                 continue
-            if not any(child.type == "image" or child.type == "text" and child.content.strip() for child in children):
-                continue
-        allowed.update(range(token.map[0], token.map[1]))
-    return [{"line": index + 1, "text": line} for index, line in enumerate(answer.splitlines()) if index in allowed and line.strip()]
+            if token.type == "paragraph_open":
+                children = tokens[index + 1].children or []
+                if any(child.type == "html_inline" for child in children):
+                    continue
+                if not any(child.type == "image" or child.type == "text" and child.content.strip() for child in children):
+                    continue
+            allowed.update(range(token.map[0], token.map[1]))
+        return [{"line": index + 1, "text": line} for index, line in enumerate(self.lines) if index in allowed and line.strip()]
 
 
-def validate_reference_matches(raw: str, answer: str, sources: list[dict]) -> list[dict]:
+def _validate_reference_matches(raw: str, answer: _ReferenceAnswer, sources: list[dict]) -> list[dict]:
     """拒绝虚构证据、空白回答和越界范围，位置由来源事实拥有。"""
     matches = ReferenceMatches.model_validate_json(raw)
     by_id = {source["id"]: source for source in sources}
-    answer_lines = answer.splitlines()
-    allowed = {line["line"] for line in reference_answer_lines(answer)}
-    allowed.update(index + 1 for index, line in enumerate(answer_lines) if not line.strip())
+    allowed = answer.allowed
     citations = []
     seen = set()
     for match in matches.citations:
         source = by_id.get(match.source_id)
-        if source is None or match.answer_end_line < match.answer_start_line or match.answer_end_line > len(answer_lines):
+        if source is None or match.answer_end_line < match.answer_start_line or match.answer_end_line > len(answer.lines):
             raise ValueError("引用来源或回答范围无效")
-        if not "".join(answer_lines[match.answer_start_line - 1 : match.answer_end_line]).strip():
+        if not "".join(answer.lines[match.answer_start_line - 1 : match.answer_end_line]).strip():
             raise ValueError("不能引用空白回答")
         if not set(range(match.answer_start_line, match.answer_end_line + 1)) <= allowed:
             raise ValueError("只能标注文字、图片或表格，不能覆盖代码、公式或组件")
@@ -254,23 +271,21 @@ def validate_reference_matches(raw: str, answer: str, sources: list[dict]) -> li
 async def _load_reference_input(db, scope, thread_id, turn_id):
     """先执行资源授权，再从同一 Turn 的持久工具结果构建输入。"""
     await require_thread(db=db, scope=scope, thread_id=thread_id)
-    turn = await AgentTurnRepository(db).get_for_scope(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
-    if turn is None:
-        raise ResourceNotFoundError("Turn 不存在")
     repo = TurnReferenceRepository(db)
-    result = await repo.get_result(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
-    if result is None:
-        return None, None, []
+    message = await repo.get_result(turn_id=turn_id, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
+    if message is None:
+        return None, []
     messages = await repo.list_retrievals(turn_id)
     document_support = await knowledge_reference_visibility(scope.uid, messages)
     sources = collect_reference_sources(messages, set(document_support))
     enrich_knowledge_sources(sources, document_support)
-    return *result, sources
+    return message, sources
 
 
-def _visible_references(saved, sources, answer):
+def _visible_references(message: Message, sources: list[dict], answer: _ReferenceAnswer) -> dict | None:
     """撤权来源不能从派生标注继续暴露，按工具消息和内容绑定身份。"""
-    if not saved or saved.get("answer_hash") != _answer_hash(answer):
+    saved = (message.extra_metadata or {}).get("references")
+    if not saved or saved.get("answer_hash") != answer.digest:
         return None
 
     def source_key(source):
@@ -300,8 +315,7 @@ def _visible_references(saved, sources, answer):
             # 内容身份不变时刷新当前读取能力，保留持久引用使用的来源编号。
             visible_sources.append({**current, "id": source["id"]})
     ids = {source["id"] for source in visible_sources}
-    allowed = {line["line"] for line in reference_answer_lines(answer)}
-    allowed.update(index + 1 for index, line in enumerate(answer.splitlines()) if not line.strip())
+    allowed = answer.allowed
     return {
         **saved,
         "sources": visible_sources,
@@ -334,11 +348,6 @@ def _reference_math_block(state: StateBlock, start: int, end: int, silent: bool)
     token.map = [start, next_line]
     state.line = next_line
     return True
-
-
-def _answer_hash(answer: str) -> str:
-    """绑定原始 Markdown，避免正文变化后恢复旧位置。"""
-    return hashlib.sha256(answer.encode()).hexdigest()
 
 
 def _web_sources(payload: dict) -> list[dict]:

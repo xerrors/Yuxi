@@ -120,11 +120,9 @@ const props = defineProps({
   },
   active: { type: Boolean, default: true },
   disabled: { type: Boolean, default: false },
-  suggestedFolderName: { type: String, default: '' },
-  unselectableDirectories: { type: Array, default: () => ['/'] },
   isFileSelectable: { type: Function, default: () => true }
 })
-const emit = defineEmits(['update:modelValue', 'loading-change', 'folder-created'])
+const emit = defineEmits(['update:modelValue', 'loading-change'])
 
 const FOLDER_NAME_MAX_LENGTH = 255
 
@@ -165,9 +163,6 @@ const fileEntries = computed(() =>
 const hasVisibleEntries = computed(
   () => directoryEntries.value.length > 0 || fileEntries.value.length > 0
 )
-const blockedDirectorySet = computed(
-  () => new Set(props.unselectableDirectories.map((path) => normalizePath(path)))
-)
 
 const getErrorMessage = (cause, fallback) =>
   cause?.response?.data?.detail || cause?.message || fallback
@@ -194,7 +189,7 @@ const loadEntries = async (path = currentPath.value) => {
     currentPath.value = targetPath
     entries.value = Array.isArray(response?.entries) ? response.entries : []
     if (props.selectionMode === 'directory') {
-      emit('update:modelValue', blockedDirectorySet.value.has(targetPath) ? '' : targetPath)
+      emit('update:modelValue', targetPath === '/' ? '' : targetPath)
     }
   } catch (cause) {
     if (version !== requestVersion) return
@@ -209,9 +204,8 @@ const loadEntries = async (path = currentPath.value) => {
 }
 
 const openDirectory = (path) => {
-  const targetPath = normalizePath(path)
   cancelCreatingFolder()
-  void loadEntries(targetPath)
+  void loadEntries(path)
 }
 
 const toggleFile = (path, checked) => {
@@ -222,8 +216,7 @@ const toggleFile = (path, checked) => {
 }
 
 const startCreatingFolder = async () => {
-  // 打开新建行时用外部建议名预填；创建成功后由 folder-created 让 consumer 反向补齐，两个方向互补。
-  folderName.value = props.suggestedFolderName.trim().slice(0, FOLDER_NAME_MAX_LENGTH)
+  folderName.value = ''
   creatingFolder.value = true
   await nextTick()
   folderNameInput.value?.focus()
@@ -249,7 +242,6 @@ const createFolder = async () => {
     } else {
       await loadEntries(currentPath.value)
     }
-    emit('folder-created', { name, path: createdPath || '' })
     message.success('文件夹已创建')
   } catch (cause) {
     message.error(getErrorMessage(cause, '文件夹创建失败'))

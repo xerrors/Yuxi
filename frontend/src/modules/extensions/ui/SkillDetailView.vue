@@ -325,6 +325,7 @@ import { skillApi } from '@/apis/skill_api'
 import { collectSkillChanges } from '@/modules/extensions/model/skillDraft'
 import AgentFilePreview from '@/modules/session/ui/workspace/AgentFilePreview.vue'
 import ExtensionDetailLayout from '@/shared/ui/ExtensionDetailLayout.vue'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import FileTreeComponent from '@/modules/session/ui/workspace/FileTreeComponent.vue'
 import SkillVersionPanel from '@/modules/extensions/ui/SkillVersionPanel.vue'
 import ShareConfigForm from '@/modules/agents/ui/ShareConfigForm.vue'
@@ -642,12 +643,7 @@ const handleExport = async () => {
   try {
     const response = await skillApi.exportSkill(currentSkill.value.slug)
     const blob = await response.blob()
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${currentSkill.value.slug}.zip`
-    link.click()
-    URL.revokeObjectURL(url)
+    downloadBlob(blob, `${currentSkill.value.slug}.zip`)
   } catch {
     message.error('导出失败')
   }

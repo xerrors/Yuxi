@@ -67,3 +67,18 @@ export function generate(
 export function imageUrl(svg) {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
 }
+
+const generatedImages = new Map()
+
+/** 复用列表、详情和会话中相同的本地头像。只缓存生成成功的小图，不保存上传地址。 */
+export function generatedAvatar(options, systemDark) {
+  const key = JSON.stringify([options, systemDark])
+  const cached = generatedImages.get(key)
+  if (cached) return cached
+  const image = Object.freeze({ url: imageUrl(generate(options, systemDark)) })
+  if (key.length + image.url.length <= 32 * 1024) {
+    if (generatedImages.size >= 64) generatedImages.delete(generatedImages.keys().next().value)
+    generatedImages.set(key, image)
+  }
+  return image
+}

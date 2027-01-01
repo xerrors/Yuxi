@@ -9,8 +9,9 @@ import stat
 import tempfile
 import uuid
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
@@ -25,6 +26,7 @@ from yuxi.infrastructure.filesystem import (
 from yuxi.modules.workspace.errors import FileTransferLimitError
 from yuxi.modules.workspace.paths import normalize_workspace_scope, user_workspace_dir, validate_directory_name
 from yuxi.modules.workspace.usage_changes import workspace_cleanup, workspace_mutation
+from yuxi.shared.errors import StateConflictError
 
 # 文件读写统一按 1MB 分块，控制单次读取的内存占用。
 _READ_CHUNK_SIZE = 1024 * 1024
@@ -154,36 +156,43 @@ class Workspace:
 
     def write_authorized_file(self, path: str, content: bytes) -> dict:
         """通过已打开的普通文件描述符覆盖内容，拒绝 symlink 与目录。"""
-        with self._open_regular_file(path, writable=True) as (target_fd, _target_stat):
-            with workspace_mutation(self.uid):
-                os.ftruncate(target_fd, 0)
-                write_all_fd(target_fd, content)
-            final_stat = os.fstat(target_fd)
-            return self._metadata_from_stat(final_stat)
-
-    def replace_authorized_file(self, path: str, content: bytes) -> dict:
-        """在同一目录内完整写入并原子替换普通文件。"""
         base, parts = self._resolve_path(path)
         if not parts:
             raise IsADirectoryError(path)
         parent_fd = self._open_directory(base, parts[:-1])
         try:
-            try:
-                target_stat = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                # 目标不存在时 rename 直接创建，无需校验既有类型。
-                pass
-            else:
-                if stat.S_ISLNK(target_stat.st_mode):
-                    raise PermissionError("symlink paths are not allowed")
-                if not stat.S_ISREG(target_stat.st_mode):
-                    raise PermissionError("only regular files can be replaced")
+            with (
+                workspace_mutation(self.uid),
+                self._publication_lock(parent_fd),
+                open_regular_file_fd(parent_fd, (parts[-1],), writable=True) as (target_fd, _),
+            ):
+                os.ftruncate(target_fd, 0)
+                write_all_fd(target_fd, content)
+                return self._metadata_from_stat(os.fstat(target_fd))
+        finally:
+            os.close(parent_fd)
 
+    def replace_authorized_file(
+        self,
+        path: str,
+        content: bytes,
+        *,
+        expected_content: bytes | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> dict:
+        """替换普通文件。编辑时比对原件并保留权限，before_publish 可能多次执行，抛错即停止。"""
+        base, parts = self._resolve_path(path)
+        if not parts:
+            raise IsADirectoryError(path)
+        parent_fd = self._open_directory(base, parts[:-1])
+        try:
             with workspace_mutation(self.uid), self._staged_temp_file(parent_fd, ".yuxi-replace-") as (temp_fd, temp_name):
                 write_all_fd(temp_fd, content)
                 os.fsync(temp_fd)
+                self._publish_staged_file(
+                    parent_fd, parts[-1], temp_fd, temp_name, expected_content=expected_content, before_publish=before_publish
+                )
                 final_stat = os.fstat(temp_fd)
-                os.rename(temp_name, parts[-1], src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             os.fsync(parent_fd)
             return self._metadata_from_stat(final_stat)
         finally:
@@ -233,9 +242,12 @@ class Workspace:
         overwrite: bool = True,
         create_parents: bool = True,
         root: str = "/",
+        before_publish: Callable[[], None] | None = None,
     ) -> dict:
-        """分块消费借用的文件流，超限或读取失败时回收未发布文件；写入根同 root 约束。"""
+        """分块读取调用方的文件流。创建目录前和发布文件前都会调用 before_publish，检查失败须抛错。"""
         with workspace_mutation(self.uid):
+            if before_publish is not None:
+                before_publish()
             parent_fd, name = self._open_write_parent(path, root=root, create_parents=create_parents)
             try:
                 with self._staged_temp_file(parent_fd, ".yuxi-write-") as (temp_fd, temp_name):
@@ -246,11 +258,7 @@ class Workspace:
                             raise FileTransferLimitError("file exceeds limit")
                         write_all_fd(temp_fd, chunk)
                     final_stat = os.fstat(temp_fd)
-                    if overwrite:
-                        os.rename(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                    else:
-                        os.link(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
-                        os.unlink(temp_name, dir_fd=parent_fd)
+                    self._publish_staged_file(parent_fd, name, temp_fd, temp_name, overwrite=overwrite, before_publish=before_publish)
                 return self._metadata_from_stat(final_stat)
             finally:
                 os.close(parent_fd)
@@ -303,6 +311,69 @@ class Workspace:
                 self._remove_entry(parent_fd, parts[-1], expected_identity=expected_identity)
         finally:
             os.close(parent_fd)
+
+    @staticmethod
+    def _publish_staged_file(
+        parent_fd: int,
+        name: str,
+        temp_fd: int,
+        temp_name: str,
+        *,
+        overwrite: bool = True,
+        expected_content: bytes | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
+        """新建用硬链接防止覆盖，替换时持有目录锁，最后一次检查通过才改名。"""
+        if not overwrite:
+            if before_publish is not None:
+                before_publish()
+            os.link(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            return
+        with Workspace._publication_lock(parent_fd, compare=expected_content is not None):
+            if expected_content is not None:
+                with open_regular_file_fd(parent_fd, (name,), writable=True) as (_, original):
+                    os.fchmod(temp_fd, original.st_mode & 0o777)
+                with open_regular_file_fd(parent_fd, (name,)) as (source_fd, current):
+                    if not os.path.samestat(original, current):
+                        raise StateConflictError("文件已更改，请重新打开文件")
+                    content, truncated = Workspace._read_bounded(source_fd, len(expected_content))
+                    if truncated or content != expected_content:
+                        raise StateConflictError("文件已更改，请重新打开文件")
+
+                # 外部程序可能绕过目录锁。读完原件还要核对文件身份和修改时间。
+                if before_publish is not None:
+                    before_publish()
+                latest = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    not os.path.samestat(original, latest)
+                    or original.st_size != latest.st_size
+                    or original.st_mtime_ns != latest.st_mtime_ns
+                    or original.st_ctime_ns != latest.st_ctime_ns
+                ):
+                    raise StateConflictError("文件已更改，请重新打开文件")
+            else:
+                with suppress(FileNotFoundError):
+                    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(current.st_mode):
+                        raise PermissionError("only regular files can be replaced")
+
+            # 共享存储的 stat 也可能跨过租约截止时间。核对后不再插入其他文件操作。
+            if before_publish is not None:
+                before_publish()
+            os.rename(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+
+    @staticmethod
+    @contextmanager
+    def _publication_lock(parent_fd: int, *, compare: bool = False) -> Iterator[None]:
+        """目录在替换文件后仍有效。核对版本时独占，普通写入和删除可并行，关闭描述符前释放。"""
+        try:
+            flock(parent_fd, (LOCK_EX if compare else LOCK_SH) | LOCK_NB)
+        except BlockingIOError as exc:
+            raise StateConflictError("目录中有文件正在保存，请重试") from exc
+        try:
+            yield
+        finally:
+            flock(parent_fd, LOCK_UN)
 
     def _resolve_path(self, path: str) -> tuple[Path, tuple[str, ...]]:
         """把 UserWorkspace scope 路径解析为持久化根内组件。"""
@@ -441,7 +512,8 @@ class Workspace:
             if not (stat.S_ISREG(item_stat.st_mode) or stat.S_ISLNK(item_stat.st_mode)):
                 raise PermissionError("only regular files, directories and symlinks can be deleted")
             # unlink 只移除已固定父目录中的目录项，不访问链接目标。
-            os.unlink(name, dir_fd=parent_fd)
+            with cls._publication_lock(parent_fd):
+                os.unlink(name, dir_fd=parent_fd)
             return
         child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         try:

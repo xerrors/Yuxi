@@ -24,6 +24,7 @@ export function useAgentStreamHandler({
     const item = state.itemState.items[event.item_id || event.item?.id]
     if (applied && item?.yuxi?.run_id === state.activeRunId) {
       const active = state.activeReasoning
+      const textDelta = type === 'agent.session.turn.output_text.delta' && event.delta
       if (type === 'yuxi.session.turn.reasoning.delta' && event.delta) {
         if (!state.hiddenReasoningParts.has(`${item.id}:${event.content_index}`)) {
           if (active && (active.itemId !== item.id || active.contentIndex !== event.content_index)) {
@@ -32,7 +33,7 @@ export function useAgentStreamHandler({
           state.activeReasoning = { itemId: item.id, contentIndex: event.content_index }
         }
       } else if (
-        (type === 'agent.session.turn.output_text.delta' && event.delta) ||
+        textDelta ||
         type === 'agent.session.turn.output_text.done' ||
         (['agent.session.turn.content_part.added', 'agent.session.turn.content_part.done'].includes(type) &&
           event.part?.type === 'output_text') ||
@@ -41,13 +42,10 @@ export function useAgentStreamHandler({
         // 展示结束不关闭协议内容块，迟到增量仍由 reducer 完整保留。
         if (active) state.hiddenReasoningParts.add(`${active.itemId}:${active.contentIndex}`)
         state.activeReasoning = null
+        if (textDelta) streamSmoother?.updateText(event, threadId)
       }
     }
-    if (type.endsWith('output_text.delta') || type.endsWith('reasoning.delta')) {
-      streamSmoother?.updateText(event.item_id, threadId)
-    } else if (type.endsWith('.done')) {
-      streamSmoother?.flushThread(threadId)
-    }
+    if (type.endsWith('.done')) streamSmoother?.flushThread(threadId)
     if (type === 'agent.session.turn.failed') {
       message.error(event.turn?.error?.message || '本次运行失败，请检查模型配置后重试')
     }

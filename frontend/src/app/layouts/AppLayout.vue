@@ -52,7 +52,7 @@ const router = useRouter()
 const isAgentView = computed(() => ['AgentComp', 'AgentCompWithThreadId'].includes(route.name))
 const { sidebarCollapsed: sidebarPreference, lastThreadId, sessionsAutoPin, sessionPeekOpen } =
   storeToRefs(chatUIStore)
-const normalNavigationRef = ref(null)
+const navigationRef = ref(null)
 const expandSidebarButton = ref(null)
 const collapseSidebarButton = ref(null)
 const sessionArea = ref(null)
@@ -70,6 +70,8 @@ const sessionsDocked = computed(
 const sessionsVisible = computed(
   () => !sidebarCollapsed.value || (isAgentView.value && (sessionsDocked.value || sessionPeekOpen.value))
 )
+// 首次需要列表时创建。切换布局复用同一份导航，保留滚动位置和弹窗的提交对象。
+const navigationMounted = computed((mounted) => mounted || !sidebarCollapsed.value || isAgentView.value)
 
 watch(compactViewport, () => {
   compactSidebarExpanded.value = false
@@ -116,6 +118,10 @@ let discoveryRequest = null
 const knowledgeEnabled = ref(null)
 provide('knowledgeEnabled', knowledgeEnabled)
 
+watch(() => userStore.accessIdentity, () => {
+  if (knowledgeEnabled.value && userStore.isLoggedIn) void getRemoteKnowledgeBase()
+})
+
 /** 页面可见时重试未完成的能力发现，共用在途请求。 */
 async function discoverDeployment() {
   if (knowledgeEnabled.value !== null || discoveryRequest) return
@@ -158,10 +164,19 @@ let threadStatusSyncTimer = null
 
 const startThreadStatusSync = () => {
   if (threadStatusSyncTimer) return
-  threadStatusSyncTimer = setInterval(() => {
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+  let pending = false
+  const pageVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+  const shouldRefresh = () => threadStatusSyncTimer !== null && pageVisible() && sessionsVisible.value
+  threadStatusSyncTimer = setInterval(async () => {
+    if (!pageVisible()) return
     void discoverDeployment()
-    if (sessionsVisible.value) void chatThreadsStore.syncThreadStatuses()
+    if (pending || !sessionsVisible.value) return
+    pending = true
+    try {
+      await chatThreadsStore.syncThreadStatuses(null, shouldRefresh)
+    } finally {
+      pending = false
+    }
   }, THREAD_STATUS_SYNC_INTERVAL_MS)
 }
 
@@ -334,9 +349,9 @@ provide('settingsModal', {
           <button
             type="button"
             class="sidebar-header-action"
-            :class="{ active: normalNavigationRef?.sessionSearchOpen }"
+            :class="{ active: navigationRef?.sessionSearchOpen }"
             aria-label="搜索"
-            @click="normalNavigationRef?.openSessionSearch()"
+            @click="navigationRef?.openSessionSearch()"
           >
             <Search size="17" />
           </button>
@@ -396,13 +411,7 @@ provide('settingsModal', {
           <span class="nav-text">{{ item.name }}</span>
         </RouterLink>
       </div>
-      <div class="fill">
-        <SessionNavigation
-          ref="normalNavigationRef"
-          v-show="!sidebarCollapsed"
-          :visible="!sidebarCollapsed"
-        />
-      </div>
+      <div id="sidebar-session-slot" class="fill"></div>
       <div class="foo">
         <!-- 用户信息组件 -->
         <div class="nav-item user-info" @click.stop>
@@ -436,13 +445,16 @@ provide('settingsModal', {
       ref="sessionArea"
       :class="{ 'session-area': isAgentView && sidebarCollapsed, 'sessions-docked': sessionsDocked }"
     >
-      <SessionNavigation
-        v-if="sidebarCollapsed"
-        panel
-        :active="isAgentView"
-        :can-pin="canPinSessions"
-        :docked="sessionsDocked"
-      />
+      <Teleport v-if="navigationMounted" defer to="#sidebar-session-slot" :disabled="sidebarCollapsed">
+        <SessionNavigation
+          ref="navigationRef"
+          :panel="sidebarCollapsed"
+          :active="isAgentView"
+          :visible="sessionsVisible"
+          :can-pin="canPinSessions"
+          :docked="sessionsDocked"
+        />
+      </Teleport>
       <router-view v-slot="{ Component, route }">
         <keep-alive>
           <component
@@ -554,7 +566,6 @@ div.header,
   }
 
   .sidebar-brand,
-  :deep(.session-nav-section:not(.sidebar-sessions)),
   .github,
   .user-info {
     flex-shrink: 0;
@@ -723,25 +734,6 @@ div.header,
       outline: none;
     }
 
-    &.primary-action {
-      margin-bottom: 8px;
-      border-color: var(--gray-150);
-      background-color: var(--gray-0);
-      color: var(--main-color);
-      box-shadow: 0 3px 4px var(--shadow-0);
-
-      &:hover {
-        border-color: var(--gray-200);
-        background-color: var(--gray-0);
-        color: var(--gray-900);
-        box-shadow: 0 3px 4px var(--shadow-2);
-      }
-    }
-
-    &.warning {
-      color: var(--color-error-500);
-    }
-
     &:hover {
       border-color: transparent;
       background-color: var(--gray-50);
@@ -755,28 +747,6 @@ div.header,
       color: var(--gray-1000);
     }
 
-    &.api-docs {
-      padding: 10px 12px;
-    }
-    &.docs {
-      display: none;
-    }
-    &.theme-toggle-nav {
-      .theme-toggle-icon {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        width: 100%;
-        height: 100%;
-        cursor: pointer;
-        color: var(--gray-1000);
-        transition: color 0.2s ease-in-out;
-
-        &:hover {
-          color: var(--main-color);
-        }
-      }
-    }
     &.user-info {
       height: 40px;
       padding: 0;

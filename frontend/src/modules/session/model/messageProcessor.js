@@ -1,40 +1,76 @@
 import { normalizeArtifacts } from './artifacts.js'
-import { getToolCallStatus } from './toolCallProjection.js'
+import {
+  getToolCallId,
+  getToolCallStatus,
+  parseToolCallArgs,
+  parseToolCallResult
+} from './toolCallProjection.js'
 
-/** 解析工具返回的 JSON 内容。 */
-const parseToolResultContent = (content) => {
-  if (Array.isArray(content)) return content
-  if (content && typeof content === 'object') return content
-  if (typeof content === 'string') {
-    try {
-      return JSON.parse(content)
-    } catch {
-      return null
-    }
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
+
+function* assistantToolCalls(group) {
+  if (!Array.isArray(group?.messages)) return
+  for (const message of group.messages) {
+    if (message?.type === 'ai' && Array.isArray(message.tool_calls)) yield* message.tool_calls
   }
-  return null
 }
 
-/**
- * 消息处理工具类
- */
+const byScore = (a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity)
+
+function collectKnowledgeChunks(chunks, kbName, result) {
+  const hits = Array.isArray(result) ? result : result?.data?.chunks
+  if (!Array.isArray(hits)) return
+  for (const hit of hits) {
+    const content = typeof hit?.content === 'string' ? hit.content.trim() : ''
+    if (!content) continue
+    const metadata = hit.metadata ?? {}
+    const chunkId = typeof metadata.chunk_id === 'string' && metadata.chunk_id
+    const key = `${kbName}::${chunkId || content}`
+    if (chunks.has(key)) continue
+    chunks.set(key, {
+      kb_name: kbName,
+      content,
+      score: typeof hit.score === 'number' ? hit.score : null,
+      metadata: {
+        source: metadata.source || '',
+        file_id: metadata.file_id || '',
+        chunk_id: metadata.chunk_id || '',
+        chunk_index: metadata.chunk_index
+      }
+    })
+  }
+}
+
+function collectWebSources(sources, toolName, result) {
+  if (!Array.isArray(result?.results)) return
+  for (const item of result.results) {
+    const title = typeof item?.title === 'string' ? item.title.trim() : ''
+    const url = typeof item?.url === 'string' ? item.url.trim() : ''
+    if (!title || !url || sources.has(url)) continue
+    sources.set(url, {
+      tool_name: toolName,
+      title,
+      url,
+      score: typeof item.score === 'number' ? item.score : null,
+      content: item.relevant_content || item.snippet || (typeof item.content === 'string' ? item.content : ''),
+      score_max: item.score_max,
+      published_date: typeof item.published_date === 'string' ? item.published_date : ''
+    })
+  }
+}
+
+/** 会话展示使用的消息分组、交付物和来源。 */
 export class MessageProcessor {
+  /** 按 Run 分组。工具输出关联和恢复输入过滤由 itemsToMessages 负责。 */
   static convertServerHistoryToMessages(serverHistory, runs = []) {
-    const terminalStatuses = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
     const runGroups = runs.map((run) => ({
       run,
       messages: [],
-      status: terminalStatuses.has(run.status) ? 'finished' : 'loading'
+      status: TERMINAL_STATUSES.has(run.status) ? 'finished' : 'loading'
     }))
     const byRunId = new Map(runGroups.map((group) => [group.run.id, group]))
 
     for (const item of serverHistory) {
-      if (item.type === 'tool' ||
-          (item.type === 'human' && (
-            item.message_type === 'resume' || item.extra_metadata?.source === 'ask_user_question_resume'
-          ))) {
-        continue
-      }
       const runId = item.run_id
       let group = runId ? byRunId.get(runId) : null
       if (!group) {
@@ -54,203 +90,45 @@ export class MessageProcessor {
     return runGroups
   }
 
-  /**
-   * 提取一轮对话中已成功登记的交付物路径。
-   * @param {Object} group - 单轮对话
-   * @returns {Array<{path: string}>} 去重后的交付物
-   */
+  /** 交付物只取本组成功登记的文件路径。 */
   static extractArtifactsFromMessageGroup(group) {
-    if (!group || !Array.isArray(group.messages)) return []
-
     const artifacts = []
-    for (const message of group.messages) {
-      if (message?.type !== 'ai' || !Array.isArray(message.tool_calls)) continue
-
-      for (const toolCall of message.tool_calls) {
-        const toolName = toolCall?.name || toolCall?.function?.name
-        if (toolName !== 'present_artifacts') continue
-        if (getToolCallStatus(toolCall) !== 'completed') continue
-
-        let args = toolCall.args ?? toolCall.function?.arguments
-        if (typeof args === 'string') {
-          try {
-            args = JSON.parse(args)
-          } catch {
-            continue
-          }
-        }
-
-        const filepaths = Array.isArray(args?.filepaths) ? args.filepaths : []
-        for (const filepath of filepaths) {
-          const normalizedPath = typeof filepath === 'string' ? filepath.trim() : ''
-          if (normalizedPath) artifacts.push(normalizedPath)
-        }
+    for (const call of assistantToolCalls(group)) {
+      if (getToolCallId(call) !== 'present_artifacts' || getToolCallStatus(call) !== 'completed') continue
+      const paths = parseToolCallArgs(call)?.filepaths
+      if (!Array.isArray(paths)) continue
+      for (const path of paths) {
+        if (typeof path === 'string') artifacts.push(path)
       }
     }
     return normalizeArtifacts(artifacts)
   }
 
-  /**
-   * 提取一轮对话中所有知识库检索块
-   * @param {Object} group - 单轮对话
-   * @param {Array} knowledgeBases - 知识库列表
-   * @returns {Array} 归一化后的检索块
-   */
-  static extractKnowledgeChunksFromMessageGroup(group, knowledgeBases = []) {
-    if (!group || !Array.isArray(group.messages) || group.messages.length === 0) return []
-
-    const knowledgeBaseNames = new Set(
-      (knowledgeBases || [])
-        .map((kb) => kb?.name)
-        .filter((name) => typeof name === 'string' && name.trim())
-    )
-    if (knowledgeBaseNames.size === 0) return []
-
-    const normalizedChunks = []
-    const dedupSet = new Set()
-
-    const appendChunk = (chunk, kbName) => {
-      if (!chunk || typeof chunk !== 'object') return
-      const content = typeof chunk.content === 'string' ? chunk.content.trim() : ''
-      if (!content) return
-
-      const metadata = chunk.metadata && typeof chunk.metadata === 'object' ? chunk.metadata : {}
-      const dedupKey =
-        metadata.chunk_id && typeof metadata.chunk_id === 'string'
-          ? `${kbName}::${metadata.chunk_id}`
-          : `${kbName}::${content}`
-      if (dedupSet.has(dedupKey)) return
-      dedupSet.add(dedupKey)
-
-      const score = typeof chunk.score === 'number' ? chunk.score : null
-      normalizedChunks.push({
-        kb_name: kbName,
-        content,
-        score,
-        metadata: {
-          source: metadata.source || '',
-          file_id: metadata.file_id || '',
-          chunk_id: metadata.chunk_id || '',
-          chunk_index: metadata.chunk_index
-        }
-      })
+  /** 旧消息缺少来源列表时，从工具结果提取摘录。只接受当前可见库名，重复命中保留首条。 */
+  static extractSourcesFromMessageGroup(group, knowledgeBaseNames) {
+    const chunks = new Map()
+    const sources = new Map()
+    for (const call of assistantToolCalls(group)) {
+      if (call?.tool_call_result?.content == null) continue
+      const name = getToolCallId(call)
+      const isKnowledgeBase = knowledgeBaseNames?.has(name)
+      const isWebSearch = /(?:web|tavily|doubao)_search/i.test(name)
+      if (!isKnowledgeBase && !isWebSearch) continue
+      const result = parseToolCallResult(call)
+      if (isKnowledgeBase) collectKnowledgeChunks(chunks, name, result)
+      if (isWebSearch) collectWebSources(sources, name, result)
     }
-
-    for (const msg of group.messages) {
-      if (!msg || msg.type !== 'ai' || !Array.isArray(msg.tool_calls)) continue
-
-      for (const toolCall of msg.tool_calls) {
-        const kbName = toolCall?.name || toolCall?.function?.name
-        if (!knowledgeBaseNames.has(kbName)) continue
-
-        const content = toolCall?.tool_call_result?.content
-        const parsed = parseToolResultContent(content)
-        if (!parsed) continue
-
-        // Milvus / Dify: 直接是 chunks 数组
-        if (Array.isArray(parsed)) {
-          for (const chunk of parsed) appendChunk(chunk, kbName)
-          continue
-        }
-
-        const wrappedChunks = parsed?.data?.chunks
-        if (Array.isArray(wrappedChunks)) {
-          for (const chunk of wrappedChunks) appendChunk(chunk, kbName)
-        }
-      }
-    }
-
-    normalizedChunks.sort((a, b) => {
-      const scoreA = typeof a.score === 'number' ? a.score : Number.NEGATIVE_INFINITY
-      const scoreB = typeof b.score === 'number' ? b.score : Number.NEGATIVE_INFINITY
-      return scoreB - scoreA
-    })
-
-    return normalizedChunks
-  }
-
-  /**
-   * 提取一轮对话中的网络搜索来源
-   * @param {Object} group - 单轮对话
-   * @returns {Array} 归一化后的网络来源
-   */
-  static extractWebSourcesFromMessageGroup(group) {
-    if (!group || !Array.isArray(group.messages) || group.messages.length === 0) return []
-
-    const webSources = []
-    const dedupSet = new Set()
-
-    for (const msg of group.messages) {
-      if (!msg || msg.type !== 'ai' || !Array.isArray(msg.tool_calls)) continue
-
-      for (const toolCall of msg.tool_calls) {
-        const toolName = (toolCall?.name || toolCall?.function?.name || '').toLowerCase()
-        if (
-          !toolName.includes('web_search') &&
-          !toolName.includes('tavily_search') &&
-          !toolName.includes('doubao_search')
-        )
-          continue
-
-        const content = toolCall?.tool_call_result?.content
-        const parsed = parseToolResultContent(content)
-        const results = Array.isArray(parsed?.results) ? parsed.results : []
-        if (results.length === 0) continue
-
-        for (const item of results) {
-          const title = typeof item?.title === 'string' ? item.title.trim() : ''
-          const url = typeof item?.url === 'string' ? item.url.trim() : ''
-          if (!title || !url) continue
-          if (dedupSet.has(url)) continue
-          dedupSet.add(url)
-
-          webSources.push({
-            tool_name: toolCall?.name || toolCall?.function?.name || '网络搜索',
-            title,
-            url,
-            score: typeof item?.score === 'number' ? item.score : null,
-            content: item?.relevant_content || item?.snippet || (typeof item?.content === 'string' ? item.content : ''),
-            score_max: item?.score_max,
-            published_date: typeof item?.published_date === 'string' ? item.published_date : ''
-          })
-        }
-      }
-    }
-
-    webSources.sort((a, b) => {
-      const scoreA = typeof a.score === 'number' ? a.score : Number.NEGATIVE_INFINITY
-      const scoreB = typeof b.score === 'number' ? b.score : Number.NEGATIVE_INFINITY
-      return scoreB - scoreA
-    })
-
-    return webSources
-  }
-
-  /**
-   * 提取一轮对话中的全部来源（知识库+网络搜索）
-   * @param {Object} group - 单轮对话
-   * @param {Array} knowledgeBases - 知识库列表
-   * @returns {{knowledgeChunks: Array, webSources: Array}}
-   */
-  static extractSourcesFromMessageGroup(group, knowledgeBases = []) {
     return {
-      knowledgeChunks: MessageProcessor.extractKnowledgeChunksFromMessageGroup(group, knowledgeBases),
-      webSources: MessageProcessor.extractWebSourcesFromMessageGroup(group)
+      knowledgeChunks: [...chunks.values()].sort(byScore),
+      webSources: [...sources.values()].sort(byScore)
     }
   }
 
-  /**
-   * 解析助手消息正文与推理内容，保持渲染和列表拆分使用同一套规则。
-   * @param {Object} message - AI 消息对象
-   * @returns {{content: string, reasoningContent: string}}
-   */
+  /** 保持渲染和列表拆分使用同一套正文与推理规则。 */
   static parseAssistantMessageBody(message) {
     return {
       content: typeof message?.content === 'string' ? message.content.trim() : '',
       reasoningContent: message?.reasoning_content || ''
     }
   }
-
 }
-
-export default MessageProcessor

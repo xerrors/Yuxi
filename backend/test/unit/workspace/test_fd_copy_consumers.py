@@ -1,12 +1,42 @@
 """Workspace 与共享 Skill 的真实 fd 复制回归。"""
 
+import asyncio
 import os
+import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from yuxi.modules.workspace import filesystem
-from yuxi.modules.workspace import runtime_files
+from yuxi.modules.workspace import filesystem, runtime_files
 from yuxi.modules.workspace.errors import FileTransferLimitError
+from yuxi.modules.workspace.services import files
+
+
+async def test_cancelled_workspace_download_waits_for_copy_before_unlink(monkeypatch):
+    """取消下载时，复制线程退出前不能删除目标文件，退出后不能留临时文件。"""
+    loop = asyncio.get_running_loop()
+    started = loop.create_future()
+    release = threading.Event()
+
+    def copy(_path, destination, _limit):
+        loop.call_soon_threadsafe(started.set_result, Path(destination))
+        assert release.wait(5)
+        return 0
+
+    backend = SimpleNamespace(download_authorized_file_to_path=copy)
+    monkeypatch.setattr(files, "_workspace_backend", lambda user: backend)
+    task = asyncio.create_task(files.download_workspace_file(path="/report.txt", current_user=SimpleNamespace(uid="user-1")))
+    try:
+        target = await asyncio.wait_for(started, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert target.is_file()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not target.exists()
 
 
 @pytest.fixture(params=["workspace", "skill"])

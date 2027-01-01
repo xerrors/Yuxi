@@ -319,8 +319,7 @@
 
 <script setup>
 import {
-  filePreviewCacheKey, releaseFilePreviewCacheEntry, releaseFilePreviewCache, pruneFilePreviewCache,
-  reloadPreviewAfterOrderedCacheEntryInvalidation, replacePreviewCacheEntryIfCurrent, settlePreviewCacheLoad
+  filePreviewCacheKey, readFilePreview, releaseFilePreviewCacheEntry, releaseFilePreviewCache
 } from '@/modules/workspace'
 import {
   computed,
@@ -331,7 +330,6 @@ import {
   onMounted,
   onUnmounted,
   ref,
-  toRaw,
   watch
 } from 'vue'
 import {
@@ -380,7 +378,7 @@ import {
   searchWorkspaceFiles
 } from '@/apis/workspace_api'
 import { normalizePreviewResponse } from '@/shared/lib/file_preview'
-import { parseDownloadFilename } from '@/shared/lib/file_utils'
+import { downloadResponse } from '@/shared/lib/file_utils'
 import { threadApi } from '@/apis/agent_api'
 
 defineOptions({
@@ -949,86 +947,13 @@ const loadActivePreview = async ({ baseFileOverride = null, workspaceOpen = null
     loading: true
   }
 
-  // 用户打开重新校验文件并记录访问；随后响应标签变化的 watcher 共享这次读取。
+  // 主动打开个人文件时重新校验并记录访问。标签变化触发的预览共享这次读取。
   if (workspaceOpen) releaseFilePreviewCacheEntry(props.previewCache, cacheKey)
-  const cachedEntry = props.previewCache.get(cacheKey)
-  if (cachedEntry?.status === 'ready') {
-    cachedEntry.lastAccessed = Date.now()
-    if (requestIsCurrent()) currentFile.value = { ...cachedEntry.file, loading: false }
-    return
-  }
-
-  if (cachedEntry?.status === 'loading') {
-    try {
-      const cachedFile = await cachedEntry.promise
-      const currentEntry = props.previewCache.get(cacheKey)
-      // reactive Map 包装了 file，归属比较需还原实际响应对象。
-      const cacheStillOwnsFile =
-        currentEntry === cachedEntry ||
-        (currentEntry?.status === 'ready' && toRaw(currentEntry.file) === cachedFile)
-      if (requestIsCurrent() && cacheStillOwnsFile) {
-        currentFile.value = { ...cachedFile, loading: false }
-      }
-    } catch {
-      const removed = replacePreviewCacheEntryIfCurrent(
-        props.previewCache,
-        cacheKey,
-        cachedEntry,
-        null
-      )
-      if (requestIsCurrent() && (removed || !props.previewCache.has(cacheKey))) {
-        currentFile.value = {
-          ...baseFile,
-          content: '',
-          status: 'error',
-          errorMessage: '文件预览失败',
-          supported: false,
-          previewType: 'unsupported',
-          message: '文件预览失败',
-          previewUrl: '',
-          loading: false,
-          error: true
-        }
-      }
-    }
-    return
-  }
-
-  const loadPromise = (async () => {
-    // 路径统一为 runtime 身份：用户目录走 workspace，当前 Workdir 走 Viewer，其余走 artifact 预览。
-    const response = isWorkspaceFile
-      ? await (workspaceOpen ? openWorkspaceFile : getWorkspaceFileContent)(filePath)
-      : baseFile.workdir
-        ? await getViewerFileContent(requestedThreadId, filePath)
-        : await threadApi.previewThreadArtifact(requestedThreadId, filePath)
-    return normalizePreviewResponse(response, baseFile)
-  })()
-  const loadingEntry = { status: 'loading', promise: loadPromise }
-  props.previewCache.set(cacheKey, loadingEntry)
-
   try {
-    const nextFile = await loadPromise
-    const published = settlePreviewCacheLoad({
-      previewCache: props.previewCache,
-      cacheKey,
-      loadingEntry,
-      nextFile,
-      lastAccessed: Date.now(),
-      revokeObjectURL: window.URL.revokeObjectURL.bind(window.URL)
-    })
-    if (!published) return
-    pruneFilePreviewCache(props.previewCache, cacheKey)
-    if (requestIsCurrent()) {
-      currentFile.value = { ...nextFile, loading: false }
-    }
+    const file = await readFilePreview(props.previewCache, cacheKey, loadFile, () => activePreviewTab.value?.key)
+    if (file && requestIsCurrent()) currentFile.value = { ...file, loading: false }
   } catch (error) {
-    const removed = replacePreviewCacheEntryIfCurrent(
-      props.previewCache,
-      cacheKey,
-      loadingEntry,
-      null
-    )
-    if (!requestIsCurrent() || !removed) return
+    if (!requestIsCurrent()) return
 
     const is403 =
       Number(error?.status || error?.statusCode || 0) === 403 ||
@@ -1049,6 +974,19 @@ const loadActivePreview = async ({ baseFileOverride = null, workspaceOpen = null
       loading: false,
       error: true
     }
+  }
+
+  async function loadFile() {
+    let response
+    if (isWorkspaceFile) {
+      const read = workspaceOpen ? openWorkspaceFile : getWorkspaceFileContent
+      response = await read(filePath)
+    } else if (baseFile.workdir) {
+      response = await getViewerFileContent(requestedThreadId, filePath)
+    } else {
+      response = await threadApi.previewThreadArtifact(requestedThreadId, filePath)
+    }
+    return normalizePreviewResponse(response, baseFile)
   }
 }
 
@@ -1085,13 +1023,9 @@ const refreshActivePreviewIfChanged = async (nodes, requestedThreadId) => {
     return
   }
   const nextTab = { ...tab, ...(latestFile || {}) }
-  await reloadPreviewAfterOrderedCacheEntryInvalidation({
-    previewCache: props.previewCache,
-    cacheKey: tab.key,
-    revokeObjectURL: window.URL.revokeObjectURL.bind(window.URL),
-    notifyPreviewChanged: () => emit('open-preview', nextTab, tab.threadId),
-    reloadPreview: () => loadActivePreview({ baseFileOverride: nextTab })
-  })
+  releaseFilePreviewCacheEntry(props.previewCache, tab.key)
+  emit('open-preview', nextTab, tab.threadId)
+  await loadActivePreview({ baseFileOverride: nextTab })
 }
 
 const onFileSelect = (nextSelectedKeys, { node }) => {
@@ -1155,18 +1089,7 @@ const downloadFile = async (fileItem) => {
       : fileItem.workdir
         ? await downloadViewerFile(threadId, fileItem.path)
         : await threadApi.downloadThreadArtifact(threadId, fileItem.path)
-    const blob = await response.blob()
-    const contentDisposition =
-      response.headers.get('Content-Disposition') || response.headers.get('content-disposition')
-    const filename = parseDownloadFilename(contentDisposition) || getFileName(fileItem)
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    window.URL.revokeObjectURL(url)
+    await downloadResponse(response, getFileName(fileItem))
   } catch (error) {
     console.error('下载文件失败:', error)
     message.error('文件下载失败，请重试')
@@ -1559,8 +1482,7 @@ watch(
   }
 
   > svg,
-  > :deep(svg),
-  > :deep(.custom-avatar) {
+  > :deep(svg) {
     flex-shrink: 0;
   }
 

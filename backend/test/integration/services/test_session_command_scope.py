@@ -14,7 +14,7 @@ import pytest
 from psycopg.rows import dict_row
 from sqlalchemy import select, text
 
-from test.integration.services.agent_input_fixtures import SCOPE, start_input_run
+from test.integration.services.agent_input_fixtures import SCOPE, settle_run, start_input_run
 from test.integration.services.agent_input_fixtures import sessions as sessions
 from yuxi.infrastructure.postgres.connection import postgres_conninfo
 from yuxi.modules.agents.models.definitions import AgentEnv
@@ -288,12 +288,11 @@ async def test_waiting_cancel_keeps_running_command(sessions, runtime, monkeypat
     assert executor.claim(find_candidate(executor, COMMAND_ID), {})
     async with sessions.begin() as db:
         current = await db.get(AgentRun, run.id)
-        await run_lifecycle.settle_run(
+        await settle_run(
             db=db,
             run=current,
             worker_id="owner",
             status="interrupted",
-            token_usage=None,
             waitpoint={"id": "wait", "kind": "answer", "run_id": run.id},
         )
 
@@ -324,7 +323,7 @@ async def test_run_stop_leaves_submitted_commands_for_runner(sessions, runtime, 
             await turns.cancel_turn(db=db, scope=SCOPE, thread_id=run.thread_id, turn_id=run.turn_id, idempotency_key="stop-turn")
     async with sessions.begin() as db:
         current = await db.get(AgentRun, run.id)
-        await run_lifecycle.settle_run(db=db, run=current, worker_id="owner", status="cancelled", token_usage=None)
+        await settle_run(db=db, run=current, worker_id="owner", status="cancelled")
     async with sessions() as db:
         assert (await db.get(AgentTurn, run.turn_id)).status == "cancelled"
         assert not (await db.get(AgentRun, run.id)).runtime_cleanup_pending
@@ -402,20 +401,11 @@ async def test_connection_failure_settles_run_without_replaying(sessions, connec
         """从模型流注入临时连接错误，保留已提交的沙盒工作。"""
         if submit_command:
             async with sessions.begin() as db:
-                assert await SessionCommandRepository(db).register(*scope, COMMAND_ID, run.id, kwargs["meta"]["worker_id"], "echo once", 60)
+                assert await SessionCommandRepository(db).register(*scope, COMMAND_ID, run.id, kwargs["worker_id"], "echo once", 60)
         raise ConnectionError("transient connection failure")
         yield
 
-    prepared = SimpleNamespace(
-        context=SimpleNamespace(
-            model="test:chat",
-            tool_approval_mode="default",
-            runtime_scope_id=run.thread_id,
-            workdir_relative_path=WORKDIR,
-            workdir_path=f"/home/user/workspace/{WORKDIR}",
-        )
-    )
-    monkeypatch.setattr(runner, "prepare_and_record_run_execution", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(runner, "prepare_and_record_run_execution", AsyncMock())
     monkeypatch.setattr(runner, "start_session_title", lambda **_: None)
     monkeypatch.setattr(runner, "get_agent_state_view", AsyncMock(return_value={"agent_state": None}))
     monkeypatch.setattr(runner, "stream_agent_execution", stream_with_transient_failure)

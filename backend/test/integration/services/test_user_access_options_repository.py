@@ -86,7 +86,7 @@ async def test_search_access_options(postgres_sessions, search, include_uids, ro
         # 空 search 的"全量"用例按 id 升序取前 limit 条；取当前表行数，避免在共享大库下
         # 新 seed 的高 id 行落在固定窗口之外导致脆弱失败。
         total_users = (await session.scalar(select(func.count()).select_from(User))) or 0
-        rows = await UserRepository(session).search_access_options(
+        rows = await UserRepository(session).list_with_department(
             search=search or None,
             include_uids=resolved_include,
             roles=roles,

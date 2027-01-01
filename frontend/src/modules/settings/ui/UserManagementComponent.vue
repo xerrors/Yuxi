@@ -148,7 +148,7 @@
                         <UserLock v-if="record.role === 'superadmin'" :size="12" />
                         <UserStar v-else-if="record.role === 'admin'" :size="12" />
                         <User v-else :size="12" />
-                        <span>{{ getRoleDisplayName(record.role) }}</span>
+                        <span>{{ getRoleDisplayName(record.role, record.role || '普通用户') }}</span>
                       </span>
                     </template>
                     <template v-if="column.key === 'department'">
@@ -160,7 +160,7 @@
                       <span class="phone-text">{{ record.phone_number || '-' }}</span>
                     </template>
                     <template v-if="column.key === 'lastLogin'">
-                      <span class="time-text">{{ formatTime(record.last_login) }}</span>
+                      <span class="time-text">{{ formatDateTime(record.last_login) }}</span>
                     </template>
                     <template v-if="column.key === 'action'">
                       <a-space :size="4">
@@ -321,15 +321,15 @@
 <script setup>
 import { reactive, ref, onMounted, onUnmounted, watch, computed } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { useUserStore } from '@/modules/identity'
+import { isPasswordLongEnough, MIN_PASSWORD_LENGTH, useUserStore } from '@/modules/identity'
 import { authApi, departmentApi } from '@/apis'
 import { Plus, SquarePen, Trash2, User, UserLock, UserStar, RefreshCw, ListFilter } from '@lucide/vue'
 import { formatDateTime } from '@/shared/lib/time'
-import { isPasswordLongEnough, MIN_PASSWORD_LENGTH } from '@/modules/identity'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import PageShoulder from '@/shared/ui/PageShoulder.vue'
 import DepartmentDirectoryPanel from './DepartmentDirectoryPanel.vue'
 import { confirmManagementBatchDeletion } from '../model/confirmManagementBatchDeletion'
+import { getRoleDisplayName, roleFilterOptions } from '../model/userRoles'
 
 const userStore = useUserStore()
 
@@ -341,15 +341,6 @@ const columns = [
   { title: '最后登录', dataIndex: 'last_login', key: 'lastLogin', width: 140 },
   { title: '操作', key: 'action', width: 70, align: 'center' }
 ]
-
-const getRoleDisplayName = (role) => {
-  const map = {
-    superadmin: '超级管理员',
-    admin: '管理员',
-    user: '普通用户'
-  }
-  return map[role] || role || '普通用户'
-}
 
 // 用户管理相关状态
 const userManagement = reactive({
@@ -416,12 +407,6 @@ const applyRoleFilter = () => {
   userManagement.roleFilterValues = [...roleFilterDraft.value]
   roleFilterOpen.value = false
 }
-
-const roleFilterOptions = [
-  { label: '超级管理员', value: 'superadmin' },
-  { label: '管理员', value: 'admin' },
-  { label: '普通用户', value: 'user' }
-]
 
 // 获取部门列表
 const fetchDepartments = async () => {
@@ -545,9 +530,6 @@ watch(
   },
   { deep: true }
 )
-
-// 格式化时间显示
-const formatTime = (timeStr) => formatDateTime(timeStr)
 
 /** APP 终端用户不进入产品账号编辑表单。 */
 const isUserEditDisabled = (user) =>

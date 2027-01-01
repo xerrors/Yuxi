@@ -103,7 +103,7 @@ async def test_session_title_search_limits_recent_results(sessions):
 
 
 @pytest.mark.parametrize("app_id", [None, "bound-app"])
-async def test_session_mentions_requires_web_login(sessions, app_id):
+async def test_session_mentions_requires_web_login(sessions, app_id, api_key_derivation_secret):
     """真实 JWT 可读取本人标题，绑定或未绑定 APP 的 full Key 都必须拒绝。"""
     async with sessions() as db:
         department = Department(name="mention-auth")
@@ -111,7 +111,7 @@ async def test_session_mentions_requires_web_login(sessions, app_id):
         await db.flush()
         user = await db.scalar(select(User).where(User.uid == SCOPE.uid))
         user.department_id = department.id
-        key, key_hash, key_prefix = AuthUtils.generate_api_key()
+        key, key_hash, key_prefix = AuthUtils.derive_api_key("mention-auth", user.id)
         db.add(
             APIKey(
                 key_hash=key_hash,

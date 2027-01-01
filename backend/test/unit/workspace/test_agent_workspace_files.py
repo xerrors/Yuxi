@@ -73,8 +73,8 @@ async def test_workspace_file_protocol(workspace_backend):
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_tool_image_persistence_and_preview(workspace_backend, asynchronous):
     """嵌套图片落盘后保留原块位置，预览与 OCR 使用同一路径。"""
-    workdir, _ = workspace_backend
-    middleware = ToolMediaPersistMiddleware(uid="test-user", workdir_path="projects/demo")
+    workdir, backend = workspace_backend
+    middleware = ToolMediaPersistMiddleware(workdir_path="projects/demo", backend=backend)
     request = SimpleNamespace(tool_call={"id": "shot", "name": "capture"})
     image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}}
     message = ToolMessage(content=[{"type": "text", "text": "ok"}, image], tool_call_id="shot")
@@ -226,7 +226,7 @@ async def test_tool_blob_checkpoint_preview_and_ocr(workspace_backend):
     agent = create_agent(
         model,
         tools=[screenshot],
-        middleware=[ToolMediaPersistMiddleware(uid="test-user", workdir_path="projects/demo"), files, ImageInputCompatibilityMiddleware()],
+        middleware=[ToolMediaPersistMiddleware(workdir_path="projects/demo", backend=backend), files, ImageInputCompatibilityMiddleware()],
         checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": "screenshots"}}
@@ -371,7 +371,7 @@ async def test_mixed_tool_images_keep_valid_preview(workspace_backend, limit):
     workdir, _ = workspace_backend
     backend = create_agent_file_backend(uid="test-user", workdir_path="projects/demo")
     files = create_agent_filesystem_middleware(backend=backend, tool_token_limit_before_evict=limit)
-    media = ToolMediaPersistMiddleware(uid="test-user", workdir_path="projects/demo")
+    media = ToolMediaPersistMiddleware(workdir_path="projects/demo", backend=backend)
     request = SimpleNamespace(tool_call={"id": "mix", "name": "capture", "args": {}})
     message = ToolMessage(
         tool_call_id="mix",
@@ -393,3 +393,113 @@ async def test_mixed_tool_images_keep_valid_preview(workspace_backend, limit):
     preview = normalize_tool_result(published.model_dump(), artifact_url_factory=lambda path: path)
     assert preview.public_content[index] == {"type": "input_image", "image_url": record["path"]}
     assert preview.public_content[index + 2] == {"type": "input_image", "image_url": "data:image/bmp;base64,Qk0="}
+
+
+async def test_bound_file_mutations_check_each_lease_and_reject_sync_calls(workspace_backend, monkeypatch):
+    """批量上传逐个领取写入权，失租后同步工具和备用媒体路径也不能继续写。"""
+    from contextlib import asynccontextmanager
+    from datetime import timedelta
+
+    from yuxi.modules.agents.runtime import workspace_files
+    from yuxi.shared.datetime import utc_now
+
+    workdir, _ = workspace_backend
+    now = utc_now()
+    grants = []
+
+    @asynccontextmanager
+    async def lease():
+        grants.append(True)
+        if len(grants) > 2:
+            raise PermissionError("已失去执行权")
+        yield now + timedelta(minutes=1)
+
+    monkeypatch.setattr(workspace_files, "utc_now", lambda: now)
+    backend = create_agent_file_backend(uid="test-user", workdir_path="projects/demo", write_lease=lease)
+    root = f"{WORKSPACE_PATH}/projects/demo"
+    first, second = f"{root}/one.txt", f"{root}/two.txt"
+    (workdir / "one.txt").write_text("old")
+    assert not (await backend.aedit(first, "old", "edited")).error
+    assert (workdir / "one.txt").read_text() == "edited"
+    with pytest.raises(PermissionError, match="失去执行权"):
+        await backend.aupload_files([(first, b"committed"), (second, b"late")])
+
+    assert backend.write(first, "lost").error
+    assert backend.edit(first, "committed", "lost").error
+    assert backend.upload_files([(second, b"late")])[0].error
+    with pytest.raises(PermissionError, match="失去执行权"):
+        await backend.aedit(first, "committed", "lost")
+
+    media = ToolMediaPersistMiddleware(workdir_path="projects/demo", backend=backend)
+    request = SimpleNamespace(tool_call={"id": "shot", "name": "capture"})
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}}
+    message = ToolMessage(content=[image], tool_call_id="shot")
+    assert await media.awrap_tool_call(request, AsyncMock(return_value=message)) is message
+    assert media.wrap_tool_call(request, lambda _: message) is message
+    assert not list(iter_saved_image_records(message))
+    assert (workdir / "one.txt").read_bytes() == b"committed"
+    assert list(workdir.iterdir()) == [workdir / "one.txt"]
+
+
+@pytest.mark.parametrize("timing", ["staging", "final_stat"])
+async def test_lease_expiring_before_publish_preserves_original_and_cleans_temporary_file(workspace_backend, monkeypatch, timing):
+    """写临时文件或复查原件期间租约到期，都不能替换原件。"""
+    from contextlib import asynccontextmanager
+    from datetime import timedelta
+
+    from yuxi.modules.agents.runtime import workspace_files
+    from yuxi.shared.datetime import utc_now
+
+    workdir, _ = workspace_backend
+    now = utc_now()
+    deadline = now + timedelta(seconds=10)
+    stage = filesystem.write_all_fd
+    original_stat = filesystem.os.stat
+    staged = False
+
+    @asynccontextmanager
+    async def lease():
+        yield deadline
+
+    def expire(fd, content):
+        nonlocal now, staged
+        stage(fd, content)
+        staged = True
+        if timing == "staging":
+            now = deadline
+
+    def expire_on_stat(path, *args, **kwargs):
+        nonlocal now
+        result = original_stat(path, *args, **kwargs)
+        if staged and path == "old.txt" and timing == "final_stat":
+            now = deadline
+        return result
+
+    monkeypatch.setattr(workspace_files, "utc_now", lambda: now)
+    monkeypatch.setattr(filesystem, "write_all_fd", expire)
+    monkeypatch.setattr(filesystem.os, "stat", expire_on_stat)
+    backend = create_agent_file_backend(uid="test-user", workdir_path="projects/demo", write_lease=lease)
+    (workdir / "old.txt").write_text("old")
+    path = f"{WORKSPACE_PATH}/projects/demo/old.txt"
+    result = await backend.awrite(path, "late") if timing == "staging" else await backend.aedit(path, "old", "late")
+    assert now == deadline
+    assert result.error
+    assert (workdir / "old.txt").read_text() == "old"
+    assert list(workdir.iterdir()) == [workdir / "old.txt"]
+
+
+async def test_edit_does_not_replace_an_intervening_workspace_save(workspace_backend, monkeypatch):
+    """智能体读取后，网页编辑已发布，智能体不能用旧内容覆盖网页编辑。"""
+    workdir, backend = workspace_backend
+    target = workdir / "note.txt"
+    target.write_text("old")
+    stage = filesystem.write_all_fd
+
+    def web_save(fd, content):
+        stage(fd, content)
+        target.write_text("web")
+
+    monkeypatch.setattr(filesystem, "write_all_fd", web_save)
+    result = await backend.aedit(f"{WORKSPACE_PATH}/projects/demo/note.txt", "old", "agent")
+    assert result.error
+    assert target.read_text() == "web"

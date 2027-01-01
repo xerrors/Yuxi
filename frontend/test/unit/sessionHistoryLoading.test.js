@@ -1,8 +1,66 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { nextTick, toRef } from 'vue'
+import { nextTick, reactive, toRef } from 'vue'
 import { mountThreadTimeline } from '../helpers/threadTimeline.js'
+
+test('首屏补齐身份不打断读取，同账号重新登录才释放旧状态并重订一次', async (t) => {
+  const loads = []
+  const { state, runtime } = await mountThreadTimeline(t, undefined, {
+    runtime: { loadThread: async id => { loads.push(id); return true } }
+  })
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ id: 1, username: 'reader', uid: 'reader', role: 'user' })
+  )
+  const opened = runtime.peekThreadState('thread')
+  opened.pendingInputId = 'first'
+  await state.user.getCurrentUser()
+  assert.equal(runtime.peekThreadState('thread').pendingInputId, 'first')
+  assert.deepEqual(loads, ['thread'])
+  state.user.applySession({ user_id: 1, access_token: 'test-reader', role: 'user' })
+  assert.equal(runtime.peekThreadState('thread').pendingInputId, null)
+  assert.deepEqual(loads, ['thread', 'thread'])
+})
+
+test('页面保留相同会话地址时，换账号后仍能读取新账号的历史', async (t) => {
+  const { state, runtime } = await mountThreadTimeline(t)
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.includes('/items?')) {
+      return Response.json({
+        data: [{ id: 'item', type: 'message', role: 'user', status: 'completed',
+          content: [{ type: 'input_text', text: '本次登录的历史' }], yuxi: {} }],
+        yuxi: { runs: [] }, has_more: false
+      })
+    }
+    return Response.json({ id: 'thread', yuxi: {} })
+  })
+  state.user.logout()
+  state.user.applySession({ user_id: 'another', access_token: 'another', role: 'user' })
+  await runtime.refreshThreadHistory('thread')
+  assert.equal(runtime.threadMessages.thread?.[0]?.content, '本次登录的历史')
+})
+
+test('来源提取复用当前目录，消息更新和撤权立即生效', async (t) => {
+  let reads = 0
+  const knowledgeBases = reactive([{ get name() { reads++; return '资料库' } }])
+  const { state } = await mountThreadTimeline(t)
+  state.agentStore.availableKnowledgeBases = knowledgeBases
+  const hit = { content: '初稿' }
+  const calls = [
+    { name: '资料库', tool_call_result: { content: [hit] } },
+    { name: 'web_search', tool_call_result: { content: { results: [{ title: '网页', url: 'https://example.org' }] } } }
+  ]
+  const group = { messages: [{ type: 'ai', tool_calls: calls }] }
+  const sources = state.getMessageGroupSources
+  assert.equal(sources(group).knowledgeChunks[0].content, '初稿')
+  hit.content = '定稿'
+  assert.equal(sources(group).knowledgeChunks[0].content, '定稿')
+  assert.equal(sources({ messages: [{ type: 'ai', turn_id: 'turn', tool_calls: calls }] }).webSources.length, 1)
+  assert.equal(reads, 1)
+  knowledgeBases.pop()
+  assert.deepEqual(sources(group).knowledgeChunks, [])
+  assert.equal(sources(group).webSources.length, 1)
+})
 
 /** 用真实页面状态与可观察消息位置验证历史追加。 */
 async function setup(t, fetch) {

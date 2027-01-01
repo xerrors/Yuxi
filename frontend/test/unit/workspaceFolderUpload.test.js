@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { message } from 'ant-design-vue'
+import { mountWorkspaceView } from '../helpers/workspaceView.js'
 
 import {
   WORKSPACE_UPLOAD_MAX_FILE_BYTES,
@@ -86,6 +88,27 @@ test('空选择不产生批次', () => {
   assert.deepEqual(buildFolderUploadBatches([]), [])
 })
 
+test('切换账号后，文件夹上传不能把剩余文件交给新账号', async (t) => {
+  const { state, boundary } = await mountWorkspaceView(t)
+  await state.selectWorkspacePath('/docs')
+  const firstBatch = Promise.withResolvers()
+  const upload = t.mock.method(boundary, 'uploadWorkspaceFiles', () => firstBatch.promise)
+  const refresh = t.mock.method(boundary, 'getWorkspaceTree')
+  const success = t.mock.method(message, 'success', () => {})
+  const files = Array.from({ length: 51 }, (_, i) => ({
+    name: i + '.txt', size: 1, webkitRelativePath: 'folder/' + i + '.txt'
+  }))
+  const pending = state.handleFolderUploadInputChange({ target: { files } })
+  assert.equal(upload.mock.calls[0].arguments[1].length, 50)
+  boundary.user.sessionRevision++
+  firstBatch.resolve()
+  await pending
+  assert.equal(upload.mock.callCount(), 1)
+  assert.equal(refresh.mock.callCount(), 0)
+  assert.equal(success.mock.callCount(), 0)
+  assert.equal(state.uploadingFile.value, false)
+})
+
 const dragFile = (name) => ({ name, size: 2 })
 
 const makeFileEntry = (name) => ({
@@ -166,6 +189,21 @@ test('递归遍历拖拽目录并保留相对路径层级', async () => {
     entries.map((item) => item.file.name),
     ['a.txt', 'b.txt']
   )
+})
+
+test('拖入目录后退出个人空间并卸载页面，枚举结束也不能发送文件', async (t) => {
+  const { state, boundary, unmount } = await mountWorkspaceView(t)
+  await state.selectWorkspacePath('/docs')
+  const upload = t.mock.method(boundary, 'uploadWorkspaceFiles')
+  const refresh = t.mock.method(boundary, 'getWorkspaceTree')
+  const success = t.mock.method(message, 'success', () => {})
+  const directory = makeDirectoryEntry('folder', [makeFileEntry('doc.txt')])
+  const pending = state.handleDropUpload({ directories: [{ entry: directory }] })
+  unmount()
+  await pending
+  assert.equal(upload.mock.callCount(), 0)
+  assert.equal(refresh.mock.callCount(), 0)
+  assert.equal(success.mock.callCount(), 0)
 })
 
 test('非目录入口返回空列表', async () => {

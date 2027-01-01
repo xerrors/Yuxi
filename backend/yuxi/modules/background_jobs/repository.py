@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from yuxi.infrastructure.postgres.manager import pg_manager
@@ -111,11 +111,6 @@ class BackgroundJobRepository:
             if existing is None:
                 raise
             return existing, False
-
-    async def create(self, job_id: str, data: dict[str, Any]) -> tuple[BackgroundJobRecord, bool]:
-        """创建持久任务；活跃 dedupe 冲突时返回现有任务。"""
-        async with pg_manager.get_async_session_context() as session:
-            return await self.create_or_get_in_session(session, job_id, data)
 
     async def fail_pending(
         self,
@@ -237,19 +232,24 @@ class BackgroundJobRepository:
     async def check_control(self, job_id: str, *, worker_id: str) -> tuple[bool, bool]:
         """使用 PostgreSQL 时钟检查当前 owner 与取消意图，不延长 lease。"""
         async with pg_manager.get_async_session_context() as session:
-            row = (
-                await session.execute(
-                    select(BackgroundJobRecord.cancel_requested).where(
-                        BackgroundJobRecord.id == job_id,
-                        BackgroundJobRecord.status == "running",
-                        BackgroundJobRecord.worker_id == worker_id,
-                        BackgroundJobRecord.lease_expires_at > func.clock_timestamp(),
-                    )
+            return await self.check_control_in_session(session, job_id, worker_id=worker_id)
+
+    @staticmethod
+    async def check_control_in_session(session, job_id: str, *, worker_id: str) -> tuple[bool, bool]:
+        """复用写入连接，取当前语句可见的控制字段，不使用缓存的作业对象或事务开始时间。"""
+        row = (
+            await session.execute(
+                select(BackgroundJobRecord.cancel_requested).where(
+                    BackgroundJobRecord.id == job_id,
+                    BackgroundJobRecord.status == "running",
+                    BackgroundJobRecord.worker_id == worker_id,
+                    BackgroundJobRecord.lease_expires_at > func.clock_timestamp(),
                 )
-            ).one_or_none()
-            if row is None:
-                return False, False
-            return True, bool(row.cancel_requested)
+            )
+        ).one_or_none()
+        if row is None:
+            return False, False
+        return True, bool(row.cancel_requested)
 
     async def renew_lease(
         self,
@@ -320,7 +320,7 @@ class BackgroundJobRepository:
         message: str,
         result: Any = _UNSET,
         error: str | None = None,
-        before_finish: Callable[[Any, BackgroundJobRecord], Awaitable[None]] | None = None,
+        before_finish: Callable[[Any, BackgroundJobRecord], Awaitable[dict | None]] | None = None,
         before_cancel: Callable[[Any, BackgroundJobRecord], Awaitable[None]] | None = None,
         now: datetime | None = None,
     ) -> bool:
@@ -340,7 +340,9 @@ class BackgroundJobRepository:
                 if cancel_hook is not None:
                     await cancel_hook(session, record)
             elif before_finish is not None:
-                await before_finish(session, record)
+                summary = await before_finish(session, record)
+                if summary is not None:
+                    result = summary
             current_time = await self._current_time(session, now)
             if not self._is_live_owner(record, worker_id=worker_id, now=current_time):
                 await session.rollback()
@@ -411,14 +413,14 @@ class BackgroundJobRepository:
                 await session.flush()
             return reconciled
 
-    async def list_pending(self, *, limit: int = 200) -> list[BackgroundJobRecord]:
+    async def list_pending(self, *, limit: int = 200, paused_handlers: tuple[tuple[str, int], ...] = ()) -> list[BackgroundJobRecord]:
+        """暂停的处理器不占补发名额。取消请求和不匹配的版本仍交给 worker 处理。"""
+        stmt = select(BackgroundJobRecord).where(BackgroundJobRecord.status == "pending")
+        if paused_handlers:
+            handler = tuple_(BackgroundJobRecord.type, BackgroundJobRecord.handler_version)
+            stmt = stmt.where(or_(BackgroundJobRecord.cancel_requested != 0, handler.not_in(paused_handlers)))
         async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(
-                select(BackgroundJobRecord)
-                .where(BackgroundJobRecord.status == "pending")
-                .order_by(BackgroundJobRecord.created_at.asc())
-                .limit(max(limit, 1))
-            )
+            result = await session.execute(stmt.order_by(BackgroundJobRecord.created_at, BackgroundJobRecord.id).limit(max(limit, 1)))
             return list(result.scalars().all())
 
     async def prune_terminal(self, *, keep: int = 200) -> list[str]:

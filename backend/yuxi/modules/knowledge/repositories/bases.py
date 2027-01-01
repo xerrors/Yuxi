@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import String, cast, func, literal, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.identity.repositories.resource_grants import validate_shared_grants
-from yuxi.modules.knowledge.base import KBNameConflictError
 from yuxi.modules.knowledge.cache import cache_kb_config, delete_cached_kb_config, kb_config_cache_lock
+from yuxi.modules.knowledge.errors import KBNameConflictError
+from yuxi.modules.knowledge.file_status import FileStatus
 from yuxi.modules.knowledge.models import KnowledgeBase, KnowledgeFile, KnowledgeProjectionOutbox
+from yuxi.modules.knowledge.repositories.job_access import lock_library_manager, require_idle_library
 from yuxi.shared.datetime import utc_now
 
 
@@ -45,14 +48,15 @@ class KnowledgeBaseRepository:
             result = await session.execute(select(KnowledgeBase).where(KnowledgeBase.deleted_at.is_(None)))
             return list(result.scalars().all())
 
-    async def get_by_kb_id(self, kb_id: str, *, include_deleted: bool = False) -> KnowledgeBase | None:
-        """按 kb_id 读取单条知识库，默认排除已删除。"""
-        filters = [KnowledgeBase.kb_id == kb_id]
+    async def get_by_kb_id(self, kb_id: str, *, include_deleted: bool = False, session: AsyncSession | None = None) -> KnowledgeBase | None:
+        """默认只读可见的库，清理任务可复用持有投影锁的事务读取墓碑。"""
+        statement = select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id)
         if not include_deleted:
-            filters.append(KnowledgeBase.deleted_at.is_(None))
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(select(KnowledgeBase).where(*filters))
-            return result.scalar_one_or_none()
+            statement = statement.where(KnowledgeBase.deleted_at.is_(None))
+        if session is not None:
+            return await session.scalar(statement)
+        async with pg_manager.get_async_session_context() as local:
+            return await local.scalar(statement)
 
     async def create(self, data: dict[str, Any]) -> KnowledgeBase:
         """落库并预热配置缓存，名称冲突翻译为领域错误。"""
@@ -119,21 +123,19 @@ class KnowledgeBaseRepository:
                 if kb is None:
                     return None
 
-                # 聚合必须在取得行锁后执行，避免较早的快照晚写覆盖新结果。
-                stats = await KnowledgeFileRepository().query_kb_file_stats(kb_id, session=session)
-                additional_params = dict(kb.additional_params or {})
-                additional_params["stats"] = stats
-                kb.additional_params = additional_params
+                await KnowledgeFileRepository().refresh_locked_stats(session, kb)
             return kb
 
-    async def mark_deleted(self, kb_id: str) -> None:
-        """原子隐藏知识库与文件，批量登记幂等外部清理意图。"""
+    async def mark_deleted(self, kb_id: str, *, operator_id: str) -> None:
+        """整库清理覆盖所有文件。目录和文件一起隐藏，只登记一条整库事件。"""
         async with kb_config_cache_lock(kb_id):
             await delete_cached_kb_config(kb_id)
             async with pg_manager.get_async_session_context() as session:
                 kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id).with_for_update())
                 if kb is None:
                     return
+                await lock_library_manager(session, kb, operator_id)
+                await require_idle_library(session, kb_id)
                 kb.deleted_at = kb.deleted_at or utc_now()
                 await session.execute(
                     insert(KnowledgeProjectionOutbox)
@@ -146,39 +148,16 @@ class KnowledgeBaseRepository:
                     )
                     .on_conflict_do_nothing(index_elements=["event_key"])
                 )
-                # UPDATE 的行锁保持到 outbox INSERT 完成；只有目标 KB 的文件参与事务。
                 await session.execute(
                     update(KnowledgeFile)
-                    .where(KnowledgeFile.kb_id == kb_id)
-                    .values(
-                        deleted_at=func.coalesce(KnowledgeFile.deleted_at, utc_now()),
-                        status="deleted",
-                        projection_status="pending",
-                        projection_error=None,
-                    )
-                )
-                generation = func.coalesce(KnowledgeFile.generation, 1)
-                await session.execute(
-                    insert(KnowledgeProjectionOutbox)
-                    .from_select(
-                        ["event_key", "kb_id", "aggregate_id", "generation", "operation"],
-                        select(
-                            literal("file:") + KnowledgeFile.file_id + ":g" + cast(generation, String) + ":deleted",
-                            KnowledgeFile.kb_id,
-                            KnowledgeFile.file_id,
-                            generation,
-                            literal("file_deleted"),
-                        ).where(KnowledgeFile.kb_id == kb_id),
-                    )
-                    .on_conflict_do_nothing(index_elements=["event_key"])
+                    .where(KnowledgeFile.kb_id == kb_id, KnowledgeFile.deleted_at.is_(None))
+                    .values(deleted_at=kb.deleted_at, status=FileStatus.DELETED, projection_status="pending", projection_error=None)
                 )
 
-    async def purge(self, kb_id: str) -> None:
-        """物理删除知识库行，仅在软删除后的外部清理流程使用。"""
-        async with kb_config_cache_lock(kb_id):
-            await delete_cached_kb_config(kb_id)
-            async with pg_manager.get_async_session_context() as session:
-                result = await session.execute(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
-                kb = result.scalar_one_or_none()
-                if kb is not None:
-                    await session.delete(kb)
+    async def purge(self, kb_id: str, *, session: AsyncSession) -> None:
+        """软删除已清空配置缓存。整库事件确认时，由外键级联删除文件、分块和图谱记录。"""
+        deleted = await session.scalar(
+            delete(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id, KnowledgeBase.deleted_at.is_not(None)).returning(KnowledgeBase.id)
+        )
+        if deleted is None:
+            raise ValueError("未找到已删除的知识库")

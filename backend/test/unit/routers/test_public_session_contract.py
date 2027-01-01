@@ -226,7 +226,7 @@ def test_turn_http_core_matches_terminal_event_and_preserves_cancelling():
         input_id="input",
         created_by_run_id=None,
     )
-    event = _turn_event(None, run, turn, "completed", "completed", timestamp, ["input"])
+    event = _turn_event(run, turn, "completed", "completed", timestamp, ["input"])
     assert event["turn"] == turn_core(turn, run, started_at=timestamp)
     assert event["turn"]["id"] == "turn" and event["turn"]["session_id"] == "session"
     turn.status = "cancelling"

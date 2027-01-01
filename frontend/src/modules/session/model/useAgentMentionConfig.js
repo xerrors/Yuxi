@@ -6,6 +6,7 @@ import {
   getAgentConfigOptionValue,
   getVisibleAgentResourceSelection
 } from '@/modules/agents'
+import { buildMentionDisplayLabels } from './mention_utils'
 
 const MENTION_FIELDS = [
   ['knowledges', 'knowledgeBases'],
@@ -39,6 +40,7 @@ const normalizeMentionResource = (option, kind) => {
   }
 }
 
+/** 历史消息和编辑器共用会话资源名称。附件变化不触发目录重建。 */
 export function useAgentMentionConfig({
   currentThreadAttachments,
   configurableItems,
@@ -47,33 +49,7 @@ export function useAgentMentionConfig({
   mcpServers,
   agents
 }) {
-  const mentionConfig = computed(() => {
-    const files = []
-    const seenPaths = new Set()
-
-    const pushFile = (entry) => {
-      const path = entry?.path || ''
-      if (!path || seenPaths.has(path)) return
-      seenPaths.add(path)
-      files.push(entry)
-    }
-
-    const attachments = Array.isArray(currentThreadAttachments?.value)
-      ? currentThreadAttachments.value
-      : []
-    attachments.forEach((attachment) => {
-      const path = attachment?.path || ''
-      if (!path) return
-      pushFile({
-        path,
-        size: attachment.file_size,
-        modified_at: attachment.uploaded_at,
-        artifact_url: attachment.artifact_url,
-        file_name: attachment.file_name,
-        status: attachment.status
-      })
-    })
-
+  const directory = computed(() => {
     const configItems = configurableItems.value || {}
     const currentConfig = agentConfig.value || {}
     const directMcpSlugs = new Set(
@@ -98,17 +74,32 @@ export function useAgentMentionConfig({
         .filter(Boolean)
     }
 
-    return {
-      files,
-      ...resources,
-      mcps: (mcpServers?.value || [])
-        .filter((server) => server.available && directMcpSlugs.has(server.slug))
-        .map(({ slug, name, description }) => ({ slug, name, description: description || '' })),
-      agents: (agents?.value || []).filter((agent) => agent.can_run && agent.agent_id)
-    }
+    resources.mcps = (mcpServers?.value || [])
+      .filter((server) => server.available && directMcpSlugs.has(server.slug))
+      .map(({ slug, name, description }) => ({ slug, name, description: description || '' }))
+    resources.agents = (agents?.value || []).filter((agent) => agent.can_run && agent.agent_id)
+    return { ...resources, displayLabels: buildMentionDisplayLabels(resources) }
   })
 
-  return {
-    mentionConfig
-  }
+  const mentionConfig = computed(() => {
+    const files = []
+    const seenPaths = new Set()
+    const attachments = currentThreadAttachments?.value
+    for (const attachment of Array.isArray(attachments) ? attachments : []) {
+      const path = attachment?.path
+      if (!path || seenPaths.has(path)) continue
+      seenPaths.add(path)
+      files.push({
+        path,
+        size: attachment.file_size,
+        modified_at: attachment.uploaded_at,
+        artifact_url: attachment.artifact_url,
+        file_name: attachment.file_name,
+        status: attachment.status
+      })
+    }
+    return { files, ...directory.value }
+  })
+
+  return { mentionConfig }
 }

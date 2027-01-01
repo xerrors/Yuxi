@@ -4,15 +4,16 @@ import asyncio
 import json
 import os
 import uuid
+from contextlib import aclosing
 from datetime import datetime
 
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
+from test.e2e.e2e_helpers import iter_public_thread_events, wait_for_consumed_input
 from test.e2e.e2e_helpers import public_message as _message
 from test.e2e.e2e_helpers import register_replay_provider as _provider
-from test.e2e.e2e_helpers import wait_for_consumed_input
 from test.support.permission_convergence import SHARED, create_agent
 from yuxi.modules.workspace.paths import user_workspace_dir
 from yuxi.modules.workspace.runtime_paths import SHARED_SKILLS_PATH, WORKSPACE_PATH
@@ -524,6 +525,12 @@ async def test_failed_model_response_cannot_start_retry_or_summary_after_revocat
             await asyncio.sleep(0.1)
         else:
             pytest.fail("没有到达受控的模型失败响应")
+        workdir = await db.fetchval(
+            "SELECT p.workdir_path FROM projects p JOIN sessions t ON t.project_id=p.id WHERE t.thread_id=$1",
+            accepted["session_id"],
+        )
+        history = user_workspace_dir(user["uid"]) / workdir / "outputs" / "conversation_history"
+        assert not any(path.is_file() for path in history.rglob("*"))
         response = await client.put(
             f"/api/agent/{agent['slug']}",
             headers=admin["headers"],
@@ -533,30 +540,36 @@ async def test_failed_model_response_cannot_start_retry_or_summary_after_revocat
         persisted = json.loads(await db.fetchval("SELECT share_config FROM agents WHERE slug=$1", agent["slug"]))
         assert persisted["read_scope"] is None
         replay["release"].set()
-        for _ in range(200):
-            run = await db.fetchrow("SELECT status,error_message,turn_id FROM agent_runs WHERE id=$1", accepted["run_id"])
-            if run["status"] in {"failed", "completed", "cancelled"}:
-                break
-            await asyncio.sleep(0.1)
-        else:
-            pytest.fail("模型失败和撤权后 Run 没有收敛")
+        async with asyncio.timeout(20), aclosing(iter_public_thread_events(client, user["headers"], accepted["session_id"])) as events:
+            async for event in events:
+                if event.get("turn_id") == accepted["turn_id"] and event["type"] in {
+                    "agent.session.turn.failed",
+                    "agent.session.turn.completed",
+                    "agent.session.turn.cancelled",
+                }:
+                    assert event["type"] == "agent.session.turn.failed"
+                    assert event["yuxi"]["run_id"] == accepted["run_id"]
+                    break
+            else:
+                pytest.fail("撤权后未收到当前 Turn 的终态事件")
+        run = await db.fetchrow("SELECT status,error_message,turn_id FROM agent_runs WHERE id=$1", accepted["run_id"])
         assert run["status"] == "failed", dict(run)
         assert "权限已撤销" in run["error_message"], dict(run)
         assert await db.fetchval("SELECT status FROM agent_turns WHERE id=$1", run["turn_id"]) == "failed"
         assert len(replay["requests"]) == 1, "撤权后仍发送了重试或独立摘要请求"
+        assert not any(path.is_file() for path in history.rglob("*")), "撤权后仍写入了对话归档"
     finally:
         replay["release"].set()
         response = await client.delete(f"/api/system/model-providers/{provider_id}", headers=actors["root"])
         assert response.status_code in {200, 404}, response.text
 
 
+@pytest.mark.usefixtures("service_postgres")
 async def test_runless_forced_summary_uses_current_thread_agent_permission(actors, replay):
     """主动摘要没有 Run 时仍按真实 Thread 撤权，并且不发送模型请求。"""
     from langchain_core.messages import HumanMessage
     from langchain_openai import ChatOpenAI
 
-    from yuxi.infrastructure.postgres.manager import pg_manager
-    from yuxi.infrastructure.postgres.models import load_models
     from yuxi.modules.agents.runtime.agent_backends.chatbot.context import ChatBotContext
     from yuxi.modules.agents.runtime.middlewares.authorization import AgentExecutionRevoked
     from yuxi.modules.agents.runtime.middlewares.summary import create_summary_middleware_from_context
@@ -580,13 +593,8 @@ async def test_runless_forced_summary_uses_current_thread_agent_permission(actor
         await revoke_agent(actors, agent)
         replay["action"]["plain"] = True
         replay["release"].set()
-        load_models()
-        pg_manager.initialize()
-        try:
-            with pytest.raises(AgentExecutionRevoked, match="权限已撤销"):
-                await compressor._acreate_summary([HumanMessage(content="Private history")])
-            assert replay["requests"] == []
-        finally:
-            await pg_manager.close()
+        with pytest.raises(AgentExecutionRevoked, match="权限已撤销"):
+            await compressor._acreate_summary([HumanMessage(content="Private history")])
+        assert replay["requests"] == []
     finally:
         await actors["client"].delete(f"/api/system/model-providers/{provider}", headers=actors["root"])

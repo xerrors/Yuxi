@@ -14,7 +14,8 @@ dayjs.tz.setDefault(DEFAULT_TZ)
 
 const NUMERIC_REGEX = /^-?\d+(?:\.\d+)?$/
 
-const coerceDayjs = (value) => {
+/** 解析为上海时区的时间。数字按毫秒处理，较短的数字字符串按秒处理。 */
+export const parseToShanghai = (value) => {
   if (value === null || value === undefined) {
     return null
   }
@@ -51,10 +52,17 @@ const coerceDayjs = (value) => {
   return parsed.utc().tz(DEFAULT_TZ)
 }
 
-export const parseToShanghai = (value) => coerceDayjs(value)
+/** 创建时间倒序，缺少时间的条目保留原顺序并排在末尾。 */
+export const compareCreatedAtDesc = (a, b) => {
+  const left = parseToShanghai(a.created_at)
+  const right = parseToShanghai(b.created_at)
+  if (!left) return right ? 1 : 0
+  if (!right) return -1
+  return right.valueOf() - left.valueOf()
+}
 
 export const formatDateTime = (value, format = 'YYYY-MM-DD HH:mm') => {
-  const parsed = coerceDayjs(value)
+  const parsed = parseToShanghai(value)
   if (!parsed) return '-'
   return parsed.format(format)
 }
@@ -62,7 +70,7 @@ export const formatDateTime = (value, format = 'YYYY-MM-DD HH:mm') => {
 export const formatFullDateTime = (value) => formatDateTime(value, 'YYYY-MM-DD HH:mm:ss')
 
 export const formatRelative = (value) => {
-  const parsed = coerceDayjs(value)
+  const parsed = parseToShanghai(value)
   if (!parsed) return '-'
   return parsed.fromNow()
 }
@@ -70,9 +78,9 @@ export const formatRelative = (value) => {
 // 对话时间展示：今天仅时间，昨天带"昨天"前缀，一周内显示周几，
 // 一周前显示月-日与时间，跨年补全年份；nowValue 供测试注入当前时间
 export const formatChatTime = (value, nowValue = undefined) => {
-  const parsed = coerceDayjs(value)
+  const parsed = parseToShanghai(value)
   if (!parsed) return ''
-  const now = coerceDayjs(nowValue ?? Date.now())
+  const now = parseToShanghai(nowValue ?? Date.now())
 
   if (parsed.isSame(now, 'day')) return parsed.format('HH:mm')
   if (parsed.isSame(now.subtract(1, 'day'), 'day')) return parsed.format('昨天 HH:mm')

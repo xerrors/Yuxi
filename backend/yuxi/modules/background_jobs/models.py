@@ -18,6 +18,13 @@ from sqlalchemy import (
 
 from yuxi.infrastructure.postgres.base import BusinessBase as Base
 from yuxi.shared.datetime import format_utc_datetime, utc_now
+from yuxi.shared.errors import PermissionDeniedError
+
+JOB_NAME_MAX_LENGTH = 255
+
+
+class JobPermissionDenied(PermissionDeniedError):
+    """只允许传入可向作业观察者展示的固定授权提示。"""
 
 
 class BackgroundJobRecord(Base):
@@ -29,7 +36,7 @@ class BackgroundJobRecord(Base):
     )
 
     id = Column(String(32), primary_key=True)
-    name = Column(String(255), nullable=False)
+    name = Column(String(JOB_NAME_MAX_LENGTH), nullable=False)
     type = Column(String(64), nullable=False, index=True)
     status = Column(String(32), nullable=False, default="pending", index=True)
     progress = Column(Float, nullable=False, default=0.0)

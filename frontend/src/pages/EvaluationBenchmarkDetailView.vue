@@ -257,7 +257,7 @@
 </template>
 
 <script setup>
-import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -271,6 +271,7 @@ import {
 } from '@lucide/vue'
 import ExtensionDetailLayout from '@/shared/ui/ExtensionDetailLayout.vue'
 import ResourceEmptyState from '@/shared/ui/ResourceEmptyState.vue'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import { evaluationApi } from '@/apis/knowledge_api'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
 
@@ -596,14 +597,7 @@ const downloadDataset = async () => {
     const response = await evaluationApi.downloadDataset(datasetId.value)
     const blob = await response.blob()
     const filename = `${dataset.value.name || datasetId.value}.jsonl`
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
+    downloadBlob(blob, filename)
   } catch (error) {
     console.error('下载评估基准失败:', error)
     message.error(error.message || '下载评估基准失败')
@@ -648,12 +642,12 @@ watch(
 
 onMounted(async () => {
   loading.value = true
-  store.kbId = kbId.value
-  await Promise.all([store.getKnowledgeBaseInfo(kbId.value), loadQuestions(), loadRuns()])
+  await Promise.all([store.openKnowledgeBase(kbId.value), loadQuestions(), loadRuns()])
   loading.value = false
 })
-onUnmounted(() => {
+onBeforeUnmount(() => {
   disposed = true
+  store.closeKnowledgeBase()
   resultRequestId += 1
   stopRefreshTimer()
 })

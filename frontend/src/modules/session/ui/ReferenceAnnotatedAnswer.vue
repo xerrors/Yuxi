@@ -39,7 +39,7 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, h, ref } from 'vue'
+import { computed, defineAsyncComponent, h, ref, watch } from 'vue'
 import { threadApi } from '@/apis/agent_api'
 import { createAsyncPanel } from '@/shared/lib/asyncPanel'
 import { useTurnReferencesStore } from '@/modules/session/model/turnReferences'
@@ -79,26 +79,38 @@ const awaitingFormat = computed(() =>
 const selected = ref(null)
 const snippetOpen = ref(false)
 const fileOpen = ref(false)
-const citations = computed(() => {
-  if (!props.threadId || !props.message.turn_id || props.message.phase !== 'final_answer') return []
+const visibleReferences = computed(() => {
+  if (!props.threadId || !props.message.turn_id || props.message.phase !== 'final_answer') return null
   const entry = store.getEntry(props.threadId, props.message.turn_id)
-  if (!entry.visible || !entry.references) return []
-  const byId = new Map(entry.references.sources.map((source) => [source.id, source]))
-  return entry.references.citations.flatMap((citation) => {
+  return entry.visible ? entry.references : null
+})
+const citations = computed(() => {
+  const references = visibleReferences.value
+  if (!references) return []
+  const byId = new Map(references.sources.map((source) => [source.id, source]))
+  return references.citations.flatMap((citation) => {
     const resolved = byId.get(citation.source_id)
     return resolved ? [{ ...citation, source: resolved }] : []
   })
 })
 
-function openReference(citation) {
-  fileOpen.value = false
+function closeReference() {
+  selected.value = null
   snippetOpen.value = false
-  selected.value = citation
+  fileOpen.value = false
+}
+
+// 后续流式输出会重建历史消息对象。只有正文或可见标注变化才关闭弹窗。
+watch([visibleReferences, () => props.content], closeReference, { flush: 'sync' })
+
+function openReference(citation) {
+  closeReference()
   if (citation.source.kind === 'web') {
     const url = new URL(citation.source.url)
     if (['http:', 'https:'].includes(url.protocol)) window.open(url.href, '_blank', 'noopener,noreferrer')
     return
   }
+  selected.value = citation
   if (citation.source.supports_document_read && citation.source.file_id) fileOpen.value = true
   else snippetOpen.value = true
 }

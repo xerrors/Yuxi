@@ -1,9 +1,9 @@
-import { ref, watch } from 'vue'
+import { ref } from 'vue'
 import { useUserStore } from '@/modules/identity'
 import { defineStore } from 'pinia'
 import { threadApi } from '@/apis'
 import { handleChatError } from '@/shared/lib/errorHandler'
-import { threadDraftStore } from '@/modules/session/model/thread_draft'
+import { createThreadDraftStore } from './thread_draft'
 import { useChatUIStore } from './chatUI'
 
 const PAGE_SIZE = 100
@@ -17,37 +17,31 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
   const userStore = useUserStore()
   let after = null
   let threadListOperation = Promise.resolve()
-  let threadListGeneration = 0
   let sidebarPages = new Map()
-  // 切换账号重置列表状态，避免旧请求覆盖新账号的导航。
-  watch(
-    [() => userStore.token, () => userStore.userId],
-    () => {
-      threadListGeneration += 1
-      sidebarPages = new Map()
-      threads.value = []
-      threadCreationInFlight.value = false
-      hasLoadedThreads.value = false
-      threadsLoadError.value = ''
-      hasMoreThreads.value = true
-      isLoadingMoreThreads.value = false
-      after = null
-    },
-    { flush: 'sync' }
-  )
-  /** 列表读取与写操作串行，保持当前页的一致性。 */
-  const withThreadListUpdate = (operation) => {
-    const next = threadListOperation.catch(() => {}).then(operation)
+  userStore.onSessionChange(() => {
+    threadListOperation = Promise.resolve()
+    sidebarPages = new Map()
+    threads.value = []
+    threadCreationInFlight.value = false
+    hasLoadedThreads.value = false
+    threadsLoadError.value = ''
+    hasMoreThreads.value = true
+    isLoadingMoreThreads.value = false
+    after = null
+  })
+
+  /** 同一次登录的列表读写排队，开始操作和发布回执时都核对发起者。 */
+  const withThreadListUpdate = (operation, success, failure) => {
+    const session = userStore.loginSession
+    const next = threadListOperation.catch(() => {}).then(() => session.run(operation, success, failure))
     threadListOperation = next
     return next
   }
+
   /** 新建期间暂停导航，旧身份完成请求后只释放自己的占用。 */
   const beginThreadCreation = () => {
-    const currentGeneration = threadListGeneration
     threadCreationInFlight.value = true
-    return () => {
-      if (currentGeneration === threadListGeneration) threadCreationInFlight.value = false
-    }
+    return userStore.loginSession.guard(() => { threadCreationInFlight.value = false })
   }
 
   /** 更新当前列表中的摘要，详情和协作成员读取不插入条目。 */
@@ -64,25 +58,23 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
 
   const markThreadViewed = async (threadId) => {
     if (!threadId) return
-    const currentGeneration = threadListGeneration
-    try {
-      const updatedThread = await threadApi.markThreadViewed(threadId)
-      if (currentGeneration !== threadListGeneration || !updatedThread?.yuxi) return null
-      return updatedThread
-    } catch (error) {
-      if (currentGeneration !== threadListGeneration) return null
-      console.warn(`Failed to mark thread viewed: ${threadId}`, error)
-      return null
-    }
+    return userStore.loginSession.run(
+      () => threadApi.markThreadViewed(threadId),
+      (thread) => thread?.yuxi ? thread : null,
+      (error) => {
+        console.warn(`Failed to mark thread viewed: ${threadId}`, error)
+        return null
+      }
+    )
   }
 
-  const syncThreadStatuses = async (agentId = null) => {
-    const currentGeneration = threadListGeneration
-    return withThreadListUpdate(async () => {
-      if (currentGeneration !== threadListGeneration) return
-      try {
-        const [page, pinnedThreads] = await fetchSidebarPages(agentId)
-        if (currentGeneration !== threadListGeneration) return
+  /** 列表写操作可能耗时，轮到后台刷新时再确认侧栏仍需更新。 */
+  const syncThreadStatuses = (agentId = null, shouldRefresh = () => true) =>
+    withThreadListUpdate(
+      () => shouldRefresh() && fetchSidebarPages(agentId, shouldRefresh),
+      (pages) => {
+        if (!pages) return
+        const [page, pinnedThreads] = pages
         const statusById = new Map(
           [...page.data, ...pinnedThreads].map((thread) => [thread.id, thread])
         )
@@ -95,21 +87,17 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
             yuxi: { ...thread.yuxi, ...latestStatus.yuxi }
           }
         })
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return
-        console.warn('Failed to sync thread statuses:', error)
-      }
-    })
-  }
+      },
+      (error) => console.warn('Failed to sync thread statuses:', error)
+    )
 
-  const loadThreads = async (agentId = null) => {
-    const currentGeneration = threadListGeneration
-    return withThreadListUpdate(async () => {
-      if (currentGeneration !== threadListGeneration) return
-      threadsLoadError.value = ''
-      try {
-        const [fetchedThreads, pinnedThreads] = await fetchSidebarPages(agentId)
-        if (currentGeneration !== threadListGeneration) return
+  const loadThreads = (agentId = null) =>
+    withThreadListUpdate(
+      () => {
+        threadsLoadError.value = ''
+        return fetchSidebarPages(agentId)
+      },
+      ([fetchedThreads, pinnedThreads]) => {
         const loaded = new Map(
           [...fetchedThreads.data, ...pinnedThreads].map((thread) => [thread.id, thread])
         )
@@ -118,42 +106,37 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
         hasMoreThreads.value = fetchedThreads.has_more
         hasLoadedThreads.value = true
         return threads.value
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return
+      },
+      (error) => {
         if (!hasLoadedThreads.value) threadsLoadError.value = '对话加载失败'
         console.error('Failed to fetch threads:', error)
         handleChatError(error, 'fetch')
         throw error
       }
-    })
-  }
+    )
 
   const loadMoreThreads = async (agentId = null) => {
     if (isLoadingMoreThreads.value || !hasMoreThreads.value) return
 
-    const currentGeneration = threadListGeneration
     isLoadingMoreThreads.value = true
-    return withThreadListUpdate(async () => {
-      try {
-        if (currentGeneration !== threadListGeneration) return
-        const page = await threadApi.getThreads(agentId, PAGE_SIZE, after)
-        if (currentGeneration !== threadListGeneration) return
+    const finish = userStore.loginSession.guard(() => { isLoadingMoreThreads.value = false })
+    return withThreadListUpdate(
+      () => threadApi.getThreads(agentId, PAGE_SIZE, after),
+      (page) => {
         const existingIds = new Set(threads.value.map((thread) => thread.id))
         threads.value.push(...page.data.filter((thread) => !existingIds.has(thread.id)))
         after = page.last_id
         hasMoreThreads.value = page.has_more
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return
+      },
+      (error) => {
         console.error('Failed to load more chats:', error)
         handleChatError(error, 'fetch')
-      } finally {
-        if (currentGeneration === threadListGeneration) isLoadingMoreThreads.value = false
       }
-    })
+    ).finally(finish)
   }
 
-  /** 每次成功刷新只保留当前普通首页及遍历过的置顶分页。 */
-  const fetchSidebarPages = async (agentId) => {
+  /** 后台翻页中断时保留上次完整缓存。用户主动读取始终取完所有置顶页。 */
+  const fetchSidebarPages = async (agentId, shouldRefresh) => {
     const pageCache = { previous: sidebarPages, next: new Map() }
     const [page, firstPinned] = await Promise.all([
       threadApi.getThreads(agentId, PAGE_SIZE, undefined, { pageCache }),
@@ -162,6 +145,7 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     const pinned = [...firstPinned.data]
     let pinnedPage = firstPinned
     while (pinnedPage.has_more && sidebarPages === pageCache.previous) {
+      if (shouldRefresh && !shouldRefresh()) return null
       pinnedPage = await threadApi.getThreads(agentId, PAGE_SIZE, pinnedPage.last_id, {
         isPinned: true,
         pageCache
@@ -172,46 +156,35 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     return [page, pinned]
   }
 
-  const createThread = async (agentId, title = null, metadata = {}, options = {}) => {
-    const currentGeneration = threadListGeneration
-    return withThreadListUpdate(async () => {
-      if (!agentId || currentGeneration !== threadListGeneration) return null
-
-      try {
-        const thread = await threadApi.createThread(agentId, title, metadata, options)
-        if (currentGeneration !== threadListGeneration) return null
-        if (thread) {
-          threads.value = [thread, ...threads.value.filter((item) => item.id !== thread.id)]
-        }
-        return thread
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return null
-        console.error('Failed to create thread:', error)
-        handleChatError(error, 'create')
-        throw error
-      }
-    })
+  const reportFailure = (action) => (error) => {
+    handleChatError(error, action)
+    throw error
   }
 
-  const archiveThread = (threadId) => {
-    const currentGeneration = threadListGeneration
-    return withThreadListUpdate(async () => {
-      if (!threadId || currentGeneration !== threadListGeneration) return
-      try {
-        const archived = await threadApi.archiveThread(threadId)
-        if (currentGeneration !== threadListGeneration) return
+  const createThread = async (agentId, title = null, metadata = {}, options = {}) => {
+    if (!agentId) return null
+    return withThreadListUpdate(
+      () => threadApi.createThread(agentId, title, metadata, options),
+      (thread) => {
+        if (thread) threads.value = [thread, ...threads.value.filter((item) => item.id !== thread.id)]
+        return thread
+      },
+      reportFailure('create')
+    )
+  }
+
+  const archiveThread = async (threadId) => {
+    if (!threadId) return
+    return withThreadListUpdate(
+      () => threadApi.archiveThread(threadId),
+      (archived) => {
         threads.value = threads.value.filter((thread) => thread.id !== threadId)
-        // 归档后清理当前线程的本地草稿。
-        threadDraftStore.remove(threadId)
+        createThreadDraftStore(userStore.userId).remove(threadId)
         if (useChatUIStore().lastThreadId === threadId) useChatUIStore().lastThreadId = null
         return archived
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return
-        console.error('Failed to archive thread:', error)
-        handleChatError(error, 'archive')
-        throw error
-      }
-    })
+      },
+      reportFailure('archive')
+    )
   }
 
   const removeThreadsByProject = (projectId) => {
@@ -228,46 +201,34 @@ export const useChatThreadsStore = defineStore('chatThreads', () => {
     if (!removedIds.length) return []
 
     threads.value = remainingThreads
-    removedIds.forEach((threadId) => threadDraftStore.remove(threadId))
+    const drafts = createThreadDraftStore(userStore.userId)
+    removedIds.forEach((threadId) => drafts.remove(threadId))
     if (removedIds.includes(useChatUIStore().lastThreadId)) useChatUIStore().lastThreadId = null
     return removedIds
   }
 
   const updateThread = async (threadId, title, isPinned, toolApprovalMode, modelSpec) => {
-    const currentGeneration = threadListGeneration
-    return withThreadListUpdate(async () => {
-      if (!threadId || currentGeneration !== threadListGeneration) return
+    if (!threadId) return
+    const normalizedTitle = title ? String(title).replace(/\s+/g, ' ').trim().slice(0, 255) : null
+    if (title && !normalizedTitle) return
+    if (
+      !normalizedTitle &&
+      isPinned === undefined &&
+      toolApprovalMode === undefined &&
+      modelSpec === undefined
+    )
+      return
 
-      const normalizedTitle = title ? String(title).replace(/\s+/g, ' ').trim().slice(0, 255) : null
-      if (title && !normalizedTitle) return
-      if (
-        !normalizedTitle &&
-        isPinned === undefined &&
-        toolApprovalMode === undefined &&
-        modelSpec === undefined
-      )
-        return
-
-      try {
-        const updatedThread = await threadApi.updateThread(
-          threadId,
-          normalizedTitle,
-          isPinned,
-          toolApprovalMode,
-          modelSpec
-        )
-        if (currentGeneration !== threadListGeneration) return
+    return withThreadListUpdate(
+      () => threadApi.updateThread(threadId, normalizedTitle, isPinned, toolApprovalMode, modelSpec),
+      (updatedThread) => {
         updateThreadSummary(threadId, {
           yuxi: { title: updatedThread.yuxi.title, is_pinned: updatedThread.yuxi.is_pinned }
         })
         return updatedThread
-      } catch (error) {
-        if (currentGeneration !== threadListGeneration) return
-        console.error('Failed to update thread:', error)
-        handleChatError(error, 'update')
-        throw error
-      }
-    })
+      },
+      reportFailure('update')
+    )
   }
 
   return {

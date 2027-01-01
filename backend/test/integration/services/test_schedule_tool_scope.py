@@ -9,9 +9,8 @@ from langchain_core.tools import ToolException
 from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from test.integration.support.postgres_schema import create_isolated_manager, drop_isolated_schema
+from test.integration.support.postgres_schema import isolated_schema
 from yuxi.migrations.schema import create_business_tables
 from yuxi.modules.agents.models.definitions import Agent
 from yuxi.modules.agents.models.runs import AgentRun
@@ -32,18 +31,16 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_man
 
 async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_path):
     """相同创建调用可重放，失效身份、越界任务及审批提权都不能改写事实。"""
-    schema, admin, engine, manager = await create_isolated_manager("schedule_tools")
-    manager.AsyncSession = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(schedules, "pg_manager", manager)
-    monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
-    context = SimpleNamespace(uid="owner", thread_id="thread", run_id="run", worker_id="worker")
-    runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tool_call_id="create", store=None)
-    create = schedules.upsert_scheduled_task.coroutine
-    pause = schedules.pause_scheduled_task.coroutine
-    delete = schedules.delete_scheduled_task.coroutine
-    listing = schedules.list_scheduled_tasks.coroutine
-    fields = dict(name="检查", prompt="核对库存", cron_expression="0 9 * * *", timezone="UTC")
-    try:
+    async with isolated_schema("schedule_tools") as (_, _, manager):
+        monkeypatch.setattr(schedules, "pg_manager", manager)
+        monkeypatch.setenv("YUXI_USER_DATA_DIR", str(tmp_path))
+        context = SimpleNamespace(uid="owner", thread_id="thread", run_id="run", worker_id="worker")
+        runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tool_call_id="create", store=None)
+        create = schedules.upsert_scheduled_task.coroutine
+        pause = schedules.pause_scheduled_task.coroutine
+        delete = schedules.delete_scheduled_task.coroutine
+        listing = schedules.list_scheduled_tasks.coroutine
+        fields = dict(name="检查", prompt="核对库存", cron_expression="0 9 * * *", timezone="UTC")
         await create_business_tables(manager)
         async with manager.get_async_session_context() as db:
             dept = Department(name="测试部门")
@@ -245,8 +242,6 @@ async def test_schedule_tools_enforce_caller_scope_and_replay(monkeypatch, tmp_p
                 await asyncio.gather(task, return_exceptions=True)
         async with manager.AsyncSession() as db:
             assert await db.scalar(select(ScheduledAgentJob.id).where(ScheduledAgentJob.creation_request_id == "concurrent-create")) is None
-    finally:
-        await drop_isolated_schema(schema, admin, engine)
 
 
 async def _assert_single_run_uses_trusted_session(manager, context):

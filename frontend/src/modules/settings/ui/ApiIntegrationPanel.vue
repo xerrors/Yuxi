@@ -98,15 +98,14 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref } from 'vue'
 import { AppWindow, RefreshCw } from '@lucide/vue'
 import { apikeyApi, publicApiEndpoints } from '@/apis/apikey_api'
-import { healthApi } from '@/apis/system_api'
 
 const loading = ref(false)
 const error = ref('')
 const overview = ref(null)
-const knowledgeEnabled = ref(false)
+const knowledgeEnabled = inject('knowledgeEnabled')
 const endpoints = computed(() => publicApiEndpoints(knowledgeEnabled.value))
 
 const totals = computed(() => overview.value?.totals || {})
@@ -141,21 +140,7 @@ async function load() {
   }
 }
 
-/** 能力发现失败或未开启时保持隐藏，不把知识库端点先画出来。 */
-async function loadKnowledgeCapability() {
-  try {
-    const data = await healthApi.getDiscovery()
-    knowledgeEnabled.value = data?.capabilities?.features?.knowledge === true
-  } catch (capabilityError) {
-    knowledgeEnabled.value = false
-    console.warn('加载系统能力失败，隐藏知识库公开端点:', capabilityError)
-  }
-}
-
-onMounted(() => {
-  void load()
-  void loadKnowledgeCapability()
-})
+onMounted(load)
 
 defineExpose({ loading })
 </script>

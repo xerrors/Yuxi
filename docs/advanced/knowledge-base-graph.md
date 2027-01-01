@@ -4,9 +4,9 @@
 
 ## 图谱什么时候可用
 
-图谱可用需要同时满足：知识库类型是 `milvus`；文件已有入库分块，只完成解析的文件不参与构建；抽取配置已保存；当前账号有管理权限，且 Neo4j 和 Milvus 可访问，Neo4j 连接失败时 worker 不启动。其他类型调用状态、构建、清除和重置返回 400，图谱查询返回 404，修复向量索引的任务在执行时失败。
+构建图谱需要 Milvus 知识库、已入库的分块、已保存的抽取配置和管理权限。只完成解析的文件不参与构建。Neo4j 和 Milvus 都要可用，Neo4j 连接失败时 worker 无法启动。其他类型的知识库不支持图谱，查询返回 404，构建状态、构建、清除、重置和向量修复请求返回 400。
 
-文件重新解析、重新入库或被删除时，Yuxi 先撤销该文件在 Neo4j 和 Milvus 的图谱贡献，对应 chunk 回到待构建，需要重新构建。
+图谱由全库的分块共同生成。替换或删除已有分块会暂停整库图谱，普通检索仍可用。请先完成文档处理，再点“重建全库图谱”。新增文档不影响已有分块时，可以只构建新增内容。
 
 ## 配置抽取器
 
@@ -16,19 +16,33 @@
 
 ## 构建知识图谱
 
-全库构建处理该知识库所有待构建的 chunk；单文件构建在图谱页签选中文件，或提交时带 `file_id`，文件必须属于该知识库、不是目录且已有分块，`file_id` 不是非空字符串时返回 400。抽取配置未锁定返回 400，知识库已有待执行或执行中的图谱作业、知识库正在撤销文档产物或目标文件有未完成的撤销时返回 409，文件不存在或不属于该知识库返回 404。
+图谱页签的文件筛选只影响查看。请在“全库索引管理”中提交构建。图谱可用时，“构建全库图谱”补齐全库待处理分块，已有索引的分块不重复抽取。
 
-执行分三步：从 chunk 抽取实体和关系，写入 Neo4j 和 PostgreSQL 的图谱记录，再把实体和三元组嵌入后写入 Milvus 的图向量集合。chunk 的完成状态分两阶段：结构写入后标记 `graph_structure_indexed`，向量索引完成后标记 `graph_indexed`。
+图谱暂停时，向量修复返回 409。请选择“重建全库图谱”。任务会清除旧图，复用当前分块已有的抽取结果，补齐缺失的抽取并生成整库图谱。构建期间图谱查询暂停，普通检索跳过图增强。任务成功后恢复图谱。
 
-模型报告达到输出上限时，即使能从返回的正文解析出部分关系，Yuxi 也会将这次抽取判为失败，不保存残缺结果。单个 chunk 的抽取最多尝试 3 次，间隔 2 秒和 10 秒，仍失败时记录尝试次数和错误。
+构建接口 `POST index` 接受空请求体或 `{}`。未配置抽取器时返回 400。同库有排队或运行中的写任务时返回 409。旧版排队的单文件构建任务会失败，已有图谱不受影响。请确认全库构建范围和模型调用成本后重新提交。
+
+worker 从分块中抽取实体和关系，把图谱结构写入 Neo4j 和 PostgreSQL，再把实体和三元组的向量写入 Milvus。结构写入后，分块标记为 `graph_structure_indexed`。向量索引完成后，分块标记为 `graph_indexed`。
+
+模型明确报告达到输出上限时，即使能从正文解析出部分关系，Yuxi 也会判定本次抽取失败，不保存残缺结果。
+
+每个分块最多尝试 3 次，两次重试前分别等待 2 秒和 10 秒。只要有分块最终抽取失败，Yuxi 就会记录尝试次数和错误，本次全库构建也会失败。排查原因后重新提交构建，Yuxi 会重试抽取失败的分块，复用已有的抽取结果。
 
 ## 判断构建是否完成
 
-`GET /api/knowledge/knowledge-bases/{kb_id}/graph-build/status` 返回整库计数：`total_chunks`、`pending_chunks`、`structured_chunks`、`indexed_chunks`，抽取状态计数 `extraction_counts`，图向量状态计数 `vector_counts`，以及实体数、关系数和抽取配置的锁定状态。
+查看 `GET /api/knowledge/knowledge-bases/{kb_id}/graph-build/status` 的 `graph_status`。
 
-`build_job_status` 取该知识库最近一次 `knowledge_graph_index` 作业，不看结果，构建、清除单文件图谱和修复向量索引都登记为这种作业，没有作业或状态未知时为空。`pending`、`running` 带当前进度，`success` 显示 `completed` 和进度 100，`failed`、`cancelled` 显示 `failed` 和进度 0。作业成功只说明编排跑完：全库构建留下抽取失败的 chunk 仍可能成功，让作业失败的是写入失败、向量失败，以及既没完成也没标记为抽取失败的 chunk；单文件构建只要有抽取失败就失败。图谱是否可用要看下面的计数，不能只看这个字段。
+| 状态 | 含义 | 下一步 |
+| --- | --- | --- |
+| `empty` | 尚无已发布的图谱 | 确认已有分块和抽取配置，提交构建 |
+| `ready` | 图谱可查询，可能还有新分块没参与构建 | 检查待处理数，按需补建 |
+| `stale` | 图谱暂停，旧图不可查询 | 有任务时等它结束，仍暂停时重建全库图谱 |
 
-确认构建完成要同时满足：`pending_chunks` 为 0，`extraction_counts.failed` 为 0，`vector_counts.failed` 为 0。
+`build_job_status` 只反映最近一次构建、单文件清除或向量修复作业。`pending`、`running` 带当前进度，成功显示 `completed` 和进度 100，失败或取消显示 `failed` 和进度 0，没有记录或状态未知时为空。清除文件图谱成功后，整库图谱仍可能暂停。
+
+库中有分块时，确认全库构建完成应看到 `graph_status=ready`、`pending_chunks=0`、`extraction_counts.failed=0` 和 `vector_counts.failed=0`。没有分块时，重建成功后状态为 `empty`。
+
+图谱暂停期间，待构建数 `pending_chunks` 等于当前分块总数 `total_chunks`。已建结构数 `structured_chunks`、已索引数 `indexed_chunks`、实体数、关系数和图向量计数都显示为零。抽取计数 `extraction_counts` 仍可查。
 
 ## 失败和修复
 
@@ -36,15 +50,19 @@
 
 作业接口返回的错误是脱敏提示，原始错误在 `background_jobs` 表的 `error` 列和服务日志里；该表只保留最近 200 条终态记录。部署关闭 Knowledge 时图谱作业不会投递，一直停在 `pending`。
 
-修复手段按影响从小到大。重新提交构建时，抽取失败的 chunk 会重新尝试，已有的抽取结果会复用，已完成的结构写入不会重跑。修复向量索引（`reconcile`）的 `mode=failed` 只重排失败和租约过期的在途记录，`mode=all_vectors` 丢弃图向量集合并重排全部，同时撤回 chunk 的 `graph_indexed`；两种模式都不重跑抽取，也不重写 Neo4j，只接受全库范围。重置（`reset`）删除该知识库在 Neo4j、PostgreSQL 和 Milvus 的图谱数据，chunk 回到待构建，chunk 本身和普通检索索引不动；范围是整库，不按文件或代次筛选，不可逆，有活动图谱作业或文档撤销时返回 409。`clear_extraction_result` 默认 `true`，为 `true` 时另外清空 `extraction_result`、`ent_ids`、`tags` 并把 `graph_extraction_details` 复位为 `pending`；`clear_config` 默认 `false`；界面上的“清空并重建图谱”两者都传 `true`，并解除抽取器类型锁定。保留抽取结果时，重建只重新写入，不再调用模型。
+- **图谱已暂停**。排查失败原因后重建全库图谱。全库仍有未完成的分块时，本次构建不会发布。
+- **图谱未暂停，仅图向量需要修复**。用 `reconcile` 处理整库。`mode=failed` 重排失败和租约过期的向量记录。`mode=all_vectors` 丢弃图向量集合，重排全部记录并撤销分块的 `graph_indexed` 标记。
+- **需要更换抽取器或重算抽取结果**。在“修改配置”里点“重置”。这个操作会清空全库图谱、抽取结果和配置，保留原件、正文、分块和普通索引。确认后无法撤销。请重新配置抽取器，再构建全库图谱。
+
+重置接口 `reset` 只接受整库范围。同库有写任务时返回 409。重置成功后旧图不再可读，后台负责回收旧图。接口默认清除抽取结果（`clear_extraction_result=true`），保留配置（`clear_config=false`）。界面重置会把两项都设为 `true`。保留抽取结果时，有效结果可供重建复用。
 
 ## 清除单个文件的图谱
 
-文件列表的“清除图谱”提交一个后台任务：保留原件、Markdown、分块和普通检索，只移除该文件的抽取结果、图谱关联和图向量，之后可以重新构建。目录返回 400，文件正在处理返回 409，排队期间文件代次发生变化时返回 409。
+文件列表的“清除图谱”会提交后台任务。任务成功后，该文件的抽取结果被清除，原件、Markdown、分块和普通索引保留。整库图谱暂停，管理员重建后恢复。对目录操作返回 400，文件正在处理或同库有写任务时返回 409。任务执行前文件版本已改变，任务会失败，请刷新文件列表。
 
 ## 查看图谱
 
-查看图谱只需要读取权限，只读用户看不到配置和构建入口。`GET /api/graph/subgraph` 接受 `max_nodes`（1 到 1000）、`max_depth`（1 到 5，服务端封顶 3）、`exclude_chunk` 和 `file_id`，结果按 PostgreSQL 的可见范围过滤。图谱为空可能只是过滤的结果，不能据此判断从未构建过。
+查看图谱只需读取权限。只读用户看不到配置和构建入口。暂停期间，标签、统计和子图查询返回 409。`GET /api/graph/subgraph` 接受 `max_nodes`（1 到 1000）、`max_depth`（1 到 5，服务端封顶 3）、`exclude_chunk` 和 `file_id`，结果按 PostgreSQL 的可见范围过滤。子图为空时请核对筛选条件和图谱状态。
 
 ## 检索时使用图谱
 
@@ -56,4 +74,6 @@
 
 ## API 入口
 
-构建、清除、重置和修复向量索引是 `POST /api/knowledge/knowledge-bases/{kb_id}/graph-build/` 下的 `index`、`files/{file_id}/clear`、`reset`、`reconcile`，保存抽取配置是同前缀的 `config`，都需要管理权限；读取用同前缀的 `GET status`、`files/{file_id}/status`、`failed-chunks`，以及 `/api/graph/labels`、`/api/graph/stats` 和 `/api/graph/subgraph`。接口字段以部署实例的 Swagger 页面为准。
+构建、重置和向量修复影响全库图谱。请求体或查询参数带 `file_id` 时，这三个接口均返回 400，不会执行操作。
+
+构建、清除、重置和修复向量索引是 `POST /api/knowledge/knowledge-bases/{kb_id}/graph-build/` 下的 `index`、`files/{file_id}/clear`、`reset`、`reconcile`，保存抽取配置是同前缀的 `config`，都需要管理权限。读取用同前缀的 `GET status` 和 `failed-chunks`，以及 `/api/graph/labels`、`/api/graph/stats` 和 `/api/graph/subgraph`。接口字段以部署实例的 Swagger 页面为准。

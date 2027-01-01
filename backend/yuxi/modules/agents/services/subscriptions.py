@@ -85,12 +85,15 @@ async def stream_thread_events(
                 app_id=scope.app_id,
                 after_sequence=max(0, cursor.run_seq - 1),
             )
-            turn_ids = list({run.turn_id for run in runs})
-            repo = AgentTurnRepository(db)
-            turns = await repo.list_for_scope(turn_ids=turn_ids, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
-            facts = [(run, turns.get(run.turn_id)) for run in runs]
-            input_ids = await AgentInputRepository(db).input_ids_for_runs([run.id for run in runs])
-            start_times = await repo.get_start_times(turn_ids=turn_ids, uid=scope.uid, app_id=scope.app_id)
+            # 保留回执与 Run 的分页顺序。取页后跳过已读完的 Run，阶段 7 仍要检查恢复和取消。
+            if cursor.run_phase == 6:
+                runs = [run for run in runs if run.execution_seq > cursor.run_seq]
+            if runs:
+                turn_ids = list({run.turn_id for run in runs})
+                repo = AgentTurnRepository(db)
+                turns = await repo.list_for_scope(turn_ids=turn_ids, thread_id=thread_id, uid=scope.uid, app_id=scope.app_id)
+                input_ids = await AgentInputRepository(db).input_ids_for_runs([run.id for run in runs])
+                start_times = await repo.get_start_times(turn_ids=turn_ids, uid=scope.uid, app_id=scope.app_id)
         emitted = False
         for receipt in receipts:
             cursor.receipt_seq = receipt.receive_seq
@@ -107,9 +110,10 @@ async def stream_thread_events(
             }
             yield cursor.encode(), event
             emitted = True
-        for run, turn in facts:
+        for run in runs:
             if run.execution_seq < cursor.run_seq or (run.execution_seq == cursor.run_seq and cursor.run_phase == 6):
                 continue
+            turn = turns.get(run.turn_id)
             if turn is None:
                 raise ValueError("订阅 Run 缺少自身 Thread 的 Turn")
             adapter = OpenAIEventAdapter(run_id=run.id, turn_id=turn.id, thread_id=thread_id, worker_id="")
@@ -125,7 +129,7 @@ async def stream_thread_events(
             if cursor.run_phase == 1:
                 cursor.run_phase = 2
                 if run.resume_from_run_id is None:
-                    yield cursor.encode(), _turn_event(adapter, run, turn, "created", "queued", start_times[turn.id], input_ids[run.id])
+                    yield cursor.encode(), _turn_event(run, turn, "created", "queued", start_times[turn.id], input_ids[run.id])
                     emitted = True
             if cursor.run_phase == 2:
                 if run.started_at is None and run.status not in TERMINAL_RUN_STATUSES:
@@ -134,7 +138,7 @@ async def stream_thread_events(
                 if run.started_at is not None:
                     yield (
                         cursor.encode(),
-                        _turn_event(adapter, run, turn, "in_progress", "in_progress", start_times[turn.id], input_ids[run.id]),
+                        _turn_event(run, turn, "in_progress", "in_progress", start_times[turn.id], input_ids[run.id]),
                     )
                     emitted = True
             if cursor.run_phase == 3:
@@ -204,7 +208,7 @@ async def stream_thread_events(
                     cursor.run_phase = 6
                     yield (
                         cursor.encode(),
-                        _turn_event(adapter, run, turn, turn.status, turn.status, start_times[turn.id], input_ids[run.id]),
+                        _turn_event(run, turn, turn.status, turn.status, start_times[turn.id], input_ids[run.id]),
                     )
                     emitted = True
                 else:
@@ -225,7 +229,7 @@ async def stream_thread_events(
         await asyncio.sleep(0.2)
 
 
-def _turn_event(adapter: OpenAIEventAdapter, run, turn, name: str, status: str, started_at, input_ids: list[str]) -> dict:
+def _turn_event(run, turn, name: str, status: str, started_at, input_ids: list[str]) -> dict:
     """标准 Turn 字段使用官方类型，业务错误分类留在扩展中。"""
 
     return {

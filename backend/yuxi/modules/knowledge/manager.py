@@ -5,6 +5,7 @@ from typing import Any
 
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.modules.knowledge.base import KBNotFoundError, KnowledgeExecutor
@@ -133,25 +134,25 @@ class KnowledgeBaseManager:
 
     # ==== 知识库删除与外部清理 ====
 
-    async def cleanup_deleted_knowledge_base(self, kb_id: str) -> None:
-        """仅为已删除知识库执行可重试外部清理。"""
+    async def cleanup_deleted_knowledge_base(self, kb_id: str, *, session: AsyncSession) -> None:
+        """外部清理成功后，在清理事件的事务内移除知识库墓碑。"""
         from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
         repository = KnowledgeBaseRepository()
-        record = await repository.get_by_kb_id(kb_id, include_deleted=True)
+        record = await repository.get_by_kb_id(kb_id, include_deleted=True, session=session)
         if record is None:
             return
         if record.deleted_at is None:
             raise ValueError("Cannot clean a visible knowledge base")
         executor = await self.get_executor_for_type(record.kb_type)
         await executor.cleanup_knowledge_base_resources(kb_id)
-        await repository.purge(kb_id)
+        await repository.purge(kb_id, session=session)
 
-    async def get_cleanup_executor(self, kb_id: str) -> KnowledgeExecutor | None:
+    async def get_cleanup_executor(self, kb_id: str, *, session: AsyncSession | None = None) -> KnowledgeExecutor | None:
         """清理任务读取 tombstone，不使用可见配置缓存。"""
         from yuxi.modules.knowledge.repositories.bases import KnowledgeBaseRepository
 
-        record = await KnowledgeBaseRepository().get_by_kb_id(kb_id, include_deleted=True)
+        record = await KnowledgeBaseRepository().get_by_kb_id(kb_id, include_deleted=True, session=session)
         if record is None:
             return None
         return await self.get_executor_for_type(record.kb_type)
@@ -204,10 +205,8 @@ class KnowledgeBaseManager:
 
         不支持文档全文操作的知识库（如 dify 只读源）抛 ValueError。
         """
-        kb_info, supports_documents = await documents.get_knowledge_base_document_support(kb_id)
-        if kb_info is None:
-            raise KBNotFoundError(f"知识库资源 '{kb_id}' 不存在")
-        if supports_documents:
+        kb_info = await documents.get_document_library(kb_id)
+        if KnowledgeBaseFactory.supports_documents(kb_info.kb_type):
             window = await documents.open_file_content(kb_id, file_id, offset=offset, limit=limit)
         else:
             kb_class = KnowledgeBaseFactory.get_kb_class(kb_info.kb_type)

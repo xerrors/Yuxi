@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 import yuxi.modules.identity.services.login_limits as limiter
+from yuxi.api.middleware.access_log import extract_client_ip
 
 WINDOW = limiter.LOGIN_FAILURE_WINDOW_SECONDS
 
@@ -147,16 +148,16 @@ def test_extract_client_ip_prefers_forwarded_for():
         headers = {"x-forwarded-for": "9.9.9.9, 10.0.0.1"}
         client = type("Client", (), {"host": "172.17.0.1"})
 
-    assert limiter.extract_client_ip(FakeRequest()) == "9.9.9.9"
+    assert extract_client_ip(FakeRequest()) == "9.9.9.9"
 
     class DirectRequest:
         headers = {}
         client = type("Client", (), {"host": "192.168.1.5"})
 
-    assert limiter.extract_client_ip(DirectRequest()) == "192.168.1.5"
+    assert extract_client_ip(DirectRequest()) == "192.168.1.5"
 
     class NoClientRequest:
         headers = {}
         client = None
 
-    assert limiter.extract_client_ip(NoClientRequest()) == "unknown"
+    assert extract_client_ip(NoClientRequest()) == "unknown"

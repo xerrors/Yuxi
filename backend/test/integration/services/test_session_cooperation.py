@@ -18,6 +18,7 @@ from langgraph.types import Command
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from test.integration.services.agent_input_fixtures import settle_run
 from yuxi.infrastructure.postgres.checkpointer import get_langgraph_checkpointer
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.infrastructure.postgres.models import load_models
@@ -37,7 +38,7 @@ from yuxi.modules.agents.runtime.agent_backends.chatbot.state import ChatBotStat
 from yuxi.modules.agents.scope import ActorScope
 from yuxi.modules.agents.services.cooperation import SessionCooperationService, recover_cooperation_wait
 from yuxi.modules.agents.services.inputs import accept_message
-from yuxi.modules.agents.services.run_lifecycle import finish_run_lifecycle, settle_run
+from yuxi.modules.agents.services.run_lifecycle import finish_run_lifecycle
 from yuxi.modules.agents.services.scheduler import dispatch_next_input
 from yuxi.modules.agents.services.thread_history import ThreadHistoryService
 from yuxi.modules.agents.services.threads import cancel_input, promote_input
@@ -247,7 +248,6 @@ async def interrupt_waits(db, tree, targets):
         run=run,
         worker_id="root-worker",
         status="interrupted",
-        token_usage=None,
         waitpoint={"kind": "cooperation", "run_id": run_id, "waits": waits},
         error_type="cooperation_waiting",
     )
@@ -342,7 +342,6 @@ async def test_read_failed_task_keeps_status_and_bounded_error_without_substitut
             run=run,
             worker_id="result-worker",
             status="failed",
-            token_usage=None,
             error_type="execution_error",
             error_message="执行失败 " + "超" * 30_000,
         )
@@ -500,13 +499,12 @@ async def test_target_wait_marks_inputs_steered_into_reported_turn(tree):
                 run=await db.get(AgentRun, run_id),
                 worker_id="root-worker",
                 status="interrupted",
-                token_usage=None,
                 waitpoint={"kind": "cooperation", "run_id": run_id, "waits": waiting["waits"]},
                 error_type="cooperation_waiting",
             )
             previous, acquired = await AgentRunRepository(db).mark_running(target["run_id"], worker_id="target-worker", lease_seconds=120)
             assert acquired
-            yielded = await settle_run(db=db, run=previous, worker_id="target-worker", status="completed", token_usage=None)
+            yielded = await settle_run(db=db, run=previous, worker_id="target-worker", status="completed")
             assert yielded.status == "yielded" and yielded.next_run_id
             merged = await db.get(AgentInput, dispatched["input_id"])
             assert (merged.kind, merged.turn_id, merged.consumed_run_id) == ("steer", target["turn_id"], yielded.next_run_id)
@@ -762,14 +760,17 @@ async def test_durable_tree_and_run_binding_reject_wrong_owner(tree):
                     text("UPDATE agent_runs SET runtime_scope_id=:child WHERE id=:run"),
                     {"child": member["thread_id"], "run": run_id},
                 )
-        with pytest.raises(IntegrityError, match="fk_sessions_tree_owner|fk_sessions_project_uid"):
+        # 改写子会话属主会同时违反三条外键。重建表后，先触发的外键可能不同。
+        with pytest.raises(IntegrityError, match="fk_sessions_(tree_owner|parent_tree_owner|project_uid)") as rejected:
             async with db.begin_nested():
                 await db.execute(
                     text("UPDATE sessions SET uid='other-owner' WHERE thread_id=:thread"),
                     {"thread": member["thread_id"]},
                 )
+        assert rejected.value.orig.sqlstate == "23503"
         root = await db.scalar(select(Session).where(Session.thread_id == root_id))
         assert root.thread_id == root.tree_root_thread_id
+        assert await db.scalar(select(Session.uid).where(Session.thread_id == member["thread_id"])) == root.uid
 
 
 async def test_caller_rechecks_cached_run_after_lease_expiry(tree):
@@ -804,7 +805,7 @@ async def complete_member(factory, member, content):
         db.add(output)
         await db.flush()
         run.output_message_id = output.id
-        await settle_run(db=db, run=run, worker_id="result-worker", status="completed", token_usage=None)
+        await settle_run(db=db, run=run, worker_id="result-worker", status="completed")
         await db.commit()
         return run
 

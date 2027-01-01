@@ -11,29 +11,29 @@ import asyncpg
 import pytest
 from PIL import Image
 
-from yuxi.api.routers.public_v1.agents.schemas import InputMessage, input_messages_to_domain
-from yuxi.infrastructure.postgres.models import load_models
-from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.inputs import accept_message
-from test.e2e.e2e_helpers import archive_public_thread, delete_agent, postgres_dsn
+from test.e2e.e2e_helpers import DETERMINISTIC_OUTPUT as OUTPUT
 from test.e2e.e2e_helpers import (
-    DETERMINISTIC_OUTPUT as OUTPUT,
-    create_lifecycle_agent as _agent,
+    archive_public_thread,
+    delete_agent,
     output_text,
-    public_message as _message,
-    register_replay_provider as _provider,
+    postgres_dsn,
     wait_for_terminal_turn,
 )
+from test.e2e.e2e_helpers import create_lifecycle_agent as _agent
+from test.e2e.e2e_helpers import public_message as _message
+from test.e2e.e2e_helpers import register_replay_provider as _provider
 from test.live_api_cleanup import make_test_session_title
+from yuxi.api.routers.public_v1.agents.schemas import InputMessage, input_messages_to_domain
+from yuxi.modules.agents.scope import ActorScope
+from yuxi.modules.agents.services.inputs import accept_message
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.e2e, pytest.mark.slow, pytest.mark.timeout(180)]
 
 
 def _consume_and_exit(thread_id, claim_lease):
     """在独立进程提交真实消费事务后退出，故意不投递或释放执行租约。"""
-    from yuxi.infrastructure.postgres.models import load_models
     from yuxi.infrastructure.postgres.manager import pg_manager
+    from yuxi.infrastructure.postgres.models import load_models
     from yuxi.modules.agents.repositories.runs import AgentRunRepository
     from yuxi.modules.agents.repositories.sessions import SessionRepository
     from yuxi.modules.agents.services.scheduler import claim_next_input
@@ -41,7 +41,6 @@ def _consume_and_exit(thread_id, claim_lease):
     async def consume():
         """使进程丢失发生在事务提交之后，而非模拟数据库回滚。"""
         load_models()
-        pg_manager.initialize()
         async with pg_manager.get_async_session_context() as db:
             session = await SessionRepository(db).lock_session_by_thread_id(thread_id)
             session.queue_paused = False
@@ -59,7 +58,7 @@ def _consume_and_exit(thread_id, claim_lease):
     "claim_lease,batch,delete_files",
     [(False, False, False), (True, False, False), (False, True, False), (False, True, True)],
 )
-async def test_process_loss_preserves_consumed_projection(e2e_client, e2e_headers, claim_lease, batch, delete_files):
+async def test_process_loss_preserves_consumed_projection(e2e_client, e2e_headers, claim_lease, batch, delete_files, service_postgres):
     """提交后补投或租约过期都保持同一输入、消息身份和 Turn 结果归属。"""
     me = await e2e_client.get("/api/auth/me", headers=e2e_headers)
     await _provider(e2e_client, e2e_headers)
@@ -109,22 +108,17 @@ async def test_process_loss_preserves_consumed_projection(e2e_client, e2e_header
                     }
                 )
             # 故障窗口从接收完成开始；公开用户恢复暂停队列由独立 HTTP E2E 验证。
-            load_models()
-            pg_manager.initialize()
-            try:
-                async with pg_manager.get_async_session_context() as db:
-                    receipt = await accept_message(
-                        db=db,
-                        scope=ActorScope(uid=str(me.json()["uid"]), app_id=None),
-                        thread_id=thread_id,
-                        idempotency_key=str(uuid.uuid4()),
-                        source="test_queue",
-                        mode="steer" if batch else "follow_up",
-                        messages=input_messages_to_domain([InputMessage.model_validate(item) for item in messages]),
-                        attachment_file_ids=attachment_ids,
-                    )
-            finally:
-                await pg_manager.close()
+            async with service_postgres.get_async_session_context() as db:
+                receipt = await accept_message(
+                    db=db,
+                    scope=ActorScope(uid=str(me.json()["uid"]), app_id=None),
+                    thread_id=thread_id,
+                    idempotency_key=str(uuid.uuid4()),
+                    source="test_queue",
+                    mode="steer" if batch else "follow_up",
+                    messages=input_messages_to_domain([InputMessage.model_validate(item) for item in messages]),
+                    attachment_file_ids=attachment_ids,
+                )
             input_ids.append(receipt["input_id"])
             assert receipt["run_id"] is None
         assert await conn.fetchval("SELECT count(*) FROM messages WHERE source_input_id=ANY($1::varchar[])", input_ids) == 0
@@ -140,7 +134,9 @@ async def test_process_loss_preserves_consumed_projection(e2e_client, e2e_header
             removed = await e2e_client.delete("/api/workspace/file", headers=e2e_headers, params={"path": f"/{workdir}"})
             assert removed.status_code == 200, removed.text
             parent, name = workdir.rsplit("/", 1)
-            restored = await e2e_client.post("/api/workspace/directory", headers=e2e_headers, json={"parent_path": f"/{parent}", "name": name})
+            restored = await e2e_client.post(
+                "/api/workspace/directory", headers=e2e_headers, json={"parent_path": f"/{parent}", "name": name}
+            )
             assert restored.status_code == 200, restored.text
 
         process = multiprocessing.get_context("spawn").Process(target=_consume_and_exit, args=(thread_id, claim_lease))

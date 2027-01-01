@@ -23,7 +23,7 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
       }
     }
   })
-  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+  globalThis.localStorage = options.storage || { getItem: () => null, setItem() {}, removeItem() {} }
   server = await createTestServer({
     server: { middlewareMode: true, hmr: false }, appType: 'custom',
     plugins: options.stubChildren ? [{
@@ -57,8 +57,7 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
   const { agentApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
   t.mock.method(threadApi, 'getThreadAttachments', async () => ({ attachments: [] }))
   const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/index.js')
-  useUserStore().userId = 'test-user'
-  useUserStore().token = 'test-token'
+  useUserStore().applySession({ user_id: 'test-user', access_token: 'test-token' })
   const { mcpApi } = await server.ssrLoadModule('/src/apis/mcp_api.js')
   t.mock.method(mcpApi, 'getMcpServers', async () => ({ success: true, data: [] }))
   t.mock.method(agentApi, 'getPublicThread', async (id) => ({ id, agent: { id: 'agent' }, yuxi: {} }))
@@ -92,5 +91,5 @@ export async function mountSessionWorkspace(t, readHistory = async () => {}, opt
     }
   }
   if (options.send) t.mock.method(state.sessionInput, 'send', options.send)
-  return { state, runtime, agentStore, agentApi, component, props: app._instance.props }
+  return { server, state, runtime, agentStore, agentApi, component, props: app._instance.props }
 }

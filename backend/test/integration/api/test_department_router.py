@@ -56,6 +56,8 @@ async def test_superadmin_can_delete_department_with_users(test_client, admin_he
         delete_department_response = await test_client.delete(f"/api/departments/{department_id}", headers=admin_headers)
         assert delete_department_response.status_code == 200, delete_department_response.text
         assert delete_department_response.json()["success"] is True
+        repeated_delete = await test_client.delete(f"/api/departments/{department_id}", headers=admin_headers)
+        assert repeated_delete.status_code == 404, repeated_delete.text
         department_id = None
 
         deleted_department_response = await test_client.get(

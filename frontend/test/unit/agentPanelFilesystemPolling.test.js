@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { releaseFilePreviewCacheEntry, reloadPreviewAfterOrderedCacheEntryInvalidation, replacePreviewCacheEntryIfCurrent, settlePreviewCacheLoad } from '../../src/modules/workspace/model/filePreviewCache.js'
+import { releaseFilePreviewCacheEntry, readFilePreview } from '../../src/modules/workspace/model/filePreviewCache.js'
 
 import {
   createFilesystemRefreshGate,
@@ -142,105 +142,33 @@ test('active preview refreshes only when Project metadata changes', () => {
   )
 })
 
-test('metadata refresh invalidates one ready preview before reload and revokes its URL', async () => {
-  const cacheKey = 'thread-a:/project/report.txt'
-  const staleFile = { content: 'stale', previewUrl: 'blob:stale' }
-  const previewCache = new Map([
-    [cacheKey, { status: 'ready', file: staleFile, lastAccessed: 1 }],
-    ['thread-b:/project/report.txt', { status: 'ready', file: { content: 'other' } }]
-  ])
-  const revokedUrls = []
-  const events = []
-
-  await reloadPreviewAfterOrderedCacheEntryInvalidation({
-    previewCache,
-    cacheKey,
-    revokeObjectURL: (url) => {
-      revokedUrls.push(url)
-      events.push('revoke')
-    },
-    notifyPreviewChanged: () => {
-      assert.equal(previewCache.has(cacheKey), false)
-      events.push('notify')
-    },
-    reloadPreview: async () => {
-      assert.equal(previewCache.has(cacheKey), false)
-      events.push('reload')
-    }
-  })
-
-  assert.deepEqual(events, ['revoke', 'notify', 'reload'])
-  assert.deepEqual(revokedUrls, ['blob:stale'])
-  assert.equal(previewCache.has('thread-b:/project/report.txt'), true)
+test('预览刷新释放旧 URL，重新读取共享结果，保留其他会话的同名文件', async () => {
+  const key = 'a:/report'
+  const other = 'b:/report'
+  const cache = new Map()
+  const current = () => key
+  const revoked = []
+  await readFilePreview(cache, key, async () => ({ previewUrl: 'blob:old' }), current)
+  await readFilePreview(cache, other, async () => ({ content: 'other' }), current)
+  releaseFilePreviewCacheEntry(cache, key, url => revoked.push(url))
+  const load = Promise.withResolvers()
+  const first = readFilePreview(cache, key, () => load.promise, current)
+  const shared = readFilePreview(cache, key, () => assert.fail('不应重复读取'), current)
+  load.resolve({ content: 'fresh' })
+  assert.equal((await first).content, 'fresh')
+  assert.equal(await shared, await first)
+  assert.deepEqual(revoked, ['blob:old'])
+  assert.equal((await readFilePreview(cache, other, null, current)).content, 'other')
 })
 
-test('invalidated in-flight preview cannot delete or overwrite its replacement entry', () => {
-  const cacheKey = 'thread-a:/project/report.txt'
-  const oldLoadingEntry = { status: 'loading', promise: Promise.resolve() }
-  const replacementEntry = { status: 'loading', promise: Promise.resolve() }
-  const previewCache = new Map([[cacheKey, oldLoadingEntry]])
-
-  releaseFilePreviewCacheEntry(previewCache, cacheKey, () => {})
-  previewCache.set(cacheKey, replacementEntry)
-
-  assert.equal(
-    replacePreviewCacheEntryIfCurrent(previewCache, cacheKey, oldLoadingEntry, {
-      status: 'ready',
-      file: { content: 'stale' }
-    }),
-    false
-  )
-  assert.equal(
-    replacePreviewCacheEntryIfCurrent(previewCache, cacheKey, oldLoadingEntry, null),
-    false
-  )
-  assert.equal(previewCache.get(cacheKey), replacementEntry)
-})
-
-test('a stale preview requester still publishes a shared load for the current waiter', () => {
-  const cacheKey = 'thread-a:/project/report.txt'
-  const loadingEntry = { status: 'loading', promise: Promise.resolve() }
-  const nextFile = { content: 'fresh', previewUrl: 'blob:fresh' }
-  const previewCache = new Map([[cacheKey, loadingEntry]])
-  const revokedUrls = []
-
-  assert.equal(
-    settlePreviewCacheLoad({
-      previewCache,
-      cacheKey,
-      loadingEntry,
-      nextFile,
-      lastAccessed: 2,
-      revokeObjectURL: (url) => revokedUrls.push(url)
-    }),
-    true
-  )
-  assert.deepEqual(previewCache.get(cacheKey), {
-    status: 'ready',
-    file: nextFile,
-    lastAccessed: 2
-  })
-  assert.deepEqual(revokedUrls, [])
-})
-
-test('an invalidated preview load cannot publish and revokes only its own result URL', () => {
-  const cacheKey = 'thread-a:/project/report.txt'
-  const oldLoadingEntry = { status: 'loading', promise: Promise.resolve() }
-  const replacementEntry = { status: 'loading', promise: Promise.resolve() }
-  const previewCache = new Map([[cacheKey, replacementEntry]])
-  const revokedUrls = []
-
-  assert.equal(
-    settlePreviewCacheLoad({
-      previewCache,
-      cacheKey,
-      loadingEntry: oldLoadingEntry,
-      nextFile: { content: 'stale', previewUrl: 'blob:stale-load' },
-      lastAccessed: 2,
-      revokeObjectURL: (url) => revokedUrls.push(url)
-    }),
-    false
-  )
-  assert.equal(previewCache.get(cacheKey), replacementEntry)
-  assert.deepEqual(revokedUrls, ['blob:stale-load'])
+test('失效的请求失败不能移除同路径的新预览', async () => {
+  const cache = new Map()
+  const pending = Promise.withResolvers()
+  const current = () => 'a:/report'
+  const old = readFilePreview(cache, current(), () => pending.promise, current)
+  releaseFilePreviewCacheEntry(cache, current())
+  const replacement = await readFilePreview(cache, current(), async () => ({ content: 'new' }), current)
+  pending.reject(new Error('late failure'))
+  assert.equal(await old, null)
+  assert.equal(await readFilePreview(cache, current(), null, current), replacement)
 })

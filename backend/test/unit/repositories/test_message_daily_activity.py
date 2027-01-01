@@ -5,10 +5,8 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-import pytest_asyncio
-from sqlalchemy.ext.asyncio import async_sessionmaker
-from test.support.sqlite import create_utc_sqlite_engine
-from yuxi.infrastructure.postgres.base import Base
+
+import test.support.sqlite as sqlite
 from yuxi.modules.agents.models.messages import Message
 from yuxi.modules.agents.models.sessions import Session
 from yuxi.modules.agents.repositories.messages import MessageRepository
@@ -16,20 +14,9 @@ from yuxi.modules.identity.models import User
 from yuxi.shared.datetime import utc_now
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
+activity_db = sqlite.utc_session
 
 WINDOW_DAYS = 120
-
-
-@pytest_asyncio.fixture()
-async def activity_db():
-    """提供内存 SQLite 业务库。"""
-    engine = create_utc_sqlite_engine()
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as db:
-        yield db
-    await engine.dispose()
 
 
 def _shanghai_date(moment):

@@ -42,9 +42,7 @@
     </a-tabs>
 
     <div v-else-if="!loading" class="extension-detail-empty">
-      <slot name="empty">
-        <a-empty :description="emptyDescription" />
-      </slot>
+      <a-empty :description="emptyDescription" />
     </div>
 
     <slot name="overlays" />

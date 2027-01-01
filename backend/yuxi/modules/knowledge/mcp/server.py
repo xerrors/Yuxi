@@ -18,7 +18,7 @@ from starlette.types import Receive, Scope, Send
 from yuxi.infrastructure.observability.logging import logger
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.identity.models import User
-from yuxi.modules.knowledge.base import KBNotFoundError
+from yuxi.modules.knowledge.errors import KBNotFoundError
 from yuxi.modules.knowledge.mcp import KNOWLEDGE_MCP_PATH
 from yuxi.modules.knowledge.mcp.auth import authenticate_knowledge_delegate
 from yuxi.modules.knowledge.schemas import (

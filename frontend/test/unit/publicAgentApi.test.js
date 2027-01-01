@@ -30,8 +30,7 @@ test('Web 空对话走产品入口，消息、等待恢复与队列控制沿用 
     setActivePinia(createPinia())
     const { useUserStore } = await server.ssrLoadModule('/src/modules/identity/model/user.js')
     const userStore = useUserStore()
-    userStore.token = 'test-token'
-    userStore.userId = 1
+    userStore.applySession({ access_token: 'test-token', user_id: 1 })
     const { agentApi, threadApi } = await server.ssrLoadModule('/src/apis/agent_api.js')
 
     const thread = await threadApi.createThread(
@@ -147,6 +146,42 @@ test('Web 空对话走产品入口，消息、等待恢复与队列控制沿用 
     const pendingInput = agentApi.getThreadInput('thread-1', 'pending', { signal: controller.signal })
     controller.abort()
     await assert.rejects(pendingInput, { name: 'AbortError' })
+
+    // 来源是第二次 HTTP 请求。历史响应到达前换账号，不能把上一人的输入 ID 交给新账号。
+    const history = Promise.withResolvers()
+    const item = { role: 'user', yuxi: { input_id: 'input-1' } }
+    const reads = []
+    globalThis.fetch = async (url) => {
+      reads.push(url)
+      if (url.includes('/input-origins?')) return Response.json({ origins: { 'input-1': 'web' } })
+      return history.promise
+    }
+    const oldPage = agentApi.getSessionItems('thread-1')
+    userStore.applySession({ access_token: 'another-user' })
+    history.resolve(Response.json({ data: [item] }))
+    await assert.rejects(oldPage, { name: 'AbortError' })
+    assert.equal(reads.length, 1)
+
+    // 旧标签页的消息流和输入读取也要跟随登录结束，凭据重用不能使它们继续。
+    const login = () => userStore.applySession({ access_token: 'same-user', user_id: 2, role: 'user' })
+    login()
+    const input = Promise.withResolvers()
+    const requests = []
+    globalThis.fetch = async (url, { signal }) => {
+      requests.push({ url, signal })
+      if (url.endsWith('/events')) return new Response()
+      if (url.includes('/input-origins?')) return Response.json({ origins: {} })
+      return input.promise
+    }
+    const view = new AbortController()
+    await agentApi.streamThreadEvents('thread-1', null, { signal: view.signal })
+    const reading = agentApi.getThreadInput('thread-1', 'input-1', { signal: view.signal })
+    login()
+    input.resolve(Response.json({ items: [item] }))
+    await assert.rejects(reading, { name: 'AbortError' })
+    assert.equal(requests.length, 2)
+    assert.ok(requests.every(({ signal }) => signal.aborted))
+    assert.equal(view.signal.aborted, false)
 
   } finally {
     await server.close()

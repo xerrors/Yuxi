@@ -698,7 +698,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onActivated, onUnmounted, nextTick, watch } from 'vue'
 import { useConfigStore } from '@/modules/settings/model/config'
-import { useUserStore } from '@/modules/identity'
+import { checkSuperAdminPermission, useUserStore } from '@/modules/identity'
 import { useKnowledgeBaseStore } from '@/modules/knowledge'
 import { useAgentStore } from '@/modules/agents'
 import { useInfoStore } from '@/modules/settings/model/info'
@@ -729,9 +729,9 @@ import {
 } from '@lucide/vue'
 import dayjs from '@/shared/lib/time'
 import { configApi } from '@/apis/system_api'
-import { checkSuperAdminPermission } from '@/modules/identity'
 import FallbackAvatar from '@/shared/ui/FallbackAvatar.vue'
 import { copyTextToClipboard } from '@/shared/lib/clipboard'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import { isLogContainerAtBottom } from '@/shared/lib/logScroll'
 import { testCases, testCaseCategories, difficultyLabels } from '../model/testCases'
 
@@ -924,12 +924,7 @@ async function copyLine(rawLine) {
 function downloadLogs() {
   const text = processedLogs.value.map((l) => l.raw).join('\n')
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `yuxi-api-log-${dayjs().format('YYYYMMDD_HHmmss')}.log`
-  a.click()
-  URL.revokeObjectURL(url)
+  downloadBlob(blob, `yuxi-api-log-${dayjs().format('YYYYMMDD_HHmmss')}.log`)
 }
 
 // 日志级别过滤
@@ -2004,15 +1999,6 @@ const copyTestCasePrompt = async (tc) => {
       font-size: 12.5px;
       font-weight: 600;
       color: var(--gray-1000);
-    }
-
-    .badge-subtle {
-      margin-left: auto;
-      font-size: 10px;
-      padding: 1px 5px;
-      border-radius: 3px;
-      background: var(--gray-200);
-      color: var(--gray-700);
     }
   }
 

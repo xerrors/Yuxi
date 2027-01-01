@@ -1,10 +1,12 @@
-from pathlib import Path
-import stat
+import os
 import runpy
+import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
+
 from test.unit.config._shared import load_compose, project_root
 
 
@@ -24,17 +26,20 @@ def test_api_key_derivation_secret_is_required_for_api_and_worker(filename):
     assert configured.startswith("${API_KEY_DERIVATION_SECRET:?")
 
 
-def test_initialization_scripts_enforce_security_secret_contract():
-    root = project_root()
-    shell_script = root / "scripts/init.sh"
-    powershell_script = (root / "scripts/init.ps1").read_text()
+@pytest.fixture(params=["bash", pytest.param("pwsh", marks=pytest.mark.skipif(not shutil.which("pwsh"), reason="需要 PowerShell"))])
+def security_validation(request, tmp_path):
+    """从两个公开的只读入口检查安全密钥。"""
+    scripts = project_root() / "scripts"
+    if request.param == "bash":
+        command = [str(scripts / "init.sh"), "--validate-security-env"]
+    else:
+        command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(scripts / "init.ps1"), "-ValidateSecurityEnv"]
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "TMPDIR", "DOCKER_CONFIG"}}
 
-    assert shell_script.stat().st_mode & stat.S_IXUSR
-    assert "--validate-security-env" in shell_script.read_text()
-    assert "umask 077" in shell_script.read_text()
-    assert "-AsSecureString" in powershell_script
-    assert "Assert-SecuritySecrets" in powershell_script
-    assert "Test-SecuritySecretValue" in powershell_script
+    def run():
+        return subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+
+    return run
 
 
 @pytest.mark.parametrize(
@@ -46,42 +51,51 @@ def test_initialization_scripts_enforce_security_secret_contract():
         {"JWT_SECRET_KEY": '"123456789012345678901234567890"'},
     ],
 )
-def test_shell_initialization_validation_rejects_short_reused_or_padded_secrets(tmp_path: Path, overrides: dict):
-    root = project_root()
+def test_shell_initialization_validation_rejects_short_reused_or_padded_secrets(tmp_path: Path, overrides: dict, security_validation):
     values = {
         "JWT_SECRET_KEY": "jwt-secret-value-that-is-at-least-32-characters",
         "API_KEY_DERIVATION_SECRET": "api-secret-value-that-is-at-least-32-characters",
         **overrides,
     }
-    (tmp_path / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    original = "".join(f"{name}={value}\n" for name, value in values.items())
+    (tmp_path / ".env").write_text(original)
 
-    completed = subprocess.run(
-        ["bash", str(root / "scripts/init.sh"), "--validate-security-env"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = security_validation()
 
     assert completed.returncode != 0
+    assert (tmp_path / ".env").read_text() == original
 
 
-def test_shell_initialization_validation_accepts_distinct_strong_secrets(tmp_path: Path):
-    root = project_root()
-    (tmp_path / ".env").write_text(
+def test_shell_initialization_validation_accepts_distinct_strong_secrets(tmp_path: Path, security_validation):
+    original = (
         "JWT_SECRET_KEY=jwt-secret-value-that-is-at-least-32-characters\n"
         "API_KEY_DERIVATION_SECRET=api-secret-value-that-is-at-least-32-characters\n"
     )
-
-    completed = subprocess.run(
-        ["bash", str(root / "scripts/init.sh"), "--validate-security-env"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    (tmp_path / ".env").write_text(original)
+    tmp_path.chmod(0o500)
+    try:
+        completed = security_validation()
+    finally:
+        tmp_path.chmod(0o700)
 
     assert completed.returncode == 0, completed.stderr
+    assert (tmp_path / ".env").read_text() == original
+
+
+@pytest.mark.parametrize("value", ["", "${MISSING_KEY}"])
+def test_security_validation_rejects_empty_encryption_key(tmp_path: Path, security_validation, value):
+    """旧文件可以缺少加密密钥，已配置的密钥和变量引用不得为空。"""
+    original = (
+        "JWT_SECRET_KEY=jwt-secret-value-that-is-at-least-32-characters\n"
+        "API_KEY_DERIVATION_SECRET=api-secret-value-that-is-at-least-32-characters\n"
+        f"YUXI_ENCRYPTION_KEY={value}\n"
+    )
+    path = tmp_path / ".env"
+    path.write_text(original)
+    result = security_validation()
+    assert result.returncode != 0
+    assert "YUXI_ENCRYPTION_KEY" in result.stderr
+    assert path.read_text() == original
 
 
 def test_backend_unit_workflow_runs_for_initialization_contract_changes():
@@ -90,7 +104,7 @@ def test_backend_unit_workflow_runs_for_initialization_contract_changes():
 
     select_checks = runpy.run_path(str(root / "scripts/ci/gate.py"))["select_checks"]
 
-    paths = (".env.template", "scripts/init.sh")
+    paths = (".env.template", "scripts/init.sh", "scripts/init.ps1", "scripts/init.py")
     for path in paths:
         assert path in workflow["on"]["push"]["paths"]
         assert select_checks([path])["backend"]

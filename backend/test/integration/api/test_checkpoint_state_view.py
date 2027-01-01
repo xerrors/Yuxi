@@ -20,15 +20,13 @@ class DisplayState(TypedDict):
     messages: list
     todos: list
     files: dict
-    artifacts: list
+    artifacts: list[str]
+    warnings: list[dict]
     cooperation: dict
     token_usage: dict
 
 
-@pytest.mark.parametrize(
-    "artifact_payload", [["result.txt"], [{"path": "screenshot.png", "type": "image"}, {"path": "result.txt", "type": "file"}]]
-)
-async def test_state_view_reads_postgres_snapshot_and_rejects_other_users(test_client, admin_headers, standard_user, artifact_payload):
+async def test_state_view_reads_postgres_snapshot_and_rejects_other_users(test_client, admin_headers, standard_user):
     """无模型配置也可读快照，未知和其他用户线程拒绝读取。"""
     slug = f"pytest-checkpoint-{uuid.uuid4().hex[:8]}"
     created = await test_client.post(
@@ -56,16 +54,14 @@ async def test_state_view_reads_postgres_snapshot_and_rejects_other_users(test_c
             assert empty.status_code == 200, empty.text
             state = empty.json()["agent_state"]
             assert len(state.pop("cooperation")["sessions"]) == 1
-            assert state == {
-                "artifacts": [],
-                "token_usage": None,
-            }
+            assert state == {"artifacts": [], "warnings": [], "token_usage": None}
 
             payload = {
                 "messages": [HumanMessage(content="persisted checkpoint message")],
                 "todos": [{"content": "persisted todo", "status": "completed"}],
                 "files": {"legacy.txt": {"content": ["old checkpoint content"]}},
-                "artifacts": artifact_payload,
+                "artifacts": ["screenshot.png", "result.txt"],
+                "warnings": [{"code": "mcp_unavailable", "source": "mcp:fixture", "message": "连接不可用"}],
                 "cooperation": {"sessions": [{"session_id": "forged-child"}]},
                 "token_usage": {"total": 17},
             }
@@ -79,7 +75,7 @@ async def test_state_view_reads_postgres_snapshot_and_rejects_other_users(test_c
             assert response.status_code == 200, response.text
             state = response.json()["agent_state"]
             assert [member["session_id"] for member in state.pop("cooperation")["sessions"]] == [thread_id]
-            assert state == {key: payload[key] for key in ("artifacts", "token_usage")}
+            assert state == {key: payload[key] for key in ("artifacts", "warnings", "token_usage")}
             assert "items" not in response.json()  # 可见消息来自持久Message，不能从checkpoint伪造。
             assert "interrupt" not in response.json()
             assert (await test_client.get(url)).status_code == 401

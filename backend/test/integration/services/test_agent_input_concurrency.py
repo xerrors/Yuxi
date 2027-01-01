@@ -7,21 +7,11 @@ import uuid
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import yuxi.modules.agents.services.scheduler as scheduler
 import yuxi.modules.agents.services.threads as threads
 import yuxi.modules.agents.services.turns as turns
-from test.integration.services.agent_input_fixtures import (
-    create_input_schema as _create_schema,
-)
-from test.integration.services.agent_input_fixtures import (
-    drop_input_schema as _drop_schema,
-)
-from test.integration.services.agent_input_fixtures import prepare_input_workdir
-from test.integration.services.agent_input_fixtures import (
-    queue_inputs as _queue_inputs,
-)
+from test.integration.services.agent_input_fixtures import input_schema, prepare_input_workdir, queue_inputs as _queue_inputs, settle_run
 from yuxi.infrastructure.postgres.manager import pg_manager
 from yuxi.modules.agents.models.inputs import AgentInput, AgentInputReceipt
 from yuxi.modules.agents.models.messages import Message
@@ -31,7 +21,6 @@ from yuxi.modules.agents.repositories.input_receipt import AgentInputReceiptRepo
 from yuxi.modules.agents.repositories.runs import AgentRunRepository
 from yuxi.modules.agents.repositories.sessions import SessionRepository
 from yuxi.modules.agents.scope import ActorScope
-from yuxi.modules.agents.services.run_lifecycle import settle_run
 from yuxi.shared.errors import StateConflictError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
@@ -45,9 +34,7 @@ def input_workdir(monkeypatch, tmp_path):
 
 async def test_concurrent_claims_consume_only_fifo_head() -> None:
     """两个领取者持同一 Thread 锁时，只能创建一轮和一个首段 Run。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=2)
         start = asyncio.Event()
 
@@ -75,15 +62,11 @@ async def test_concurrent_claims_consume_only_fifo_head() -> None:
             assert [(message.content, message.delivery_status) for message in messages] == [
                 ("message-0", "dispatched"),
             ]
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_recovery_republishes_committed_pending_run(monkeypatch) -> None:
     """Run 已提交但没有 Redis 任务时，恢复扫描仍找到同一个 Run。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=1)
         async with sessions() as db:
             agent_session = await SessionRepository(db).lock_session_by_thread_id("input-thread")
@@ -105,15 +88,11 @@ async def test_recovery_republishes_committed_pending_run(monkeypatch) -> None:
         async with sessions() as db:
             run = await db.get(AgentRun, claimed_run_id)
             assert run.status == "pending" and (await db.get(AgentInput, "input-0")).consumed_run_id == run.id
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_cancelling_newer_input_keeps_older_queue_head_visible() -> None:
     """取消较新的 Input 后，较早的待领取输入仍出现在持久队列快照。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=2)
         scope = ActorScope(uid="input-user", app_id=None)
         async with sessions() as db:
@@ -130,15 +109,11 @@ async def test_cancelling_newer_input_keeps_older_queue_head_visible() -> None:
         async with sessions() as db:
             persisted = list((await db.scalars(select(AgentInput).order_by(AgentInput.received_seq))).all())
             assert [(item.id, item.status) for item in persisted] == [("input-0", "pending"), ("input-1", "cancelled")]
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 async def test_completion_winning_thread_lock_rejects_stale_cancel() -> None:
     """完成与取消竞争时，后来者不能改变已提交的 Turn 结果。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=1)
         async with sessions() as db:
             agent_session = await SessionRepository(db).lock_session_by_thread_id("input-thread")
@@ -173,7 +148,7 @@ async def test_completion_winning_thread_lock_rejects_stale_cancel() -> None:
                 await control_started.wait()
                 await asyncio.sleep(0.05)
                 current = await AgentRunRepository(db).get_run(claimed_run_id)
-                settled = await settle_run(db=db, run=current, worker_id="owner-a", status="completed", token_usage=None)
+                settled = await settle_run(db=db, run=current, worker_id="owner-a", status="completed")
                 await db.commit()
                 return settled
 
@@ -203,16 +178,12 @@ async def test_completion_winning_thread_lock_rejects_stale_cancel() -> None:
             assert turn.result_run_id == run.id and agent_session.queue_paused is False
             assert await db.scalar(select(func.count()).select_from(AgentRun)) == 1
             assert await db.scalar(select(func.count()).select_from(AgentInput)) == 1
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 @pytest.mark.parametrize("control", ["cancel_turn", "cancel_input"])
 async def test_same_key_concurrent_cancel_replays_receipt_after_thread_lock(monkeypatch, control):
     """首次读取都未命中时，后来者在锁内重放，不能按已取消的状态重新拒绝。"""
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=1)
         if control == "cancel_turn":
             async with sessions() as db:
@@ -266,8 +237,6 @@ async def test_same_key_concurrent_cancel_replays_receipt_after_thread_lock(monk
                 assert (await db.get(AgentTurn, target.turn_id)).status == "cancelled"
             else:
                 assert (await db.get(AgentInput, "input-0")).status == "cancelled"
-    finally:
-        await _drop_schema(schema, admin_engine, engine)
 
 
 @pytest.mark.parametrize("case", ["valid", "wrong_owner", "expired", "new_item", "tool"])
@@ -278,9 +247,7 @@ async def test_cancel_partial_snapshot_only_updates_existing_public_message(case
     from yuxi.modules.agents.repositories.public_items import PublicItemRepository
     from yuxi.shared.datetime import utc_now
 
-    schema, admin_engine, engine = await _create_schema()
-    try:
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with input_schema() as (_, _, sessions):
         await _queue_inputs(sessions, count=1)
         async with sessions() as db:
             agent_session = await SessionRepository(db).lock_session_by_thread_id("input-thread")
@@ -340,5 +307,3 @@ async def test_cancel_partial_snapshot_only_updates_existing_public_message(case
             assert persisted.extra_metadata["public_items"]["message"]["content"] == (
                 [{"type": "output_text", "text": "shown"}] if case == "valid" else []
             )
-    finally:
-        await _drop_schema(schema, admin_engine, engine)

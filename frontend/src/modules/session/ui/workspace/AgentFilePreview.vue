@@ -136,6 +136,15 @@
       </template>
     </div>
 
+    <div v-if="file?.truncated" class="preview-limit" role="status">
+      文件较长，仅显示部分内容。请下载完整文件查看或编辑。
+    </div>
+    <div v-else-if="file?.status === 'ready' && !file.revision && file.message" class="preview-limit" role="status">
+      {{ file.message }}
+    </div>
+    <div v-else-if="file?.editLimitReached" class="preview-limit" role="status">
+      全文已保存。文件已超过在线编辑上限，请下载后继续编辑。
+    </div>
     <div v-if="showEditActions && canEdit && editMode === 'edit'" class="edit-floating-actions">
       <span v-if="draftChanged" class="edit-status-badge">未保存</span>
       <button
@@ -162,7 +171,7 @@
         class="edit-floating-btn"
         :class="{ 'edit-floating-btn-danger': draftChanged }"
         :disabled="saving"
-        @click="cancelEdit"
+        @click="requestCancel"
         title="取消"
         aria-label="取消"
       >
@@ -287,6 +296,7 @@ import FileTypeIcon from '@/shared/ui/FileTypeIcon.vue'
 import MediaFilePreview from './MediaFilePreview.vue'
 import { useThemeStore } from '@/shared/model/theme'
 import { escapeHtml } from '@/shared/lib/html'
+import { downloadBlob } from '@/shared/lib/file_utils'
 import {
   getCodeLanguageByPath,
   getPreviewFileExtension,
@@ -304,16 +314,13 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   showSaveAction: { type: Boolean, default: true },
   showEditActions: { type: Boolean, default: true },
+  beforeCancel: { type: Function, default: null },
   draft: { type: String, default: null },
   file: {
     type: Object,
     default: null
   },
   filePath: {
-    type: String,
-    default: ''
-  },
-  errorMessage: {
     type: String,
     default: ''
   },
@@ -379,7 +386,6 @@ const currentStatus = computed(() => {
 })
 const currentErrorMessage = computed(() => {
   return (
-    props.errorMessage ||
     props.file?.errorMessage ||
     (typeof props.file?.error === 'string' ? props.file.error : '') ||
     props.file?.message ||
@@ -409,12 +415,7 @@ const downloadPreviewFile = () => {
     return
   }
   const original = props.file.previewFile
-  const url = URL.createObjectURL(original)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = original.name
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
+  downloadBlob(original, original.name)
 }
 
 const isMarkdown = computed(() => isMarkdownPreview(props.filePath, props.file?.previewType))
@@ -422,6 +423,8 @@ const canEdit = computed(() => {
   const previewType = props.file?.previewType
   return (
     props.editable &&
+    currentStatus.value === 'ready' &&
+    !props.file?.truncated &&
     props.file?.supported !== false &&
     typeof props.file?.content === 'string' &&
     (previewType === 'text' || previewType === 'markdown') &&
@@ -605,14 +608,15 @@ const startEditing = async (startLine = 1) => {
   textarea.focus()
 }
 
-defineExpose({ startEditing })
+defineExpose({ startEditing, draftChanged })
 
 const requestSave = () => {
   if (!canEdit.value || props.saving) return
   emit('save', draftContent.value)
 }
 
-const cancelEdit = () => {
+const requestCancel = async () => {
+  if (props.beforeCancel && !(await props.beforeCancel())) return
   draftContent.value = savedContent.value
   emit('draft-change', savedContent.value)
   editMode.value = 'preview'
@@ -670,6 +674,13 @@ watch([() => props.filePath, () => props.file?.previewType, () => props.file?.co
 
 .agent-file-preview.is-borderless {
   border-radius: 0;
+}
+
+.preview-limit {
+  padding: 8px var(--page-padding);
+  background: var(--gray-50);
+  color: var(--gray-700);
+  font-size: 13px;
 }
 
 .preview-header {
@@ -761,13 +772,6 @@ watch([() => props.filePath, () => props.file?.previewType, () => props.file?.co
   background: var(--gray-0);
   color: var(--gray-900);
   box-shadow: 0 1px 2px var(--shadow-2);
-}
-
-.text-mode-btn {
-  width: auto;
-  min-width: 48px;
-  padding: 0 8px;
-  font-size: 12px;
 }
 
 .preview-mode-divider {

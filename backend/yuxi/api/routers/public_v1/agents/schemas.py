@@ -477,7 +477,7 @@ class InputResponse(BaseModel):
     received_at: datetime
     items: list[MessageItem]
     attachment_status: Literal["preparing", "ready"] = Field(description="ready 表示本次附件已写入 Workdir；preparing 时禁止消费。")
-    attachment_error: str | None = Field(description="最近一次准备失败，恢复会重试同一 Input。")
+    attachment_error: str | None = Field(description="附件准备错误按文件 ID 升序取最后一条非空值。恢复时重试原 Input。")
 
 
 class PublicError(BaseModel):

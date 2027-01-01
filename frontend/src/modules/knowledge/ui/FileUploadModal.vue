@@ -1,5 +1,5 @@
 <template>
-  <a-modal v-model:open="visible" title="添加文件" width="800px" @cancel="handleCancel">
+  <a-modal :open="visible" title="添加文件" width="800px" @cancel="handleCancel">
     <template #footer>
       <div class="footer-container">
         <a-button type="link" class="help-link-btn" @click="openDocLink">
@@ -20,7 +20,7 @@
       </div>
     </template>
 
-    <div class="add-files-content">
+    <div v-if="uploadVisit" class="add-files-content">
       <!-- 1. 顶部操作栏 -->
       <div class="top-action-bar">
         <div class="mode-switch">
@@ -104,19 +104,18 @@
       <!-- 文件上传区域 -->
       <div class="upload-area" v-if="uploadMode === 'file' || uploadMode === 'folder'">
         <a-upload-dragger
+          :key="uploadBatch"
           class="custom-dragger"
-          v-model:fileList="fileList"
+          :file-list="fileList"
           name="file"
           :multiple="true"
-          :directory="isFolderUpload"
-          :disabled="chunkLoading"
+          :directory="uploadMode === 'folder'"
+          :disabled="chunkLoading || !acceptedFileTypes"
           :show-upload-list="!showAggregateProgress"
           :accept="acceptedFileTypes"
           :before-upload="beforeUpload"
           :customRequest="customRequest"
-          :action="uploadUrl"
-          :headers="getAuthHeaders()"
-          @change="handleFileUpload"
+          :onChange="handleFileUpload"
         >
           <p class="ant-upload-text">点击或将文件拖拽到此处</p>
           <p class="ant-upload-hint">支持类型: {{ uploadHint }}</p>
@@ -166,7 +165,7 @@
             <div class="progress-tip" v-else>当前无失败文件。</div>
 
             <div class="progress-tip" v-if="hasPendingUploads">
-              文件夹上传采用队列模式，最多同时上传 {{ MAX_UPLOAD_CONCURRENCY }} 个文件。
+              最多同时上传 {{ MAX_UPLOAD_CONCURRENCY }} 个文件，其余文件按顺序排队。
             </div>
             <div class="progress-tip" v-else>上传队列已完成，可点击“添加到知识库”继续下一步。</div>
           </div>
@@ -245,7 +244,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch, h } from 'vue'
+import { ref, computed, reactive, onBeforeUnmount, toRef, watch, h } from 'vue'
 import { message, Upload } from 'ant-design-vue'
 import { useUserStore } from '@/modules/identity'
 import { useKnowledgeBaseStore } from '@/modules/knowledge/model/knowledgeBase'
@@ -269,7 +268,10 @@ import {
   isHiddenUploadPath,
   shouldAcceptUploadFile
 } from '@/modules/knowledge/model/uploadMetadata'
-import { useKnowledgeUploadQueue } from '@/modules/knowledge/model/useKnowledgeUploadQueue'
+import {
+  MAX_UPLOAD_CONCURRENCY,
+  useKnowledgeUploadQueue
+} from '@/modules/knowledge/model/useKnowledgeUploadQueue'
 import ChunkParamsConfig from '@/modules/knowledge/ui/ChunkParamsConfig.vue'
 import OCRSelector from '@/modules/settings/ui/OCRSelector.vue'
 import WorkspacePathPicker from '@/modules/workspace/ui/WorkspacePathPicker.vue'
@@ -286,10 +288,6 @@ const props = defineProps({
   currentFolderId: {
     type: String,
     default: null
-  },
-  isFolderMode: {
-    type: Boolean,
-    default: false
   },
   mode: {
     type: String,
@@ -321,21 +319,10 @@ const folderTreeData = computed(() => {
   return transformData(props.folderTree)
 })
 
-watch(
-  () => props.visible,
-  (newVal) => {
-    if (newVal) {
-      ocrEngineTouched.value = false
-      ocrEngineOptions.value = []
-      processingParams.value.ocr_engine = ''
-      selectedFolderId.value = props.currentFolderId
-      isFolderUpload.value = props.isFolderMode
-      uploadMode.value = props.mode || (props.isFolderMode ? 'folder' : 'file')
-    }
-  }
-)
-
-const DEFAULT_SUPPORTED_TYPES = ['.txt', '.pdf', '.jpg', '.jpeg', '.md', '.docx']
+const DEFAULT_SUPPORTED_TYPES = ['.docx', '.jpeg', '.jpg', '.md', '.pdf', '.txt']
+const supportedFileTypes = ref([])
+const acceptedFileTypes = computed(() => supportedFileTypes.value.join(','))
+const uploadHint = computed(() => supportedFileTypes.value.join(', ') || '加载中...')
 
 const normalizeExtensions = (extensions) => {
   if (!Array.isArray(extensions)) {
@@ -346,81 +333,48 @@ const normalizeExtensions = (extensions) => {
     .filter((ext) => ext.length > 0)
     .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`))
 
-  return Array.from(new Set(normalized)).sort()
+  return normalized.sort()
 }
-
-const supportedFileTypes = ref(normalizeExtensions(DEFAULT_SUPPORTED_TYPES))
-
-const applySupportedFileTypes = (extensions) => {
-  const normalized = normalizeExtensions(extensions)
-  if (normalized.length > 0) {
-    supportedFileTypes.value = normalized
-  } else {
-    supportedFileTypes.value = normalizeExtensions(DEFAULT_SUPPORTED_TYPES)
-  }
-}
-
-const acceptedFileTypes = computed(() => {
-  if (!supportedFileTypes.value.length) {
-    return ''
-  }
-  const exts = new Set(supportedFileTypes.value)
-  exts.add('.zip')
-  return Array.from(exts).join(',')
-})
-
-const uploadHint = computed(() => {
-  if (!supportedFileTypes.value.length) {
-    return '加载中...'
-  }
-  const exts = new Set(supportedFileTypes.value)
-  exts.add('.zip')
-  return Array.from(exts).join(', ')
-})
 
 const isSupportedExtension = (fileName) => {
-  if (!fileName) {
-    return true
-  }
-  if (!supportedFileTypes.value.length) {
-    return true
-  }
+  if (!supportedFileTypes.value.length) return false
+  if (!fileName) return true
   const lastDotIndex = fileName.lastIndexOf('.')
   if (lastDotIndex === -1) {
     return false
   }
   const ext = fileName.slice(lastDotIndex).toLowerCase()
-  return supportedFileTypes.value.includes(ext) || ext === '.zip'
+  return supportedFileTypes.value.includes(ext)
 }
 
 const isSupportedUploadFile = (file) => shouldAcceptUploadFile(file, isSupportedExtension)
 
 const loadSupportedFileTypes = async () => {
+  let extensions = DEFAULT_SUPPORTED_TYPES
   try {
     const data = await fileApi.getSupportedFileTypes()
-    applySupportedFileTypes(data?.file_types)
+    const configured = normalizeExtensions(data?.file_types)
+    if (configured.length) extensions = configured
   } catch (error) {
     console.error('获取支持的文件类型失败:', error)
-    message.warning('获取支持的文件类型失败，已使用默认配置')
-    applySupportedFileTypes(DEFAULT_SUPPORTED_TYPES)
+    if (visible.value && uploadVisit.value) {
+      message.warning('获取支持的文件类型失败，已使用默认配置')
+    }
   }
+  supportedFileTypes.value = [...new Set([...extensions, '.zip'])]
 }
 
-onMounted(loadSupportedFileTypes)
-
-const visible = computed({
-  get: () => props.visible,
-  set: (value) => emit('update:visible', value)
-})
-
-const kbId = computed(() => store.kbId)
-const uploadUrl = computed(() => fileApi.getUploadUrl(kbId.value))
-const chunkLoading = computed(() => store.state.chunkLoading)
+const visible = toRef(props, 'visible')
+const uploadVisit = ref(null)
+const pendingSubmission = ref(null)
+const kbId = computed(() => (uploadVisit.value?.() ? store.kbId : null))
+const chunkLoading = computed(() => !!pendingSubmission.value || store.state.chunkLoading)
 
 // 上传模式
 const uploadMode = ref('file')
 
 // 文件列表
+const uploadBatch = ref(0)
 const fileList = ref([])
 const {
   validFileList,
@@ -440,7 +394,7 @@ const {
   isSupportedFile: isSupportedUploadFile,
   getKbId: () => kbId.value,
   getUploadUrl: fileApi.getUploadUrl,
-  getAuthHeaders: () => getAuthHeaders()
+  getAuthHeaders: useUserStore().getAuthHeaders
 })
 const progressExpanded = ref(false)
 
@@ -465,6 +419,7 @@ const canSubmit = computed(() => {
   if (uploadMode.value === 'url') {
     return urlList.value.some((item) => item.status === 'success')
   }
+  if (!supportedFileTypes.value.length) return false
   if (uploadMode.value === 'workspace') {
     return selectedWorkspacePaths.value.length > 0 && !workspaceLoading.value
   }
@@ -502,24 +457,10 @@ const uploadModeOptions = computed(() => [
   }
 ])
 
-watch(uploadMode, (val) => {
-  isFolderUpload.value = val === 'folder'
-  // 切换模式时清空已选内容，避免混淆
-  fileList.value = []
-  urlList.value = []
-  newUrl.value = ''
-  selectedWorkspacePaths.value = []
-  resetUploadQueue()
-  progressExpanded.value = false
-})
-
 // URL 列表
-// Item structure: { url: string, status: 'fetching'|'success'|'error', data: object|null, error: string }
 const urlList = ref([])
 const newUrl = ref('')
-const fetchingUrls = ref(false)
-
-// 同名文件列表（用于显示提示）
+const fetchingUrls = computed(() => urlList.value.some((item) => item.status === 'fetching'))
 
 // URL 相关功能
 const isValidUrl = (string) => {
@@ -532,12 +473,12 @@ const isValidUrl = (string) => {
 }
 
 const fetchSingleUrlItem = async (item) => {
-  item.status = 'fetching'
   try {
     const res = await fileApi.fetchUrl(item.url, kbId.value)
     item.status = 'success'
     item.data = res
   } catch (error) {
+    if (!urlList.value.includes(item)) return
     console.error('Failed to fetch URL:', error)
     item.status = 'error'
 
@@ -550,7 +491,7 @@ const fetchSingleUrlItem = async (item) => {
 
 const handleFetchUrls = async () => {
   const text = newUrl.value
-  if (!text) return
+  if (!text || !visible.value || !kbId.value) return
 
   const lines = text
     .split(/[\r\n]+/)
@@ -558,7 +499,6 @@ const handleFetchUrls = async () => {
     .filter((l) => l)
   if (lines.length === 0) return
 
-  // 1. 预处理：添加到列表
   const newItems = []
   for (const url of lines) {
     if (!isValidUrl(url)) {
@@ -566,23 +506,18 @@ const handleFetchUrls = async () => {
     }
     if (urlList.value.some((u) => u.url === url)) continue
 
-    const item = { url, status: 'pending', data: null, error: '' }
+    const item = reactive({ url, status: 'fetching', data: null, error: '' })
     urlList.value.push(item)
     newItems.push(item)
   }
 
   if (newItems.length === 0) {
-    if (lines.length > 0) {
-      message.warning('没有检测到有效的新 URL')
-    }
+    message.warning('没有检测到有效的新 URL')
     return
   }
 
   newUrl.value = '' // 清空输入框
-  fetchingUrls.value = true
-
   await Promise.all(newItems.map(fetchSingleUrlItem))
-  fetchingUrls.value = false
 }
 
 const removeUrl = (index) => {
@@ -608,18 +543,10 @@ const indexParams = ref({
   chunk_parser_config: {}
 })
 
-const buildAutoIndexParams = () => {
-  return buildChunkParamsPayload(indexParams.value)
-}
-
-const isFolderUpload = ref(false)
-
 // 计算属性：是否启用了OCR
 const isOcrEnabled = computed(() => {
   return processingParams.value.ocr_engine !== 'disable'
 })
-
-// 上传模式切换相关逻辑已移除
 
 // 计算属性：是否有PDF或图片文件
 const hasPdfOrImageFiles = computed(() => {
@@ -700,8 +627,61 @@ const validateOcrSelection = () => {
 }
 
 const handleCancel = () => {
+  pendingSubmission.value = null
   emit('update:visible', false)
 }
+
+const clearSelection = () => {
+  pendingSubmission.value = null
+  uploadBatch.value += 1
+  fileList.value = []
+  urlList.value = []
+  newUrl.value = ''
+  selectedWorkspacePaths.value = []
+  resetUploadQueue()
+  progressExpanded.value = false
+}
+
+watch(uploadMode, clearSelection, { flush: 'sync' })
+
+watch(
+  visible,
+  (open) => {
+    pendingSubmission.value = null
+    if (!open) return
+    uploadVisit.value = store.captureKnowledgeBaseVisit()
+    ocrEngineTouched.value = false
+    ocrEngineOptions.value = []
+    processingParams.value.ocr_engine = ''
+    selectedFolderId.value = props.currentFolderId
+    uploadMode.value = props.mode
+  },
+  { immediate: true }
+)
+
+// 文件类型由部署决定。只在本次挂载首次选择文件时读取，URL 抓取不依赖该接口。
+const needsFileTypes = () => visible.value && uploadMode.value !== 'url'
+watch(needsFileTypes, loadSupportedFileTypes, { immediate: needsFileTypes(), once: true })
+
+// 同一次访问内取消可保留草稿。切库或身份变化时，旧队列和暂存路径不能复用。
+watch(
+  () => uploadVisit.value?.(),
+  (current) => {
+    if (current !== false) return
+    uploadVisit.value = null
+    clearSelection()
+    selectedFolderId.value = null
+    autoIndex.value = false
+    indexParams.value = { chunk_preset_id: '', chunk_parser_config: {} }
+    if (visible.value) handleCancel()
+  },
+  { flush: 'sync' }
+)
+
+onBeforeUnmount(() => {
+  uploadVisit.value = null
+  clearSelection()
+})
 
 const beforeUpload = (file) => {
   const relativePath = file?.webkitRelativePath || file?.originFileObj?.webkitRelativePath
@@ -709,7 +689,7 @@ const beforeUpload = (file) => {
     return Upload.LIST_IGNORE
   }
   if (!isSupportedExtension(file?.name)) {
-    if (!isFolderUpload.value) {
+    if (uploadMode.value !== 'folder' && supportedFileTypes.value.length) {
       message.error(`不支持的文件类型：${file?.name || '未知文件'}`)
     }
     return Upload.LIST_IGNORE
@@ -717,23 +697,19 @@ const beforeUpload = (file) => {
   return true
 }
 
-const handleFileUpload = (info) => {
-  if (info?.file?.status === 'error') {
-    const file = info.file
-    // 尝试多种方式获取错误信息
-    const detail = file?.response?.detail || file?.error?.message || ''
+// 组件卸载后，Ant 仍可能返回旧目录的文件列表。每批只接收自己的回调。
+const handleFileUpload = computed(() => {
+  const batch = uploadBatch.value
+  return ({ file, fileList: next }) => {
+    if (batch !== uploadBatch.value) return
+    fileList.value = next
+    if (file?.status !== 'error') return
+    const detail = file.response?.detail || file.error?.message || ''
     message.error(
       (typeof detail === 'string' ? detail : detail.message) || `文件上传失败：${file.name}`
     )
   }
-
-  fileList.value = info?.fileList ?? []
-}
-
-const getAuthHeaders = () => {
-  const userStore = useUserStore()
-  return userStore.getAuthHeaders()
-}
+})
 
 const openDocLink = () => {
   window.open(
@@ -743,186 +719,123 @@ const openDocLink = () => {
   )
 }
 
+// URL 抓取成功后已经是暂存文件，保留每个网页的预处理信息。
+const collectUrlFiles = () => {
+  const items = []
+  const preprocessed = {}
+  for (const { status, data } of urlList.value) {
+    if (status !== 'success' || !data?.file_path) continue
+    const path = data.file_path
+    items.push(path)
+    preprocessed[path] = {
+      path,
+      content_hash: data.content_hash,
+      filename: data.filename,
+      file_size: data.size
+    }
+  }
+  return { items, preprocessed }
+}
+
+/** 关窗保留草稿。提交成功后只移除当时提交的条目，重开后新增的同名文件仍可用。 */
+function captureSubmittedSelection(mode, items) {
+  const batch = uploadBatch.value
+  const list = mode === 'workspace' ? selectedWorkspacePaths : mode === 'url' ? urlList : fileList
+  const paths = new Set(items)
+  const submitted = new Set(list.value.filter((entry) => {
+    if (mode === 'workspace') return true
+    const data = mode === 'url' ? entry.data : entry.response
+    return paths.has(data?.file_path)
+  }))
+  return () => {
+    if (batch === uploadBatch.value) list.value = list.value.filter((entry) => !submitted.has(entry))
+  }
+}
+
 const chunkData = async () => {
+  if (!visible.value || chunkLoading.value) return
   if (!kbId.value) {
     message.error('请先选择知识库')
     return
   }
 
-  // 选择必须来自服务端目录；不把选项存在解释为服务健康。（非 URL 模式下）
-  if (uploadMode.value !== 'url' && !validateOcrSelection()) {
+  const mode = uploadMode.value
+  if (mode !== 'url' && !validateOcrSelection()) return
+  if (mode === 'workspace' && !selectedWorkspacePaths.value.length) {
+    message.error('请先选择个人空间文件')
     return
   }
 
-  if (uploadMode.value === 'workspace') {
-    if (selectedWorkspacePaths.value.length === 0) {
-      message.error('请先选择个人空间文件')
-      return
-    }
-
-    try {
-      store.state.chunkLoading = true
-      const res = await fileApi.importWorkspaceFiles(kbId.value, selectedWorkspacePaths.value)
-      const importedItems = Array.isArray(res?.items) ? res.items : []
-      if (importedItems.length === 0) {
-        message.error('个人空间文件导入失败')
-        return
-      }
-
-      const imageExtensions = ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif']
-      const items = []
-      const content_hashes = {}
-      const file_sizes = {}
-      for (const item of importedItems) {
-        const filePath = item.file_path
-        if (!filePath) continue
-        items.push(filePath)
-        if (item.content_hash) content_hashes[filePath] = item.content_hash
-        if (Number.isFinite(item.size)) file_sizes[filePath] = item.size
-
-        const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase()
-        if (imageExtensions.includes(ext) && !isOcrEnabled.value) {
-          message.error({
-            content: '检测到图片文件，必须启用 OCR 才能提取文本内容。',
-            duration: 5
-          })
-          return
-        }
-      }
-
-      const params = { ...processingParams.value, content_hashes, file_sizes }
-      if (autoIndex.value) {
-        params.auto_index = true
-        Object.assign(params, buildAutoIndexParams())
-      }
-
-      const accepted = await store.addFiles({
-        items,
-        contentType: 'file',
-        params,
-        parentId: selectedFolderId.value
-      })
-
-      if (!accepted) return
-      emit('success')
-      handleCancel()
-      selectedWorkspacePaths.value = []
-    } catch (error) {
-      console.error('个人空间文件导入失败:', error)
-      message.error('个人空间文件导入失败: ' + (error.message || '未知错误'))
-    } finally {
-      store.state.chunkLoading = false
-    }
-    return
-  }
-
-  // URL 模式处理
-  if (uploadMode.value === 'url') {
-    // 过滤出成功的项
-    const successfulItems = urlList.value.filter((item) => item.status === 'success' && item.data)
-    if (successfulItems.length === 0) {
-      message.error('请添加并等待至少一个 URL 解析成功')
-      return
-    }
-
-    try {
-      store.state.chunkLoading = true
-      const params = { ...processingParams.value }
-      if (autoIndex.value) {
-        params.auto_index = true
-        Object.assign(params, buildAutoIndexParams())
-      }
-
-      // 构造 _preprocessed_map 和 items (minio urls)
-      const items = []
-      const preprocessedMap = {}
-      for (const item of successfulItems) {
-        // item.data = { file_path: "http://minio...", content_hash: "...", filename: "...", ... }
-        // 注意：fetch-url 返回的 file_path 其实是 MinIO URL
-        // 我们需要传递 MinIO URL 给 addDocuments
-        const minioUrl = item.data.file_path
-        items.push(minioUrl)
-        preprocessedMap[minioUrl] = {
-          path: minioUrl,
-          content_hash: item.data.content_hash,
-          filename: item.data.filename,
-          file_size: item.data.size
-        }
-      }
-      params._preprocessed_map = preprocessedMap
-
-      // 调用 addFiles (file mode)
-      const accepted = await store.addFiles({
-        items: items,
-        contentType: 'file', // 重要：这里改为 file，因为我们已经转成了 minio 上的文件
-        params,
-        parentId: selectedFolderId.value
-      })
-
-      if (!accepted) return
-      emit('success')
-      handleCancel()
-      urlList.value = []
-      newUrl.value = ''
-    } catch (error) {
-      console.error('URL 提交失败:', error)
-      message.error('URL 提交失败: ' + (error.message || '未知错误'))
-    } finally {
-      store.state.chunkLoading = false
-    }
-    return
-  }
-
-  // 文件模式处理
-  const imageExtensions = ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif']
-
-  // 提取已上传的文件信息
-  const metadata = collectUploadMetadata(validFileList.value)
-  for (const file of validFileList.value) {
-    if (file.status !== 'done') continue
-    const file_path = file.response?.file_path
-    if (!file_path) continue
-
-    // 检查是否需要OCR
-    const ext = file_path.substring(file_path.lastIndexOf('.')).toLowerCase()
-    if (imageExtensions.includes(ext) && !isOcrEnabled.value) {
-      message.error({
-        content: '检测到图片文件，必须启用 OCR 才能提取文本内容。',
-        duration: 5
-      })
-      return
-    }
-  }
-
-  if (metadata.items.length === 0) {
-    message.error('请先上传文件')
-    return
-  }
-
+  // 每次提交只处理发起时的目录和参数。关窗、换模式或切库后，旧请求不能再操作弹窗。
+  const visit = store.captureKnowledgeBaseVisit()
+  pendingSubmission.value = visit
+  const isCurrent = () => pendingSubmission.value === visit && visible.value && visit()
+  const parentId = selectedFolderId.value
+  let params = { ...processingParams.value }
   try {
-    store.state.chunkLoading = true
-    const params = buildUploadParams(processingParams.value, metadata)
     if (autoIndex.value) {
       params.auto_index = true
-      Object.assign(params, buildAutoIndexParams())
+      Object.assign(params, buildChunkParamsPayload(indexParams.value))
     }
 
-    const accepted = await store.addFiles({
-      items: metadata.items,
-      contentType: 'file',
-      params,
-      parentId: selectedFolderId.value
-    })
+    let items
+    if (mode === 'url') {
+      const files = collectUrlFiles()
+      if (!files.items.length) {
+        message.error('请添加并等待至少一个 URL 解析成功')
+        return
+      }
+      items = files.items
+      params._preprocessed_map = files.preprocessed
+    } else {
+      let files = validFileList.value
+      if (mode === 'workspace') {
+        const result = await fileApi.importWorkspaceFiles(kbId.value, [
+          ...selectedWorkspacePaths.value
+        ])
+        if (!isCurrent()) return
+        // 个人空间只返回已暂存的文件，不保留原目录层级。
+        const imported = Array.isArray(result?.items) ? result.items : []
+        files = imported.map((response) => ({ status: 'done', response }))
+      }
 
+      const metadata = collectUploadMetadata(files)
+      items = metadata.items
+      if (!items.length) {
+        message.error(mode === 'workspace' ? '个人空间文件导入失败' : '请先上传文件')
+        return
+      }
+      if (
+        params.ocr_engine === 'disable' &&
+        items.some((path) => /\.(jpe?g|png|bmp|tiff?)$/i.test(path))
+      ) {
+        message.error({
+          content: '检测到图片文件，必须启用 OCR 才能提取文本内容。',
+          duration: 5
+        })
+        return
+      }
+      params = buildUploadParams(params, metadata)
+    }
+
+    const removeSubmitted = captureSubmittedSelection(mode, items)
+    const accepted = await store.addFiles({ items, contentType: 'file', params, parentId })
     if (!accepted) return
+    if (!isCurrent()) {
+      removeSubmitted()
+      return
+    }
+    clearSelection()
     emit('success')
     handleCancel()
-    fileList.value = []
   } catch (error) {
-    console.error('文件上传失败:', error)
-    message.error('文件上传失败: ' + (error.message || '未知错误'))
+    if (!isCurrent()) return
+    const reason =
+      mode === 'workspace' ? '个人空间文件导入失败' : mode === 'url' ? 'URL 提交失败' : '文件上传失败'
+    console.error(reason, error)
+    message.error(reason + ': ' + (error.message || '未知错误'))
   } finally {
-    store.state.chunkLoading = false
+    if (pendingSubmission.value === visit) pendingSubmission.value = null
   }
 }
 </script>
@@ -1033,21 +946,6 @@ const chunkData = async () => {
   gap: 8px;
 }
 
-.action-icon {
-  color: var(--gray-400);
-  cursor: pointer;
-  transition: all 0.2s;
-
-  &:hover {
-    color: var(--main-color);
-  }
-
-  &.spinning {
-    animation: spin 1s linear infinite;
-    color: var(--main-color);
-  }
-}
-
 @keyframes spin {
   from {
     transform: rotate(0deg);
@@ -1067,11 +965,6 @@ const chunkData = async () => {
   flex: 1;
 }
 
-.folder-checkbox {
-  margin-left: 12px;
-  white-space: nowrap;
-}
-
 .param-description {
   font-size: 12px;
   color: var(--gray-400);
@@ -1080,76 +973,6 @@ const chunkData = async () => {
   display: flex;
   align-items: center;
   gap: 4px;
-
-  .text-success {
-    color: var(--color-success-500);
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .text-warning {
-    color: var(--color-warning-500);
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-}
-
-/* Chunk Display Card */
-.chunk-display-card {
-  background: var(--gray-0);
-  border: 1px solid var(--gray-300);
-  border-radius: 6px;
-  padding: 0 12px;
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-  transition: all 0.2s;
-
-  &:hover {
-    border-color: var(--main-color);
-    box-shadow: 0 0 0 2px var(--main-100);
-
-    .edit-icon {
-      color: var(--main-color);
-    }
-  }
-
-  &.disabled {
-    background: var(--gray-100);
-    cursor: not-allowed;
-    color: var(--gray-400);
-    &:hover {
-      border-color: var(--gray-300);
-      box-shadow: none;
-    }
-  }
-}
-
-.chunk-info {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--gray-700);
-
-  .divider {
-    color: var(--gray-300);
-    font-size: 10px;
-  }
-
-  b {
-    font-weight: 600;
-    color: var(--gray-900);
-  }
-}
-
-.edit-icon {
-  color: var(--gray-400);
-  font-size: 14px;
 }
 
 /* Alerts */
@@ -1184,12 +1007,6 @@ const chunkData = async () => {
       border-color: var(--main-color);
       background: var(--main-50);
     }
-  }
-
-  .ant-upload-drag-icon {
-    font-size: 32px;
-    color: var(--main-300);
-    margin-bottom: 8px;
   }
 
   .ant-upload-text {
@@ -1285,12 +1102,6 @@ const chunkData = async () => {
     background: var(--gray-100);
     border-color: var(--gray-300);
     color: var(--gray-600);
-  }
-
-  &.success {
-    background: var(--color-success-50);
-    border-color: var(--color-success-100);
-    color: var(--color-success-700);
   }
 
   &.error {
@@ -1500,107 +1311,6 @@ const chunkData = async () => {
   border-radius: 8px;
   color: var(--gray-500);
   font-size: 13px;
-}
-
-/* Conflict Files Panel */
-.conflict-files-panel {
-  border: 1px solid var(--gray-200);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--gray-0);
-  margin-top: 4px;
-}
-
-.panel-header {
-  background: var(--gray-50);
-  padding: 8px 12px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--gray-700);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid var(--gray-200);
-
-  .icon-warning {
-    color: var(--color-warning-500);
-  }
-}
-
-.file-list-scroll {
-  max-height: 120px;
-  overflow-y: auto;
-}
-
-.conflict-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--gray-100);
-  transition: background 0.2s;
-
-  &:last-child {
-    border-bottom: none;
-  }
-
-  &:hover {
-    background: var(--gray-50);
-  }
-}
-
-.file-meta {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: 1;
-  min-width: 0;
-  font-size: 13px;
-
-  .fname {
-    font-weight: 500;
-    color: var(--gray-800);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ftime {
-    color: var(--gray-400);
-    font-size: 12px;
-    flex-shrink: 0;
-  }
-}
-
-.file-actions {
-  display: flex;
-  gap: 4px;
-
-  .action-btn {
-    color: var(--gray-500);
-
-    &:hover {
-      color: var(--main-600);
-      background: var(--main-50);
-    }
-
-    &.delete:hover {
-      color: var(--color-error-500);
-      background: var(--color-error-50);
-    }
-  }
-}
-
-.auto-index-params {
-  margin-top: 8px;
-  padding: 12px;
-  background: var(--gray-0);
-  border: 1px solid var(--gray-200);
-  border-radius: 6px;
-}
-
-.setting-label .ant-checkbox {
-  margin-right: 8px;
 }
 
 @media (max-width: 768px) {

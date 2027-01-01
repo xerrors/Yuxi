@@ -26,39 +26,16 @@ from yuxi.api.dependencies.auth import get_db
 from yuxi.api.errors import domain_error_handler
 from yuxi.api.routers.extensions.mcp import mcp
 from yuxi.modules.extensions.mcp.models import MCPConnection, MCPOAuthAttempt, MCPServer
-from yuxi.modules.extensions.mcp.oauth_config import decrypt
+from yuxi.modules.extensions.mcp.oauth_config import config_revision, decrypt
+from yuxi.modules.extensions.mcp.oauth_runtime import PersonalMCPAuth
 from yuxi.modules.extensions.mcp.oauth_service import MCPOAuthService
 from yuxi.modules.extensions.mcp.service import resolve_runtime_mcp_tools
 from yuxi.modules.identity.models import Department, RevokedAccessToken, User
 from yuxi.modules.identity.security import AuthUtils
 from yuxi.shared.datetime import utc_now
-from yuxi.shared.errors import DomainError
+from yuxi.shared.errors import DomainError, PermissionDeniedError, ResourceNotFoundError
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.self_managed_resources]
-
-
-@pytest.fixture
-def report_plugin(monkeypatch):
-    """通过正式注册目录提供依赖 MCP 的测试插件，不替换运行授权。"""
-    from yuxi.modules.extensions.plugins import registry
-    from yuxi.modules.extensions.plugins.base import YuxiPlugin
-
-    class ReportPlugin(YuxiPlugin):
-        """报告能力依赖当前用户的连接器授权。"""
-
-        plugin_id = "report"
-        name = "ReportPlugin"
-        description = "生成报告"
-        entry_skill = "report"
-        skills = ("report",)
-        mcps = ("fixture",)
-
-    monkeypatch.setattr(registry, "REGISTERED_PLUGINS", (ReportPlugin,))
-    registry.get_plugins.cache_clear()
-    try:
-        yield ReportPlugin
-    finally:
-        registry.get_plugins.cache_clear()
 
 
 @pytest_asyncio.fixture
@@ -358,6 +335,45 @@ async def test_personal_tools_use_own_identity_and_old_tool_stops_after_disconne
         assert connection.status == "disconnected" and connection.credentials is None
 
 
+@pytest.mark.parametrize("auth_mode", ["oauth", "bearer"])
+async def test_personal_catalog_can_list_disabled_server_but_cannot_use_tools(scenario, auth_mode):
+    """管理目录可以查看停用服务，执行端及同一目录客户端都不能绕过服务或工具开关。"""
+    if auth_mode == "oauth":
+        assert (await finish(scenario, await begin(scenario))).status_code == 200
+    async with scenario["db"]() as db:
+        server = await db.scalar(select(MCPServer))
+        if auth_mode == "bearer":
+            server.auth_mode, server.oauth_config = auth_mode, None
+            await db.commit()
+            secret = secrets.token_urlsafe(24)
+            scenario["identities"][secret] = "alice"
+            await MCPOAuthService(db).save_credentials("fixture", scenario["users"][0].id, secret, config_revision(server))
+        revision = config_revision(server)
+        server.enabled = 0
+        await db.commit()
+
+    http = scenario["http"]
+    management = PersonalMCPAuth("fixture", "alice", revision, auth_mode=auth_mode, management=True)
+    runtime = PersonalMCPAuth("fixture", "alice", revision, auth_mode=auth_mode)
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "my_attendance", "arguments": {}}}
+    response = await http.post("/mcp", auth=management, json=listing)
+    assert response.status_code == 200 and response.json()["result"]["tools"][0]["name"] == "my_attendance"
+    for auth, payload in ((runtime, listing), (management, call)):
+        with pytest.raises(ResourceNotFoundError, match="连接器不存在或已停用"):
+            await http.post("/mcp", auth=auth, json=payload)
+
+    async with scenario["db"]() as db:
+        server = await db.scalar(select(MCPServer))
+        assert server.enabled == 0
+        server.enabled = 1
+        server.disabled_tools = ["my_attendance"]
+        await db.commit()
+    with pytest.raises(PermissionDeniedError, match="连接器工具已停用"):
+        await http.post("/mcp", auth=management, json=call)
+    assert scenario["current"].get("tool_call_count", 0) == 0
+
+
 async def test_concurrent_refresh_rotates_once_and_disconnect_wins(scenario):
     """真实行锁令两个调用共享一次轮换，随后撤销不保留刷新结果。"""
     assert (await finish(scenario, await begin(scenario))).status_code == 200
@@ -370,7 +386,7 @@ async def test_concurrent_refresh_rotates_once_and_disconnect_wins(scenario):
     async def access():
         """每个 worker 使用独立数据库事务。"""
         async with scenario["db"]() as db:
-            return await MCPOAuthService(db).access_token("fixture", "alice")
+            return await MCPOAuthService(db).access_token("fixture", "alice", catalog=False)
 
     left, right = await asyncio.gather(access(), access())
     assert left == right and scenario["current"]["refresh_count"] == 1
@@ -409,9 +425,6 @@ async def test_discovery_rejects_untrusted_issuer_and_missing_pkce(scenario, fie
 async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenario):
     """等待刷新锁期间撤销工具，等待者不能使用锁前的旧策略。"""
     assert (await finish(scenario, await begin(scenario))).status_code == 200
-    from yuxi.modules.extensions.mcp.oauth_config import config_revision
-    from yuxi.modules.extensions.mcp.oauth_runtime import PersonalMCPAuth
-
     async with scenario["db"]() as db:
         revision = config_revision(await db.scalar(select(MCPServer)))
     async with scenario["db"]() as db:
@@ -423,7 +436,7 @@ async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenar
     async def refresh():
         """首个 worker 持有连接锁，阻塞在真实 token HTTP 请求。"""
         async with scenario["db"]() as db:
-            return await MCPOAuthService(db).access_token("fixture", "alice")
+            return await MCPOAuthService(db).access_token("fixture", "alice", catalog=False)
 
     refreshing = asyncio.create_task(refresh())
     await asyncio.wait_for(scenario["current"]["refresh_started"].wait(), 5)
@@ -451,121 +464,6 @@ async def test_waiting_worker_rechecks_tool_revocation_after_refresh_lock(scenar
         await db.commit()
     scenario["current"]["refresh_release"].set()
     await refreshing
-    with pytest.raises(Exception):
+    with pytest.raises(PermissionDeniedError, match="连接器工具已停用"):
         await waiting
     assert scenario["current"].get("tool_call_count", 0) == 0
-
-
-_OAUTH_CLEANUP_WORKER_SCRIPT = """
-import asyncio
-import os
-from dataclasses import replace
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from yuxi.infrastructure.postgres.manager import pg_manager
-from yuxi.workers.arq import YuxiWorker
-from yuxi.workers.settings import WorkerSettings
-
-async def startup(ctx):
-    "仅将真实数据库连接限定到测试 Schema。"
-    pg_manager.async_engine = create_async_engine(
-        os.environ["POSTGRES_URL"],
-        connect_args={"server_settings": {"search_path": os.environ["YUXI_TEST_SCHEMA"]}},
-    )
-    pg_manager.AsyncSession = async_sessionmaker(pg_manager.async_engine, expire_on_commit=False)
-    pg_manager._initialized = True
-
-async def shutdown(ctx):
-    "释放独立 worker 数据库连接。"
-    await pg_manager.close()
-
-async def main():
-    "复用正式 cron 和调度周期，只隔离 Redis 名称与启动依赖。"
-    queue = os.environ["YUXI_TEST_QUEUE"]
-    job = next(job for job in WorkerSettings.cron_jobs if job.coroutine.__name__ == "cleanup_expired_mcp_oauth_attempts")
-    worker = YuxiWorker(
-        functions=[],
-        cron_jobs=[replace(job, name=queue + ":cleanup", next_run=None)],
-        redis_settings=WorkerSettings.redis_settings,
-        queue_name=queue,
-        health_check_key=queue + ":health",
-        max_jobs=1,
-        poll_delay=0.05,
-        on_startup=startup,
-        on_shutdown=shutdown,
-    )
-    try:
-        await worker.async_run()
-    finally:
-        await worker.close()
-
-asyncio.run(main())
-"""
-
-
-@pytest_asyncio.fixture
-async def approval_saver(scenario):
-    """审批状态使用与 OAuth 场景同生命周期的独立 PostgreSQL Schema。"""
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-    from psycopg.conninfo import make_conninfo
-
-    from test.support.postgres import postgres_dsn
-
-    dsn = make_conninfo(postgres_dsn(), options=f"-csearch_path={scenario['schema']}")
-    async with AsyncPostgresSaver.from_conn_string(dsn) as saver:
-        await saver.setup()
-        yield saver
-
-
-@pytest.fixture
-def approval_graph(monkeypatch, approval_saver):
-    """按生产中间件顺序装配独立 Run，跨 Run 只共享 PostgreSQL 检查点。"""
-    from langchain.agents import create_agent
-    from langchain_core.tools import StructuredTool
-
-    from test.unit.middlewares.test_plugins_middleware import RecordingModel
-    from yuxi.modules.agents.runtime.context import BaseContext
-    from yuxi.modules.agents.runtime.middlewares import authorization
-    from yuxi.modules.agents.runtime.middlewares.plugins import PluginLoaderMiddleware
-    from yuxi.modules.agents.runtime.tool_approval import create_tool_approval_middleware
-    from yuxi.modules.extensions.tools.runtime import resolve_configured_runtime_tools
-
-    async def actor(context, *, db):
-        """从测试库读取实际调用者，测试库仅省略 Run/Agent 外壳。"""
-        return await db.scalar(select(User).where(User.uid == context.uid)), None, None
-
-    async def keep_snapshot(*args, **kwargs):
-        """测试图直接持有已授权的插件快照。"""
-
-    monkeypatch.setattr(authorization, "_require_execution_actor", actor)
-    monkeypatch.setattr(authorization, "refresh_agent_context_resources", keep_snapshot)
-    monkeypatch.setattr(authorization, "sync_agent_context_skills", keep_snapshot)
-
-    async def build(responses, *, servers=()):
-        """每次构造独立上下文，只有检查点跨 Run 保留。"""
-        context = BaseContext(
-            uid="alice",
-            mcps=list(servers),
-            plugins=["report"],
-            tools=["execute"],
-            mcp_tool_sources={},
-            registered_builtin_tool_names={"execute"},
-            skill_runtime_snapshot={
-                "plugin_entry_contents": {"report": "instructions"},
-                "runtime_skills": {"report": {"path": "/skills/report"}},
-            },
-        )
-        direct = await resolve_configured_runtime_tools(context)
-        context.registered_builtin_tool_names.add("execute")
-        graph = create_agent(
-            RecordingModel(responses=responses),
-            checkpointer=approval_saver,
-            tools=[*direct, StructuredTool.from_function(lambda: "approved", name="execute", description="本地审批探针")],
-            middleware=[
-                PluginLoaderMiddleware(),
-                create_tool_approval_middleware("default"),
-                authorization.RuntimeAuthorizationMiddleware(),
-            ],
-        )
-        return graph, context
-
-    return build

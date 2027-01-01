@@ -54,6 +54,12 @@ Context 准备阶段把 `"all"` 展开为当前执行用户可用的资源列表
 
 Viewer、正式附件和 artifact API 通过持久化 Workspace/Workdir 读取文件，不连接 Agent execution runtime。上传建立隔离的 draft，接收事务通过附件行锁绑定 Input，统一准备函数写入 Workdir 并提交 ready 后清理临时来源；恢复循环调用同一准备与调度流程，回执读取或重放只读事实。Message 通过归属关系读取附件，不复制记录，取消排队保留正式文件。OCR 预解析与图片辅助处理只在产品 JWT 私有入口开放，Agent 的 OCR 工具继续按需读取 Workdir。图片与文件提交契约见[公开 API](../advanced/agents-public-api.md#图片与文件附件)。沙盒虚拟路径、Viewer scope、对象 URL 和宿主机路径在各自边界中转换，不能互相替代。
 
+### 运行期间写文件 {#运行期间写文件}
+
+Run 每次新建、改写文件或保存工具返回的图片时，worker 都要核对执行账号、Agent 使用权、会话、当前轮次、执行者和租约。应用终端用户还要核对所属账号。调用 `remember_memory` 还要求当前执行段属于顶层 Run，且记忆开关仍然开启。记忆开关不限制普通文件工具编辑 Workspace。编辑和记忆更新都会比对读取时的原文。原件已变动时，工具会放弃写入。
+
+文件写入和取消共用会话与 Run 的数据库锁。取消或整树停止已经提交时，旧执行者不能开始新的写入。写入先取得锁时，取消会等待本次文件操作结束。worker 在发布文件前复查租约，租约已过期就放弃替换。关闭记忆开关也要等 `remember_memory` 完成本次写入。共享存储响应慢时，这些操作可能等待。取消不会撤回已发布的文件，也不会停止[已交给 Runner 的命令](./sandbox.md#对话后台命令)。网页保存的版本要求见[个人空间的文本保存](./sandbox.md#保存文件)。
+
 ## 线程阅读数据
 
 公开内容通过 Session 或指定 Turn 的 `/items` 分页读取：数据库按授权作用域、公开身份和稳定顺序执行 limit+1，返回已消费的用户输入，以及已经公开的正文、工具参数和结果；pending 与 cancelled 输入只保留在 Input 中，不进入正式历史。公开 item 身份与 `output_index` 保存在 Message 元数据中，由 Turn 锁分配递增索引，实时流与历史读取复用同一 serializer。Session 提供当前概览，Turn 列表用来发现零消息轮次，指定 Turn 的详情按 `result_run_id` 读取最终输出；完整的 Model/Tool 审计由独立的管理员接口读取。

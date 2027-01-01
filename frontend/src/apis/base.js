@@ -1,6 +1,7 @@
 import {
   assertApiAdminPermission,
   assertApiSuperAdminPermission,
+  captureApiSession,
   getApiAuthHeaders,
   handleApiUnauthorized,
   getApiToken
@@ -149,14 +150,14 @@ export async function apiRequest(url, options = {}, requiresAuth = true, respons
       }
     }
 
-    // 401 只对发出请求时的凭据生效。
-    const requestToken = requiresAuth ? getApiToken() : ''
-    if (requiresAuth) {
-      if (!requestToken) {
+    const session = requiresAuth ? captureApiSession(options.signal) : null
+    if (session) {
+      if (!session.token) {
         throw new Error('用户未登录')
       }
 
-      Object.assign(requestOptions.headers, getApiAuthHeaders(requestToken))
+      Object.assign(requestOptions.headers, getApiAuthHeaders(session.token))
+      if (session.signal) requestOptions.signal = session.signal
     }
 
     // 发送请求
@@ -199,7 +200,7 @@ export async function apiRequest(url, options = {}, requiresAuth = true, respons
         headers: error.headers
       }
 
-      if (response.status === 401 && requiresAuth && getApiToken() === requestToken) {
+      if (response.status === 401 && session?.isCurrent()) {
         message.error('登录已过期，请重新登录')
         handleApiUnauthorized()
 

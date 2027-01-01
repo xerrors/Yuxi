@@ -36,9 +36,13 @@ def load_chat_model(
     **kwargs,
 ) -> BaseChatModel:
     """为 Agent runtime 返回完整 LangChain 模型，支持工具绑定、消息与流式协议。"""
-    fully_specified_name = resolve_chat_model_spec(fully_specified_name)
-    info = _require_chat_model_info(fully_specified_name)
+    if not isinstance(fully_specified_name, str) or not fully_specified_name.strip():
+        raise ValueError("model spec 不能为空")
+    info = _require_chat_model_info(fully_specified_name.strip())
+    return _build_chat_model(info, session_id=session_id, uid=uid, **kwargs)
 
+
+def _build_chat_model(info: ModelInfo, *, session_id: str | None = None, uid: str | None = None, **kwargs) -> BaseChatModel:
     api_key = info.api_key
     base_url = get_docker_safe_url(info.base_url)
     if info.provider_id in {"opencode", "opencode-go"}:
@@ -62,7 +66,7 @@ def load_chat_model(
         "yuxi_model_spec": info.spec,
     }
 
-    logger.debug(f"Loading model {fully_specified_name} with provider_type={info.provider_type}")
+    logger.debug(f"Loading model {info.spec} with provider_type={info.provider_type}")
 
     if info.provider_type not in {"gemini", "anthropic"}:
         # 按网络阶段限制停顿，不为持续输出的长回答设置总时限。
@@ -106,18 +110,6 @@ def load_chat_model(
         },
         **kwargs,
     )
-
-
-def resolve_chat_model_spec(model_spec: str | None, *, fallback: str | None = None) -> str:
-    """解析空模型配置，不吞掉已经配置但无效的模型值。
-
-    这里仅处理模型为空时的优先级：请求或配置值、调用方显式 fallback；
-    具体模型是否存在、是否为聊天模型仍由 model_cache 校验。
-    """
-    for candidate in (model_spec, fallback):
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    raise ValueError("model spec 不能为空")
 
 
 class ChatGeminiAdapter(ObserveModelStream, ChatGoogleGenerativeAI):
@@ -295,10 +287,7 @@ def select_model(model_spec: str, **kwargs) -> LangChainChatAdapter:
 
     logger.info(f"Selecting model: {model_spec} (provider_type={info.provider_type})")
 
-    model = load_chat_model(
-        model_spec,
-        **_langchain_kwargs(info.provider_type, kwargs),
-    )
+    model = _build_chat_model(info, **_langchain_kwargs(info.provider_type, kwargs))
     return LangChainChatAdapter(
         model,
         model_name=info.model_id,

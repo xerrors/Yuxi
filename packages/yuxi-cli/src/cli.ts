@@ -8,9 +8,9 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { Command } from "commander";
 import { ChatSession } from "./chat.js";
-import { Client } from "./client.js";
+import { Client, eventKey } from "./client.js";
 import { getRemote, loadConfig, normalizeUrl, resolveVerificationUrl, saveConfig } from "./config.js";
-import { YuxiError } from "./types.js";
+import { requiredString, YuxiError } from "./types.js";
 import type { Config, Json, Remote } from "./types.js";
 
 const program = new Command()
@@ -28,11 +28,22 @@ function printJson(value: unknown): void {
 }
 
 function print(value: unknown, asJson = false): void {
-  if (asJson) {
-    printJson(value);
-    return;
-  }
-  console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+  if (!asJson && typeof value === "string") console.log(value);
+  else printJson(value);
+}
+
+type ReadOptions = { remote?: string; json?: boolean };
+type PageOptions = { after?: string; limit: string; order: string };
+
+function pagination(command: Command): Command {
+  return command.option("--after <id>").option("--limit <count>", "每页数量", "20").option("--order <order>", "asc 或 desc", "desc");
+}
+
+function pageQuery(options: PageOptions, agentId?: string): string {
+  const params = new URLSearchParams({ limit: options.limit, order: options.order });
+  if (agentId) params.set("agent_id", agentId);
+  if (options.after) params.set("after", options.after);
+  return `?${params}`;
 }
 
 async function context(name?: string): Promise<{
@@ -45,26 +56,8 @@ async function context(name?: string): Promise<{
   return { config, remote: selected, client: new Client(selected) };
 }
 
-async function withErrors(action: () => Promise<void>): Promise<void> {
-  try {
-    await action();
-  } catch (error) {
-    console.error(`错误: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  }
-}
-
-function idempotencyKey(): string {
-  return randomUUID();
-}
-
 function requireAuth(remote: Remote): void {
   if (!remote.apiKey) throw new Error(`remote 尚未登录: ${remote.name}`);
-}
-
-function requiredString(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new Error(`远程响应缺少 ${field}`);
-  return value;
 }
 
 function openUrl(url: string): void {
@@ -86,7 +79,7 @@ function isHeartbeat(data?: string): boolean {
 
 remote
   .command("add <name> <url>")
-  .action(async (name: string, url: string) => withErrors(async () => {
+  .action(async (name: string, url: string) => {
     const config = await loadConfig();
     const normalizedUrl = normalizeUrl(url);
     const old = config.remotes[name];
@@ -97,40 +90,38 @@ remote
     };
     await saveConfig(config);
     console.log(`已保存 remote ${name}: ${normalizedUrl}`);
-  }));
+  });
 
 remote
   .command("use <name>")
-  .action(async (name: string) => withErrors(async () => {
+  .action(async (name: string) => {
     const config = await loadConfig();
     getRemote(config, name);
     config.current = name;
     await saveConfig(config);
     console.log(`当前 remote: ${name}`);
-  }));
+  });
 
-remote.command("list").action(() => withErrors(async () => {
+remote.command("list").action(async () => {
   const config = await loadConfig();
   for (const item of Object.values(config.remotes)) {
     console.log(`${item.name === config.current ? "*" : " "} ${item.name}\t${item.url}\t${item.apiKey ? "API Key" : "未登录"}`);
   }
-}));
+});
 
-remote.command("ping [name]").action((name?: string) => withErrors(async () => {
+remote.command("ping [name]").action(async (name?: string) => {
   const { remote, client } = await context(name);
   const data = await client.health();
   console.log(`${remote.name}: ${String(data.status ?? "ok")} ${String(data.version ?? "")}`.trim());
-}));
+});
 
 program
   .command("login")
   .option("-r, --remote <name>")
   .option("--api-key <key>")
   .option("--no-open")
-  .action((options: { remote?: string; apiKey?: string; open: boolean }) => withErrors(async () => {
-    const config = await loadConfig();
-    const selected = getRemote(config, options.remote);
-    const client = new Client(selected);
+  .action(async (options: { remote?: string; apiKey?: string; open: boolean }) => {
+    const { config, remote: selected, client } = await context(options.remote);
     const discovery = await client.discovery();
     requiredString(discovery.version, "version");
 
@@ -168,9 +159,14 @@ program
         const secret = requiredString(token.secret, "secret");
         if (!secret.startsWith("yxkey_")) throw new Error("远程响应中的 API Key 格式无效");
         const apiKey = token.api_key;
-        const apiKeyId = apiKey && typeof apiKey === "object" && !Array.isArray(apiKey)
-          ? requiredString((apiKey as Json).id, "api_key.id")
-          : "";
+        let apiKeyId = "";
+        if (apiKey && typeof apiKey === "object" && !Array.isArray(apiKey)) {
+          // 服务端返回整数主键，本地配置和退出命令沿用字符串编号。
+          const id = (apiKey as Json).id;
+          apiKeyId = typeof id === "number" && Number.isSafeInteger(id) && id > 0
+            ? String(id)
+            : requiredString(id, "api_key.id");
+        }
         selected.apiKey = secret;
         selected.apiKeyId = apiKeyId;
         await saveConfig(config);
@@ -185,14 +181,14 @@ program
       }
     }
     throw new Error("浏览器授权超时");
-  }));
+  });
 
-program.command("whoami").option("-r, --remote <name>").action((options: { remote?: string }) => withErrors(async () => {
+program.command("whoami").option("-r, --remote <name>").action(async (options: { remote?: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.me());
-}));
+});
 
-program.command("status").option("-r, --remote <name>").action((options: { remote?: string }) => withErrors(async () => {
+program.command("status").option("-r, --remote <name>").action(async (options: { remote?: string }) => {
   const { remote, client } = await context(options.remote);
   const health = await client.health();
   let auth = "未登录";
@@ -205,140 +201,131 @@ program.command("status").option("-r, --remote <name>").action((options: { remot
     }
   }
   console.log(`Remote: ${remote.name}\nURL: ${remote.url}\nHealth: ${String(health.status ?? "ok")} ${String(health.version ?? "")}\nAuth: ${auth}`);
-}));
+});
 
 program
   .command("logout")
   .option("-r, --remote <name>")
   .option("--local-only")
-  .action((options: { remote?: string; localOnly?: boolean }) => withErrors(async () => {
-    const config = await loadConfig();
-    const selected = getRemote(config, options.remote);
-    if (!options.localOnly && selected.apiKeyId) await new Client(selected).deleteApiKey(selected.apiKeyId);
+  .action(async (options: { remote?: string; localOnly?: boolean }) => {
+    const { config, remote: selected, client } = await context(options.remote);
+    if (!options.localOnly && selected.apiKeyId) await client.deleteApiKey(selected.apiKeyId);
     delete selected.apiKey;
     delete selected.apiKeyId;
     await saveConfig(config);
     console.log(`已退出 ${selected.name}。`);
-  }));
+  });
 
-agent.command("list").option("-r, --remote <name>").option("--json").action((options: { remote?: string; json?: boolean }) => withErrors(async () => {
+agent.command("list").option("-r, --remote <name>").option("--json").action(async (options: ReadOptions) => {
   const { client } = await context(options.remote);
   print(await client.agents(), options.json);
-}));
+});
 
-agent.command("show <id>").option("-r, --remote <name>").option("--json").action((id: string, options: { remote?: string; json?: boolean }) => withErrors(async () => {
+agent.command("show <id>").option("-r, --remote <name>").option("--json").action(async (id: string, options: ReadOptions) => {
   const { client } = await context(options.remote);
   print(await client.agent(id), options.json);
-}));
+});
 
-thread.command("list").option("-r, --remote <name>").option("--agent <id>").option("--after <id>").option("--limit <count>", "每页数量", "20").option("--order <order>", "asc 或 desc", "desc").option("--json").action((options: { remote?: string; agent?: string; after?: string; limit: string; order: string; json?: boolean }) => withErrors(async () => {
+pagination(thread.command("list").option("-r, --remote <name>").option("--agent <id>")).option("--json").action(async (options: ReadOptions & PageOptions & { agent?: string }) => {
   const { client } = await context(options.remote);
-  const params = new URLSearchParams({ limit: options.limit, order: options.order });
-  if (options.agent) params.set("agent_id", options.agent);
-  if (options.after) params.set("after", options.after);
-  print(await client.threads(`?${params}`), options.json);
-}));
+  print(await client.threads(pageQuery(options, options.agent)), options.json);
+});
 
-thread.command("show <id>").option("-r, --remote <name>").option("--json").action((id: string, options: { remote?: string; json?: boolean }) => withErrors(async () => {
+thread.command("show <id>").option("-r, --remote <name>").option("--json").action(async (id: string, options: ReadOptions) => {
   const { client } = await context(options.remote);
   print(await client.thread(id), options.json);
-}));
+});
 
-thread.command("history <id>").option("-r, --remote <name>").option("--after <id>").option("--limit <count>", "每页数量", "20").option("--order <order>", "asc 或 desc", "desc").option("--json").action((id: string, options: { remote?: string; after?: string; limit: string; order: string; json?: boolean }) => withErrors(async () => {
+pagination(thread.command("history <id>").option("-r, --remote <name>")).option("--json").action(async (id: string, options: ReadOptions & PageOptions) => {
   const { client } = await context(options.remote);
-  const params = new URLSearchParams({ limit: options.limit, order: options.order });
-  if (options.after) params.set("after", options.after);
-  print(await client.items(id, `?${params}`), options.json);
-}));
+  print(await client.items(id, pageQuery(options)), options.json);
+});
 
-thread.command("send <id> <message>").option("-r, --remote <name>").option("--idempotency-key <key>", "重试复用的原请求键").option("--file-id <ids...>", "随消息提交的 draft ID").option("--image-url <urls...>", "完整的 data:image URL").action((id: string, message: string, options: { remote?: string; idempotencyKey?: string; fileId?: string[]; imageUrl?: string[] }) => withErrors(async () => {
+thread.command("send <id> <message>").option("-r, --remote <name>").option("--idempotency-key <key>", "重试复用的原请求键").option("--file-id <ids...>", "随消息提交的 draft ID").option("--image-url <urls...>", "完整的 data:image URL").action(async (id: string, message: string, options: { remote?: string; idempotencyKey?: string; fileId?: string[]; imageUrl?: string[] }) => {
   const { client } = await context(options.remote);
-  const key = options.idempotencyKey || idempotencyKey();
+  const key = eventKey(options.idempotencyKey || randomUUID());
   process.stderr.write(`Idempotency-Key: ${key}\n`);
   printJson(await client.send(id, message, key, options.fileId, options.imageUrl));
-}));
+});
 
-thread.command("receipt <id> <key>").option("-r, --remote <name>").action((id: string, key: string, options: { remote?: string }) => withErrors(async () => {
+thread.command("receipt <id> <key>").option("-r, --remote <name>").action(async (id: string, key: string, options: { remote?: string }) => {
   const { client } = await context(options.remote);
-  printJson(await client.receipt(id, key));
-}));
+  printJson(await client.receipt(id, eventKey(key)));
+});
 
-thread.command("input <id> <inputId>").option("-r, --remote <name>").action((id: string, inputId: string, options: { remote?: string }) => withErrors(async () => {
+thread.command("input <id> <inputId>").option("-r, --remote <name>").action(async (id: string, inputId: string, options: { remote?: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.input(id, inputId));
-}));
+});
 
-thread.command("turn <id> <turnId>").option("-r, --remote <name>").action((id: string, turnId: string, options: { remote?: string }) => withErrors(async () => {
+thread.command("turn <id> <turnId>").option("-r, --remote <name>").action(async (id: string, turnId: string, options: { remote?: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.turn(id, turnId));
-}));
+});
 
-thread.command("turns <id>").option("-r, --remote <name>").option("--after <id>").option("--limit <count>", "每页数量", "20").option("--order <order>", "asc 或 desc", "desc").action((id: string, options: { remote?: string; after?: string; limit: string; order: string }) => withErrors(async () => {
+pagination(thread.command("turns <id>").option("-r, --remote <name>")).action(async (id: string, options: PageOptions & { remote?: string }) => {
   const { client } = await context(options.remote);
-  const params = new URLSearchParams({ limit: options.limit, order: options.order });
-  if (options.after) params.set("after", options.after);
-  printJson(await client.turns(id, `?${params}`));
-}));
+  printJson(await client.turns(id, pageQuery(options)));
+});
 
-file.command("upload <path>").option("-r, --remote <name>").option("--mime-type <type>", "文件 MIME", "application/octet-stream").action((path: string, options: { remote?: string; mimeType: string }) => withErrors(async () => {
+file.command("upload <path>").option("-r, --remote <name>").option("--mime-type <type>", "文件 MIME", "application/octet-stream").action(async (path: string, options: { remote?: string; mimeType: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.uploadFile(await openAsBlob(path, { type: options.mimeType }), basename(path)));
-}));
+});
 
-file.command("show <id>").option("-r, --remote <name>").action((id: string, options: { remote?: string }) => withErrors(async () => {
+file.command("show <id>").option("-r, --remote <name>").action(async (id: string, options: { remote?: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.file(id));
-}));
+});
 
-file.command("delete <id>").option("-r, --remote <name>").action((id: string, options: { remote?: string }) => withErrors(async () => {
+file.command("delete <id>").option("-r, --remote <name>").action(async (id: string, options: { remote?: string }) => {
   const { client } = await context(options.remote);
   printJson(await client.deleteFile(id));
-}));
+});
 
-thread.command("watch <id>").option("-r, --remote <name>").option("--cursor <id>").action((id: string, options: { remote?: string; cursor?: string }) => withErrors(async () => {
+thread.command("watch <id>").option("-r, --remote <name>").option("--cursor <id>").action(async (id: string, options: { remote?: string; cursor?: string }) => {
   const { client } = await context(options.remote);
   for await (const event of client.events(id, options.cursor)) {
     if (isHeartbeat(event.data)) continue;
     if (event.id) process.stderr.write(`[${event.id}] `);
     console.log(event.data ?? "");
   }
-}));
+});
 
-kb.command("list").option("-r, --remote <name>").option("--json").action((options: { remote?: string; json?: boolean }) => withErrors(async () => {
+kb.command("list").option("-r, --remote <name>").option("--json").action(async (options: ReadOptions) => {
   const { client } = await context(options.remote);
   print(await client.kbList(), options.json);
-}));
+});
 
-kb.command("files").requiredOption("--kb-id <id>").option("--query <query>").option("-r, --remote <name>").option("--json").action((options: { kbId: string; query?: string; remote?: string; json?: boolean }) => withErrors(async () => {
+kb.command("files").requiredOption("--kb-id <id>").option("--query <query>").option("-r, --remote <name>").option("--json").action(async (options: ReadOptions & { kbId: string; query?: string }) => {
   const { client } = await context(options.remote);
   print(await client.kbFiles(options.kbId, options.query), options.json);
-}));
+});
 
-kb.command("query <query>").requiredOption("--kb-id <id>").option("-r, --remote <name>").option("--json").action((query: string, options: { kbId: string; remote?: string; json?: boolean }) => withErrors(async () => {
+kb.command("query <query>").requiredOption("--kb-id <id>").option("-r, --remote <name>").option("--json").action(async (query: string, options: ReadOptions & { kbId: string }) => {
   const { client } = await context(options.remote);
   print(await client.kbQuery(options.kbId, query), options.json);
-}));
+});
 
-kb.command("open").requiredOption("--kb-id <id>").requiredOption("--file-id <id>").option("-r, --remote <name>").option("--json").action((options: { kbId: string; fileId: string; remote?: string; json?: boolean }) => withErrors(async () => {
+kb.command("open").requiredOption("--kb-id <id>").requiredOption("--file-id <id>").option("-r, --remote <name>").option("--json").action(async (options: ReadOptions & { kbId: string; fileId: string }) => {
   const { client } = await context(options.remote);
   print(await client.kbOpen(options.kbId, options.fileId), options.json);
-}));
+});
 
-kb.command("find").requiredOption("--kb-id <id>").requiredOption("--file-id <id>").requiredOption("--pattern <pattern>").option("-r, --remote <name>").option("--json").action((options: { kbId: string; fileId: string; pattern: string; remote?: string; json?: boolean }) => withErrors(async () => {
+kb.command("find").requiredOption("--kb-id <id>").requiredOption("--file-id <id>").requiredOption("--pattern <pattern>").option("-r, --remote <name>").option("--json").action(async (options: ReadOptions & { kbId: string; fileId: string; pattern: string }) => {
   const { client } = await context(options.remote);
   print(await client.kbFind(options.kbId, options.fileId, [options.pattern]), options.json);
-}));
+});
 
 program
   .command("chat")
   .option("-r, --remote <name>")
   .option("-a, --agent <id>", "Agent slug", "default-chatbot")
-  .action((options: { remote?: string; agent: string }) => withErrors(async () => {
+  .action(async (options: { remote?: string; agent: string }) => {
     const { client, remote } = await context(options.remote);
     requireAuth(remote);
-    const created = await client.createThread(options.agent, idempotencyKey());
-    const threadId = String(created.id);
-    if (!threadId) throw new Error("服务端未返回 Session id");
+    const created = await client.createThread(options.agent, randomUUID());
+    const threadId = requiredString(created?.id, "id");
     console.log(`Thread: ${threadId}`);
 
     const session = new ChatSession(client, threadId);
@@ -365,7 +352,7 @@ program
     } finally {
       rl.close();
     }
-  }));
+  });
 
 void program.parseAsync().catch(error => {
   console.error(`错误: ${error instanceof Error ? error.message : String(error)}`);

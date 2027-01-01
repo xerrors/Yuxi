@@ -4,20 +4,20 @@ const isWorkdirUnavailable = (error) =>
   error?.response?.data?.detail?.code === 'session_workdir_unavailable'
 
 /** 详情可执行性独立于历史读取，并随对话和身份失效。 */
-export function useSessionAgentAvailability(currentThreadId, authToken, loadAgent, checkWorkdir) {
+export function useSessionAgentAvailability(currentThreadId, identity, loadAgent, checkWorkdir) {
   const status = ref('loading')
   let requestVersion = 0
 
-  watch([currentThreadId, authToken], () => {
+  watch([currentThreadId, identity], () => {
     requestVersion += 1
     status.value = 'loading'
   }, { flush: 'sync' })
 
-  async function refresh(threadId, agentId) {
+  async function refresh(threadId, agentId, { forceRefresh = true } = {}) {
     if (currentThreadId.value !== threadId) return
     const version = ++requestVersion
     status.value = 'loading'
-    const [agent, workdir] = await Promise.allSettled([loadAgent(agentId), checkWorkdir(threadId)])
+    const [agent, workdir] = await Promise.allSettled([loadAgent(agentId, forceRefresh), checkWorkdir(threadId)])
     let next = 'ready'
     if (workdir.status === 'rejected' && isWorkdirUnavailable(workdir.reason)) {
       next = 'workdir-unavailable'

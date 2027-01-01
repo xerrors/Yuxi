@@ -46,14 +46,14 @@ test('专属 Skill 加载失败可重试，首次导入不传修订且冲突保�
   }
   globalThis.__boundSkillTest = deps
   Object.assign(message, deps.message)
-  const props = { agentSlug: 'current-agent', disabled: false }
+  const props = { agentSlug: 'current-agent', disabled: false, setBusy: (value) => busyStates.push(value) }
   let panel
   await renderToString(createSSRApp({ setup() {
     panel = component.setup(props, {
       expose() {},
       emit: (event, route) => {
-        if (event === 'busy') busyStates.push(route)
-        else { assert.equal(event, 'navigate'); navigations.push(route) }
+        assert.equal(event, 'navigate')
+        navigations.push(route)
       }
     })
     return () => h('div')

@@ -1,7 +1,7 @@
 import asyncio
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import aiohttp
@@ -31,7 +31,7 @@ class BaseReranker(ABC):
             self.session = aiohttp.ClientSession(headers=self.headers, timeout=self.timeout)
 
     @abstractmethod
-    def _build_payload(self, query: str, documents: list[str], max_length: int) -> dict[str, Any]:
+    def _build_payload(self, query: str, documents: list[str]) -> dict[str, Any]:
         raise NotImplementedError
 
     @abstractmethod
@@ -45,6 +45,7 @@ class BaseReranker(ABC):
         max_length: int = 512,
         normalize: bool = True,
     ) -> list[float]:
+        """按输入顺序评分。保留旧调用的 max_length，供应商请求不使用该长度。"""
         if not sentence_pairs or len(sentence_pairs) < 2:
             return []
 
@@ -63,7 +64,7 @@ class BaseReranker(ABC):
         for batch_no, start in enumerate(range(0, len(documents), batch_size), start=1):
             batch = documents[start : start + batch_size]
             try:
-                scores = await self._batch_rerank(query, batch, max_length=max_length)
+                scores = await self._batch_rerank(query, batch)
                 all_scores.extend(scores)
                 logger.debug(f"Reranking batch {batch_no}/{total_batches} completed")
             except Exception as exc:
@@ -76,12 +77,11 @@ class BaseReranker(ABC):
 
         return all_scores
 
-    async def _batch_rerank(self, query: str, documents: Iterable[str], max_length: int) -> list[float]:
-        docs = list(documents)
-        if not docs:
+    async def _batch_rerank(self, query: str, documents: list[str]) -> list[float]:
+        if not documents:
             return []
 
-        payload = self._build_payload(query, docs, max_length)
+        payload = self._build_payload(query, documents)
 
         await self._ensure_session()
         assert self.session is not None
@@ -99,16 +99,16 @@ class BaseReranker(ABC):
             raise exc
 
         results = self._extract_results(result)
-        if len(results) != len(docs):
+        if len(results) != len(documents):
             raise ValueError("Rerank response must contain one result per document")
 
-        scores = [0.0] * len(docs)
+        scores = [0.0] * len(documents)
         seen = set()
         for entry in results:
             if not isinstance(entry, dict):
                 raise ValueError("Rerank response contains an invalid result")
             index = entry.get("index")
-            if type(index) is not int or not 0 <= index < len(docs) or index in seen:
+            if type(index) is not int or not 0 <= index < len(documents) or index in seen:
                 raise ValueError("Rerank response contains an invalid or duplicate index")
 
             raw_score = entry.get("relevance_score")
@@ -128,7 +128,7 @@ class BaseReranker(ABC):
 
     async def test_connection(self) -> tuple[bool, str]:
         try:
-            scores = await self._batch_rerank("test query", ["test document"], max_length=128)
+            scores = await self._batch_rerank("test query", ["test document"])
             if scores:
                 return True, "连接正常"
             return False, "响应无效"
@@ -158,8 +158,7 @@ class BaseReranker(ABC):
 
 
 class OpenAIReranker(BaseReranker):
-    def _build_payload(self, query: str, documents: list[str], max_length: int) -> dict[str, Any]:
-        # max_length 是文本长度上限，不是每文档分块数。没有独立块数配置时不发送该字段。
+    def _build_payload(self, query: str, documents: list[str]) -> dict[str, Any]:
         return {
             "model": self.model,
             "query": query,
@@ -171,7 +170,7 @@ class OpenAIReranker(BaseReranker):
 
 
 class DashscopeReranker(BaseReranker):
-    def _build_payload(self, query: str, documents: list[str], max_length: int) -> dict[str, Any]:
+    def _build_payload(self, query: str, documents: list[str]) -> dict[str, Any]:
         params = {"top_n": len(documents), "return_documents": False}
         instruct = self.parameters.get("instruct")
         if instruct:
@@ -186,7 +185,8 @@ class DashscopeReranker(BaseReranker):
         return list(result.get("output", {}).get("results", []))
 
 
-def get_reranker(model_id: str, **kwargs):
+def get_reranker(model_id: str, **kwargs) -> BaseReranker:
+    """选择供应商协议，调用参数覆盖模型配置中的同名参数。"""
     info = model_cache.get_model_info(model_id)
     if not info:
         raise ValueError(f"Unknown reranker model spec: {model_id}")
@@ -197,19 +197,6 @@ def get_reranker(model_id: str, **kwargs):
 
     parameters = dict(info.extra.get("parameters") or {})
     parameters.update(kwargs.pop("parameters", {}) or {})
-    reranker_kwargs = {**kwargs, "parameters": parameters}
     protocol = info.extra.get("rerank_protocol") or info.extra.get("protocol")
-
-    if protocol == "dashscope":
-        return DashscopeReranker(
-            model_name=info.model_id,
-            api_key=info.api_key,
-            base_url=info.base_url,
-            **reranker_kwargs,
-        )
-    return OpenAIReranker(
-        model_name=info.model_id,
-        api_key=info.api_key,
-        base_url=info.base_url,
-        **reranker_kwargs,
-    )
+    adapter = DashscopeReranker if protocol == "dashscope" else OpenAIReranker
+    return adapter(model_name=info.model_id, api_key=info.api_key, base_url=info.base_url, parameters=parameters, **kwargs)

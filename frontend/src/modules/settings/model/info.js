@@ -38,8 +38,8 @@ export const useInfoStore = defineStore('info', () => {
     isLoaded.value = true
   }
 
-  function setDebugMode(enabled) {
-    debugMode.value = Boolean(enabled)
+  function toggleDebugMode() {
+    debugMode.value = !debugMode.value
     try {
       if (debugMode.value) {
         localStorage.setItem('yuxi_debug_mode', 'true')
@@ -51,16 +51,8 @@ export const useInfoStore = defineStore('info', () => {
     }
   }
 
-  function toggleDebugMode() {
-    setDebugMode(!debugMode.value)
-  }
-
   function openDebugModal() {
     showDebugModal.value = true
-  }
-
-  function closeDebugModal() {
-    showDebugModal.value = false
   }
 
   async function loadInfoConfig(force = false) {
@@ -112,10 +104,8 @@ export const useInfoStore = defineStore('info', () => {
     footer,
 
     // 方法
-    setDebugMode,
     toggleDebugMode,
     openDebugModal,
-    closeDebugModal,
     loadInfoConfig
   }
 })

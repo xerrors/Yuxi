@@ -28,9 +28,8 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { useUserStore } from '@/modules/identity/model/user'
+import { clearAutoStartAttempt, useUserStore } from '@/modules/identity'
 import { authApi } from '@/apis/auth_api'
-import { clearAutoStartAttempt } from '@/modules/identity/model/oidcAutoStart'
 
 const router = useRouter()
 const route = useRoute()
@@ -39,26 +38,27 @@ const loading = ref(true)
 const error = ref(false)
 const errorTitle = ref('登录失败')
 const errorMessage = ref('请返回登录页重试')
-let active = true
-onUnmounted(() => {
-  active = false
-})
+const view = new AbortController()
+onUnmounted(() => view.abort())
 const goToLogin = () => router.replace('/login')
 
 onMounted(async () => {
-  const originalToken = userStore.token
+  const session = userStore.loginSession
+  let signal = AbortSignal.any([view.signal, session.signal])
   const code = route.query.code
   await router.replace({ path: route.path, query: {} })
-  if (!active) return
+  if (signal.aborted) return
   try {
-    if (originalToken) {
+    if (session.authenticated) {
       await router.replace('/agent')
       return
     }
     if (typeof code !== 'string' || !code) throw new Error('缺少有效的登录 code，请重新登录')
-    const response = await authApi.exchangeOIDCCode(code)
-    if (!active || userStore.token !== originalToken) return
+    const response = await authApi.exchangeOIDCCode(code, signal)
+    if (signal.aborted) return
     userStore.applySession(response)
+    // 登录会结束访客会话，后续跳转归新会话。
+    signal = AbortSignal.any([view.signal, userStore.loginSession.signal])
     const redirect = sessionStorage.getItem('oidc_redirect') || '/agent'
     sessionStorage.removeItem('oidc_redirect')
     clearAutoStartAttempt()
@@ -71,7 +71,7 @@ onMounted(async () => {
         : '/agent'
     await router.replace(target === '/' ? '/agent' : target)
   } catch (err) {
-    if (active) {
+    if (!signal.aborted) {
       error.value = true
       errorMessage.value = err.message || '登录失败，请重试'
     }

@@ -1,12 +1,12 @@
 <template>
   <a-modal
-    :open="isOpen"
+    :open="isDrawerOpen"
     title="后台作业"
     :width="680"
     :footer="null"
     :destroy-on-close="false"
     class="job-center-modal"
-    @cancel="handleClose"
+    @cancel="jobsStore.closeDrawer()"
   >
     <a-alert
       type="info"
@@ -20,16 +20,16 @@
           <a-segmented v-model:value="statusFilter" :options="jobFilterOptions" />
         </div>
         <div class="job-toolbar-actions">
-          <a-button type="text" @click="handleRefresh" :loading="loadingState"> 刷新 </a-button>
+          <a-button type="text" @click="jobsStore.loadJobs()" :loading="loading"> 刷新 </a-button>
         </div>
       </div>
 
       <a-alert
-        v-if="lastErrorState"
+        v-if="lastError"
         type="error"
         show-icon
         class="job-alert"
-        :message="lastErrorState.message || '加载作业信息失败'"
+        :message="lastError.message || '加载作业信息失败'"
       />
 
       <div v-if="hasJobs" class="job-list">
@@ -60,16 +60,16 @@
           </div>
 
           <!-- 进度信息 -->
-          <div v-if="!isJobCompleted(job)" class="job-card-progress">
+          <div v-if="!isTerminalJob(job)" class="job-card-progress">
             <a-progress
               :percent="Math.round(job.progress || 0)"
-              :status="progressStatus(job.status)"
+              status="active"
               :stroke-width="4"
               :show-info="false"
             />
             <span class="progress-text">{{ Math.round(job.progress || 0) }}%</span>
           </div>
-          <div v-if="job.message && !isJobCompleted(job)" class="job-card-message">
+          <div v-if="job.message && !isTerminalJob(job)" class="job-card-message">
             {{ job.message }}
           </div>
           <div v-if="job.error" class="job-card-error">
@@ -90,8 +90,8 @@
                 type="text"
                 size="small"
                 danger
-                v-if="canCancel(job)"
-                @click.stop="handleCancel(job.id)"
+                v-if="isActiveJob(job) && !job.cancel_requested"
+                @click.stop="jobsStore.cancelJob(job.id)"
               >
                 取消
               </a-button>
@@ -99,7 +99,7 @@
                 type="text"
                 size="small"
                 danger
-                v-if="isJobCompleted(job)"
+                v-if="isTerminalJob(job)"
                 @click.stop="handleDelete(job.id, job.name)"
               >
                 删除
@@ -121,7 +121,7 @@
 <script setup>
 import { computed, h, watch, ref } from 'vue'
 import { Modal } from 'ant-design-vue'
-import { useBackgroundJobsStore } from '@/modules/background-jobs/model/jobs'
+import { isActiveJob, isTerminalJob, useBackgroundJobsStore } from '../model/jobs'
 import { storeToRefs } from 'pinia'
 import { formatFullDateTime, formatRelative, parseToShanghai } from '@/shared/lib/time'
 
@@ -136,57 +136,28 @@ const {
   successCount,
   failedCount
 } = storeToRefs(jobsStore)
-const isOpen = isDrawerOpen
-
-const jobs = computed(() => sortedJobs.value)
-const loadingState = computed(() => Boolean(loading.value))
-const lastErrorState = computed(() => lastError.value)
 const statusFilter = ref('all')
-const inProgressCount = computed(() => activeCount.value || 0)
-const completedCount = computed(() => successCount.value || 0)
-const failedJobCount = computed(() => failedCount.value || 0)
-const totalJobCount = computed(() => totalCount.value || 0)
-const jobFilterOptions = computed(() => [
-  {
-    label: () =>
-      h('span', { class: 'job-filter-option' }, [
-        '全部',
-        h('span', { class: 'filter-count' }, totalJobCount.value)
-      ]),
-    value: 'all'
-  },
-  {
-    label: () =>
-      h('span', { class: 'job-filter-option' }, [
-        '进行中',
-        h('span', { class: 'filter-count' }, inProgressCount.value)
-      ]),
-    value: 'active'
-  },
-  {
-    label: () =>
-      h('span', { class: 'job-filter-option' }, [
-        '已完成',
-        h('span', { class: 'filter-count' }, completedCount.value)
-      ]),
-    value: 'success'
-  },
-  {
-    label: () =>
-      h('span', { class: 'job-filter-option' }, [
-        '失败',
-        h('span', { class: 'filter-count' }, failedJobCount.value)
-      ]),
-    value: 'failed'
-  }
-])
+const filterOption = (value, label, count) => ({
+  value,
+  label: () =>
+    h('span', { class: 'job-filter-option' }, [
+      label,
+      h('span', { class: 'filter-count' }, count.value)
+    ])
+})
+const jobFilterOptions = [
+  filterOption('all', '全部', totalCount),
+  filterOption('active', '进行中', activeCount),
+  filterOption('success', '已完成', successCount),
+  filterOption('failed', '失败', failedCount)
+]
 
-const STATUS_CONFIG = {
-  pending: { label: '等待中', terminal: false, cancelable: true, progress: 'active' },
-  running: { label: '进行中', terminal: false, cancelable: true, progress: 'active' },
-  success: { label: '已完成', terminal: true, cancelable: false, progress: 'success' },
-  failed: { label: '失败', terminal: true, cancelable: false, progress: 'exception' },
-  cancelled: { label: '已取消', terminal: true, cancelable: false, progress: 'normal' }
+const STATUS_LABELS = {
+  pending: '等待中',
+  running: '进行中',
+  success: '已完成',
+  failed: '失败',
+  cancelled: '已取消'
 }
 const TASK_TYPE_LABELS = {
   knowledge_ingest: '知识库导入',
@@ -198,18 +169,14 @@ const TASK_TYPE_LABELS = {
   rag_evaluation: 'RAG 评估'
 }
 
-const isActiveStatus = (status) => Boolean(STATUS_CONFIG[status]) && !STATUS_CONFIG[status].terminal
-const isFailedStatus = (status) => status === 'failed'
-
 const filteredJobs = computed(() => {
-  const list = jobs.value
+  const list = sortedJobs.value
   switch (statusFilter.value) {
     case 'active':
-      return list.filter((job) => isActiveStatus(job.status))
+      return list.filter(isActiveJob)
     case 'success':
-      return list.filter((job) => job.status === 'success')
     case 'failed':
-      return list.filter((job) => isFailedStatus(job.status))
+      return list.filter((job) => job.status === statusFilter.value)
     default:
       return list
   }
@@ -235,7 +202,7 @@ const emptyHint = computed(() => {
 
 function jobCardClasses(job) {
   return {
-    'job-card--active': isActiveStatus(job.status),
+    'job-card--active': isActiveJob(job),
     'job-card--success': job.status === 'success',
     'job-card--failed': job.status === 'failed'
   }
@@ -252,7 +219,7 @@ function formatJobId(id) {
 }
 
 watch(
-  isOpen,
+  isDrawerOpen,
   (open) => {
     if (open) {
       jobsStore.loadJobs()
@@ -260,14 +227,6 @@ watch(
   },
   { immediate: true }
 )
-
-function handleClose() {
-  jobsStore.closeDrawer()
-}
-
-function handleRefresh() {
-  jobsStore.loadJobs()
-}
 
 function prettyJson(value) {
   try {
@@ -292,7 +251,7 @@ function hasContent(value) {
 
 async function handleDetail(jobId) {
   await jobsStore.refreshJob(jobId)
-  const job = jobs.value.find((item) => item.id === jobId)
+  const job = sortedJobs.value.find((item) => item.id === jobId)
   if (!job) {
     return
   }
@@ -322,10 +281,6 @@ async function handleDetail(jobId) {
     width: 560,
     content: h('div', children)
   })
-}
-
-function handleCancel(jobId) {
-  jobsStore.cancelJob(jobId)
 }
 
 function handleDelete(jobId, jobName) {
@@ -378,20 +333,8 @@ function getJobDuration(job) {
   }
 }
 
-function isJobCompleted(job) {
-  return Boolean(STATUS_CONFIG[job.status]?.terminal)
-}
-
 function statusLabel(status) {
-  return STATUS_CONFIG[status]?.label || status
-}
-
-function progressStatus(status) {
-  return STATUS_CONFIG[status]?.progress || 'active'
-}
-
-function canCancel(job) {
-  return Boolean(STATUS_CONFIG[job.status]?.cancelable) && !job.cancel_requested
+  return Object.hasOwn(STATUS_LABELS, status) ? STATUS_LABELS[status] : status
 }
 </script>
 <style scoped lang="less">

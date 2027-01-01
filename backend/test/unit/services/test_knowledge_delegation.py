@@ -25,7 +25,8 @@ def test_delegation_preserves_exact_scope_and_cannot_authenticate_as_login(selec
     assert payload["sub"] == "user" and payload["selection"] == selection
     assert set(payload) == {"sub", "iss", "aud", "purpose", "selection", "iat", "exp"}
     assert payload["exp"] - payload["iat"] == 300
-    assert AuthUtils.decode_token(token) is None
+    with pytest.raises(ValueError, match="无效的令牌"):
+        AuthUtils.verify_access_token(token)
     with pytest.raises(ValueError):
         security.verify_knowledge_token(AuthUtils.create_access_token({"sub": "1"}))
 

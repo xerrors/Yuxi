@@ -6,13 +6,14 @@ import os
 from dataclasses import dataclass
 from datetime import timedelta
 from io import BytesIO
-from typing import Any
+from itertools import batched
 from urllib.parse import quote, urlsplit
 
 from urllib3 import BaseHTTPResponse
 
 from minio import Minio
 from minio.commonconfig import ENABLED, Filter, Tag, Tags
+from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 from minio.lifecycleconfig import Expiration, LifecycleConfig, Rule
 from yuxi.infrastructure.observability.logging import logger
@@ -277,41 +278,26 @@ class MinIOClient:
         )
 
     async def adelete_objects_by_prefix(self, bucket_name: str, prefix: str) -> int:
-        """删除指定前缀下的全部对象并返回数量，缺失桶视为已清理。"""
-        deleted_count = 0
+        """分批删除前缀内的对象，返回已确认的数量。缺失桶视为已清理。"""
 
-        def _delete_objects():
-            nonlocal deleted_count
+        def _delete_objects() -> int:
+            deleted_count = 0
             try:
                 objects = self.client.list_objects(bucket_name, prefix=prefix, recursive=True)
-                for obj in objects:
-                    self.client.remove_object(bucket_name, obj.object_name)
-                    deleted_count += 1
+                for batch in batched(objects, 1000):
+                    # S3 单次最多删除 1000 项。SDK 在迭代时发起请求，HTTP 成功仍可能返回逐项错误。
+                    targets = (DeleteObject(obj.object_name) for obj in batch)
+                    for error in self.client.remove_objects(bucket_name, targets):
+                        if error.code == "NoSuchBucket":
+                            return deleted_count
+                        raise StorageError(f"批量删除对象失败: {error.code}")
+                    deleted_count += len(batch)
             except S3Error as e:
-                if e.code == "NoSuchBucket":
-                    logger.warning(f"待清理的存储桶 '{bucket_name}' 不存在")
-                    return
-                raise StorageError(f"删除对象前缀失败: {bucket_name}/{prefix}: {e}") from e
+                if e.code != "NoSuchBucket":
+                    raise StorageError(f"删除对象前缀失败: {e.code}") from e
+            return deleted_count
 
-        await asyncio.to_thread(_delete_objects)
-        return deleted_count
-
-    async def alist_object_metadata(self, bucket_name: str, prefix: str) -> list[dict[str, Any]]:
-        """在线程池中列出过期清理所需的对象元数据。"""
-
-        def list_metadata() -> list[dict[str, Any]]:
-            try:
-                return [
-                    {
-                        "object_name": str(item.object_name),
-                        "last_modified": item.last_modified,
-                    }
-                    for item in self.client.list_objects(bucket_name, prefix=prefix, recursive=True)
-                ]
-            except S3Error as exc:
-                raise StorageError(f"列出对象前缀失败: {bucket_name}/{prefix}: {exc}") from exc
-
-        return await asyncio.to_thread(list_metadata)
+        return await asyncio.to_thread(_delete_objects)
 
     def stat_file(self, bucket_name: str, object_name: str) -> int | None:
         """返回对象字节数，对象不存在时返回 None。"""

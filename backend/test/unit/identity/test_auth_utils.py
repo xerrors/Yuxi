@@ -13,8 +13,8 @@ from yuxi.modules.identity.security import JWT_ALGORITHM, JWT_AUDIENCE, AuthUtil
 JWT_ISSUER_PREFIX = "yuxi-know:"
 
 
-def test_generate_api_key_returns_secret_hash_and_prefix():
-    full_key, key_hash, key_prefix = AuthUtils.generate_api_key()
+def test_generate_api_key_returns_secret_hash_and_prefix(api_key_derivation_secret):
+    full_key, key_hash, key_prefix = AuthUtils.derive_api_key("format", 7)
 
     assert full_key.startswith("yxkey_")
     assert len(full_key) == len("yxkey_") + 48
@@ -167,7 +167,8 @@ def test_verify_access_token_rejects_wrong_issuer(monkeypatch):
         algorithm=JWT_ALGORITHM,
     )
 
-    assert AuthUtils.decode_token(token) is None
+    with pytest.raises(ValueError, match="无效的令牌"):
+        AuthUtils.verify_access_token(token)
 
 
 def test_verify_access_token_rejects_wrong_audience(monkeypatch):

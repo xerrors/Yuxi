@@ -1,6 +1,6 @@
 import { agentApi } from '@/apis'
 import { mergeItemSnapshot } from '@/modules/session/model/agentItems'
-import { IDLE_QUEUE_SNAPSHOT } from '@/modules/session/model/useAgentThreadState'
+import { IDLE_QUEUE_SNAPSHOT, stopInputQueueMonitor } from '@/modules/session/model/useAgentThreadState'
 import { handleChatError } from '@/shared/lib/errorHandler'
 
 const controlKey = () =>
@@ -23,12 +23,6 @@ export function useAgentInputQueue({
     snapshotVersions.set(threadId, version)
     return version
   }
-  const stopInputQueueMonitor = (ts) => {
-    if (!ts?.inputQueueMonitor) return
-    clearTimeout(ts.inputQueueMonitor.timer)
-    ts.inputQueueMonitor.controller.abort()
-    ts.inputQueueMonitor = null
-  }
 
   const stopInputMonitor = (threadId, inputId) => {
     const ts = getThreadState(threadId)
@@ -38,11 +32,7 @@ export function useAgentInputQueue({
     if (monitor.inputIds.size === 0) stopInputQueueMonitor(ts)
   }
 
-  const stopAllInputMonitors = (threadId) => {
-    const ts = getThreadState(threadId)
-    if (!ts) return
-    stopInputQueueMonitor(ts)
-  }
+  const stopAllInputMonitors = (threadId) => stopInputQueueMonitor(getThreadState(threadId))
 
   const removeInput = (ts, inputId) => {
     if (ts) ts.queuedInputs = (ts.queuedInputs || []).filter((item) => item.input_id !== inputId)

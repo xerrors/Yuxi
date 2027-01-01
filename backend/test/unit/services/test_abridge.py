@@ -316,6 +316,21 @@ def _instance(state):
     return BrowserInstance(identity="1" * 64, installation_id=hashlib.sha256(b"existing-vm").hexdigest(), state=state)
 
 
+def _mock_browser_owner(monkeypatch):
+    """模拟浏览器所有者查询，仓储接收独立的会话占位对象。"""
+
+    @asynccontextmanager
+    async def database():
+        yield object()
+
+    monkeypatch.setattr(personal_browser.pg_manager, "get_async_session_context", database)
+    monkeypatch.setattr(
+        personal_browser.UserRepository,
+        "get_by_uid",
+        AsyncMock(return_value=SimpleNamespace(user_kind="human", is_deleted=False, is_login_locked=lambda: False, username="owner")),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("state", "remote", "expected"),
@@ -341,18 +356,8 @@ async def test_personal_browser_status_reads_registered_device_without_guest_com
         key_issued=True,
     )
 
-    @asynccontextmanager
-    async def database():
-        """不使用真实连接，仅替换此测试的外部状态读取。"""
-        yield None
-
     guest = AsyncMock(side_effect=AssertionError("查看状态不调用来宾"))
-    monkeypatch.setattr(personal_browser.pg_manager, "get_async_session_context", database)
-    monkeypatch.setattr(
-        personal_browser.UserRepository,
-        "get_by_uid",
-        AsyncMock(return_value=SimpleNamespace(user_kind="human", is_deleted=False, is_login_locked=lambda: False, username="owner")),
-    )
+    _mock_browser_owner(monkeypatch)
     _deploy(monkeypatch, settings)
     client = SimpleNamespace(inspect_browser=AsyncMock(return_value=_instance(state) if state else None))
     if state == "unsupported":
@@ -439,10 +444,6 @@ async def test_run_recovers_only_the_existing_browser(
     )
     actions = []
 
-    @asynccontextmanager
-    async def database():
-        yield None
-
     expected = BrowserRequest(uid="owner", identity=instance.identity, owner=RunOwner(run_id="run", worker_id="worker"))
 
     async def restore(target, *, online):
@@ -478,13 +479,8 @@ async def test_run_recovers_only_the_existing_browser(
         browser_status=invoke,
         start_browser=invoke,
     )
-    monkeypatch.setattr(personal_browser.pg_manager, "get_async_session_context", database)
+    _mock_browser_owner(monkeypatch)
     monkeypatch.setattr(personal_browser.AgentRunRepository, "get_run_for_user", AsyncMock(return_value=run))
-    monkeypatch.setattr(
-        personal_browser.UserRepository,
-        "get_by_uid",
-        AsyncMock(return_value=SimpleNamespace(user_kind="human", is_deleted=False, is_login_locked=lambda: False, username="owner")),
-    )
     _deploy(monkeypatch, settings)
     monkeypatch.setattr(personal_browser, "SandboxClient", lambda: sandbox)
     read_binding = AsyncMock(return_value=binding)
