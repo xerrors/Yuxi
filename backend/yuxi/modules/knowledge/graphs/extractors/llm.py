@@ -80,6 +80,9 @@ class LLMGraphExtractor(GraphExtractor):
             )
         prompt = self._build_prompt(text)
         response = await self._model.call(prompt, stream=False)
+        # 局部 JSON 可能修复成合法但缺边的图，交给分块重试，不能缓存为成功结果。
+        if response and response.finish_reason == "length":
+            raise ValueError("图谱抽取达到模型输出上限，结果不完整")
         parsed = json_repair.loads(response.content if response else "")
         return parsed
 
