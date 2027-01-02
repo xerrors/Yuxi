@@ -147,14 +147,16 @@ def _extract_pairs_by_prefix(markdown_content: str) -> list[tuple[str, str]]:
 
 
 def _update_fence_state(line: str, fence: str) -> str:
-    """按行更新代码围栏状态：``` 与 ~~~ 各自成对开关，异类围栏行不关闭当前块。"""
-    stripped = line.strip()
-    if stripped.startswith("```") or stripped.startswith("~~~"):
-        marker = stripped[:3]
-        if not fence:
-            return marker
-        if marker == fence:
-            return ""
+    """保留开头围栏的类型和长度，避免代码示例中的短围栏提前结束正文。"""
+    match = re.match(r"^(`{3,}|~{3,})(.*)$", line.strip())
+    if not match:
+        return fence
+    marker, suffix = match.groups()
+    if not fence:
+        return marker
+    # 结束围栏必须同类、至少与开头等长，且后面只有空白；其余都是代码内容。
+    if marker[0] == fence[0] and len(marker) >= len(fence) and not suffix:
+        return ""
     return fence
 
 
